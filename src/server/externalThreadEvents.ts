@@ -66,6 +66,19 @@ function applyLines(raw: string, threadId: string, state: Rollout, historyBefore
     let row
     try { row = JSON.parse(line) } catch { continue }
     const payload = row?.payload
+    // An oversized image was elided from the first line. Only accept a
+    // public image block, then check ownership (which may follow its bytes).
+    if (index === 0 && state.imagePrefix) {
+      const item = payload?.type === 'item_completed' ? payload.item : payload
+      if (!item || row.hidden || payload.hidden || item.hidden) continue
+      const mcp = item.type === 'McpToolCall' || item.type === 'mcp_tool_call_end'
+      const result = item.result?.Ok ?? item.result
+      const blocks = mcp ? result?.content
+        : item.type === 'DynamicToolCall' ? item.contentItems ?? item.content_items
+        : item.type === 'FunctionCallOutput' || item.type === 'function_call_output' ? item.output : null
+      const native = ['image_generation_call', 'image_generation_end', 'ImageGeneration'].includes(item.type)
+      if (native ? item.result !== '' : !hasSkippedToolImage(blocks, mcp)) continue
+    }
     if ((row?.thread_id != null && row.thread_id !== threadId) || (payload?.thread_id != null && payload.thread_id !== threadId)) continue
     if (row?.type === 'session_meta' && state.created && !state.activity) {
       state.activity = { threadId, turnId: '', status: { type: 'idle' } }
@@ -138,12 +151,28 @@ function applyLines(raw: string, threadId: string, state: Rollout, historyBefore
   return changed
 }
 
-function oversizedImagePrefix(buffer: Buffer): string | undefined {
+function hasSkippedToolImage(blocks: unknown, mcp: boolean): boolean {
+  return Array.isArray(blocks) && blocks.some(block => {
+    if (!block || block.hidden) return false
+    if (mcp) return block.type === 'image' && block.data === '' && /^image\//iu.test(block.mimeType ?? block.mime_type)
+    return (block.type === 'input_image' && block.image_url === '') || (block.type === 'inputImage' && block.imageUrl === '')
+  })
+}
+
+function oversizedImagePrefix(buffer: Buffer, previous = ''): string | undefined {
   const openingQuote = buffer.lastIndexOf(34)
-  if (openingQuote < 0 || openingQuote > 64 * 1024) return
-  const prefix = buffer.toString('utf8', 0, openingQuote + 1)
-  if (!/"type"\s*:\s*"(?:image_generation_(?:call|end)|ImageGeneration)"/u.test(prefix) || !/"result"\s*:\s*"$/u.test(prefix)) return
-  if (/[^A-Za-z0-9+/=_-]/u.test(buffer.toString('latin1', openingQuote + 1))) return
+  if (openingQuote < 0) return
+  // Earlier pictures can fill most of this block. Drop their encoded
+  // values too, keeping at most 64 KiB of metadata across all appends.
+  const before = buffer.toString('utf8', 0, openingQuote + 1)
+  const prefix = previous + before.replace(/("(?:image_url|imageUrl|data)"\s*:\s*")(?:data:image\/[\w.+-]+;base64,)?[A-Za-z0-9+/=_-]+"/gu, '$1"')
+  if (prefix.length > 64 * 1024) return
+  const key = /"(result|image_url|imageUrl|data)"\s*:\s*"$/u.exec(prefix)?.[1]
+  if (!key) return
+  const value = buffer.toString('latin1', openingQuote + 1)
+  if (key === 'image_url' || key === 'imageUrl') {
+    if (!/^data:image\/[\w.+-]+;base64,[A-Za-z0-9+/=_-]+$/iu.test(value)) return
+  } else if (/[^A-Za-z0-9+/=_-]/u.test(value)) return
   return prefix
 }
 
@@ -188,7 +217,7 @@ async function readChange(path: string, threadId: string, state: Rollout, subscr
       if (end < 0) {
         buffered += bytesRead
         if (state.skippingLine || buffered === initialTailLimit) {
-          if (!state.skippingLine) state.imagePrefix = state.imagePrefix ? undefined : oversizedImagePrefix(buffer)
+          if (!state.skippingLine) state.imagePrefix = oversizedImagePrefix(buffer, state.imagePrefix)
           state.skippingLine = true
           state.offset += buffered
           buffered = 0
@@ -199,8 +228,8 @@ async function readChange(path: string, threadId: string, state: Rollout, subscr
       state.skippingLine = false
       state.offset += buffered + end + 1
       const raw = (state.imagePrefix ?? '') + buffer.toString('utf8', first, buffered + end)
-      state.imagePrefix = undefined
       changed = applyLines(raw, threadId, state, history ? subscribedAt : 0, state.offset === info.size) ?? changed
+      state.imagePrefix = undefined
       buffered = chunk.copy(buffer, 0, end + 1)
     }
     return changed

@@ -741,6 +741,27 @@ describe('live tools in paged history', () => {
   const compaction = { type: 'contextCompaction', id: 'compact', startedAtMs: 100, completedAtMs: null }
   const generation = { type: 'imageGeneration', id: 'draw', status: 'inProgress', startedAtMs: 100 }
 
+  it('saves an offline tool image once and restores it before the next user steer even if history still shows it running', async () => {
+    const { bridge, emit, page, rows } = await openTurn()
+    const start = { id: 'paint', type: 'dynamicToolCall', tool: 'imagegen', namespace: 'image_gen', status: 'inProgress' }
+    const steer = { type: 'userMessage', id: 'steer', content: [{ type: 'text', text: 'New request' }] }
+    const imageUrl = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='
+    emit('item/started', start)
+    emit('item/started', steer)
+    emit('item/completed', { ...start, status: 'completed', contentItems: [{ type: 'inputImage', imageUrl }],
+      extra: 'x'.repeat(1024 * 1024), arguments: { imageUrl }, rawResponse: imageUrl })
+    await vi.advanceTimersByTimeAsync(1)
+    expect(mediaDirectory).toHaveBeenCalledOnce()
+    const replay = await request(bridge, 'thread-stream-events?threadId=live')
+    const record = JSON.parse(replay.chunks[0]).events.at(-1).params.item
+    expect(record).toMatchObject({ id: start.id, generatedImageUrls: [expect.stringContaining('generated-image-')] })
+    expect(replay.chunks[0].length).toBeLessThan(2048)
+    expect(replay.chunks[0]).not.toContain(imageUrl)
+    rows.push({ item: { ...start, arguments: { imageUrl } } }, { item: steer })
+    expect((await page()).slice(-2)).toEqual([record, steer])
+    expect(mediaDirectory).toHaveBeenCalledOnce()
+  })
+
   it('restores only the running image generation before a steer and defers to persisted images', async () => {
     const { emit, page, rows } = await openTurn()
     const follow = { type: 'userMessage', id: 'steer', startedAtMs: 200, content: [{ type: 'text', text: 'continue' }] }
@@ -1521,9 +1542,130 @@ describe('live browser media', () => {
   const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII='
   const data = 'data:image/png;base64,' + png
   const media = { id: 'folder/item', type: 'imageGeneration', result: png, revisedPrompt: 'test' }
+  const largePng = Buffer.concat([Buffer.from(png, 'base64'), Buffer.alloc(16_384)]).toString('base64')
+  const largeImage = 'data:image/png;base64,' + largePng
+  const remoteImage = 'https://images.example.test/two.png'
+  const dynamic = {
+    id: 'paint', type: 'dynamicToolCall', namespace: 'image_gen', tool: 'imagegen', status: 'completed', success: true,
+    contentItems: [
+      { type: 'inputImage', imageUrl: largeImage }, { type: 'inputText', text: 'Two paintings' },
+      { type: 'inputImage', imageUrl: remoteImage }, { type: 'inputImage', imageUrl: data, hidden: true },
+    ],
+  }
+  const localPng = expect.stringMatching(/^\/codex-local-image\?path=.*generated-image-[0-9a-f]+[.]png$/u)
   const user = { id: 'user', type: 'userMessage', content: [{ type: 'text', text: 'hello' }, { type: 'image', url: data, name: 'a.png' }] }
   const event = (item: unknown, method = 'item/completed') => children[0].send({ method, params: { ...ids, item } })
   const decode = (chunks: string[]) => eventNotifications(chunks).map(createSseNotificationDecoder())
+
+  it('keeps large tool images outside the output budget and orders them ahead of later text on both SSE streams', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'thread/loaded/list' })
+    const browsers = await Promise.all([request(bridge, 'events?projection=1&deferDiff=1'), request(bridge, 'events')])
+    const started = { ...dynamic, status: 'inProgress', success: null, contentItems: null }
+    event(started, 'item/started')
+    event({ id: 'steer', type: 'userMessage', content: [{ type: 'text', text: 'Adjust' }] })
+    let release!: () => void
+    mediaDirectory.mockReturnValueOnce(new Promise<void>(resolve => { release = resolve }))
+    event({ ...dynamic, generatedImageUrls: ['https://untrusted.example.test/forged.png'], arguments: { input: largeImage } })
+    sendAgentDelta('finished')
+    children[0].send({ method: 'turn/completed', params: { ...ids, turn: { id: ids.turnId, items: [dynamic] } } })
+    await vi.advanceTimersByTimeAsync(100)
+    for (const { chunks } of browsers) expect(eventNotifications(chunks)).toHaveLength(2)
+    release()
+    await vi.advanceTimersByTimeAsync(100)
+    expect(mediaDirectory).toHaveBeenCalledOnce()
+    for (const { chunks } of browsers) {
+      const notifications = decode(chunks)
+      expect(notifications).toMatchObject([
+        { method: 'item/started', params: { item: { id: dynamic.id, status: 'inProgress' } } },
+        { params: { item: { id: 'steer' } } },
+        { method: 'item/completed', params: { item: {
+          id: dynamic.id, type: dynamic.type, namespace: dynamic.namespace, tool: dynamic.tool, status: 'completed',
+          contentItems: [{ type: 'inputText', text: 'Two paintings' }], generatedImageUrls: [localPng, remoteImage],
+        } } },
+        { method: 'item/agentMessage/delta', params: { delta: 'finished' } },
+        { method: 'turn/completed' },
+      ])
+      expect(chunks.join('')).not.toMatch(/data:image|iVBOR|forged|outputDeferred/u)
+      expect(chunks.join('').length).toBeLessThan(4096)
+    }
+  })
+
+  it('preserves structured tool images across page, incremental, and exact reads while deferring only the long caption', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    const child = children[0]
+    const text = 'Long caption'.repeat(1024)
+    const items = [dynamic, {
+      id: 'function', type: 'functionCallOutput', name: 'generate_image', output: [
+        { type: 'input_image', image_url: data }, { type: 'input_text', text: 'Preview' }, { type: 'input_image', file_id: 'opaque' },
+      ],
+    }, {
+      id: 'mcp', type: 'mcpToolCall', server: 'art', tool: 'generate_image', status: 'completed', result: {
+        content: [{ type: 'text', text }, { type: 'image', mimeType: 'image/png', data: largePng }],
+        structuredContent: { preview: largeImage },
+      },
+    }]
+    child.stdin.on('data', chunk => {
+      const { id, method, params } = JSON.parse(chunk.toString())
+      const result = method === 'thread/read' ? { thread: { id: ids.threadId, historyMode: 'paginated' } }
+        : method === 'thread/turns/list' ? { data: [{ id: ids.turnId, status: 'completed', itemsView: 'notLoaded', items: [] }] }
+        : { data: items.filter(item => !params.itemIds || params.itemIds.includes(item.id)).map(item => ({ ...ids, item })) }
+      child.send({ id, result })
+    })
+    const page = await bridge.dispatchRpc({ method: 'thread/turn-page', params: { threadId: ids.threadId } })
+    const changes = await bridge.dispatchRpc({ method: 'codes/thread/turnChanges', params: ids })
+    const exact = await bridge.dispatchRpc({ method: 'thread/items/read', params: { ...ids, itemIds: ['mcp'] } })
+    const expected = [
+      { id: 'paint', generatedImageUrls: [localPng, remoteImage], contentItems: [{ text: 'Two paintings' }] },
+      { id: 'function', generatedImageUrls: [localPng], output: 'Preview' },
+      { id: 'mcp', generatedImageUrls: [localPng], outputDeferred: true },
+    ]
+    expect(page).toMatchObject({ status: 200, body: { result: { thread: { turns: [{ items: expected }] } } } })
+    expect(changes).toMatchObject({ status: 200, body: { result: { lastItemId: 'mcp', items: expected } } })
+    expect(exact).toMatchObject({ status: 200, body: { result: { data: [{ ...ids, item: {
+      id: 'mcp', generatedImageUrls: [localPng], result: { content: [{ text }] },
+    } }] } } })
+    expect(JSON.stringify([page, changes])).not.toContain(text)
+    expect(JSON.stringify([page, changes, exact])).not.toMatch(/data:image|iVBOR|opaque/u)
+    expect(child.methods.slice(2)).toEqual(['thread/read', 'thread/turns/list', 'thread/items/list', 'thread/items/list', 'thread/items/read'])
+  })
+
+  it('drops failed partial previews, never spills bytes after a storage failure, and leaves screenshot tools ordinary', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'thread/loaded/list' })
+    const { chunks } = await request(bridge, 'events?projection=1')
+    mediaDirectory.mockRejectedValueOnce(new Error('full'))
+    event({ ...dynamic, id: 'failed', success: false })
+    event({ ...dynamic, id: 'storage', contentItems: dynamic.contentItems.slice(0, 2) })
+    event({ ...dynamic, id: 'ordinary', tool: 'screenshot', generatedImageUrls: [remoteImage] })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(decode(chunks)).toMatchObject([
+      { params: { item: { id: 'failed', status: 'failed', contentItems: [{ text: 'Two paintings' }] } } },
+      { params: { item: { id: 'storage', contentItems: [{ text: 'Two paintings' }] } } },
+      { params: { item: { id: 'ordinary', tool: 'screenshot', outputDeferred: true } } },
+    ])
+    expect(chunks.join('')).not.toMatch(/data:image|iVBOR|codex-local-image|example.test/u)
+    expect(mediaDirectory).toHaveBeenCalledOnce()
+  })
+
+  it('does not advertise deferred captions for an image-only result after excessive progress or turn completion', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'thread/loaded/list' })
+    const { chunks } = await request(bridge, 'events?projection=1')
+    children[0].send({ method: 'item/mcpToolCall/progress', params: { ...ids, itemId: 'art', message: 'x'.repeat(8192) } })
+    event({ type: 'mcpToolCall', status: 'completed', id: 'art', server: 'art', tool: 'generate_image', result: {
+      content: [{ type: 'image', mimeType: 'image/png', data: png }],
+    } })
+    children[0].send({ method: 'turn/completed', params: { ...ids, turn: { id: ids.turnId, items: [] } } })
+    event({ ...dynamic, contentItems: [dynamic.contentItems[0]] })
+    await vi.advanceTimersByTimeAsync(100)
+    const items = eventNotifications(chunks).filter(frame => frame.method === 'item/completed').map(frame => frame.params.item)
+    expect(items).toMatchObject([
+      { id: 'art', generatedImageUrls: [localPng] }, { id: dynamic.id, generatedImageUrls: [localPng] },
+    ])
+    expect(JSON.stringify(items)).not.toContain('outputDeferred')
+  })
 
   it('reads an exact saved image and only replaces inline bytes after local storage succeeds', async () => {
     const bridge = createBridge()

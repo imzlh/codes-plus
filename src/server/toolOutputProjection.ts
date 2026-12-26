@@ -1,3 +1,5 @@
+import { isImageGenerationTool, readToolImageGeneration } from '../utils/toolImageGeneration.js'
+
 const OUTPUT_PREVIEW_BYTES = 4 * 1024
 const MAX_OUTPUT_DELTAS = 32
 const MAX_THREADS = 128
@@ -20,6 +22,67 @@ const deltaFields: Record<string, string> = {
 
 type JsonObject = Record<string, unknown>
 type Notification = { method: string; params: unknown }
+
+// Keep bytes out of the JSON preview and its byte budget. A symbol survives
+// object spreads when a captured live item is merged with a stale history row,
+// but cannot be injected by app-server JSON or serialized to a browser.
+const toolMedia = Symbol('toolMedia')
+type ToolImageItem = JsonObject & { [toolMedia]?: { images: string[]; saved?: Promise<string[]> } }
+
+const imageToolMetadata = [
+  'server', 'namespace', 'tool', 'name', 'success', 'durationMs', 'startedAtMs', 'completedAtMs',
+  'startedAt', 'completedAt', 'createdAt', 'timestamp', 'outputDeferred', 'hidden',
+]
+
+export function splitToolImages(raw: ToolImageItem, includeImages = true): ToolImageItem {
+  if (raw[toolMedia]) return raw
+  let item = raw
+  if (Object.hasOwn(raw, 'generatedImageUrls')) {
+    item = { ...raw }
+    delete item.generatedImageUrls
+  }
+  if (!isImageGenerationTool(item)) return item
+  // turn/completed repeats item/completed. Its item list is not displayed;
+  // avoid validating and retaining a second copy of every image.
+  const source = includeImages && item.hidden !== true ? item : { ...item, generatedImageUrls: [] }
+  const { status, images, text } = readToolImageGeneration(source)!
+  const next: ToolImageItem = { id: item.id, type: item.type, status }
+  // A tool can duplicate a large image in its arguments, structuredContent
+  // or other fields. Emit its identity, public timing and caption only.
+  for (const key of imageToolMetadata) {
+    const value = item[key]
+    if (value === null || typeof value === 'number' || typeof value === 'boolean'
+      || (typeof value === 'string' && value.length <= 256)) next[key] = value
+  }
+  // Null, rather than an empty array or result envelope, costs no caption
+  // budget for a late completion received after its turn has already closed.
+  if (item.type === 'dynamicToolCall') next.contentItems = text ? [{ type: 'inputText', text }] : null
+  else if (item.type === 'functionCallOutput') next.output = text
+  else next.result = text ? { content: [{ type: 'text', text }] } : null
+  if (images.length) next[toolMedia] = { images }
+  return next
+}
+
+export function hasToolImages(item: ToolImageItem | null): boolean {
+  return !!item?.[toolMedia]
+}
+
+export async function resolveToolImages(item: ToolImageItem, save: (url: string) => Promise<string | null>): Promise<JsonObject> {
+  const media = item[toolMedia]
+  if (!media) return item
+  if (!media.saved) {
+    const images = media.images
+    media.images = []
+    media.saved = Promise.all(images.map(async url => {
+      if (!/^data:/iu.test(url)) return url
+      return save(url).catch(() => null)
+    })).then(urls => urls.filter((url): url is string => !!url))
+  }
+  const generatedImageUrls = await media.saved
+  const next: ToolImageItem = { ...item, generatedImageUrls }
+  delete next[toolMedia]
+  return next
+}
 
 function object(value: unknown): JsonObject | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : null
@@ -103,15 +166,16 @@ function projectOutput(value: unknown, limit: number): { value: unknown; bytes: 
   return { value: Array.isArray(value) ? [] : null, bytes: 0, deferred: true }
 }
 
-function projectItem(value: unknown, limit: number, streamedOutputDeferred = false, summary = false): { value: unknown; bytes: number; deferred: boolean } {
-  const item = object(value)
-  const type = string(item?.type)
-  if (!item || !Object.hasOwn(outputFields, type)) return { value, bytes: 0, deferred: false }
+function projectItem(value: unknown, limit: number, streamedOutputDeferred = false, summary = false, includeImages = true): { value: unknown; bytes: number; deferred: boolean } {
+  const raw = object(value)
+  const type = string(raw?.type)
+  if (!raw || !Object.hasOwn(outputFields, type)) return { value, bytes: 0, deferred: false }
+  const item = splitToolImages(raw, includeImages)
   let projected: JsonObject | null = null
   let bytes = 0
-  let deferred = streamedOutputDeferred || item.outputDeferred === true
+  let deferred = (streamedOutputDeferred && !hasToolImages(item)) || item.outputDeferred === true
   if (summary && ((type === 'commandExecution' && item.aggregatedOutput == null)
-    || (type === 'mcpToolCall' && item.result == null))) deferred = true
+    || (type === 'mcpToolCall' && item.result == null && !hasToolImages(item)))) deferred = true
   for (const key of outputFields[type]) {
     const output = item[key]
     if (output == null || output === '') continue
@@ -126,7 +190,7 @@ function projectItem(value: unknown, limit: number, streamedOutputDeferred = fal
     projected ??= { ...item }
     projected.outputDeferred = true
   }
-  return { value: projected ?? value, bytes, deferred }
+  return { value: projected ?? item, bytes, deferred }
 }
 
 export function projectToolItem(value: unknown): unknown {
@@ -204,11 +268,13 @@ export class ToolNotificationPreview {
     return item
   }
 
-  private projectItem(turn: TurnBudget | undefined, value: unknown, completed: boolean): unknown {
+  private projectItem(turn: TurnBudget | undefined, value: unknown, completed: boolean, includeImages = true): unknown {
     const item = object(value)
     if (!item || !Object.hasOwn(outputFields, string(item.type))) return value
     const budget = this.itemBudget(turn, string(item.id))
-    const projected = projectItem(value, budget ? OUTPUT_PREVIEW_BYTES - budget.bytes : 0, budget?.deferred)
+    const limit = budget ? OUTPUT_PREVIEW_BYTES - budget.bytes
+      : includeImages && completed && turn?.completed && isImageGenerationTool(item) ? OUTPUT_PREVIEW_BYTES : 0
+    const projected = projectItem(value, limit, budget?.deferred, false, includeImages)
     if (budget) {
       budget.bytes += projected.bytes
       budget.deferred = projected.deferred
@@ -228,7 +294,7 @@ export class ToolNotificationPreview {
     if ((method === 'turn/started' || method === 'turn/completed') && turn) {
       const budget = this.turnBudget(threadId, turnId)
       const completed = method === 'turn/completed'
-      const projected = mapTurnItems(turn, (entry) => this.projectItem(budget, entry, completed))
+      const projected = mapTurnItems(turn, (entry) => this.projectItem(budget, entry, completed, false))
       if (completed && budget) {
         budget.completed = true
         budget.items.clear()

@@ -27,6 +27,7 @@ import type {
 } from '../../types/codex'
 import { getPathLeafName, isAbsoluteLikePath, normalizePathForComparison, normalizePathForUi, toHistoryProjectName } from '../../pathUtils.js'
 import { inlineGeneratedImageUrl, normalizeFileUrlToPath, toRenderableImageUrl } from '../../utils/imageUrls'
+import { readToolImageGeneration } from '../../utils/toolImageGeneration'
 import { formatTurnDuration, readTimestampMs } from '../../utils/turnDuration'
 import { sortThreads, threadTimestamp, type ThreadSortMode } from '../../utils/threadOrder'
 import { activityTurnKey, findWorkedAnswerIndex, isImageGeneration, normalizeCommandActions, transcriptItemKey } from '../../utils/turnActivity'
@@ -1026,6 +1027,24 @@ function toUiMessages(item: ThreadItem, turnId?: string): UiMessage[] {
     return [imageGenerationMessage(item.id, rawItem, turnId)]
   }
 
+  const generation = readToolImageGeneration(rawItem)
+  if (generation) {
+    const { status, images, text } = generation
+    const toolCall: UiToolCallData = {
+      kind: item.type === 'mcpToolCall' ? 'mcp' : 'generic', name: 'Image generation', status, output: text,
+    }
+    const base = { id: item.id, toolCall, ...(hasDeferredOutput(rawItem) ? { outputDeferred: true } : {}) }
+    if (images.length) {
+      return [{ ...base, role: 'assistant', text, messageType: 'imageView', generatedImage: true, images }]
+    }
+    if (status !== 'completed') {
+      return [{ ...base, role: 'system', text, messageType: 'imageGeneration' }]
+    }
+    // Completing a tool is not proof of an image. Keep any text expandable,
+    // and never use a function output's file_id as a thread image reference.
+    return [{ ...base, role: 'system', text: toolCall.name, messageType: item.type }]
+  }
+
   if (item.type === 'imageView') {
     const path = typeof item.path === 'string' ? item.path.trim() : ''
     if (!path) return []
@@ -1104,16 +1123,17 @@ function toUiMessages(item: ThreadItem, turnId?: string): UiMessage[] {
     const status = raw.status === 'failed' ? 'failed' : raw.status === 'completed' ? 'completed' : 'inProgress'
     const error = raw.error && typeof raw.error === 'object' ? (raw.error as Record<string, unknown>).message : ''
     const result = raw.result && typeof raw.result === 'object' ? raw.result as Record<string, unknown> : null
-    const resultContent = Array.isArray(result?.content)
+    const resultContent = Array.isArray(result?.content) && result.content.length
       ? result.content.map((part) => {
           if (typeof part === 'string') return part
           if (!part || typeof part !== 'object') return ''
           const value = part as Record<string, unknown>
+          if (value.type === 'image') return ''
           if (typeof value.text === 'string') return value.text
           return outputDeferred ? '' : toRawPayload(part)
         }).filter(Boolean).join('\n')
-      : ''
-    const output = typeof error === 'string' && error ? error : resultContent || (outputDeferred ? '' : result ? toRawPayload(result) : '')
+      : result && !outputDeferred ? toRawPayload(result) : ''
+    const output = typeof error === 'string' && error ? error : resultContent
     const server = typeof raw.server === 'string' ? raw.server : 'MCP'
     const tool = typeof raw.tool === 'string' ? raw.tool : 'tool'
     const toolCall: UiToolCallData = { kind: 'mcp', name: server + ' · ' + tool, status, detail: raw.arguments === undefined ? '' : 'Input: ' + toRawPayload(raw.arguments), output }
@@ -1224,7 +1244,7 @@ function toUiMessages(item: ThreadItem, turnId?: string): UiMessage[] {
       if (!content || typeof content !== 'object') return ''
       const record = content as Record<string, unknown>
       if (typeof record.text === 'string') return record.text
-      if (typeof record.imageUrl === 'string') return record.imageUrl
+      if (typeof record.imageUrl === 'string') return /^data:image\//iu.test(record.imageUrl.trimStart()) ? '' : record.imageUrl
       if (typeof record.audioUrl === 'string') return record.audioUrl
       return outputDeferred ? '' : toRawPayload(content)
     }).filter(Boolean).join('\n')
@@ -1245,7 +1265,8 @@ function toUiMessages(item: ThreadItem, turnId?: string): UiMessage[] {
             if (!content || typeof content !== 'object') return ''
             const record = content as Record<string, unknown>
             if (typeof record.text === 'string') return record.text
-            if (typeof record.image_url === 'string') return record.image_url
+            if (typeof record.image_url === 'string') return /^data:image\//iu.test(record.image_url.trimStart()) ? '' : record.image_url
+            if (record.type === 'input_image') return ''
             if (typeof record.audio_url === 'string') return record.audio_url
             return outputDeferred ? '' : toRawPayload(content)
           }).filter(Boolean).join('\n')

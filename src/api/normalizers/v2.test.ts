@@ -976,6 +976,57 @@ describe('normalizeThreadMessagesV2', () => {
     expect(messages[4]?.toolCall?.output).toContain('usageLimitExceeded')
   })
 
+  it('keeps tool-generated images and captions at their original position on both live and historical reads', () => {
+    const local = '/codex-local-image?path=%2Ffixture%2Fresult.png'
+    const remote = 'https://images.example.test/proof.png'
+    const gif = 'R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='
+    const items = [
+      { type: 'dynamicToolCall', id: 'dynamic', namespace: 'image_gen', tool: 'imagegen', status: 'completed', generatedImageUrls: [local, remote], contentItems: [{ type: 'inputText', text: 'Two options' }], outputDeferred: true },
+      { type: 'userMessage', id: 'steer', content: [{ type: 'text', text: 'One more' }] },
+      { type: 'mcpToolCall', id: 'mcp', server: 'art', tool: 'generate_image', status: 'completed', result: { content: [{ type: 'image', mimeType: 'image/gif', data: gif }] } },
+      { type: 'functionCallOutput', id: 'function', name: 'generate_image', output: [{ type: 'input_image', image_url: local }, { type: 'input_text', text: 'One option' }] },
+      { type: 'agentMessage', id: 'reply', phase: 'final_answer', text: 'Done.' },
+    ] as never[]
+    for (const messages of [items.flatMap(normalizeThreadItemV2), normalizeThreadMessagesV2(threadReadResponseWithContent(items))]) {
+      expect(messages).toMatchObject([
+        { id: 'dynamic', messageType: 'imageView', generatedImage: true, images: [local, remote], outputDeferred: true, toolCall: { status: 'completed', output: 'Two options' } },
+        { id: 'steer', role: 'user' },
+        { id: 'mcp', messageType: 'imageView', generatedImage: true, images: ['data:image/gif;base64,' + gif] },
+        { id: 'function', messageType: 'imageView', generatedImage: true, images: [local], toolCall: { output: 'One option' } },
+        { id: 'reply', role: 'assistant', text: 'Done.' },
+      ])
+      expect(JSON.stringify(messages.map(message => message.toolCall))).not.toContain(gif)
+    }
+  })
+
+  it('keeps text-only generation results and inspected images as ordinary tools without inventing an image reference', () => {
+    const items = [
+      { type: 'functionCallOutput', id: 'file-only', name: 'generate_image', output: [{ type: 'input_image', file_id: 'opaque-image-id' }, { type: 'input_text', text: 'Saved to disk' }] },
+      { type: 'dynamicToolCall', id: 'text-only', namespace: 'image_gen', tool: 'imagegen', status: 'completed', contentItems: [{ type: 'inputText', text: 'No result' }] },
+      { type: 'mcpToolCall', id: 'view', server: 'image_gen', tool: 'view_image', status: 'completed', result: { content: [{ type: 'image', mimeType: 'image/png', data: 'encoded-image' }, { type: 'text', text: 'Viewed' }] } },
+    ] as never[]
+    const messages = normalizeThreadMessagesV2(threadReadResponseWithContent(items))
+    expect(messages.map(message => message.messageType)).toEqual(['functionCallOutput', 'dynamicToolCall', 'mcpToolCall'])
+    expect(messages.map(message => message.toolCall?.output)).toEqual(['Saved to disk', 'No result', 'Viewed'])
+    expect(messages.every(message => !message.images && !message.generatedImage && !message.generatedImageRef)).toBe(true)
+    expect(JSON.stringify(messages)).not.toContain('opaque-image-id')
+  })
+
+  it('honors explicit failures and never promotes partial tool previews to finished images', () => {
+    const items = [
+      { type: 'dynamicToolCall', id: 'failed', tool: 'imagegen', status: 'completed', success: false, contentItems: [{ type: 'inputText', text: 'Quota exceeded' }, { type: 'inputImage', imageUrl: 'https://images.example.test/partial.png' }] },
+      { type: 'mcpToolCall', id: 'error', server: 'art', tool: 'generate_image', status: 'failed', error: { message: 'No capacity' } },
+      { type: 'dynamicToolCall', id: 'stalled', tool: 'imagegen', status: 'inProgress' },
+    ] as never[]
+    const messages = normalizeThreadMessagesV2(threadReadResponseWithContent(items))
+    expect(messages).toMatchObject([
+      { messageType: 'imageGeneration', toolCall: { status: 'failed', output: 'Quota exceeded' } },
+      { messageType: 'imageGeneration', toolCall: { status: 'failed', output: 'No capacity' } },
+      { messageType: 'imageGeneration', toolCall: { status: 'interrupted' } },
+    ])
+    expect(JSON.stringify(messages)).not.toContain('partial.png')
+  })
+
   it('preserves image generation calls and outputs across inline, saved and externalized history', () => {
     const items = [
       { type: 'imageGeneration', id: 'inline', status: 'completed', result: 'aGVsbG8=', revisedPrompt: 'Draw a dot' },

@@ -247,6 +247,64 @@ it('keeps attribution after a multi-block image result and waits for a complete 
   expect(emit).toHaveBeenCalledTimes(1)
 })
 
+it('waits for the owning tool image row to finish across appends and ignores private or unrelated data', async () => {
+  mkdirSync(directory, { recursive: true })
+  stop = watchExternalThreadEvents(home, emit, undefined, changed)
+  writeFileSync(rollout, lifecycle('task_started'))
+  await expectCount(1)
+  const image = { type: 'input_image', image_url: 'data:image/png;base64,' + 'A'.repeat(4_500_000) }
+  const output = (turnId: string, block = image) => row('response_item', {
+    type: 'function_call_output', call_id: 'call', output: [block],
+    internal_chat_message_metadata_passthrough: { turn_id: turnId },
+  })
+  const complete = output('turn-1')
+  appendFileSync(rollout, output('stale') + output('turn-1', { ...image, type: 'reasoning' })
+    + row('response_item', { type: 'reasoning', output: [image] })
+    + row('event_msg', { type: 'item_completed', item: { type: 'FunctionCallOutput', hidden: true, output: [image] } })
+    + complete.slice(0, -50_000))
+  await delay(350)
+  expect(changed).not.toHaveBeenCalled()
+  appendFileSync(rollout, complete.slice(-50_000, -1))
+  await delay(250)
+  expect(changed).not.toHaveBeenCalled()
+  appendFileSync(rollout, '\n' + row('event_msg', { type: 'token_count' }))
+  await vi.waitFor(() => expect(changed.mock.calls).toEqual([[threadId, 'turn-1']]))
+  expect(emit).toHaveBeenCalledTimes(1)
+})
+
+it('signals committed oversized dynamic, function and MCP images without emitting the content', async () => {
+  mkdirSync(directory, { recursive: true })
+  stop = watchExternalThreadEvents(home, emit, undefined, changed)
+  writeFileSync(rollout, lifecycle('task_started'))
+  await expectCount(1)
+  const data = 'A'.repeat(4_500_000)
+  const imageUrl = 'data:image/webp;base64,' + data
+  const result = { content: [{ type: 'image', data, mimeType: 'image/webp' }] }
+  const completed = (item: unknown, owner = threadId) => row('event_msg', {
+    type: 'item_completed', turn_id: 'turn-1', item, thread_id: owner,
+  })
+  const dynamic = { type: 'DynamicToolCall', tool: 'imagegen', contentItems: [{ type: 'inputImage', imageUrl }] }
+  appendFileSync(rollout, completed(dynamic, 'other') + completed({ type: 'Unknown', result })
+    + completed({ type: 'McpToolCall', result: { content: [{ type: 'audio', data, mimeType: 'audio/wav' }] } }))
+  await delay(300)
+  expect(changed).not.toHaveBeenCalled()
+  const records = [
+    completed(dynamic),
+    completed({ type: 'FunctionCallOutput', name: 'imagegen', output: [{ type: 'input_image', image_url: imageUrl }] }),
+    completed({ type: 'McpToolCall', tool: 'generate_image', result }),
+    row('event_msg', { type: 'mcp_tool_call_end', result: { Ok: { content: [
+      { type: 'image', mimeType: 'image/png', data: data.slice(0, 2_350_000) },
+      ...result.content,
+    ] } } }),
+  ]
+  for (const [index, line] of records.entries()) {
+    appendFileSync(rollout, line)
+    await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(index + 1))
+  }
+  expect(changed.mock.calls).toEqual(Array(records.length).fill([threadId, 'turn-1']))
+  expect(emit).toHaveBeenCalledTimes(1)
+})
+
 it('uses an existing running turn on the first append without replaying previous content', async () => {
   mkdirSync(directory, { recursive: true })
   const running = row('event_msg', { type: 'task_started', turn_id: 'running', started_at: Date.now() - 60_000 })

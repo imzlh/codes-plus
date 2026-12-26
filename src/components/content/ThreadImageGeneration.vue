@@ -18,6 +18,14 @@
       </span>
       <slot />
     </div>
+    <ThreadToolOutput
+      v-if="message.outputDeferred && status !== 'inProgress'"
+      class="thread-image-note"
+      :thread-id="threadId"
+      :message="message"
+      :output="note"
+    />
+    <p v-else-if="note" class="thread-image-note">{{ note }}</p>
     <ThreadImageThumbnail
       v-if="previewUrl"
       class="thread-image-generated-preview"
@@ -37,11 +45,21 @@ import { useUiLanguage } from '../../composables/useUiLanguage'
 import { IconCodexAlert, IconCodexImageSquare } from '../icons/codex'
 import ThinkingShimmer from './ThinkingShimmer.vue'
 import ThreadImageThumbnail from './ThreadImageThumbnail.vue'
+import ThreadToolOutput from './ThreadToolOutput.vue'
 
 const props = defineProps<{ threadId: string; message: UiMessage; animate: boolean }>()
 const emit = defineEmits<{ openImage: [url: string] }>()
 const { t } = useUiLanguage()
 const status = computed(() => props.message.toolCall?.status ?? 'completed')
+const note = computed(() => {
+  const { toolCall, text } = props.message
+  const progress = status.value === 'inProgress' ? toolCall?.progress?.at(-1) : ''
+  const value = (progress || text).trim()
+  // Native calls store the status name in text and structured errors in
+  // toolCall.output. Only tool-supplied human-readable notes belong here.
+  if (value === toolCall?.name || value.includes('usageLimitExceeded') || /data:image\//iu.test(value)) return ''
+  return value
+})
 const rootElement = ref<HTMLElement | null>(null)
 const previewUrl = ref('')
 const previewState = ref<'idle' | 'loading' | 'failed'>('idle')
@@ -147,6 +165,16 @@ function retryPreview(): void {
   width: 16px;
   height: 16px;
   margin-inline-end: 8px;
+}
+.thread-image-note {
+  max-height: 10em;
+  margin: 2px 0 0;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  color: var(--codex-muted-text);
+  font-size: 0.9em;
+  line-height: 1.5;
+  white-space: pre-wrap;
 }
 .thread-image-preview-status { margin-inline-start: 8px; }
 .thread-image-preview-retry {

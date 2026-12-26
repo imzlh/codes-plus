@@ -23,7 +23,7 @@ import { createSseNotificationBatch } from './sseNotificationBatch.js'
 import { createSseSnapshotEncoder, projectBrowserNotification } from './sseNotificationProjection.js'
 import { DeferredDiffStore } from './deferredDiffStore.js'
 import { projectDiffNotification, projectDiffPage } from './deferredDiffProjection.js'
-import { projectThreadToolItems, ToolNotificationPreview } from './toolOutputProjection.js'
+import { hasToolImages, projectThreadToolItems, resolveToolImages, splitToolImages, ToolNotificationPreview } from './toolOutputProjection.js'
 import { ThreadHistoryReader } from './threadHistory.js'
 import { getWorkspaceRootRealPaths } from './workspaceRoots.js'
 import {
@@ -963,6 +963,11 @@ function toLocalImageProxyUrl(path: string): string {
   return `/codex-local-image?path=${encodeURIComponent(path)}`
 }
 
+async function saveToolImage(dataUrl: string): Promise<string | null> {
+  const path = await persistInlineDataUrlToLocalFile(dataUrl, 'generated-image')
+  return path ? toLocalImageProxyUrl(path) : null
+}
+
 const INLINE_IMAGE_FIELD_NAMES = new Set([
   'b64_json',
   'image',
@@ -1149,6 +1154,7 @@ function isInlineImage(value: unknown): boolean {
 function hasInlineMedia(notification: BridgeNotification): boolean {
   if (notification.method !== 'item/started' && notification.method !== 'item/completed') return false
   const item = asRecord(asRecord(notification.params)?.item)
+  if (hasToolImages(item)) return true
   if (item?.type === 'imageGeneration' || item?.type === 'image_generation') {
     return GENERATED_IMAGE_FIELDS.some(key => isInlineImage(item[key]))
   }
@@ -1164,6 +1170,9 @@ function hasInlineMedia(notification: BridgeNotification): boolean {
 async function externalizeLiveMedia(event: BridgeNotification): Promise<BridgeNotification> {
   const params = asRecord(event.params)!
   const item = asRecord(params.item)!
+  if (hasToolImages(item)) {
+    return { ...event, params: { ...params, item: await resolveToolImages(item, saveToolImage) } }
+  }
   const next = item.type === 'userMessage'
     ? (await sanitizeInlinePayloadDeep(item, {
       turnId: readNonEmptyString(params.turnId), itemId: readNonEmptyString(item.id), blockIndex: 0,
@@ -1255,7 +1264,8 @@ export async function sanitizeThreadTurnsInlinePayloads(method: string, result: 
         if (itemIndex === items.length - 1) hiddenTailId = readNonEmptyString(itemRecord.id)
         continue
       }
-      const visible = publicHistoryItem(itemRecord)
+      const split = splitToolImages(publicHistoryItem(itemRecord))
+      const visible = hasToolImages(split) ? await resolveToolImages(split, saveToolImage) : split
       const sanitizedItem = await sanitizeInlinePayloadDeep(visible, {
         turnId,
         itemId,
@@ -4663,7 +4673,7 @@ export function mergeActiveToolItems(
       const snapshot = asRecord(items[index])
       if (completed && snapshot?.status === 'inProgress' && snapshot.type === data.type) {
         updated ??= items.slice()
-        updated[index] = { ...snapshot, ...data }
+        updated[index] = hasToolImages(data) ? data : { ...snapshot, ...data }
       }
       continue
     }
@@ -4976,6 +4986,15 @@ class AppServerProcess {
     const projected = this.toolNotificationPreview.project(notification, nThreadId)
     if (!projected) return
     notification = projected
+    const item = asRecord(asRecord(notification.params)?.item)
+    if (item && hasToolImages(item)) {
+      // Start the shared write before caching the event, even with no SSE
+      // subscribers. Neither the replay ring nor a captured active tool may
+      // pin the original image bytes outside their JSON byte quotas.
+      void resolveToolImages(item, saveToolImage).then(({ generatedImageUrls }) => {
+        item.generatedImageUrls = generatedImageUrls
+      })
+    }
     this.recordStreamEvent(notification, nThreadId)
     if (nThreadId) {
       this.keeperTextHandoff?.observe(nThreadId, notification.method, notification.params)
@@ -5070,7 +5089,15 @@ class AppServerProcess {
 
   async readThreadItems(threadId: string, turnId: string, itemIds: string[], deferImages = true): Promise<unknown> {
     if (!threadId || !turnId || itemIds.length === 0) return { threadId, data: [] }
-    return this.historyReader.readItems(threadId, turnId, itemIds.filter(Boolean), deferImages)
+    const result = await this.historyReader.readItems(threadId, turnId, itemIds.filter(Boolean), deferImages)
+    if (!Array.isArray(result.data)) return result
+    const data = []
+    for (const row of result.data) {
+      const item = asRecord(row.item)
+      const visible = item && await resolveToolImages(splitToolImages(item), saveToolImage)
+      data.push(visible && item !== visible ? { ...row, item: visible } : row)
+    }
+    return { ...result, data }
   }
 
   readThreadTurnChanges(threadId: string, turnId: string, afterItemId: string, refreshItemIds: string[]) {
@@ -6425,7 +6452,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         let waitingBytes = 0
         let waitingMedia = 0
         function deliver(event: BridgeNotification): void {
-          const projected = encode!(event)
+          const projected = encode ? encode(event) : event
           if (projected) batch.enqueue(projected)
         }
         async function flushMedia(): Promise<void> {
@@ -6444,10 +6471,9 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         const handoff = appServer.pendingKeeperText()
         const handoffRuntime = appServer.getRuntimeId()
         const unsubscribe = middleware.subscribeNotifications((notification) => {
-          if (!encode) return batch.enqueue(notification)
-          const event = projectBrowserNotification(deferDiff ? deferNotificationDiffs(notification) : notification)
+          const event = encode ? projectBrowserNotification(deferDiff ? deferNotificationDiffs(notification) : notification) : notification
           if (!event) return
-          const media = hasInlineMedia(event)
+          const media = encode ? hasInlineMedia(event) : hasToolImages(asRecord(asRecord(event.params)?.item))
           if (!media && !waiting.length) return deliver(event)
           const bytes = media ? 0 : Buffer.byteLength(JSON.stringify(event))
           if (waiting.length >= SSE_PENDING_FRAME_LIMIT || waitingBytes + bytes > SSE_PENDING_BYTES_LIMIT

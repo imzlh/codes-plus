@@ -65,6 +65,7 @@ import { t } from './useUiLanguage'
 import { readTurnDiffUpdate, toTurnDiffMessage, type TurnDiffUpdate } from './turnDiff'
 import { findFinalAnswerIndex, findWorkedAnswerIndex, isFinalAnswer, normalizeCommandActions, publicReasoningSummary, transcriptItemKey } from '../utils/turnActivity'
 import { formatTurnDuration, readTimestampMs } from '../utils/turnDuration'
+import { isImageGenerationTool } from '../utils/toolImageGeneration'
 import type { ThreadGoal, ThreadGoalDisplay, ThreadGoalEdit, ThreadGoalPatch } from '../api/threadGoal'
 import {
   GOAL_BUDGET_NOT_UPDATED_ERROR,
@@ -1128,8 +1129,11 @@ function expandCollabEvents(messages: UiMessage[]): UiMessage[] {
 
 /** A history page can have been captured before the terminal SSE event. */
 function preserveToolResult(previous: UiMessage | undefined, incoming: UiMessage): UiMessage {
-  if (incoming.messageType === 'imageGeneration'
-    && (incoming.toolCall?.status === 'inProgress' || incoming.toolCall?.status === 'completed')
+  // Image tools can transition between a progress row, a saved image and an
+  // ordinary text-only tool result. An older page must not undo that transition.
+  if (incoming.messageType === 'imageGeneration' && incoming.toolCall?.status === 'inProgress'
+    && previous?.toolCall && previous.toolCall.status !== 'inProgress') return previous
+  if ((incoming.messageType === 'imageGeneration' || incoming.toolCall?.status === 'completed') && !incoming.generatedImage
     && ((previous?.generatedImage && previous.images?.length) || (previous?.generatedImageRef && !incoming.generatedImageRef))) return previous
   if (!previous || previous.messageType !== incoming.messageType) return incoming
   if (incoming.messageType === 'agentMessage' && previous.text.startsWith(incoming.text)
@@ -5334,6 +5338,9 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
 
     if (notification.method === 'item/mcpToolCall/progress') {
       const params = asRecord(notification.params)
+      // An image row owns its progress. A duplicate overlay would linger
+      // after completion because MCP sends no separate progress-end event.
+      if (richToolForNotification(threadId, notification, readString(params?.itemId))?.messageType === 'imageGeneration') return null
       const message = readString(params?.message)
       return {
         threadId,
@@ -5623,7 +5630,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
 
   function isImageGenerationItem(item: Record<string, unknown> | null): boolean {
     return item?.type === 'imageGeneration' || item?.type === 'image_generation'
-      || (item?.type === 'imageView' && item.generatedImage === true)
+      || (item?.type === 'imageView' && item.generatedImage === true) || isImageGenerationTool(item)
   }
 
   function stopPendingImageGeneration(threadId: string, turnId: string, outcome: 'completed' | 'failed' | 'interrupted'): void {
@@ -6282,20 +6289,25 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     if (notification.method === 'item/completed' && isImageGenerationItem(asRecord(eventParams?.item))) {
       if (activeId && eventTurnId && activeId !== eventTurnId && !activeId.endsWith(':unknown')) return
       const pending = unconfirmedImages.get(lifecycleThreadId)
+      const itemId = readString(asRecord(eventParams?.item)?.id)
       if (settled || pending) {
-        const itemId = readString(asRecord(eventParams?.item)?.id)
         if (!pending || pending.turnId !== eventTurnId || !pending.ids.has(itemId)) return
         const messages = persistedMessagesByThreadId.value[lifecycleThreadId] ?? []
         const previous = messages.find(message => message.turnId === eventTurnId && message.id === itemId)
         if (previous?.messageType !== 'imageGeneration' || previous.toolCall?.status !== 'interrupted') return
         const result = readRichItemNotification(notification)
-        if (!result || (!result.generatedImage && !result.generatedImageRef
+        const textResult = result?.messageType !== 'imageGeneration' && result?.toolCall?.status === 'completed'
+          && (result.toolCall.output || result.outputDeferred)
+        if (!result || (!result.generatedImage && !result.generatedImageRef && !textResult
           && result.toolCall?.status !== 'failed' && result.toolCall?.status !== 'interrupted')) return
         pending.ids.delete(itemId)
         if (!pending.ids.size) unconfirmedImages.delete(lifecycleThreadId)
         setPersistedMessagesForThread(lifecycleThreadId, upsertMessage(messages, { ...result, sentAtIso: previous.sentAtIso }))
         return
       }
+      const previous = richToolForNotification(lifecycleThreadId, notification, itemId)
+      if (previous?.messageType === 'imageGeneration'
+        && (previous.toolCall?.status === 'failed' || previous.toolCall?.status === 'interrupted')) return
     }
     let previousCommand: UiMessage | undefined
     const fileProgress = notification.method === 'item/fileChange/patchUpdated' || notification.method === 'item/fileChange/outputDelta'

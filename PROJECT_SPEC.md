@@ -4,8 +4,9 @@
 
 **CodeS Plus** is an independently maintained fork of [CodeS](https://github.com/Apricity7117/CodeS). It connects desktop and mobile browsers to a local [OpenAI Codex](https://github.com/openai/codex) `app-server`.
 
-- **Original authors:** Pavel Voronin, Igor Levochkin
-- **License:** MIT
+- **CodeS Plus maintainer:** [imzlh](https://github.com/imzlh)
+- **Original [codex-mobile](https://github.com/friuns2/codex-mobile) authors:** Pavel Voronin and Igor Levochkin. CodeS is based on their project.
+- **License:** [MIT](./LICENSE)
 - **Repository:** https://github.com/imzlh/codes-plus
 
 ## Architecture
@@ -131,7 +132,7 @@ codes-plus/
 | State synchronization | Notifications update the UI directly; the client fetches missing state on demand and after reconnecting |
 | Collapsible sidebar | Resizable (260–620px), toggle with Ctrl/Cmd+B |
 | Tool activity | Show progress while running. After a successful answer, fold intermediate text and tool calls separately for each user prompt. Keep prompts, final answers and generated images visible. |
-| Image generation | Show public generation status and preview the result at the original call site. Load referenced results on demand. |
+| Image generation | Show the status, captions and previews of native image generation and supported generation tools at the original call site. |
 | Password auth | Optional password protection with auto-generated passwords in production |
 | New thread creation | Start a conversation in a selected project, worktree or without a project |
 | Live overlay | Show the current action or public progress summary; keep raw reasoning out of the transcript |
@@ -145,6 +146,12 @@ When the budget runs out, the input starts blank and shows the minimum valid cap
 ### Work details
 
 Each user message, including a steer within the same turn, starts a separate segment. Segments with intermediate text or tool calls can be expanded independently in transcript order. A single segment with a known duration shows “Worked for …”. When a turn has multiple prompts or no reliable duration, each section shows “Work details” because the server times only the whole turn.
+
+### Generated images
+
+For `dynamicToolCall`, `functionCallOutput` and `mcpToolCall`, recognize the operation by its tool identity, such as `image_gen.imagegen` or `generate_image`. Only successful calls with structured image content produce previews. Viewers and screenshots stay ordinary tools. Keep text-only results available as tool output and show failures without displaying partial images.
+
+The 4 KiB tool output preview limit applies to text separately from the images. Preserve image order and captions across live updates, history pages and incremental reads. Load deferred text through `thread/items/read`. A function output's `file_id` is not a native image reference and must not trigger `thread/images/read`.
 
 ### History actions
 
@@ -183,7 +190,7 @@ For a queued message, `codes/queue/steer` adds `queueId`. Steering, automatic di
 | `codes/thread/turnChanges` | Send `{ threadId, turnId, afterItemId, refreshItemIds }` to read one external turn. Receive `{ threadId, turnId, items, lastItemId }`. |
 | `codes/diff/read` | Read one chunk of an expanded file's patch from the bridge. Send `{ ref, offset }` and receive `{ ref, offset, total, text }`. Offsets and lengths count UTF-16 code units. |
 | `thread/items/read` | Fetch deferred tool output on demand by thread, turn, and item IDs |
-| `thread/images/read` | Fetch a completed public generation result with `{ threadId, turnId, itemId, index: 0 }` when a row with only a `fileId` or matching `imageRef` approaches the viewport. Use the enclosing item's IDs. |
+| `thread/images/read` | Fetch a completed native `imageGeneration` result with `{ threadId, turnId, itemId, index: 0 }` when a row with only a `fileId` or matching `imageRef` approaches the viewport. Use the enclosing item's IDs. |
 | `thread/start` | Create a new thread |
 | `thread/resume` | Resume an inactive thread with `excludeTurns: true` and keep the loaded history |
 | `thread/name/set`, `thread/archive`, `thread/unarchive` | Rename, archive or restore a thread |

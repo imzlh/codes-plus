@@ -4649,6 +4649,89 @@ describe('live transcript continuity', () => {
     state.stopRealtimeSync()
   })
 
+  it('keeps MCP image progress on its own row, replacing it in place before a steer through stale replay', async () => {
+    const { state, emit, snapshot } = startThreadStream()
+    const item = { id: 'draw', type: 'mcpToolCall', server: 'art', tool: 'generate_image', status: 'inProgress' }
+    const url = '/codex-local-image?path=%2Ffixture%2Fproof.png'
+    emit('item/started', { item })
+    emit('item/mcpToolCall/progress', { itemId: item.id, message: 'Rendering variations' })
+    expect(state.messages.value[0]).toMatchObject({ messageType: 'imageGeneration', toolCall: { status: 'inProgress', progress: ['Rendering variations'] } })
+    emit('item/completed', userItem('steer', 'Keep both.'))
+    const pending = state.messages.value.slice()
+    const completed = { ...item, status: 'completed' }
+    emit('item/completed', { item: { ...completed, generatedImageUrls: [url], result: { content: [{ type: 'text', text: 'Variation A' }] } } })
+    emit('item/mcpToolCall/progress', { itemId: item.id, message: 'Obsolete update' })
+    emit('item/completed', { item: { ...completed, result: null, outputDeferred: true } })
+    expect(state.selectedLiveOverlay.value?.activityDetails).toEqual([])
+    for (const page of [pending, state.messages.value.slice(), pending]) {
+      gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot(page))
+      await state.reloadThreadMessages('thread-stream')
+      expect(state.messages.value).toMatchObject([
+        { id: 'draw', turnId: 'turn-stream', messageType: 'imageView', generatedImage: true, images: [url], toolCall: { status: 'completed', output: 'Variation A' } },
+        { id: 'steer', role: 'user' },
+      ])
+      expect(JSON.stringify(state.messages.value)).not.toContain('Obsolete update')
+    }
+    state.stopRealtimeSync()
+  })
+
+  it('accepts a late dynamic generation only after successful turn completion and only for its own item', () => {
+    const { state, emit } = startThreadStream()
+    const item = { id: 'draw', type: 'dynamicToolCall', namespace: 'image_gen', tool: 'imagegen', status: 'inProgress' }
+    const url = 'https://images.example.test/result.png'
+    const result = { ...item, status: 'completed', success: true, contentItems: [{ type: 'inputImage', imageUrl: url }] }
+    emit('item/started', { item })
+    emit('item/completed', { item: { type: 'agentMessage', id: 'final', text: 'Done.', phase: 'final_answer' } })
+    emit('turn/completed', { turn: { id: 'turn-stream', status: 'completed' } })
+    emit('item/completed', { item: { ...result, id: 'another' } })
+    expect(state.messages.value).toMatchObject([{ messageType: 'imageGeneration', toolCall: { status: 'interrupted' } }, { id: 'final' }])
+    emit('item/completed', { item: result })
+    expect(state.messages.value).toMatchObject([
+      { id: 'draw', messageType: 'imageView', generatedImage: true, images: [url] },
+      { id: 'final' },
+    ])
+    expect(state.selectedThreadInProgress.value).toBe(false)
+    state.stopRealtimeSync()
+  })
+
+  it.each(['interrupted', 'failed'])('keeps a generation %s when its tool completes twice before the turn ends', status => {
+    const { state, emit } = startThreadStream()
+    const item = { id: 'draw', type: 'dynamicToolCall', tool: 'generate_image' }
+    emit('item/started', { item })
+    emit('item/completed', { item: { ...item, status } })
+    emit('item/completed', { item: { ...item, status: 'completed', generatedImageUrls: ['https://images.example.test/discarded.png'] } })
+    expect(state.messages.value).toMatchObject([{ id: 'draw', messageType: 'imageGeneration', toolCall: { status } }])
+    expect(state.messages.value[0]?.images).toBeUndefined()
+    state.stopRealtimeSync()
+  })
+
+  it('keeps the delivered image when an older page only knew that its owning turn had finished', async () => {
+    const { state, emit, snapshot } = startThreadStream()
+    const item = { id: 'draw', type: 'dynamicToolCall', tool: 'generate_image' }
+    const url = 'https://images.example.test/proof.png'
+    emit('item/started', { item })
+    const [start] = state.messages.value
+    emit('item/completed', { item: { ...item, status: 'completed', generatedImageUrls: [url] } })
+    emit('item/completed', { item: { type: 'agentMessage', id: 'final', phase: 'final_answer', text: 'Done.' } })
+    emit('turn/completed', { turn: { id: 'turn-stream', status: 'completed' } })
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot([{ ...start, toolCall: { ...start.toolCall!, status: 'interrupted' } }], false))
+    await state.reloadThreadMessages('thread-stream')
+    expect(state.messages.value[0]).toMatchObject({ id: 'draw', generatedImage: true, images: [url] })
+    state.stopRealtimeSync()
+  })
+
+  it('keeps a text-only tool completion through a stale in-progress snapshot', async () => {
+    const { state, emit, snapshot } = startThreadStream()
+    const item = { id: 'draw', type: 'dynamicToolCall', tool: 'generate_image', status: 'inProgress' }
+    emit('item/started', { item })
+    const pending = state.messages.value.slice()
+    emit('item/completed', { item: { ...item, status: 'completed', contentItems: [{ type: 'inputText', text: 'Saved to disk' }] } })
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot(pending))
+    await state.reloadThreadMessages('thread-stream')
+    expect(state.messages.value).toMatchObject([{ id: 'draw', messageType: 'dynamicToolCall', toolCall: { status: 'completed', output: 'Saved to disk' } }])
+    state.stopRealtimeSync()
+  })
+
   it('preserves an image generation reference through incomplete replays until a saved image arrives', async () => {
     const { state, emit, snapshot } = startThreadStream()
     const item = { type: 'imageGeneration', id: 'draw', status: 'completed' }
