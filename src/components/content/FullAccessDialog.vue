@@ -104,7 +104,7 @@ onBeforeUnmount(() => dialog.value?.close())
 .permission-confirm::backdrop { background: #0002; }
 .permission-confirm {
   @apply m-auto overflow-hidden border-0 p-0 outline-none;
-  width: min(520px, 92vw);
+  width: min(650px, 92vw);
   max-height: 92dvh;
   border-radius: var(--codex-radius-3xl);
   background: color-mix(in srgb, light-dark(var(--codex-popover-surface), #2c2c2c) 95%, transparent);
