@@ -1,60 +1,129 @@
 <template>
-  <div class="account-settings">
-    <p v-if="accountActionError && !isCodexLoginModalOpen" class="account-error" role="alert">{{ accountActionError }}</p>
-    <p v-if="!accounts.length" class="account-empty">{{ t('Sign in to see your plan and usage.') }}</p>
-    <ul v-else class="account-list" :aria-label="t('Accounts')">
-      <li v-for="account in accounts" :key="account.accountId" class="account-row">
-        <button
-          class="account-switch"
-          type="button"
-          :aria-current="account.isActive || undefined"
-          :aria-label="account.isActive ? t('Current account: {name}', { name: accountName(account) }) : t('Switch to {name}', { name: accountName(account) })"
-          :data-tooltip="accountTitle(account)"
-          :disabled="busy || account.isActive || isAccountUnavailable(account) || isSwitchBlocked"
-          @click="onSwitchAccount(account.accountId)"
-        >
-          <span class="account-avatar" aria-hidden="true">{{ accountName(account).charAt(0).toUpperCase() }}</span>
-          <span class="account-identity">
-            <span>{{ accountName(account) }}</span>
-            <span class="account-detail" :class="{ 'account-error': isAccountUnavailable(account) }">{{ accountDetail(account) }}</span>
-          </span>
-          <IconLoader2 v-if="switchingAccountId === account.accountId" class="account-spin" :aria-label="t('Switching…')" />
-          <IconCodexCheckMd v-else-if="account.isActive" class="account-current" aria-hidden="true" />
-        </button>
-        <button
-          type="button" class="account-icon-button account-remove"
-          :aria-label="t('Remove {name}', { name: accountName(account) })"
-          :data-tooltip="t('Remove')"
-          :disabled="busy || (isSwitchBlocked && account.isActive)"
-          @click="confirming = account.accountId"
-        >
-          <IconLoader2 v-if="removingAccountId === account.accountId" class="account-spin" />
-          <IconCodexTrash v-else />
-        </button>
-        <div v-if="confirming === account.accountId" class="account-confirm" role="group" @keydown.esc.stop.prevent="confirming = ''">
-          <span>{{ t('Remove {name} from this device?', { name: accountName(account) }) }}</span>
-          <button type="button" @click="confirming = ''">{{ t('Cancel') }}</button>
-          <button type="button" class="account-error" :disabled="busy || (isSwitchBlocked && account.isActive)" @click="confirming = ''; onRemoveAccount(account.accountId)">{{ t('Remove') }}</button>
+  <section class="account-settings" :aria-label="t('Accounts')">
+    <div class="account-manager">
+      <header class="account-heading">
+        <h4>{{ t('Accounts') }}</h4>
+        <div class="account-actions">
+          <button
+            type="button"
+            class="account-add"
+            :disabled="busy || isSwitchBlocked"
+            @click="onStartCodexLogin"
+          >
+            <IconCodexPlus v-if="accounts.length" aria-hidden="true" />
+            <span>{{ isStartingCodexLogin ? t('Starting login…') : accounts.length ? t('Add account') : t('Login') }}</span>
+          </button>
+          <button
+            type="button"
+            class="account-icon-button account-refresh"
+            :disabled="busy || isSwitchBlocked"
+            :data-tooltip="t('Refresh accounts')"
+            :aria-label="t('Refresh accounts')"
+            @click="onRefreshAccounts"
+          >
+            <IconLoader2 v-if="isRefreshingAccounts" class="account-spin" aria-hidden="true" />
+            <IconRefresh v-else aria-hidden="true" />
+          </button>
         </div>
-      </li>
-    </ul>
-    <div class="account-actions">
-      <button type="button" class="account-add" :disabled="busy || isSwitchBlocked" @click="onStartCodexLogin">
-        <IconCodexPlus v-if="accounts.length" />
-        {{ isStartingCodexLogin ? t('Starting login…') : accounts.length ? t('Add account') : t('Login') }}
-      </button>
-      <button type="button" class="account-icon-button account-refresh" :disabled="busy || isSwitchBlocked" :data-tooltip="t('Refresh accounts')" :aria-label="t('Refresh accounts')" @click="onRefreshAccounts">
-        <IconRefresh :class="{ 'account-spin': isRefreshingAccounts }" />
-      </button>
+      </header>
+
+      <p v-if="accountActionError && !isCodexLoginModalOpen" class="account-error-message" role="alert">
+        <IconAlertCircle aria-hidden="true" />
+        <span>{{ accountActionError }}</span>
+      </p>
+
+      <div v-if="!accounts.length" class="account-empty" role="status" aria-live="polite">
+        <IconLoader2 v-if="isLoadingAccounts" class="account-empty-spinner account-spin" aria-hidden="true" />
+        <span>{{ isLoadingAccounts ? t('Loading…') : t('Sign in to see your plan and usage.') }}</span>
+      </div>
+
+      <ul v-else class="account-list" :aria-label="t('Accounts')">
+        <li
+          v-for="account in accounts"
+          :key="account.accountId"
+          class="account-row"
+          :class="{ 'is-current': account.isActive, 'is-unavailable': isAccountUnavailable(account) }"
+        >
+          <div class="account-row-main">
+            <button
+              class="account-switch"
+              type="button"
+              :aria-current="account.isActive ? 'true' : undefined"
+              :aria-label="account.isActive ? t('Current account: {name}', { name: accountName(account) }) : t('Switch to {name}', { name: accountName(account) })"
+              :aria-describedby="isSwitchBlocked && !account.isActive ? 'account-switch-hint' : undefined"
+              :data-tooltip="accountTitle(account)"
+              :disabled="busy || account.isActive || isAccountUnavailable(account) || isSwitchBlocked"
+              @click="onSwitchAccount(account.accountId)"
+            >
+              <span class="account-avatar" aria-hidden="true">{{ accountInitial(account) }}</span>
+              <span class="account-identity">
+                <span class="account-name">{{ accountName(account) }}</span>
+                <span class="account-detail" :class="{ 'account-error': isAccountUnavailable(account) }">{{ accountDetail(account) }}</span>
+              </span>
+              <span v-if="switchingAccountId === account.accountId" class="account-current account-current-loading">
+                <IconLoader2 class="account-spin" aria-hidden="true" />
+                <span>{{ t('Switching…') }}</span>
+              </span>
+              <span v-else-if="account.isActive" class="account-current" :data-tooltip="t('Current account: {name}', { name: accountName(account) })">
+                <IconCodexCheckMd aria-hidden="true" />
+              </span>
+              <span v-else-if="isAccountUnavailable(account)" class="account-state-icon" :data-tooltip="t('Unavailable account')">
+                <IconAlertCircle aria-hidden="true" />
+              </span>
+            </button>
+            <button
+              type="button"
+              class="account-icon-button account-remove"
+              :aria-label="t('Remove {name}', { name: accountName(account) })"
+              :aria-expanded="confirming === account.accountId"
+              :aria-controls="confirming === account.accountId ? confirmationId(account.accountId) : undefined"
+              :data-tooltip="t('Remove')"
+              :disabled="busy || (isSwitchBlocked && account.isActive)"
+              @click="confirming = confirming === account.accountId ? '' : account.accountId"
+            >
+              <IconLoader2 v-if="removingAccountId === account.accountId" class="account-spin" aria-hidden="true" />
+              <IconCodexTrash v-else aria-hidden="true" />
+            </button>
+          </div>
+          <div
+            v-if="confirming === account.accountId"
+            :id="confirmationId(account.accountId)"
+            class="account-confirm"
+            role="group"
+            :aria-label="t('Remove {name} from this device?', { name: accountName(account) })"
+            @keydown.esc.stop.prevent="confirming = ''"
+          >
+            <span>{{ t('Remove {name} from this device?', { name: accountName(account) }) }}</span>
+            <div class="account-confirm-actions">
+              <button type="button" class="account-confirm-cancel" @click="confirming = ''">{{ t('Cancel') }}</button>
+              <button
+                type="button"
+                class="account-confirm-remove"
+                :disabled="busy || (isSwitchBlocked && account.isActive)"
+                @click="confirming = ''; onRemoveAccount(account.accountId)"
+              >
+                {{ t('Remove') }}
+              </button>
+            </div>
+          </div>
+        </li>
+      </ul>
+
+      <p v-if="isSwitchBlocked" id="account-switch-hint" class="account-hint">{{ t('Finish the current turn and pending requests before switching accounts.') }}</p>
     </div>
-    <p v-if="isSwitchBlocked" class="account-hint">{{ t('Finish the current turn and pending requests before switching accounts.') }}</p>
-    <RateLimitStatus v-if="activeAccount && !isAccountUnavailable(activeAccount)" :snapshots="limits" :loading="activeAccount.quotaStatus === 'loading'" />
-  </div>
+
+    <RateLimitStatus
+      v-if="activeAccount && !isAccountUnavailable(activeAccount)"
+      :snapshots="limits"
+      :loading="activeAccount.quotaStatus === 'loading'"
+      :error="quotaError"
+    />
+  </section>
 </template>
 
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { IconLoader2, IconRefresh } from '@tabler/icons-vue'
+import { IconAlertCircle, IconLoader2, IconRefresh } from '@tabler/icons-vue'
 import { IconCodexCheckMd, IconCodexPlus, IconCodexTrash } from '../icons/codex'
 import { isAccountUnavailable, shortAccountId } from '../../app/accountDisplay'
 import type { UiAccountEntry, UiRateLimitSnapshot } from '../../types/codex'
@@ -69,89 +138,205 @@ const props = defineProps<{
 }>()
 const { t } = useUiLanguage()
 const {
-  accounts, isRefreshingAccounts, switchingAccountId, removingAccountId,
+  accounts, isLoadingAccounts, isRefreshingAccounts, switchingAccountId, removingAccountId,
   isStartingCodexLogin, isCompletingCodexLogin, isCodexLoginModalOpen, accountActionError,
   onRefreshAccounts, onStartCodexLogin, onSwitchAccount, onRemoveAccount,
 } = props.state
 const confirming = ref('')
-const busy = computed(() => Boolean(isRefreshingAccounts.value || switchingAccountId.value || removingAccountId.value || isStartingCodexLogin.value || isCompletingCodexLogin.value))
+const busy = computed(() => Boolean(isLoadingAccounts.value || isRefreshingAccounts.value || switchingAccountId.value || removingAccountId.value || isStartingCodexLogin.value || isCompletingCodexLogin.value))
 const activeAccount = computed(() => accounts.value.find(account => account.isActive))
 const limits = computed(() => activeAccount.value?.quotaSnapshot ? [activeAccount.value.quotaSnapshot] : props.snapshots)
+const quotaError = computed(() => activeAccount.value?.quotaStatus === 'error' ? activeAccount.value.quotaError : null)
 
 function accountName(account: UiAccountEntry): string {
   return account.email || t('Account') + ' ' + shortAccountId(account.accountId)
+}
+
+function accountInitial(account: UiAccountEntry): string {
+  return accountName(account).trim().charAt(0).toLocaleUpperCase() || 'A'
 }
 
 function accountDetail(account: UiAccountEntry): string {
   if (isAccountUnavailable(account)) return t('Unavailable account')
   const plan = account.planType || account.quotaSnapshot?.planType || ''
   const provider = account.authMode?.toLowerCase() === 'chatgpt' ? 'ChatGPT' : account.authMode
-  return [provider, plan.replace(/[_-]+/g, ' ').replace(/\b\w/g, char => char.toUpperCase())].filter(Boolean).join(' ')
+  return [provider, plan.replace(/[_-]+/g, ' ').replace(/\b\w/g, char => char.toUpperCase())].filter(Boolean).join(' ') || shortAccountId(account.accountId)
 }
 
 function accountTitle(account: UiAccountEntry): string {
   return [accountName(account), t('Workspace') + ': ' + account.accountId, account.quotaError].filter(Boolean).join('\n')
+}
+
+function confirmationId(accountId: string): string {
+  return `remove-account-${accountId.replace(/[^a-zA-Z0-9_-]/g, '-')}`
 }
 </script>
 
 <style scoped>
 @reference "tailwindcss";
 
-.account-settings { @apply pt-4 text-sm; }
-.account-list { @apply m-0 list-none p-0; }
-.account-row,
-.account-actions { @apply flex min-w-0 flex-wrap items-center gap-x-2; }
-.account-row { @apply py-1; }
-.account-switch {
-  @apply -ml-2 flex min-w-0 flex-1 items-center gap-3 rounded-xl p-2 text-left;
+.account-settings {
+  @apply min-w-0 pt-4 text-sm;
+  color: var(--codex-text);
 }
-.account-switch:disabled { cursor: default; }
-.account-avatar {
-  @apply flex size-9 shrink-0 items-center justify-center rounded-full text-base font-medium;
-  background: var(--codex-control-bg);
+
+.account-manager { @apply min-w-0; }
+
+.account-heading {
+  @apply mb-2 flex min-w-0 items-center justify-between gap-3;
 }
-.account-identity { @apply flex min-w-0 flex-1 flex-col gap-0.5; }
-.account-identity > span { @apply truncate; }
-.account-detail,
-.account-hint,
-.account-empty { color: var(--codex-muted-text); }
-.account-detail,
-.account-hint { @apply text-[13px]; }
-.account-hint { @apply mt-3; }
-.account-error { color: var(--color-red-600); overflow-wrap: anywhere; }
-:global(.dark) .account-error { color: var(--color-red-400); }
+
+.account-heading h4 {
+  @apply m-0 text-sm font-medium;
+}
+
 .account-actions {
-  @apply mt-2 justify-between pt-2;
+  @apply flex shrink-0 items-center gap-1;
+}
+
+.account-add,
+.account-icon-button {
+  @apply inline-flex items-center justify-center rounded-full transition-colors disabled:cursor-default disabled:opacity-45;
+}
+
+.account-add {
+  @apply min-h-8 gap-1.5 px-3 text-[13px] font-medium;
+  background: var(--codex-control-bg);
+  color: var(--codex-text);
+}
+
+.account-icon-button {
+  @apply size-8;
+  color: var(--codex-muted-text);
+}
+
+.account-add svg { @apply size-4 shrink-0; }
+.account-icon-button svg { @apply size-[17px] shrink-0; }
+
+.account-settings button:not(:disabled):hover {
+  background-color: var(--codex-control-hover);
+  color: var(--codex-text);
+}
+
+.account-settings button:focus-visible {
+  outline: 2px solid var(--codex-focus-ring);
+  outline-offset: 2px;
+}
+
+.account-error-message {
+  @apply my-3 flex min-w-0 items-start gap-2 rounded-lg px-3 py-2 text-[13px] leading-5;
+  color: var(--color-red-600);
+  background: color-mix(in srgb, var(--color-red-500) 8%, transparent);
+  overflow-wrap: anywhere;
+}
+
+:global(.dark) .account-error-message { color: var(--color-red-400); }
+.account-error-message svg { @apply mt-0.5 size-4 shrink-0; }
+
+.account-empty {
+  @apply flex min-h-14 items-center gap-2 text-[13px];
+  color: var(--codex-muted-text);
+}
+
+.account-empty-spinner { @apply size-4 shrink-0; }
+
+.account-list {
+  @apply m-0 list-none p-0;
+}
+
+.account-row { @apply min-w-0; }
+
+.account-row + .account-row {
   border-top: 1px solid var(--codex-border);
 }
-.account-empty + .account-actions { border: 0; }
-.account-icon-button,
-.account-add {
-  @apply inline-flex items-center justify-center rounded-lg disabled:cursor-default disabled:opacity-50;
+
+.account-row-main {
+  @apply flex min-w-0 items-center gap-1;
 }
-.account-icon-button { @apply size-8; color: var(--codex-muted-text); }
-.account-add { @apply -ml-2 min-h-9 gap-2 px-2; }
-.account-empty + .account-actions .account-add {
-  @apply ml-0 rounded-full px-4;
-  color: var(--codex-primary-fg);
-  background: var(--codex-primary);
+
+.account-switch {
+  @apply flex min-h-[58px] min-w-0 flex-1 items-center gap-3 rounded-xl px-2.5 py-2 text-left transition-colors;
 }
-.account-current,
-.account-add svg,
-.account-icon-button svg,
-.account-spin { @apply size-[18px] shrink-0; }
-.account-icon-button svg { @apply size-4; }
+
+.account-row.is-current .account-switch {
+  background: var(--codex-control-bg);
+}
+
+.account-switch:disabled { cursor: default; }
+.account-row.is-current .account-switch:disabled {
+  opacity: 1;
+  color: var(--codex-text);
+}
+.account-row:not(.is-current) .account-switch:disabled { opacity: 0.62; }
+
+.account-avatar {
+  @apply flex size-9 shrink-0 items-center justify-center rounded-full text-[15px] font-medium;
+  color: var(--codex-text);
+  background: var(--codex-surface-under);
+}
+
+.account-row.is-current .account-avatar {
+  background: var(--codex-surface);
+}
+
+.account-identity {
+  @apply flex min-w-0 flex-1 flex-col gap-0.5;
+}
+
+.account-name,
+.account-detail {
+  @apply block min-w-0 truncate;
+}
+
+.account-name { @apply text-[13px] font-medium; }
+
+.account-detail,
+.account-hint {
+  @apply text-xs leading-4;
+  color: var(--codex-muted-text);
+}
+
+.account-error { color: var(--color-red-600); }
+:global(.dark) .account-error { color: var(--color-red-400); }
+
+.account-current {
+  @apply inline-flex shrink-0 items-center gap-1 text-xs;
+  color: var(--codex-muted-text);
+}
+
+.account-current svg { @apply size-4; }
+.account-current-loading { @apply gap-1.5; }
+.account-current-loading svg { @apply size-4; }
+.account-state-icon { @apply flex size-8 shrink-0 items-center justify-center; color: var(--color-red-600); }
+:global(.dark) .account-state-icon { color: var(--color-red-400); }
+.account-state-icon svg { @apply size-4; }
+.account-remove { @apply shrink-0; }
 .account-spin { @apply motion-safe:animate-spin; }
-.account-settings button:not(:disabled):hover { background-color: var(--codex-control-hover); }
-.account-settings button:focus-visible { outline: 2px solid var(--codex-focus-ring); }
+
 .account-confirm {
-  @apply flex w-full flex-wrap items-center gap-1 py-2 text-[13px];
+  @apply mb-2 flex items-center justify-between gap-3 rounded-xl px-3 py-2 text-[13px];
+  background: var(--codex-control-bg);
 }
-.account-confirm span { @apply mr-auto; overflow-wrap: anywhere; }
-.account-confirm button { @apply rounded-md px-2 py-1; }
+
+.account-confirm > span {
+  @apply min-w-0 flex-1;
+  overflow-wrap: anywhere;
+}
+
+.account-confirm-actions { @apply flex shrink-0 items-center gap-1; }
+.account-confirm-actions button { @apply rounded-full px-3 py-1.5 text-[13px] transition-colors; }
+.account-confirm-cancel { color: var(--codex-muted-text); }
+.account-confirm-remove { color: var(--color-red-600); }
+:global(.dark) .account-confirm-remove { color: var(--color-red-400); }
+.account-confirm-remove:not(:disabled):hover { background: color-mix(in srgb, var(--color-red-500) 12%, transparent) !important; }
+
+.account-hint { @apply mt-2; }
+
 @media (max-width: 680px) {
-  .account-settings { @apply pt-1; }
-  .account-icon-button { @apply size-10; }
-  .account-confirm span { width: 100%; }
+  .account-settings { @apply pt-2; }
+  .account-heading { @apply items-start; }
+  .account-icon-button { @apply size-9; }
+  .account-confirm { @apply items-start flex-col gap-2; }
+  .account-confirm-actions { @apply w-full justify-end; }
 }
 </style>

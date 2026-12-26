@@ -1773,6 +1773,26 @@ function readNonEmptyString(value: unknown): string {
   return typeof value === 'string' && value.trim().length > 0 ? value : ''
 }
 
+function parseGeneratedThreadTitle(text: string): string {
+  const raw = text.trim().replace(/^```(?:json)?\s*/iu, '').replace(/\s*```$/u, '').trim()
+  if (!raw) return ''
+  let value: unknown
+  try {
+    value = JSON.parse(raw)
+  } catch {
+    const start = raw.indexOf('{')
+    const end = raw.lastIndexOf('}')
+    if (start < 0 || end <= start) return ''
+    try {
+      value = JSON.parse(raw.slice(start, end + 1))
+    } catch {
+      return ''
+    }
+  }
+  const title = readNonEmptyString(asRecord(value)?.title)
+  return title.replace(/\s+/gu, ' ').trim().slice(0, 80)
+}
+
 function readThreadArchiveFallbackName(threadReadResult: unknown): string {
   const record = asRecord(threadReadResult)
   const thread = asRecord(record?.thread)
@@ -4746,7 +4766,8 @@ class AppServerProcess {
   private nextId = 1
   private readonly pending = new Map<number, { method: string; resolve: (value: unknown) => void; reject: (reason?: unknown) => void }>()
   private readonly keeperAcks = new Map<number, { resolve: () => void; reject: (error: Error) => void }>()
-  private readonly notificationListeners = new Set<(value: { method: string; params: unknown }) => void>()
+  private readonly notificationListeners = new Map<(value: { method: string; params: unknown }) => void, boolean>()
+  private readonly ephemeralTitleThreadIds = new Set<string>()
   private readonly pendingServerRequests = new Map<number, PendingServerRequest>()
   private readonly activeTurns = new Map<string, string>()
   private keeperTextHandoff: KeeperTextHandoff | null = new KeeperTextHandoff()
@@ -5045,7 +5066,10 @@ class AppServerProcess {
       }
       this.invalidateLiveStateCache(nThreadId)
     }
-    for (const listener of this.notificationListeners) {
+    const ephemeralThread = asRecord(params?.thread)?.ephemeral === true || params?.ephemeral === true
+    const hiddenEphemeralTitle = Boolean((nThreadId && this.ephemeralTitleThreadIds.has(nThreadId)) || ephemeralThread)
+    for (const [listener, includeEphemeralTitles] of this.notificationListeners) {
+      if (hiddenEphemeralTitle && !includeEphemeralTitles) continue
       listener(notification)
     }
   }
@@ -5379,6 +5403,111 @@ class AppServerProcess {
     return this.call(method, params)
   }
 
+  async generateThreadTitle(prompt: string, cwd: string | null): Promise<string> {
+    const text = prompt.trim()
+    if (!text) return ''
+
+    const outputSchema = {
+      type: 'object',
+      properties: {
+        title: { type: 'string', minLength: 1, maxLength: 80 },
+      },
+      required: ['title'],
+      additionalProperties: false,
+    }
+    let threadId = ''
+    let turnId = ''
+    let itemId = ''
+    let generated = ''
+    let turnFailed = false
+    let settled = false
+    let resolveCompletion: (() => void) | null = null
+    const completed = new Promise<void>((resolve) => { resolveCompletion = resolve })
+    const finish = (): void => {
+      if (settled) return
+      settled = true
+      resolveCompletion?.()
+    }
+    const unsubscribe = this.onNotification((notification) => {
+      const params = asRecord(notification.params)
+      const notificationThreadId = readNonEmptyString(params?.threadId) || readNonEmptyString(params?.thread_id)
+        || readNonEmptyString(asRecord(params?.thread)?.id)
+      if (!params || notificationThreadId !== threadId) return
+      const notificationTurnId = readNonEmptyString(params.turnId) || readNonEmptyString(params.turn_id)
+        || readNonEmptyString(asRecord(params.turn)?.id)
+      if (notification.method === 'turn/started' && notificationTurnId) {
+        turnId = turnId || notificationTurnId
+        return
+      }
+      if (turnId && notificationTurnId && notificationTurnId !== turnId) return
+      if (notification.method === 'item/agentMessage/delta') {
+        const nextItemId = readNonEmptyString(params.itemId)
+        if (nextItemId && (!itemId || nextItemId === itemId)) {
+          itemId = itemId || nextItemId
+          generated += typeof params.delta === 'string' ? params.delta : ''
+        }
+        return
+      }
+      if (notification.method === 'item/completed') {
+        const item = asRecord(params.item)
+        if (readNonEmptyString(item?.type) !== 'agentMessage') return
+        const nextItemId = readNonEmptyString(item?.id)
+        if (nextItemId && itemId && nextItemId !== itemId) return
+        itemId = itemId || nextItemId
+        const itemText = readNonEmptyString(item?.text)
+        if (itemText) generated = itemText
+        return
+      }
+      if (notification.method === 'turn/completed') {
+        const turn = asRecord(params.turn)
+        const items = Array.isArray(turn?.items) ? turn.items : []
+        const finalItem = items
+          .map(item => asRecord(item))
+          .find(item => readNonEmptyString(item?.type) === 'agentMessage' && readNonEmptyString(item?.text))
+        if (finalItem) generated = readNonEmptyString(finalItem.text)
+        const status = readNonEmptyString(turn?.status)
+        turnFailed = status.length > 0 && !['completed', 'success'].includes(status)
+        finish()
+      }
+    }, { includeEphemeralTitles: true })
+    let timer: ReturnType<typeof setTimeout> | null = setTimeout(finish, 30_000)
+    timer.unref?.()
+    try {
+      const titlePrompt = [
+        'Generate a concise title for this conversation request.',
+        'Return only JSON matching the provided schema. Use a short, descriptive title and do not perform the requested work.',
+        `User request:\n${text.slice(0, 300)}`,
+      ].join('\n')
+      const started = asRecord(await this.rpc('thread/start', {
+        cwd: cwd?.trim() || null,
+        ephemeral: true,
+        approvalPolicy: 'never',
+        sandbox: 'read-only',
+      }))
+      const thread = asRecord(started?.thread)
+      threadId = readNonEmptyString(thread?.id) || readNonEmptyString(started?.threadId)
+      if (!threadId) return ''
+      this.ephemeralTitleThreadIds.add(threadId)
+      const turn = asRecord(await this.rpc('turn/start', {
+        threadId,
+        input: [{ type: 'text', text: titlePrompt, text_elements: [] }],
+        outputSchema,
+      }))
+      turnId = readNonEmptyString(asRecord(turn?.turn)?.id) || turnId
+      await completed
+      return turnFailed ? '' : parseGeneratedThreadTitle(generated)
+    } catch {
+      return ''
+    } finally {
+      if (timer) { clearTimeout(timer); timer = null }
+      unsubscribe()
+      if (threadId) {
+        try { await this.rpc('thread/delete', { threadId }) } catch { /* ephemeral cleanup is best effort */ }
+        this.ephemeralTitleThreadIds.delete(threadId)
+      }
+    }
+  }
+
   async getUpstreamUserAgent(): Promise<string> {
     await this.initializeForRecovery()
     const headers = createCodexUpstreamIdentityHeaders(this.upstreamUserAgent ?? '')
@@ -5435,8 +5564,8 @@ class AppServerProcess {
     return this.restarting
   }
 
-  onNotification(listener: (value: { method: string; params: unknown }) => void): () => void {
-    this.notificationListeners.add(listener)
+  onNotification(listener: (value: { method: string; params: unknown }) => void, options: { includeEphemeralTitles?: boolean } = {}): () => void {
+    this.notificationListeners.set(listener, options.includeEphemeralTitles === true)
     return () => {
       this.notificationListeners.delete(listener)
     }
@@ -6251,7 +6380,12 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
       case 'codes/meta/notifications':
         return { data: await methodCatalog.listNotificationMethods() }
       case 'generate-thread-title':
-        return { title: '' }
+        {
+          const body = asRecord(params)
+          const prompt = readNonEmptyString(body?.prompt)
+          const cwd = body?.cwd === null || body?.cwd === undefined ? null : readNonEmptyString(body.cwd) || null
+          return { title: await appServer.generateThreadTitle(prompt, cwd) }
+        }
       case 'account/rateLimits/read':
         if (!(await hasUsableCodexAuth())) return null
         break

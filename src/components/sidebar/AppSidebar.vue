@@ -988,7 +988,7 @@ function onSettingsPanelKeydown(event: KeyboardEvent): void {
 }
 
 .settings-workspace-content {
-  @apply my-1.5 mr-1.5 min-h-0 overflow-y-auto overscroll-contain px-8 pb-8;
+  @apply my-1.5 mr-1.5 min-h-0 min-w-0 overflow-y-auto overscroll-contain px-8 pb-8;
   border-radius: 14px;
   box-shadow: 0 0 0 1px var(--codex-border-light);
   background: var(--codex-surface);
@@ -996,6 +996,7 @@ function onSettingsPanelKeydown(event: KeyboardEvent): void {
 }
 
 .sidebar-settings-panel {
+  @apply min-w-0;
   max-width: 800px;
   margin: 0 auto;
 }

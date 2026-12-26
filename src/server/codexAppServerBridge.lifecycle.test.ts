@@ -55,15 +55,29 @@ class FakeCli extends EventEmitter {
   stderr = new PassThrough()
   kill = vi.fn()
   methods: string[] = []
+  requests: Array<{ method: string; params?: unknown }> = []
 
   constructor() {
     super()
     children.push(this)
     this.stdin.on('data', (chunk) => {
-      const { id, method } = JSON.parse(chunk.toString())
+      const { id, method, params } = JSON.parse(chunk.toString())
       this.methods.push(method)
+      this.requests.push({ method, params })
       if (method === 'initialize') this.send({ id, result: { userAgent: 'test' } })
       if (method === 'thread/loaded/list') this.send({ id, result: { data: ['live'] } })
+      if (method === 'thread/start') {
+        this.send({ method: 'thread/started', params: { threadId: 'title-thread', thread: { id: 'title-thread', ephemeral: true } } })
+        this.send({ id, result: { thread: { id: 'title-thread' } } })
+      }
+      if (method === 'turn/start') {
+        this.send({ id, result: { turn: { id: 'title-turn' } } })
+        const titleJson = '```json\n' + JSON.stringify({ title: 'Generated title' }) + '\n```'
+        this.send({ method: 'item/agentMessage/delta', params: { threadId: 'title-thread', turnId: 'title-turn', itemId: 'title-item', delta: titleJson } })
+        this.send({ method: 'item/completed', params: { threadId: 'title-thread', turnId: 'title-turn', item: { type: 'agentMessage', id: 'title-item', text: titleJson } } })
+        this.send({ method: 'turn/completed', params: { threadId: 'title-thread', turn: { id: 'title-turn', status: 'completed' } } })
+      }
+      if (method === 'thread/delete') this.send({ id, result: {} })
     })
   }
 
@@ -504,15 +518,35 @@ describe('shared bridge RPC dispatch', () => {
 
   it('handles local methods and rejects invalid input before initializing Codex', async () => {
     const bridge = createBridge()
+    const notifications = vi.fn()
+    bridge.subscribeNotifications(notifications)
     expect(await bridge.dispatchRpc(null)).toMatchObject({ status: 400, code: -32600 })
     expect(await bridge.dispatchRpc({ method: 'thread/read', params: { includeTurns: true } })).toEqual({
       status: 400, code: -32602, body: { error: 'Missing threadId' },
     })
-    const title = await bridge.dispatchRpc({ method: 'generate-thread-title' })
-    expect(title).toEqual({ status: 200, body: { result: { title: '' } } })
-    const http = await request(bridge, 'rpc', 'generate-thread-title')
+    const title = await bridge.dispatchRpc({ method: 'generate-thread-title', params: { prompt: 'Implement the dark mode settings panel', cwd: '/tmp/project' } })
+    expect(title).toEqual({ status: 200, body: { result: { title: 'Generated title' } } })
+    const turnRequest = children[0].requests.find(request => request.method === 'turn/start')
+    const threadRequest = children[0].requests.find(request => request.method === 'thread/start')
+    expect(threadRequest?.params).toEqual({ cwd: '/tmp/project', ephemeral: true, approvalPolicy: 'never', sandbox: 'read-only' })
+    expect(turnRequest?.params).toMatchObject({
+      threadId: 'title-thread',
+      input: [{
+        type: 'text',
+        text: 'Generate a concise title for this conversation request.\nReturn only JSON matching the provided schema. Use a short, descriptive title and do not perform the requested work.\nUser request:\nImplement the dark mode settings panel',
+        text_elements: [],
+      }],
+      outputSchema: {
+        type: 'object',
+        properties: { title: { type: 'string', minLength: 1, maxLength: 80 } },
+        required: ['title'],
+        additionalProperties: false,
+      },
+    })
+    expect(notifications.mock.calls.some(([event]) => event.params?.threadId === 'title-thread')).toBe(false)
+    const http = await request(bridge, 'rpc', undefined, { method: 'POST', body: { method: 'generate-thread-title', params: { prompt: 'Implement the dark mode settings panel', cwd: '/tmp/project' } } })
     expect(JSON.parse(http.chunks[0])).toEqual(title.body)
-    expect(children).toHaveLength(0)
+    expect(children[0].methods).toEqual(['initialize', 'initialized', 'thread/start', 'turn/start', 'thread/delete', 'thread/start', 'turn/start', 'thread/delete'])
   })
 
   it('retains the upstream error code while keeping the HTTP error body compatible', async () => {
