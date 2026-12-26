@@ -28,6 +28,7 @@ const SAFE_TRAFFIC_METHODS = new Set([
   'thread/queue/update', 'thread/queue/delete', 'thread/queue/reorder', 'thread/queue/start',
   'thread/attachment/add', 'thread/attachment/list', 'thread/attachment/remove', 'thread/section/move',
   'thread/settings/update', 'thread/revert', 'thread/compact/start', 'turn/start', 'turn/steer', 'turn/interrupt',
+  'thread/turn-page', 'thread/undo-turn-files',
   'project/list', 'project/read', 'project/create', 'project/import', 'project/update', 'project/move', 'project/delete',
   'threadSection/list', 'threadSection/create', 'threadSection/update', 'threadSection/delete',
   'model/list', 'modelProvider/list', 'modelProvider/default/set', 'config/read', 'config/value/write',
@@ -40,6 +41,11 @@ const SAFE_TRAFFIC_METHODS = new Set([
   'plugin/install', 'plugin/uninstall', 'review/start', 'thread/timeline/list', 'thread/realtime/list',
   'thread/realtime/start', 'thread/realtime/stop', 'account/voiceSettings/read', 'account/voiceSettings/write',
   'codes/appServer/restart', 'codes/serverRequests/pending', 'codes/serverRequests/respond',
+  'codes/diff/read', 'codes/meta/methods', 'codes/meta/notifications', 'codes/queue/add', 'codes/queue/remove',
+  'codes/queue/reorder', 'codes/queue/steer', 'codes/thread/turnChanges', 'generate-thread-title',
+  'setDefaultModel', 'config/mcpServer/reload', 'mcpServer/oauth/login', 'app/list',
+  'experimentalFeature/enablement/set', 'plugin/installed', 'plugin/read', 'skills/config/write',
+  'thread/readState/update',
 ])
 
 function safeTrafficMethod(value: unknown): string {

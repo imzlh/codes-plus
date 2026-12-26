@@ -171,4 +171,31 @@ describe('WebSocket JSON-RPC', () => {
     expect(summary).not.toContain('/private/user/path')
     expect(summary).not.toContain('result-must-not-log')
   })
+
+  it('attributes a known CodeS custom RPC method and keeps unknown methods in other', async () => {
+    const log = vi.fn()
+    const { connect } = await listen(async (payload) => ({ status: 200, body: { result: payload } }), 1_000, { enabled: true, log })
+    const client = await connect()
+    const requests = [
+      { jsonrpc: '2.0', id: 10, method: 'thread/turn-page', params: { threadId: 'thread-secret', beforeTurnId: 'turn-secret' } },
+      { jsonrpc: '2.0', id: 11, method: 'not/a/real/method', params: { content: 'private' } },
+    ]
+    const requestText = JSON.stringify(requests)
+    client.send(requestText)
+    const reply = await response(client)
+    const closed = once(client, 'close')
+    client.close()
+    await closed
+
+    expect(log).toHaveBeenCalledOnce()
+    const summary = String(log.mock.calls[0]?.[0])
+    expect(summary).toContain(`applicationBytesIn=${Buffer.byteLength(requestText)}`)
+    expect(summary).toContain(`applicationBytesOut=${Buffer.byteLength(JSON.stringify(reply))}`)
+    expect(summary).toContain('thread/turn-page:in=1')
+    expect(summary).toContain('other:in=1')
+    expect(summary).not.toContain('not/a/real/method')
+    expect(summary).not.toContain('thread-secret')
+    expect(summary).not.toContain('turn-secret')
+    expect(summary).not.toContain('private')
+  })
 })
