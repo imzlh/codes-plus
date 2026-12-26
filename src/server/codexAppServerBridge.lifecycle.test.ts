@@ -667,6 +667,60 @@ describe('external turn changes', () => {
     ] })
   })
 
+  it('uses original user content positions and opaque source keys across pages, refreshes, exact reads and live events', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    const child = children[0]
+    const ref = { turnId: ids.turnId, itemId: 'prompt', index: 3, sourceKey: 'client:1' }
+    const text = { type: 'text', text: 'Compare' }
+    const local = { type: 'localImage', path: '/fixture/local.png' }
+    const item = { id: ref.itemId, type: 'userMessage', content: [
+      local, text, { type: 'image', hidden: true, fileId: 'private' },
+      { type: 'image', imageContentIndex: 71, imageRef: { ...ref, extra: 'private', width: 1 } },
+      { type: 'reasoning', text: 'private' },
+      { type: 'image', fileId: 'stored', imageContentIndex: 50 },
+      { type: 'image', imageRef: { ...ref, index: 6, sourceKey: null } },
+      { type: 'image', imageRef: { ...ref, index: 7, itemId: 'another' } },
+      { type: 'image', imageRef: { ...ref, index: 8, turnId: 'older' }, fileId: 'private' },
+      { type: 'image', imageRef: { ...ref, index: 97 }, imageContentIndex: 97 },
+      { type: 'image', imageRef: { ...ref, index: 10, sourceKey: 1 } },
+      { type: 'image', imageRef: null, fileId: 'private' },
+    ] }
+    const expected = { ...item, content: [
+      local, text, { type: 'image', imageRef: ref, imageContentIndex: 3 },
+      { type: 'image', fileId: 'stored', imageContentIndex: 5 },
+      { type: 'image', imageRef: { turnId: ids.turnId, itemId: item.id, index: 6 }, imageContentIndex: 6 },
+    ] }
+    const calls: unknown[] = []
+    child.stdin.on('data', chunk => {
+      const { id, method, params } = JSON.parse(chunk.toString())
+      calls.push({ method, params })
+      const result = method === 'thread/read' ? { thread: { id: ids.threadId, historyMode: 'paginated' } }
+        : method === 'thread/turns/list' ? { data: [{ id: ids.turnId, status: 'completed', itemsView: 'notLoaded', items: [] }] }
+        : { data: params.cursor ? [] : [{ ...ids, item }] }
+      child.send({ id, result })
+    })
+    const page = await bridge.dispatchRpc({ method: 'thread/turn-page', params: { threadId: ids.threadId } })
+    const added = await bridge.dispatchRpc({ method, params: ids })
+    const refreshed = await bridge.dispatchRpc({ method, params: { ...ids, afterItemId: 'anchor', refreshItemIds: [item.id] } })
+    const exact = await bridge.dispatchRpc({ method: 'thread/items/read', params: { ...ids, itemIds: [item.id] } })
+    const { chunks } = await request(bridge, 'events?projection=1')
+    child.send({ method: 'item/completed', params: { ...ids, item } })
+    await vi.advanceTimersByTimeAsync(100)
+    const live = eventNotifications(chunks).map(createSseNotificationDecoder())
+    expect(page).toMatchObject({ status: 200, body: { result: { thread: { turns: [{ items: [expected] }] } } } })
+    for (const response of [added, refreshed]) expect(response).toMatchObject({ status: 200, body: { result: { items: [expected] } } })
+    expect(exact).toMatchObject({ status: 200, body: { result: { data: [{ ...ids, item: expected }] } } })
+    expect(live).toMatchObject([{ params: { item: expected } }])
+    expect(JSON.stringify([page, added, refreshed, exact, live])).not.toMatch(/private|another|older|width|:97/)
+    expect(calls).toMatchObject([
+      { method: 'thread/read', params: { includeTurns: false } },
+      { method: 'thread/turns/list', params: { itemsView: 'notLoaded' } },
+      ...Array(3).fill({ method: 'thread/items/list', params: { deferImages: true } }),
+      ...Array(2).fill({ method: 'thread/items/read', params: { deferImages: true, itemIds: [item.id] } }),
+    ])
+  })
+
   it('advances past a hidden tail without replacing the stored history snapshot', async () => {
     const bridge = createBridge()
     await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })

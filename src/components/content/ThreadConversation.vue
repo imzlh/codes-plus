@@ -13,6 +13,10 @@
       v-else
       ref="conversationListRef"
       class="conversation-list"
+      tabindex="0"
+      :aria-label="t('Conversation')"
+      :data-following="autoFollowOutput"
+      @keydown="onConversationKeydown"
       @scroll="onConversationScroll"
       @wheel.passive="onConversationWheel"
       @touchstart.passive="onConversationTouchStart"
@@ -26,7 +30,7 @@
           :disabled="isLoadingMore || isLoadingPersistedAbove"
           @click="loadMoreAbove"
         >
-          {{ t(isLoadingMore || isLoadingPersistedAbove ? 'Loading earlier messages…' : 'Some chat history hasn’t loaded yet') }}
+          {{ t(isLoadingMore || isLoadingPersistedAbove ? 'Loading earlier messages…' : historyFailed ? 'Retry' : 'Some chat history hasn’t loaded yet') }}
         </button>
       </li>
       <li v-if="parentAgentActivityMessage" class="conversation-item conversation-item-parent-agent" data-role="system">
@@ -163,12 +167,13 @@
                         :class="{ 'message-generated-image-list': message.generatedImage }"
                         :data-role="message.role"
                       >
-                        <li v-for="(imageUrl, index) in message.images" :key="index" class="message-image-item">
+                        <li v-for="(image, index) in message.images" :key="index" class="message-image-item">
                           <ThreadImageThumbnail
-                            :src="imageUrl"
+                            :src="image"
+                            :owner="typeof image === 'string' ? undefined : imageOwner(message)"
                             :alt="message.generatedImage ? t('Generated image') : t('User attachment')"
                             :variant="message.generatedImage ? 'generated' : message.role === 'user' ? 'attachment' : undefined"
-                            @open="openImageModal(message.images!, index)"
+                            @open="openImageModal(message.images!, index, imageOwner(message))"
                           />
                         </li>
                       </ul>
@@ -273,18 +278,33 @@
                           :data-copied="copiedResponseAnchorId === messageStateKey(message)"
                           :aria-label="copyMessageButtonLabel(message)"
                           :data-tooltip="copyMessageButtonLabel(message)"
+                          data-tooltip-side="bottom"
                           @click="copyResponse(message)"
                         >
-                          <IconCodexCopy class="icon-svg message-copy-icon" />
+                          <IconCodexCopy />
                         </button>
-                        <ThreadMessageActions
-                          v-if="showMessageActionsMenu(message)"
-                          :key="message.role"
-                          :message-key="messageStateKey(message)"
-                          :action="message.role === 'user' ? 'edit' : 'fork'"
-                          @edit="editMessage(message)"
-                          @fork="forkResponse(message)"
-                        />
+                        <button
+                          v-if="showEditMessageButton(message)"
+                          type="button"
+                          class="message-edit-button"
+                          :aria-label="t('Edit this message')"
+                          :data-tooltip="t('Edit this message')"
+                          data-tooltip-side="bottom"
+                          @click="editMessage(message)"
+                        >
+                          <IconCodexEdit />
+                        </button>
+                        <button
+                          v-else-if="showForkResponseButton(message)"
+                          type="button"
+                          class="message-fork-button"
+                          :aria-label="t('Fork from here')"
+                          :data-tooltip="t('Fork from here')"
+                          data-tooltip-side="bottom"
+                          @click="forkResponse(message)"
+                        >
+                          <IconCodexWorktree />
+                        </button>
                         <span v-if="isGoalSource(message)" class="message-goal-source" data-goal-source="true">
                           <IconCodexGoal class="message-goal-icon" />
                           <span>{{ t('Sent as goal') }}</span>
@@ -339,24 +359,41 @@
           </div>
         </div>
       </li>
-      <li ref="bottomAnchorRef" class="conversation-bottom-anchor" />
+      <li class="conversation-bottom-anchor" aria-hidden="true" />
     </ul>
 
+    <ThreadMessageRail
+      :entries="transcript"
+      :active-thread-id="activeThreadId"
+      :container="conversationListRef"
+      :is-complete="hasMorePersistedAbove !== true"
+      :is-loading="isLoading"
+      :read-only="readOnly"
+      @jump="jumpToEntry"
+    />
+
     <button
-      v-if="showJumpToLatestButton"
       type="button"
       class="jump-to-latest-button"
+      :disabled="!showJumpToLatestButton"
+      :aria-hidden="!showJumpToLatestButton"
       :data-tooltip="t('Jump to latest')"
       :aria-label="t('Jump to latest output')"
       @click="jumpToLatest"
     >
-      <IconCodexArrowUp class="icon-svg jump-to-latest-icon" />
+      <span class="jump-to-latest-face" aria-hidden="true">
+        <span v-if="liveOverlay && !liveOverlay.errorText" class="jump-to-latest-dots" :data-animated="isTextAnimationEnabled">
+          <span /><span /><span />
+        </span>
+        <IconCodexArrowUp class="jump-to-latest-icon" />
+      </span>
     </button>
 
     <OverlayTransition kind="preview">
       <ThreadImagePreview
         v-if="imagePreview"
         :images="imagePreview.images"
+        :owner="imagePreview.owner"
         :initial-index="imagePreview.index"
         @close="imagePreview = null"
       />
@@ -402,11 +439,11 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, onUpdated, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { autoUpdate, flip, shift, useFloating } from '@floating-ui/vue'
-import type { UiFileChange, UiLiveOverlay, UiMessage, UiPlanStep, UiServerRequest } from '../../types/codex'
+import type { UiFileChange, UiLiveOverlay, UiMessage, UiMessageImage, UiPlanStep, UiServerRequest } from '../../types/codex'
 import { withGoalMessage, type ThreadGoalDisplay } from '../../api/threadGoal'
-import { draftFromUserMessage, type TurnDraft } from '../../app/turnHistoryActions'
+import type { ThreadImageOwner } from './useThreadImageSource'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import OverlayTransition from '../ui/OverlayTransition.vue'
 import { isActiveWriterError } from '../../composables/useDesktopState'
@@ -415,10 +452,10 @@ import ThinkingShimmer from './ThinkingShimmer.vue'
 import ThreadCommandExecution from './ThreadCommandExecution.vue'
 import ThreadDiffViewer from './ThreadDiffViewer.vue'
 import ThreadFileChangeSummary from './ThreadFileChangeSummary.vue'
-import ThreadMessageActions from './ThreadMessageActions.vue'
 import ThreadMessageMarkdown from './ThreadMessageMarkdown.vue'
 import ThreadImageGeneration from './ThreadImageGeneration.vue'
 import ThreadImagePreview from './ThreadImagePreview.vue'
+import ThreadMessageRail from './ThreadMessageRail.vue'
 import ThreadImageThumbnail from './ThreadImageThumbnail.vue'
 import ThreadPlanCard from './ThreadPlanCard.vue'
 import ThreadToolCallCard from './ThreadToolCallCard.vue'
@@ -429,6 +466,7 @@ import ThreadActivityGroup from './ThreadActivityGroup.vue'
 import { activityGroupNeedsDisclosure, buildConversationEntries, groupOwnsLiveActivity, isActivityInProgress, liveActivityState } from './threadWorkedGrouping'
 import type { ConversationEntry, WorkedActivityGroup } from './threadWorkedGrouping'
 import { useThreadDisclosures } from './threadDisclosureState'
+import { useConversationScroll } from './useConversationScroll'
 import { activityTurnKey, isImageGeneration, transcriptItemKey } from '../../utils/turnActivity'
 import {
   buildPlanCopyText,
@@ -474,16 +512,13 @@ import {
   IconCodexCheckCircle,
   IconCodexCopy,
   IconCodexEdit,
+  IconCodexWorktree,
 } from '../icons/codex'
 import IconCodexGoal from '../icons/codex/IconCodexGoal.vue'
 import { formatTurnDuration } from '../../utils/turnDuration'
 
 type HighlightJsModule = (typeof import('highlight.js/lib/common'))['default']
 
-const {
-  isItemExpanded, itemDisclosure, itemDetails, isActivityGroupExpanded, isWorkedEntryExpanded, hasWorkedPreference,
-  toggleItem, toggleItemDetail, toggleActivityGroup, toggleWorkedEntry, pruneDisclosures,
-} = useThreadDisclosures(messageStateKey, pauseForDisclosure)
 const collapsedPlanIds = ref<Set<string>>(new Set())
 const diffRequest = ref<{
   generation: number
@@ -572,6 +607,7 @@ function isCopyableAssistantMessage(message: UiMessage): boolean {
     && message.messageType !== 'imageView'
     && !isImageGeneration(message)
     && message.phase !== 'commentary'
+    && message.phase !== 'partial_answer'
     && !workedProcessIds.value.has(transcriptItemKey(message))
     && !(message.messageType ?? '').endsWith('.live')
 }
@@ -632,7 +668,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   selectThread: [threadId: string]
   forkThread: [payload: { threadId: string; turnIndex: number }]
-  editHistoryMessage: [payload: { messageId: string; turnId: string; draft: TurnDraft }]
+  editHistoryMessage: [payload: { messageId: string; turnId: string }]
   undoError: [threadId: string, error: unknown]
   implementPlan: [payload: { turnId: string }]
   selectModel: []
@@ -643,30 +679,14 @@ const emit = defineEmits<{
 const isTextAnimationEnabled = computed(() => props.textAnimationsEnabled !== false)
 
 const conversationListRef = ref<HTMLElement | null>(null)
-const bottomAnchorRef = ref<HTMLElement | null>(null)
-const imagePreview = ref<{ images: string[]; index: number } | null>(null)
+const imagePreview = shallowRef<{ images: UiMessageImage[]; index: number; owner?: ThreadImageOwner } | null>(null)
 const copiedResponseAnchorId = ref('')
 const toolQuestionAnswers = ref<Record<string, string>>({})
 const toolQuestionOtherAnswers = ref<Record<string, string>>({})
 const mcpElicitationAnswers = ref<Record<string, string | number | boolean | string[]>>({})
-const autoFollowOutput = ref(true)
-const atConversationBottom = ref(true)
-const BOTTOM_THRESHOLD_PX = 16
-
-let conversationScrollFrame = 0
-let bottomLockFrame = 0
-let bottomLockFramesLeft = 0
 let copiedMessageResetTimer: ReturnType<typeof setTimeout> | null = null
 let copiedCodeBlockResetTimer: ReturnType<typeof setTimeout> | null = null
 let copiedCodeBlockButton: HTMLButtonElement | null = null
-let conversationScrollPromise: Promise<void> | null = null
-const trackedPendingImages = new WeakSet<HTMLImageElement>()
-let userScrollIntentUntil = 0
-let userScrollDirection = 0
-let conversationTouchY: number | null = null
-let isDraggingConversationScrollbar = false
-let conversationResizeObserver: ResizeObserver | null = null
-const observedConversationElements = new Set<Element>()
 const highlightJsModule = ref<HighlightJsModule | null>(null)
 const highlightCacheVersion = ref(0)
 let highlightJsLoader: Promise<void> | null = null
@@ -705,13 +725,6 @@ function setBoundedCacheEntry<K, V>(cache: Map<K, V>, key: K, value: V, limit: n
   return value
 }
 
-const RENDER_WINDOW_SIZE = 50
-const LOAD_MORE_CHUNK = 30
-const LOAD_MORE_SCROLL_THRESHOLD_PX = 200
-
-const renderWindowStart = ref(0)
-const isLoadingMore = ref(false)
-
 const displayMessages = computed(() => withGoalMessage(props.messages, props.goalDisplay))
 const goalElapsedTime = computed(() => formatTurnDuration(
   Math.max(0, props.goalDisplay?.timeUsedSeconds ?? 0) * 1000,
@@ -732,6 +745,16 @@ const parentAgentActivityMessage = computed(() => {
 const transcript = computed(() => buildConversationEntries(
   displayMessages.value.filter((message) => !isParentAgentActivity(message)), props.liveOverlay,
 ))
+const {
+  autoFollowOutput, renderWindowStart, hasMoreAbove, isLoadingMore, historyFailed, loadMoreAbove,
+  showJumpToLatestButton, jumpToLatest, jumpToEntry, prepareForSubmit, pauseForDisclosure,
+  onConversationScroll, onConversationWheel, onConversationTouchStart, onConversationTouchMove,
+  onConversationPointerDown, onConversationKeydown,
+} = useConversationScroll(props, conversationListRef, transcript, entryStateKey, preserveDisclosureFocus)
+const {
+  isItemExpanded, itemDisclosure, itemDetails, isActivityGroupExpanded, isWorkedEntryExpanded, hasWorkedPreference,
+  toggleItem, toggleItemDetail, toggleActivityGroup, toggleWorkedEntry, pruneDisclosures,
+} = useThreadDisclosures(messageStateKey, pauseForDisclosure)
 const visibleEntries = computed(() => transcript.value.slice(renderWindowStart.value))
 // Animate a live addition once, never a re-mounted history page, an earlier
 // entry revealed by rollback, or another delta for the current message.
@@ -766,12 +789,6 @@ function entryType(entry: ConversationEntry): string {
   const group = entry.groups[0]
   return group.messages.length > 1 ? group.kind : group.messages[0].messageType ?? ''
 }
-
-const hasMoreAbove = computed(() => renderWindowStart.value > 0 || props.hasMorePersistedAbove === true)
-
-const showJumpToLatestButton = computed(
-  () => !autoFollowOutput.value && !atConversationBottom.value,
-)
 
 function ensureHighlightJsLoaded(): Promise<void> {
   if (highlightJsModule.value) return Promise.resolve()
@@ -845,16 +862,15 @@ function isGoalAnswer(message: UiMessage): boolean {
   return message.role === 'assistant' && !!props.goalDisplay && props.goalDisplay.answerMessageKey === transcriptItemKey(message)
 }
 
-function showMessageActionsMenu(message: UiMessage): boolean {
-  return !isSyntheticGoalMessage(message) && (showEditMessageButton(message) || showForkResponseButton(message))
-}
-
 function showCopyResponseButton(message: UiMessage): boolean {
   return typeof copyableMessageContentByAnchorId.value[transcriptItemKey(message)] === 'string'
 }
 
 function showForkResponseButton(message: UiMessage): boolean {
-  return message.role === 'assistant' && !props.readOnly && typeof forkableTurnIndexByAnchorId.value[transcriptItemKey(message)] === 'number'
+  // The app-server accepts earlier turns while a later one is still running.
+  return message.role === 'assistant' && !props.readOnly
+    && !(props.liveOverlay?.turnId && message.turnId === props.liveOverlay.turnId)
+    && typeof forkableTurnIndexByAnchorId.value[transcriptItemKey(message)] === 'number'
 }
 
 function showMessageToolbar(message: UiMessage): boolean {
@@ -1091,13 +1107,14 @@ function forkResponse(message: UiMessage): void {
 
 function showEditMessageButton(message: UiMessage): boolean {
   return !props.readOnly && !props.editingMessageId && !props.retryHistoryEdit && message.role === 'user' && !message.isUnhandled
+    && !isSyntheticGoalMessage(message)
     && typeof message.turnIndex === 'number' && Boolean(message.turnId?.trim())
     && Boolean(message.text.trim() || message.images?.length || message.fileAttachments?.length)
 }
 
 function editMessage(message: UiMessage): void {
   if (!message.turnId || !showEditMessageButton(message)) return
-  emit('editHistoryMessage', { messageId: message.id, turnId: message.turnId, draft: draftFromUserMessage(message, props.cwd) })
+  emit('editHistoryMessage', { messageId: message.id, turnId: message.turnId })
 }
 
 function isEditingHistoryMessage(message: UiMessage): boolean {
@@ -1689,254 +1706,7 @@ function onRejectUnknownRequest(requestId: number): void {
   })
 }
 
-function scrollToBottom(): void {
-  const container = conversationListRef.value
-  if (!container || !bottomAnchorRef.value) return
-  // Scroll only this list. scrollIntoView can also move ancestor panes and
-  // ignores the bottom padding in the floating agent transcript.
-  const bottom = container.scrollHeight - container.clientHeight
-  if (container.scrollTop < bottom) container.scrollTop = bottom
-}
-
-function cancelBottomLock(): void {
-  if (bottomLockFrame) cancelAnimationFrame(bottomLockFrame)
-  bottomLockFrame = 0
-  bottomLockFramesLeft = 0
-}
-
-function pauseForDisclosure(): void {
-  userScrollIntentUntil = 0
-  userScrollDirection = 0
-  autoFollowOutput.value = false
-  cancelBottomLock()
-}
-
-function markUserScrollIntent(towardEarlierMessages: boolean): void {
-  userScrollIntentUntil = Date.now() + 900
-  userScrollDirection = towardEarlierMessages ? -1 : 1
-  if (!towardEarlierMessages) {
-    if (atConversationBottom.value) autoFollowOutput.value = true
-    return
-  }
-  autoFollowOutput.value = false
-  cancelBottomLock()
-}
-
-function markScrollDelta(target: EventTarget | null, delta: number): void {
-  const output = target instanceof Element && target.closest('.thread-tool-output-text, .command-text')
-  if (output && (delta < 0 ? output.scrollTop > 0 : output.scrollTop + output.clientHeight < output.scrollHeight)) return
-  markUserScrollIntent(delta < 0)
-}
-
-function onConversationWheel(event: WheelEvent): void {
-  if (!event.ctrlKey && event.deltaY !== 0) markScrollDelta(event.target, event.deltaY)
-}
-
-function onConversationTouchStart(event: TouchEvent): void {
-  conversationTouchY = event.touches[0]?.clientY ?? null
-}
-
-function onConversationTouchMove(event: TouchEvent): void {
-  if (event.touches.length !== 1) return
-  const nextY = event.touches[0]?.clientY ?? null
-  if (nextY === null || conversationTouchY === null) return
-  const delta = conversationTouchY - nextY
-  conversationTouchY = nextY
-  if (Math.abs(delta) > 1) markScrollDelta(event.target, delta)
-}
-
-function onConversationPointerDown(event: PointerEvent): void {
-  const container = conversationListRef.value
-  if (!container || event.pointerType === 'touch') return
-  const bounds = container.getBoundingClientRect()
-  // Overlay scrollbars have zero layout width and sit inside the border box.
-  const scrollbarWidth = Math.max(container.offsetWidth - container.clientWidth, 12)
-  const scrollbarStart = getComputedStyle(container).direction === 'rtl' ? bounds.left : bounds.right - scrollbarWidth
-  if (event.clientX < scrollbarStart || event.clientX > scrollbarStart + scrollbarWidth) return
-  isDraggingConversationScrollbar = true
-  markUserScrollIntent(false)
-}
-
-function onConversationPointerUp(): void {
-  if (!isDraggingConversationScrollbar) return
-  isDraggingConversationScrollbar = false
-  userScrollIntentUntil = Date.now() + 250
-}
-
-function onConversationKeydown(event: KeyboardEvent): void {
-  if (event.defaultPrevented) return
-  const target = event.target
-  if (target instanceof HTMLElement) {
-    if (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return
-    if (event.key === ' ' && target.closest('button, summary')) return
-    if (target !== document.body && target !== document.documentElement && !conversationListRef.value?.contains(target)) return
-  }
-  if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey)) {
-    markUserScrollIntent(true)
-  } else if (['ArrowDown', 'PageDown', 'End', ' '].includes(event.key)) {
-    markUserScrollIntent(false)
-  }
-}
-
-function isAtBottom(container: HTMLElement): boolean {
-  const distance = container.scrollHeight - (container.scrollTop + container.clientHeight)
-  return distance <= BOTTOM_THRESHOLD_PX
-}
-
-function applyConversationScrollState(): void {
-  const container = conversationListRef.value
-  if (!container) return
-
-  if (autoFollowOutput.value) {
-    enforceBottomState()
-    return
-  }
-}
-
-function enforceBottomState(): void {
-  const container = conversationListRef.value
-  if (!container) return
-  scrollToBottom()
-}
-
-function shouldLockToBottom(): boolean {
-  return autoFollowOutput.value
-}
-
-function runBottomLockFrame(): void {
-  if (!shouldLockToBottom()) {
-    bottomLockFramesLeft = 0
-    bottomLockFrame = 0
-    return
-  }
-
-  enforceBottomState()
-  bottomLockFramesLeft -= 1
-  if (bottomLockFramesLeft <= 0) {
-    bottomLockFrame = 0
-    return
-  }
-  bottomLockFrame = requestAnimationFrame(runBottomLockFrame)
-}
-
-function scheduleBottomLock(frames = 6): void {
-  if (!shouldLockToBottom()) return
-  if (bottomLockFrame) {
-    cancelAnimationFrame(bottomLockFrame)
-    bottomLockFrame = 0
-  }
-  bottomLockFramesLeft = Math.max(frames, 1)
-  bottomLockFrame = requestAnimationFrame(runBottomLockFrame)
-}
-
-function onPendingImageSettled(): void {
-  scheduleBottomLock(3)
-}
-
-function jumpToLatest(): void {
-  autoFollowOutput.value = true
-  userScrollIntentUntil = 0
-  userScrollDirection = 0
-  enforceBottomState()
-  scheduleBottomLock(4)
-}
-
-async function loadMoreAbove(): Promise<void> {
-  const container = conversationListRef.value
-  if (!container || !hasMoreAbove.value || isLoadingMore.value || props.isLoadingPersistedAbove === true) return
-
-  autoFollowOutput.value = false
-  cancelBottomLock()
-  isLoadingMore.value = true
-  const threadIdAtStart = props.activeThreadId
-
-  const prevScrollHeight = container.scrollHeight
-  const prevScrollTop = container.scrollTop
-
-  try {
-    if (renderWindowStart.value > 0) {
-      renderWindowStart.value = Math.max(0, renderWindowStart.value - LOAD_MORE_CHUNK)
-    } else if (props.hasMorePersistedAbove === true) {
-      await props.loadEarlierMessages?.(threadIdAtStart)
-    }
-
-    await nextTick()
-
-    // Discard scroll restoration if the thread changed while we were awaiting.
-    if (props.activeThreadId === threadIdAtStart) {
-      container.scrollTop = prevScrollTop + (container.scrollHeight - prevScrollHeight)
-    }
-  } finally {
-    isLoadingMore.value = false
-  }
-}
-
-defineExpose({
-  jumpToLatest,
-})
-
-function bindPendingImageHandlers(): void {
-  if (!shouldLockToBottom()) return
-  const container = conversationListRef.value
-  if (!container) return
-
-  const images = container.querySelectorAll<HTMLImageElement>('img.message-image-preview')
-  for (const image of images) {
-    if (image.complete || trackedPendingImages.has(image)) continue
-    trackedPendingImages.add(image)
-    image.addEventListener('load', onPendingImageSettled, { once: true })
-    image.addEventListener('error', onPendingImageSettled, { once: true })
-  }
-}
-
-function bindConversationResizeObserver(): void {
-  const container = conversationListRef.value
-  if (!container || typeof ResizeObserver === 'undefined') return
-  if (!conversationResizeObserver) {
-    conversationResizeObserver = new ResizeObserver(() => {
-      // Fonts, images, disclosures and the composer can change the scrollable
-      // height without changing messages. That resize must preserve following.
-      if (shouldLockToBottom()) {
-        enforceBottomState()
-        scheduleBottomLock(2)
-      } else if (conversationListRef.value) {
-        atConversationBottom.value = isAtBottom(conversationListRef.value)
-      }
-    })
-  }
-  const targets = new Set<Element>([container, ...container.children])
-  for (const previous of observedConversationElements) {
-    if (targets.has(previous)) continue
-    conversationResizeObserver.unobserve(previous)
-    observedConversationElements.delete(previous)
-  }
-  for (const target of targets) {
-    if (observedConversationElements.has(target)) continue
-    observedConversationElements.add(target)
-    conversationResizeObserver.observe(target, { box: 'border-box' })
-  }
-}
-
-async function scheduleConversationScroll(): Promise<void> {
-  if (conversationScrollPromise) return conversationScrollPromise
-
-  conversationScrollPromise = nextTick().then(() => new Promise<void>((resolve) => {
-    if (conversationScrollFrame) {
-      cancelAnimationFrame(conversationScrollFrame)
-    }
-    conversationScrollFrame = requestAnimationFrame(() => {
-      conversationScrollFrame = 0
-      conversationScrollPromise = null
-      bindConversationResizeObserver()
-      applyConversationScrollState()
-      bindPendingImageHandlers()
-      scheduleBottomLock()
-      resolve()
-    })
-  }))
-
-  return conversationScrollPromise
-}
+defineExpose({ jumpToLatest, prepareForSubmit })
 
 function clearRenderCaches(): void {
   messageBlockCache.clear()
@@ -1980,83 +1750,10 @@ function preserveDisclosureFocus(container: HTMLElement, threadId: string): void
   })
 }
 
-function preserveTranscriptPosition(container: HTMLElement): void {
-  const bounds = container.getBoundingClientRect()
-  const positions = new Map<string, number>()
-  const outputOffsets = new Map<string, number>()
-  let reading: { key: string; top: number; scrolled: boolean } | undefined
-  const outputSelector = '.thread-tool-output-text:not([inert] *)'
-  const rows = () => container.querySelectorAll<HTMLElement>('[data-transcript-key]')
-  for (const row of rows()) {
-    const box = row.getBoundingClientRect()
-    if (box.top >= bounds.bottom) break
-    if (box.bottom <= bounds.top || row.closest('[inert]')) continue
-    const key = row.dataset.transcriptKey!
-    const output = row.querySelector(outputSelector)
-    if (output) {
-      const scrollTop = output.scrollTop
-      if (!reading || (!reading.scrolled && scrollTop > 0)) {
-        const rect = output.getBoundingClientRect()
-        if (rect.top < bounds.bottom && rect.bottom > bounds.top) {
-          reading = { key, top: rect.top, scrolled: scrollTop > 0 }
-        }
-      }
-      if (scrollTop && !row.classList.contains('command-execution')) outputOffsets.set(key, scrollTop)
-    }
-    if (box.top >= bounds.top || box.bottom > bounds.bottom || output) positions.set(key, box.top)
-  }
-  if (!positions.size) return
-  void nextTick(() => {
-    if (autoFollowOutput.value || container !== conversationListRef.value) return
-    let offset: number | undefined
-    for (const row of rows()) {
-      const key = row.dataset.transcriptKey!
-      const top = positions.get(key)
-      if (top === undefined || row.closest('[inert]')) continue
-      const outputTop = outputOffsets.get(key)
-      if (reading?.key === key || outputTop) {
-        const output = row.querySelector(outputSelector)
-        if (output && reading?.key === key) offset = output.getBoundingClientRect().top - reading.top
-        if (output && outputTop) output.scrollTop = outputTop
-      }
-      offset ??= row.getBoundingClientRect().top - top
-    }
-    if (offset) container.scrollTop += offset
-  })
-}
-
 watch([() => props.messages, () => props.activeThreadId], ([messages, id], [, previousId]) => {
   if (id !== previousId) pruneDisclosures([])
   else if (!props.isLoading) pruneDisclosures(messages)
 })
-
-watch(
-  [transcript, () => props.activeThreadId],
-  async ([entries, threadId], [previous, previousThreadId]) => {
-    if (props.isLoading) return
-
-    const container = conversationListRef.value
-    if (container && threadId === previousThreadId) preserveDisclosureFocus(container, threadId)
-    const latestStart = Math.max(0, entries.length - RENDER_WINDOW_SIZE)
-    if (autoFollowOutput.value || threadId !== previousThreadId) {
-      renderWindowStart.value = latestStart
-    } else {
-      if (container && !isLoadingMore.value && previous.some((entry, index) => {
-        const next = entries[index]
-        return entry.id !== next?.id || entry.streaming !== next.streaming
-          || entry.groups.length !== next.groups.length
-          || entry.groups[0].messages.length !== next.groups[0].messages.length
-      })) preserveTranscriptPosition(container)
-      renderWindowStart.value = Math.min(renderWindowStart.value, latestStart)
-    }
-
-    await scheduleConversationScroll()
-  },
-)
-
-watch(conversationListRef, () => {
-  void scheduleConversationScroll()
-}, { flush: 'post' })
 
 watch(
   () => props.messages.some((message) => message.text.includes('```')),
@@ -2067,96 +1764,34 @@ watch(
   { immediate: true },
 )
 
-watch(
-  () => props.pendingRequests,
-  async () => {
-    if (props.isLoading) return
-    await scheduleConversationScroll()
-  },
-  { deep: true },
-)
-
-watch(
-  () => props.liveOverlay,
-  async (overlay) => {
-    if (!overlay) return
-    if (!autoFollowOutput.value) return
-    await nextTick()
-    if (!autoFollowOutput.value) return
-    enforceBottomState()
-    scheduleBottomLock(8)
-  },
-  { deep: true },
-)
-
-watch(
-  () => props.isLoading,
-  async (loading) => {
-    if (loading) return
-    renderWindowStart.value = Math.max(0, transcript.value.length - RENDER_WINDOW_SIZE)
-    await scheduleConversationScroll()
-  },
-)
-
-watch(
-  () => props.activeThreadId,
-  async () => {
-    copiedResponseAnchorId.value = ''
-    fileLinkContext.value = null
-    autoFollowOutput.value = true
-    userScrollIntentUntil = 0
-    userScrollDirection = 0
-    conversationTouchY = null
-    isDraggingConversationScrollbar = false
-    imagePreview.value = null
-    isLoadingMore.value = false
-    closeDiffViewer()
-    // Apply immediately for cached threads where isLoading never toggles.
-    renderWindowStart.value = Math.max(0, transcript.value.length - RENDER_WINDOW_SIZE)
-    await scheduleConversationScroll()
-  },
-  { flush: 'post' },
-)
-
-function onConversationScroll(): void {
-  const container = conversationListRef.value
-  if (!container || props.isLoading) return
-  atConversationBottom.value = isAtBottom(container)
-  const userIsScrolling = isDraggingConversationScrollbar || Date.now() <= userScrollIntentUntil
-  if (isDraggingConversationScrollbar) autoFollowOutput.value = atConversationBottom.value
-  else if (userIsScrolling && userScrollDirection > 0 && atConversationBottom.value) autoFollowOutput.value = true
-  else if (autoFollowOutput.value && !atConversationBottom.value) scheduleBottomLock(2)
-  if (userIsScrolling && !autoFollowOutput.value && hasMoreAbove.value && !isLoadingMore.value && container.scrollTop < LOAD_MORE_SCROLL_THRESHOLD_PX) {
-    void loadMoreAbove()
-  }
-}
-
-function viewedImages(messages: UiMessage[]): string[] {
-  return messages.flatMap((message) => message.images ?? [])
-}
-
-function openImageModal(images: string[], index: number): void {
-  imagePreview.value = { images, index }
-}
-
-onMounted(() => {
-  window.addEventListener('keydown', onConversationKeydown)
-  window.addEventListener('pointerup', onConversationPointerUp)
-  window.addEventListener('pointercancel', onConversationPointerUp)
+watch(() => props.activeThreadId, () => {
+  copiedResponseAnchorId.value = ''
+  fileLinkContext.value = null
+  imagePreview.value = null
+  closeDiffViewer()
 })
 
-onUpdated(bindConversationResizeObserver)
+function viewedImages(messages: UiMessage[]): string[] {
+  return messages.flatMap((message) => message.images ?? []).filter(image => typeof image === 'string')
+}
+
+function imageOwner(message: UiMessage): ThreadImageOwner | undefined {
+  if (message.messageType !== 'userMessage' || !message.turnId || !props.activeThreadId) return
+  return { threadId: props.activeThreadId, turnId: message.turnId, itemId: message.id }
+}
+
+function openImageModal(images: UiMessageImage[], index: number, owner?: ThreadImageOwner): void {
+  // File-only placeholders in optimistic prompts cannot be opened yet.
+  if (!owner && images.some(image => typeof image !== 'string')) {
+    if (typeof images[index] !== 'string') return
+    index = images.slice(0, index).filter(image => typeof image === 'string').length
+    images = images.filter(image => typeof image === 'string')
+  }
+  imagePreview.value = { images, index, owner }
+}
 
 onBeforeUnmount(() => {
   clearRenderCaches()
-  if (conversationScrollFrame) {
-    cancelAnimationFrame(conversationScrollFrame)
-    conversationScrollFrame = 0
-  }
-  if (bottomLockFrame) {
-    cancelAnimationFrame(bottomLockFrame)
-    bottomLockFrame = 0
-  }
   if (copiedMessageResetTimer) {
     clearTimeout(copiedMessageResetTimer)
     copiedMessageResetTimer = null
@@ -2166,12 +1801,6 @@ onBeforeUnmount(() => {
     copiedCodeBlockResetTimer = null
   }
   copiedCodeBlockButton = null
-  conversationResizeObserver?.disconnect()
-  conversationResizeObserver = null
-  observedConversationElements.clear()
-  window.removeEventListener('keydown', onConversationKeydown)
-  window.removeEventListener('pointerup', onConversationPointerUp)
-  window.removeEventListener('pointercancel', onConversationPointerUp)
 })
 </script>
 
@@ -2193,6 +1822,20 @@ onBeforeUnmount(() => {
 .conversation-list {
   @apply h-full min-h-0 list-none m-0 px-2 sm:px-6 py-0 overflow-y-auto overflow-x-visible flex flex-col gap-4;
   padding-top: 2px;
+}
+
+.conversation-list[data-following='true'] { overflow-anchor: none; }
+
+@media (pointer: fine) {
+  .conversation-list {
+    scrollbar-gutter: stable both-edges;
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--codex-text) 30%, transparent) transparent;
+  }
+}
+
+@media (prefers-contrast: more), (forced-colors: active) {
+  .conversation-list { scrollbar-color: CanvasText Canvas; }
 }
 
 .conversation-load-more {
@@ -2269,12 +1912,52 @@ onBeforeUnmount(() => {
 }
 
 .jump-to-latest-button {
-  @apply absolute left-1/2 bottom-4 z-20 inline-flex h-[32.4px] w-[32.4px] -translate-x-1/2 items-center justify-center rounded-full border border-slate-300 bg-white/96 text-slate-700 shadow-sm shadow-slate-900/10 transition hover:-translate-x-1/2 hover:-translate-y-px hover:bg-white hover:text-slate-900;
+  /* The grid already leaves 12px between this pane and the composer. */
+  @apply absolute bottom-3 left-1/2 z-20 inline-flex size-8 -translate-x-1/2 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 print:hidden;
+  color: var(--codex-text);
 }
 
-.jump-to-latest-icon {
-  @apply h-[14.4px] w-[14.4px];
-  transform: rotate(180deg);
+.jump-to-latest-button:disabled {
+  @apply pointer-events-none invisible opacity-0;
+}
+
+.jump-to-latest-button:has(.jump-to-latest-dots) { width: 40px; }
+.jump-to-latest-button:focus-visible { outline: 2px solid var(--codex-focus-ring); }
+
+.jump-to-latest-face {
+  @apply pointer-events-none flex size-full max-w-10 items-center justify-center rounded-full border bg-clip-padding shadow-md;
+  border-color: var(--codex-border);
+  background-color: var(--codex-surface);
+}
+
+.jump-to-latest-icon { @apply size-5 rotate-180; }
+.jump-to-latest-dots { @apply flex items-center gap-1; }
+.jump-to-latest-dots > span { @apply size-1 rounded-full bg-current opacity-70; }
+.jump-to-latest-dots + .jump-to-latest-icon { display: none; }
+
+/* Keep the hit target in place when the dots give way to the arrow. */
+.jump-to-latest-button:is(:hover, :focus-visible) .jump-to-latest-face { max-width: 32px; }
+.jump-to-latest-button:is(:hover, :focus-visible) .jump-to-latest-dots { display: none; }
+.jump-to-latest-button:is(:hover, :focus-visible) .jump-to-latest-icon { display: block; }
+
+@media (pointer: coarse) {
+  .jump-to-latest-button::before { content: ''; position: absolute; inset: -6px; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .jump-to-latest-button { transition: width 120ms ease-out, opacity 120ms ease-out, visibility 120ms; }
+  .jump-to-latest-face { transition: max-width 120ms ease-out; }
+  .jump-to-latest-button:enabled .jump-to-latest-dots[data-animated='true'] > span {
+    animation: jump-dot-wave 1s steps(6, end) infinite;
+    &:nth-child(2) { animation-delay: 100ms; }
+    &:nth-child(3) { animation-delay: 200ms; }
+  }
+}
+
+@keyframes jump-dot-wave {
+  0%, 10%, 70%, 100% { transform: translateY(0); }
+  25% { transform: translateY(1.2px); }
+  55% { transform: translateY(-2px); }
 }
 
 .message-stack {
@@ -2389,7 +2072,6 @@ onBeforeUnmount(() => {
 }
 
 .message-toolbar--goal,
-.message-toolbar:has(.message-actions-trigger[aria-expanded='true']),
 .message-stack:hover .message-toolbar,
 .message-toolbar:focus-within {
   @apply opacity-100;
@@ -2400,7 +2082,7 @@ onBeforeUnmount(() => {
 }
 
 @media (hover: hover) {
-  .message-stack:not(:hover) .message-toolbar--goal[data-role='user']:not(:focus-within):not(:has([aria-expanded='true'])) > button {
+  .message-stack:not(:hover) .message-toolbar--goal[data-role='user']:not(:focus-within) > button {
     opacity: 0;
   }
 }
@@ -2411,27 +2093,31 @@ onBeforeUnmount(() => {
   }
 }
 
-.message-copy-button,
-.message-fork-button {
-  @apply inline-flex h-6 w-6 items-center justify-center rounded-md border border-transparent p-0 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-950 focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-300;
+.message-toolbar > button {
+  @apply inline-flex size-6 items-center justify-center rounded-md border border-transparent bg-transparent p-0 transition-colors;
+  color: var(--codex-muted-text);
 }
 
-.message-copy-button[data-copied='true'] {
+.message-toolbar > button:hover {
+  background-color: var(--codex-control-hover);
+  color: var(--codex-text);
+}
+
+.message-toolbar > button:focus-visible {
+  outline: 2px solid var(--codex-focus-ring);
+}
+
+.message-toolbar > button > svg {
+  @apply size-4;
+}
+
+@media (pointer: coarse) {
+  .message-toolbar > button { @apply size-8; }
+}
+
+.message-toolbar > .message-copy-button[data-copied='true'] {
   background-color: var(--codex-success-bg);
   color: var(--codex-success-fg);
-}
-
-.message-copy-button[data-copied='true']:hover {
-  background-color: var(--codex-success-bg);
-  color: var(--codex-success-fg);
-}
-
-.message-edit-button {
-  @apply inline-flex h-6 w-6 items-center justify-center rounded-md border border-transparent p-0 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-950 focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-300;
-}
-
-.message-copy-icon {
-  @apply h-4 w-4;
 }
 
 .message-goal-source {
@@ -2654,14 +2340,6 @@ onBeforeUnmount(() => {
 button.activity-file { @apply cursor-pointer; }
 button.activity-file:is(:hover, :focus-visible) { color: var(--codex-text); }
 .activity-edits:is([data-status='failed'], [data-status='declined']) .activity-file { color: var(--codex-muted-text); }
-
-.icon-svg {
-  @apply w-5 h-5;
-}
-
-.message-copy-icon.icon-svg {
-  @apply h-4 w-4;
-}
 
 </style>
 

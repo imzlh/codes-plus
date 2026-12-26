@@ -1,51 +1,58 @@
 <template>
   <button
+    ref="button"
     type="button"
     class="message-image-button"
     :class="{ 'viewed-image': variant === 'viewed', 'attachment-image': variant === 'attachment', 'generated-image': variant === 'generated' }"
     :data-state="status"
-    :aria-label="status === 'failed' ? t('Image failed to load') + ' · ' + t('Retry') : t('Open image preview')"
+    :aria-label="placeholder ? alt : status === 'failed' ? t('Image failed to load') + ' · ' + t('Retry') : t('Open image preview')"
     :aria-busy="status === 'loading'"
-    :aria-haspopup="status === 'failed' ? undefined : 'dialog'"
-    @click="status === 'failed' ? status = 'loading' : emit('open')"
+    :disabled="placeholder"
+    :aria-haspopup="placeholder || status === 'failed' ? undefined : 'dialog'"
+    @click="status === 'failed' ? retry() : emit('open')"
   >
-    <span v-if="status === 'failed'" class="message-image-failed">
+    <IconCodexImageSquare v-if="placeholder" class="message-image-loader" aria-hidden="true" />
+    <span v-else-if="status === 'failed'" class="message-image-failed">
       <IconCodexArrowRotateCcw />
       {{ t('Retry') }}
     </span>
     <template v-else>
       <IconLoader2 v-if="status === 'loading'" class="message-image-loader" aria-hidden="true" />
       <img
-        :key="src"
+        v-if="source"
+        :key="source"
         class="message-image-preview"
         :class="{ 'message-generated-image-preview': variant === 'generated', 'message-markdown-image': variant === 'markdown' }"
-        :src="toRenderableImageUrl(src)"
+        :src="source"
         :alt="alt"
         loading="lazy"
         referrerpolicy="no-referrer"
-        @load="status = 'ready'"
-        @error="status = 'failed'"
+        @load="settle"
+        @error="settle"
       />
     </template>
   </button>
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { IconLoader2 } from '@tabler/icons-vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
-import { toRenderableImageUrl } from '../../utils/imageUrls'
-import { IconCodexArrowRotateCcw } from '../icons/codex'
+import type { UiMessageImage } from '../../types/codex'
+import { IconCodexArrowRotateCcw, IconCodexImageSquare } from '../icons/codex'
+import { useThreadImageSource, type ThreadImageOwner } from './useThreadImageSource'
 
 const props = defineProps<{
-  src: string
+  src: UiMessageImage
+  owner?: ThreadImageOwner
   alt: string
   variant?: 'attachment' | 'viewed' | 'generated' | 'markdown'
 }>()
 const emit = defineEmits<{ open: [] }>()
 const { t } = useUiLanguage()
-const status = ref<'loading' | 'ready' | 'failed'>('loading')
-watch(() => props.src, () => { status.value = 'loading' })
+const button = ref<HTMLButtonElement | null>(null)
+const placeholder = computed(() => !props.owner && typeof props.src !== 'string')
+const { source, status, retry, settle } = useThreadImageSource(() => props.src, () => props.owner, button)
 </script>
 
 <style scoped>
@@ -64,6 +71,7 @@ watch(() => props.src, () => { status.value = 'loading' })
 }
 
 .message-image-button:focus-visible { outline: 2px solid var(--codex-focus-ring); }
+.message-image-button:disabled { cursor: default; }
 .message-image-button[data-state='loading'], .message-image-failed { @apply size-20; }
 .message-image-button[data-state='loading'] img { @apply opacity-0; }
 .message-image-loader { @apply absolute inset-0 m-auto size-4 motion-safe:animate-spin; }

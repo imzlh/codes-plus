@@ -2337,6 +2337,27 @@ watch(
   @apply cursor-not-allowed opacity-50;
 }
 
+@media (pointer: fine) and (prefers-contrast: no-preference) and (forced-colors: none) {
+  .thread-composer-input {
+    --composer-thumb: transparent;
+    scrollbar-width: thin;
+    scrollbar-color: var(--composer-thumb) transparent;
+  }
+  .thread-composer-input:is(:hover, :focus) { --composer-thumb: var(--codex-border-heavy); }
+
+  @supports selector(::-webkit-scrollbar) {
+    .thread-composer-input { scrollbar-width: auto; scrollbar-color: auto; }
+    .thread-composer-input::-webkit-scrollbar { width: 8px; }
+    .thread-composer-input::-webkit-scrollbar-thumb {
+      border-radius: 999px;
+      background-color: var(--composer-thumb);
+    }
+  }
+
+  /* Leave the thumb draggable beside the expand control. */
+  .thread-composer-input + .thread-composer-expand { right: 12px; }
+}
+
 .thread-composer-expand {
   @apply absolute right-0.5 top-0.5 inline-flex h-8 w-8 items-center justify-center rounded-full border-0 shadow-sm transition disabled:cursor-not-allowed disabled:opacity-50;
   background-color: var(--codex-control-bg);

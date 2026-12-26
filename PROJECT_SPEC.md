@@ -147,6 +147,18 @@ When the budget runs out, the input starts blank and shows the minimum valid cap
 
 Each user message, including a steer within the same turn, starts a separate segment. Segments with intermediate text or tool calls can be expanded independently in transcript order. A single segment with a known duration shows “Worked for …”. When a turn has multiple prompts or no reliable duration, each section shows “Work details” because the server times only the whole turn.
 
+### Conversation scroll
+
+The transcript follows output only while the reader is at the actual bottom. A deliberate upward scroll pauses following; reaching within 2 px of the end resumes it. The return-to-latest control appears more than 112 px from the end. During streaming, jump instantly; while idle, animate a short jump unless reduced motion is enabled. Scroll state belongs to the viewed thread, including its visible row, offset within long content and expanded tool output. Route changes, history pagination and live growth keep that anchor. Unloaded history failures stay retryable. A successful idle submission reveals its prompt only when the reader was within 300 px of the end and did not scroll during the request.
+
+For complete, scrollable history with at least four user prompts and 48 px of left gutter, show an independent message navigation rail. It previews only the user's own prompt, jumps or scrubs to that prompt, and does not fetch extra history. Do not show it for a read-only subagent view, incomplete history or insufficient space.
+
+### User images in history
+
+For paginated history and incremental updates, the bridge requests `deferImages: true` on `thread/items/list` and targeted refreshes via `thread/items/read`. Validate each `imageRef` against its turn, item and position in the original `content` array before filtering hidden blocks. Preserve the order of referenced, inline and local images. Read referenced thumbnails near the viewport and cancel stale reads on navigation.
+
+Editing, retrying or undoing a prompt requires resolving its referenced images before `thread/revert` invalidates them. If a read fails, keep the original history intact. A `fileId` alone may not provide a preview; preserve it as an image input in its original attachment position when resending. Keep source keys and file IDs out of visible text and exports.
+
 ### Generated images
 
 For `dynamicToolCall`, `functionCallOutput` and `mcpToolCall`, recognize the operation by its tool identity, such as `image_gen.imagegen` or `generate_image`. Only successful calls with structured image content produce previews. Viewers and screenshots stay ordinary tools. Keep text-only results available as tool output and show failures without displaying partial images.
@@ -154,6 +166,8 @@ For `dynamicToolCall`, `functionCallOutput` and `mcpToolCall`, recognize the ope
 The 4 KiB tool output preview limit applies to text separately from the images. Preserve image order and captions across live updates, history pages and incremental reads. Load deferred text through `thread/items/read`. A function output's `file_id` is not a native image reference and must not trigger `thread/images/read`.
 
 ### History actions
+
+Place **Fork from here** beside **Copy response** on eligible assistant replies and **Edit this message** beside **Copy message** on user prompts. Both actions are direct buttons, with no intervening menu.
 
 - **Fork**: `thread/fork` receives the source `threadId` and `excludeTurns: true`. A message-level fork also sends `lastTurnId` to include the selected turn and exclude later turns. Open the new thread without modifying the original.
 - **Edit a sent prompt**: Restore the thread if necessary, attempt file recovery for a known workspace, then call `thread/revert` with `{ threadId, beforeTurnId }`. Resubmit from that point. If submission fails after a successful revert, retry the send without repeating the revert.
@@ -190,7 +204,7 @@ For a queued message, `codes/queue/steer` adds `queueId`. Steering, automatic di
 | `codes/thread/turnChanges` | Send `{ threadId, turnId, afterItemId, refreshItemIds }` to read one external turn. Receive `{ threadId, turnId, items, lastItemId }`. |
 | `codes/diff/read` | Read one chunk of an expanded file's patch from the bridge. Send `{ ref, offset }` and receive `{ ref, offset, total, text }`. Offsets and lengths count UTF-16 code units. |
 | `thread/items/read` | Fetch deferred tool output on demand by thread, turn, and item IDs |
-| `thread/images/read` | Fetch a completed native `imageGeneration` result with `{ threadId, turnId, itemId, index: 0 }` when a row with only a `fileId` or matching `imageRef` approaches the viewport. Use the enclosing item's IDs. |
+| `thread/images/read` | Fetch one image using the enclosing `threadId`, `turnId` and `itemId`. For a user image, send its original content `index` and the exact `sourceKey` when present. Never retry without a rejected key. For a completed native `imageGeneration` with only a `fileId` or matching `imageRef`, use `index: 0` near the viewport. |
 | `thread/start` | Create a new thread |
 | `thread/resume` | Resume an inactive thread with `excludeTurns: true` and keep the loaded history |
 | `thread/name/set`, `thread/archive`, `thread/unarchive` | Rename, archive or restore a thread |

@@ -22,6 +22,10 @@
         <span class="max-w-full truncate px-2">{{ image.name }}</span>
       </template>
     </button>
+    <div v-else-if="image.fileId" class="attachment-reference">
+      <IconCodexImageSquare class="size-6" />
+      <span>{{ image.name }}</span>
+    </div>
     <div v-if="busy" class="attachment-overlay">
       <svg
         viewBox="0 0 24 24"
@@ -129,6 +133,11 @@ function onSelect(): void {
 
 .thread-composer-attachment-preview-trigger:hover::after { background: rgb(0 0 0 / 8%); }
 .thread-composer-attachment-image { @apply size-full object-cover; }
+
+.attachment-reference {
+  @apply flex size-full flex-col items-center justify-center gap-1 rounded-[inherit];
+  box-shadow: inset 0 0 0 1px var(--codex-border);
+}
 
 .attachment-overlay {
   @apply pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 rounded-[inherit] bg-black/55 font-medium text-white tabular-nums;

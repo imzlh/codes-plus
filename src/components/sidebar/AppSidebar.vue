@@ -834,6 +834,30 @@ function onSettingsPanelKeydown(event: KeyboardEvent): void {
   background-color: transparent;
 }
 
+@media (min-width: 768px) and (pointer: fine) {
+  .sidebar-scrollable {
+    /* Keep the scrollbar clear of the sidebar resize handle. */
+    margin-inline-end: 8px;
+    padding-inline-end: 0;
+    scrollbar-gutter: stable;
+    scrollbar-width: thin;
+  }
+  .is-activity-view .sidebar-scrollable { padding-inline-end: 2px; }
+}
+
+@media (pointer: fine) and (prefers-contrast: no-preference) and (forced-colors: none) {
+  :is(.sidebar-scrollable, .settings-nav-items, .settings-workspace-content) {
+    scrollbar-color: var(--codex-border) transparent;
+  }
+  :is(.sidebar-scrollable, .settings-nav-items, .settings-workspace-content):is(:hover, :active, :focus-within) {
+    scrollbar-color: var(--codex-border-heavy) transparent;
+  }
+}
+
+@media (prefers-contrast: more), (forced-colors: active) {
+  :is(.sidebar-scrollable, .settings-nav-items, .settings-workspace-content) { scrollbar-color: CanvasText Canvas; }
+}
+
 .sidebar-search-bar {
   @apply flex items-center gap-1.5 mx-2 px-2 py-1 rounded-md border border-zinc-200 bg-white transition-colors focus-within:border-zinc-400;
 }
@@ -948,7 +972,6 @@ function onSettingsPanelKeydown(event: KeyboardEvent): void {
 .settings-nav-items {
   @apply flex min-h-0 flex-col gap-px overflow-y-auto pb-4;
   scrollbar-width: thin;
-  scrollbar-color: var(--codex-scrollbar-thumb) transparent;
 }
 
 .settings-workspace-nav-item {
@@ -970,7 +993,6 @@ function onSettingsPanelKeydown(event: KeyboardEvent): void {
   box-shadow: 0 0 0 1px var(--codex-border-light);
   background: var(--codex-surface);
   scrollbar-width: thin;
-  scrollbar-color: var(--codex-scrollbar-thumb) transparent;
 }
 
 .sidebar-settings-panel {

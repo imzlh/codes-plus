@@ -334,13 +334,20 @@ export type UiPlanData = {
   presentation?: UiPlanPresentation
 }
 
+/** Index in the original user content array, including text and skills. */
+export type UiImageRef = { index: number; sourceKey?: string; fileId?: string }
+export type UiMessageImage = string | UiImageRef
+
+/** Position among the selected images when resending a file-only attachment. */
+export type HistoryImageFile = { index: number; fileId: string }
+
 export type UiMessage = {
   id: string
   /** Correlates a userMessage with the local submission without replacing its server item ID. */
   clientId?: string
   role: 'user' | 'assistant' | 'system'
   text: string
-  images?: string[]
+  images?: UiMessageImage[]
   /** Generated outputs stay in the answer; inspected images are activity. */
   generatedImage?: boolean
   generatedImageRef?: boolean

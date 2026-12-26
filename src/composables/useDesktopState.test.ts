@@ -3603,6 +3603,66 @@ describe('live transcript continuity', () => {
     return { item: { id, type: 'userMessage', clientId, content: [{ type: 'text', text }] } }
   }
 
+  it('binds deferred user images to the live turn and keeps stable references through duplicate receipts', () => {
+    const { state, emit } = startThreadStream()
+    const ref = { itemId: 'photo', turnId: 'turn-stream', index: 1, sourceKey: 'client:0' }
+    const send = (imageRef: typeof ref) => emit('item/completed', { item: {
+      type: 'userMessage', id: 'photo', content: [{ type: 'text', text: '' }, { type: 'image', imageRef }],
+    } })
+    send({ ...ref, turnId: 'another-turn' })
+    expect(state.messages.value).toEqual([])
+    send(ref)
+    const first = state.messages.value[0]
+    expect(first).toMatchObject({ id: 'photo', turnId: 'turn-stream', images: [{ index: 1, sourceKey: 'client:0' }] })
+    send({ ...ref })
+    expect(state.messages.value[0]).toBe(first)
+    send({ ...ref, sourceKey: 'changed' })
+    expect(state.messages.value).toMatchObject([{ images: [{ index: 1, sourceKey: 'changed' }] }])
+    state.stopRealtimeSync()
+  })
+
+  it('keeps live image URLs across deferred history replays only for the same attachment owner', async () => {
+    const { state, emit, snapshot } = startThreadStream()
+    const url = '/codex-local-image?path=%2Ftmp%2Fcodes-inline-media%2Finline-image-1.png'
+    const item = { id: 'photo', type: 'userMessage', content: [{ type: 'image', url }] }
+    emit('item/completed', { item })
+    const replay = { ...state.messages.value[0], images: [{ index: 0 }] }
+    const steer = { ...replay, id: 'steer' }
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot([replay, steer]))
+    await state.reloadThreadMessages('thread-stream')
+    emit('item/completed', { item: { ...item, content: [{ type: 'image', imageRef: { turnId: 'turn-stream', itemId: 'photo', index: 0 } }] } })
+    expect(state.messages.value.map(message => message.images)).toEqual([[url], [{ index: 0 }]])
+    emit('item/completed', { item: { ...item, content: [{ type: 'image', imageRef: { turnId: 'turn-stream', itemId: 'photo', index: 0, sourceKey: 'expected' } }] } })
+    expect(state.messages.value[0].images).toEqual([{ index: 0, sourceKey: 'expected' }])
+    emit('turn/started', { turnId: 'next', turn: { id: 'next' } })
+    emit('item/completed', { turnId: 'next', item: { ...item, content: [{ type: 'image', imageRef: { turnId: 'next', itemId: 'photo', index: 0 } }] } })
+    expect(state.messages.value.at(-1)).toMatchObject({ turnId: 'next', images: [{ index: 0 }] })
+    state.stopRealtimeSync()
+  })
+
+  it('steers with stored images in selection order, refuses queueing them, and reconciles only their receipt', async () => {
+    const { state, emit } = startThreadStream()
+    const url = '/codex-local-image?path=%2Ftmp%2Fphoto.png'
+    const imageFiles = [{ index: 2, fileId: 'last' }, { index: 0, fileId: 'first' }]
+    gatewayMocks.steerThreadTurn.mockResolvedValueOnce('turn-stream')
+    expect(await state.sendMessageToThread('thread-stream', '', [url], [], [], { imageFiles, mode: 'queue' })).toBe(false)
+    expect(gatewayMocks.addQueuedThreadMessage).not.toHaveBeenCalled()
+    expect(await state.sendMessageToThread('thread-stream', '', [url], [], [], { imageFiles })).toBe(true)
+    const local = state.messages.value[0]
+    expect(local.images).toEqual([{ index: 1, fileId: 'first' }, url, { index: 3, fileId: 'last' }])
+    expect(gatewayMocks.steerThreadTurn).toHaveBeenCalledExactlyOnceWith('thread-stream', 'turn-stream', {
+      text: '', imageUrls: [url], imageFiles: [imageFiles[1], imageFiles[0]], skills: [], fileAttachments: [], clientUserMessageId: local.id,
+    }, undefined)
+    const content = [{ type: 'text', text: '' }, { type: 'image', fileId: 'other' }, { type: 'image', url }, { type: 'image', fileId: 'last' }]
+    emit('item/completed', { item: { type: 'userMessage', id: 'other', content } })
+    expect(state.messages.value.map(message => message.id)).toEqual(['other', local.id])
+    emit('item/completed', { item: { type: 'userMessage', id: 'saved', clientId: local.id,
+      content: [content[0], { type: 'image', fileId: 'first' }, ...content.slice(2)] } })
+    expect(state.messages.value.map(message => message.id)).toEqual(['other', 'saved'])
+    expect(state.messages.value.at(-1)?.images).toEqual(local.images)
+    state.stopRealtimeSync()
+  })
+
   it('keeps commands and comments on each side of user notifications within a single turn', async () => {
     const { state, emit, snapshot } = startThreadStream()
     const command = { id: 'before', type: 'commandExecution', command: 'ls', status: 'completed', exitCode: 0 }
@@ -3658,6 +3718,59 @@ describe('live transcript continuity', () => {
     emit('turn/completed', { turn: { id: 'turn-stream', status: 'completed' } })
     expect(state.messages.value.map((message) => message.id)).toEqual(['before', 'lookup', 'after', 'steer', 'turn-summary:turn-stream', 'final'])
     expect(state.messages.value[1]?.toolCall?.status).toBe('failed')
+    state.stopRealtimeSync()
+  })
+
+  it('keeps post-steer work together when consecutive snapshots each omit different rows', async () => {
+    const { state, emit, snapshot } = startThreadStream()
+    emit('item/completed', userItem('question', 'Start'))
+    emit('item/completed', userItem('steer', 'Check the build'))
+    emit('item/completed', { item: { type: 'agentMessage', id: 'note', phase: 'commentary', text: 'Checking the build.' } })
+    emit('item/completed', { item: { type: 'commandExecution', id: 'build', command: 'bun run build', status: 'completed', exitCode: 0 } })
+    const [question, steer, note, command] = state.messages.value
+    const comment = { ...note, messageType: 'agentMessage' }
+    for (const partial of [[question, steer, comment], [question, steer, command], [question]]) {
+      gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot(partial))
+      await state.reloadThreadMessages('thread-stream')
+      expect(state.messages.value.map(row => row.id)).toEqual(['question', 'steer', 'note', 'build'])
+    }
+    emit('item/completed', { item: { type: 'agentMessage', id: 'answer', phase: 'final_answer', text: 'Done.' } })
+    emit('turn/completed', { turn: { id: 'turn-stream', status: 'completed' } })
+    const entries = buildConversationEntries(state.messages.value)
+    expect(entries.map(entry => entry.groups.flatMap(group => group.messages.map(row => row.id))))
+      .toEqual([['question'], ['steer'], ['note', 'build'], ['answer']])
+    expect(entries.map(entry => !!entry.worked)).toEqual([false, false, true, false])
+    state.stopRealtimeSync()
+  })
+
+  it('inserts a late user receipt before its own final without moving the next turn’s live work', () => {
+    const { state, emit } = startThreadStream()
+    emit('item/completed', userItem('prompt', 'First'))
+    emit('item/completed', { item: { type: 'commandExecution', id: 'build', command: 'ls', status: 'completed' } })
+    emit('item/completed', { item: { type: 'agentMessage', id: 'reply', text: 'Done.', phase: 'final_answer' } })
+    emit('turn/completed', { turn: { id: 'turn-stream', status: 'completed' } })
+    emit('turn/started', { turnId: 'next', turn: { id: 'next' } })
+    emit('item/completed', { turnId: 'next', ...userItem('prompt', 'Second') })
+    emit('item/completed', { turnId: 'next', item: { type: 'agentMessage', id: 'reply', phase: 'commentary', text: 'Working.' } })
+    emit('item/started', userItem('steer', 'Extra'))
+    emit('item/completed', userItem('steer', 'Extra detail'))
+    expect(state.messages.value.map(row => [row.turnId, row.id])).toEqual([
+      ['turn-stream', 'prompt'], ['turn-stream', 'build'], ['turn-stream', 'steer'],
+      ['turn-stream', 'turn-summary:turn-stream'], ['turn-stream', 'reply'], ['next', 'prompt'], ['next', 'reply'],
+    ])
+    expect(state.messages.value[2]).toMatchObject({ text: 'Extra detail', turnIndex: 0 })
+    expect(state.selectedLiveOverlay.value?.turnId).toBe('next')
+    expect(gatewayMocks.getThreadDetail).not.toHaveBeenCalled()
+    state.stopRealtimeSync()
+  })
+
+  it('puts a delayed opening prompt before the work already recorded in its turn', () => {
+    const { state, emit } = startThreadStream()
+    emit('item/completed', { item: { type: 'commandExecution', id: 'build', command: 'ls', status: 'completed' } })
+    emit('item/completed', { item: { type: 'agentMessage', id: 'reply', text: 'Done.', phase: 'final_answer' } })
+    emit('turn/completed', { turn: { id: 'turn-stream', status: 'completed' } })
+    emit('item/completed', userItem('prompt', 'First'))
+    expect(state.messages.value.map(row => row.id)).toEqual(['prompt', 'build', 'turn-summary:turn-stream', 'reply'])
     state.stopRealtimeSync()
   })
 
@@ -6879,6 +6992,20 @@ describe('steering across history reads', () => {
     state.stopRealtimeSync()
   })
 
+  it('keeps a restored command before a persisted steer if only that command disappears from a page', async () => {
+    const before: UiMessage = {
+      id: 'before', role: 'system', text: 'ls', messageType: 'commandExecution', turnId, turnIndex: 0,
+      commandExecution: { command: 'ls', status: 'inProgress', aggregatedOutput: '', cwd: null, exitCode: null },
+    }
+    const { state, ids, command, comment } = await open([prompt, before, steer])
+    comment('note')
+    command('before', 'completed')
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(running([prompt, steer]))
+    await state.reloadThreadMessages(threadId)
+    expect(ids()).toEqual(['prompt', 'before', 'steer', 'note'])
+    state.stopRealtimeSync()
+  })
+
   it('keeps a steer between tool previews when a reconnect page still lacks its user and commentary items', async () => {
     const { state, emit, command, comment, followUp, ids } = await open()
     command('before')
@@ -7212,7 +7339,7 @@ describe('paged thread history', () => {
     expect(gatewayMocks.getThreadDetail).toHaveBeenCalledTimes(1)
   })
 
-  it('forks a loaded older turn by absolute index and reads only the new thread page', async () => {
+  it('forks a loaded older turn without changing selection before navigation commits', async () => {
     const state = useDesktopState()
     state.primeSelectedThread(id)
     gatewayMocks.getThreadDetail.mockResolvedValueOnce(page(12, 13)).mockResolvedValueOnce(page(9, 10))
@@ -7222,9 +7349,49 @@ describe('paged thread history', () => {
     await state.loadOlderMessages()
     await expect(state.forkThreadFromTurn(id, 10)).resolves.toBe('forked')
     expect(gatewayMocks.forkThread).toHaveBeenCalledWith(id, { lastTurnId: 'turn-10' })
+    expect(state.selectedThreadId.value).toBe(id)
+    expect(state.messages.value.map(message => message.turnIndex)).toEqual([10, 11, 12, 13])
+    expect(gatewayMocks.getThreadDetail.mock.calls).toEqual([[id]])
+    // The route watcher opens the branch only after pushing browser history.
+    await state.selectThread('forked')
     expect(gatewayMocks.getThreadDetail.mock.calls).toEqual([[id], ['forked']])
     expect(state.messages.value.map((message) => message.turnIndex)).toEqual([9, 10])
     expect(state.hasMoreOlderMessages.value).toBe(true)
+    await state.selectThread(id)
+    expect(state.messages.value.map(message => message.turnIndex)).toEqual([10, 11, 12, 13])
+  })
+
+  it('forks an earlier response without touching the running turn', async () => {
+    const state = useDesktopState()
+    state.primeSelectedThread(id)
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce({ ...page(0, 1), inProgress: true, runtimeStatus: 'working', activeTurnId: 'turn-1' })
+    gatewayMocks.forkThread.mockResolvedValueOnce({ threadId: 'forked', cwd: '/tmp/project', model: 'gpt-5.4' })
+    await state.loadMessages(id)
+    await expect(state.forkThreadFromTurn(id, 1)).resolves.toBe('')
+    await expect(state.forkThreadFromTurn(id, 0)).resolves.toBe('forked')
+    expect(gatewayMocks.forkThread).toHaveBeenCalledExactlyOnceWith(id, { lastTurnId: 'turn-0' })
+    expect(state.selectedLiveOverlay.value?.turnId).toBe('turn-1')
+    expect(state.selectedThreadInProgress.value).toBe(true)
+  })
+
+  it.each(['response', 'whole'])('keeps a new selection when a delayed %s fork succeeds', async kind => {
+    const state = useDesktopState()
+    state.primeSelectedThread(id)
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(page(0)).mockResolvedValueOnce(page(2))
+    await state.loadMessages(id)
+    let finish!: () => void
+    gatewayMocks.forkThread.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ threadId: 'forked', cwd: '/tmp/project', model: 'gpt-5.4', historyExcluded: true })
+    }))
+    const fork = kind === 'response' ? state.forkThreadFromTurn(id, 0) : state.forkThreadById(id)
+    await state.selectThread('other')
+    finish()
+    await expect(fork).resolves.toBe('forked')
+    expect(state.selectedThreadId.value).toBe('other')
+    expect(state.messages.value.map(message => message.turnIndex)).toEqual([2])
+    expect(gatewayMocks.getThreadDetail.mock.calls).toEqual([[id], ['other']])
+    // A list snapshot can predate the newly created branch.
+    expect(state.projectGroups.value.some(group => group.threads.some(thread => thread.id === 'forked'))).toBe(true)
   })
 })
 
@@ -8108,6 +8275,41 @@ describe('model selection', () => {
     expect(gatewayMocks.revertThread).toHaveBeenCalledExactlyOnceWith(threadId, 'text-turn')
     expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(3)
     expect(gatewayMocks.startThreadTurn.mock.calls[2]?.slice(0, 4)).toEqual([threadId, 'text', [], 'gpt-5.4-mini'])
+    state.stopRealtimeSync()
+  })
+
+  it.each([true, false])('retains an image-only attachment through fallback (user item received: %s)', async received => {
+    const { emit } = installRealtimeWindow()
+    const threadId = 'stored-photo'
+    const imageFiles = [{ index: 0, fileId: 'file-one' }]
+    const permissionOverrides = { permissions: ':workspace' }
+    gatewayMocks.resumeThread.mockResolvedValue({ model: 'gpt-5.4' })
+    gatewayMocks.revertThread.mockResolvedValue(undefined)
+    gatewayMocks.startThreadTurn.mockResolvedValueOnce('orig').mockResolvedValueOnce('fallback').mockResolvedValueOnce('next')
+    const state = useDesktopState()
+    state.primeSelectedThread(threadId)
+    state.startRealtimeSync()
+    const sent = state.sendMessageToThread(threadId, '', [], [], [], { imageFiles, permissionOverrides })
+    imageFiles[0].fileId = 'later-edit'
+    expect(await sent).toBe(true)
+    const images = [{ index: 1, fileId: 'file-one' }]
+    expect(state.messages.value).toMatchObject([{ role: 'user', text: '', images }])
+    const item = { type: 'userMessage', id: 'photo', content: [{ type: 'text', text: '' }, { type: 'image', fileId: 'file-one' }] }
+    if (received) {
+      emit('item/completed', { threadId, turnId: 'orig', item })
+      expect(state.messages.value).toMatchObject([{ id: 'photo', images }])
+    }
+    emit('error', { threadId, turnId: 'orig', error: { message: 'Model is not supported' } })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(gatewayMocks.startThreadTurn.mock.calls.map(call => [call[3], call[8]])).toEqual(
+      ['gpt-5.4', 'gpt-5.4-mini'].map(model => [model, { ...permissionOverrides, imageFiles: [{ index: 0, fileId: 'file-one' }] }]),
+    )
+    expect(state.messages.value).toMatchObject([{ turnId: 'fallback', images }])
+    emit('item/completed', { threadId, turnId: 'fallback', item })
+    expect(state.messages.value).toMatchObject([{ id: 'photo', turnId: 'fallback', images }])
+    emit('turn/completed', { threadId, turn: { id: 'fallback', status: 'completed' } })
+    expect(await state.sendMessageToThread(threadId, 'new text')).toBe(true)
+    expect(gatewayMocks.startThreadTurn.mock.calls.at(-1)?.[8]?.imageFiles).toBeUndefined()
     state.stopRealtimeSync()
   })
 
@@ -9176,6 +9378,109 @@ describe('manual interruption state', () => {
     state.startRealtimeSync()
     await Promise.resolve()
     expect(state.selectedManualInterruptedTurnId.value).toBe('')
+    state.stopRealtimeSync()
+  })
+
+  it.each([false, true])('keeps partial assistant text below its steer while an interrupted history page is stale (completion first: %s)', async (completionFirst) => {
+    const state = await openRunningThread()
+    const { emit } = installRealtimeWindow()
+    state.startRealtimeSync()
+    const steer = uiMessage({
+      id: 'manual-steer',
+      role: 'user',
+      text: 'Also check the mobile layout.',
+      turnId,
+      turnIndex: 0,
+    })
+    emit('item/started', { threadId, turnId, item: { type: 'userMessage', id: steer.id, content: [{ type: 'text', text: steer.text }] } })
+    emit('item/completed', { threadId, turnId, item: { type: 'userMessage', id: steer.id, content: [{ type: 'text', text: steer.text }] } })
+    emit('item/started', { threadId, turnId, item: { type: 'agentMessage', id: 'manual-partial', phase: 'commentary', text: '' } })
+    emit('item/agentMessage/delta', { threadId, turnId, itemId: 'manual-partial', phase: 'commentary', delta: 'Checking the mobile layout now.' })
+    expect(state.messages.value.map(message => message.text)).toEqual([
+      'Do the task', 'Also check the mobile layout.', 'Checking the mobile layout now.',
+    ])
+
+    // Codex's interrupted history omits the unfinished assistant item. Model
+    // the older page that races with the user's successful stop request.
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce({
+      ...interrupted,
+      messages: [running.messages[0]!, steer],
+      turnIndexByTurnId: { [turnId]: 0 },
+    })
+    await state.interruptSelectedThreadTurn()
+    expect(state.selectedThreadInProgress.value).toBe(false)
+    expect(state.messages.value.map(message => message.text)).toEqual([
+      'Do the task', 'Also check the mobile layout.', 'Checking the mobile layout now.',
+    ])
+
+    if (completionFirst) emit('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } })
+    await state.reloadThreadMessages(threadId)
+    if (!completionFirst) emit('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } })
+    expect(state.messages.value.map(message => message.text)).toEqual([
+      'Do the task', 'Also check the mobile layout.', 'Checking the mobile layout now.',
+    ])
+    expect(state.messages.value.filter(message => message.id === 'manual-partial')).toHaveLength(1)
+    expect(state.messages.value[2]).toMatchObject({ messageType: 'agentMessage', phase: 'commentary', turnId })
+    state.stopRealtimeSync()
+  })
+
+  it.each([false, true])('keeps a newly sent prompt and its partial answer when an old turn page wins the stop race (completion first: %s)', async (completionFirst) => {
+    installTestWindow()
+    const previousTurnId = 'previous-turn'
+    const previousUser = uiMessage({ id: 'previous-user', role: 'user', text: 'Older task', turnId: previousTurnId, turnIndex: 0 })
+    const previousAnswer = uiMessage({
+      id: 'previous-answer', role: 'assistant', text: 'Older answer', phase: 'final_answer',
+      turnId: previousTurnId, turnIndex: 0,
+    })
+    const state = useDesktopState()
+    state.primeSelectedThread(threadId)
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce({
+      messages: [previousUser, previousAnswer],
+      inProgress: false,
+      activeTurnId: '',
+      runtimeStatus: 'ready',
+      hasMoreOlder: false,
+      turnIndexByTurnId: { [previousTurnId]: 0 },
+    })
+    await state.loadMessages(threadId)
+    const { emit } = installRealtimeWindow()
+    state.startRealtimeSync()
+
+    emit('turn/started', { threadId, turn: { id: turnId, status: 'inProgress' } })
+    const prompt = uiMessage({ id: 'new-user', role: 'user', text: 'Do a new task', turnId, turnIndex: 1 })
+    const promptItem = { type: 'userMessage', id: prompt.id, content: [{ type: 'text', text: prompt.text }] }
+    emit('item/started', { threadId, turnId, item: promptItem })
+    emit('item/completed', { threadId, turnId, item: promptItem })
+    emit('item/started', { threadId, turnId, item: { type: 'agentMessage', id: 'new-partial', phase: 'commentary', text: '' } })
+    emit('item/agentMessage/delta', { threadId, turnId, itemId: 'new-partial', phase: 'commentary', delta: 'Working on the new task.' })
+    expect(state.messages.value.map(message => message.text)).toEqual([
+      'Older task', 'Older answer', 'Do a new task', 'Working on the new task.',
+    ])
+
+    // The CLI keeps only the prior completed turn in an interrupted-history page.
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce({
+      messages: [previousUser, previousAnswer],
+      inProgress: false,
+      activeTurnId: '',
+      runtimeStatus: 'interrupted',
+      lastInterruptedTurnId: turnId,
+      hasMoreOlder: false,
+      turnIndexByTurnId: { [previousTurnId]: 0 },
+    })
+    await state.interruptSelectedThreadTurn()
+    expect(state.selectedThreadInProgress.value).toBe(false)
+    if (completionFirst) emit('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } })
+    await state.reloadThreadMessages(threadId)
+    expect(state.messages.value.map(message => message.text)).toEqual([
+      'Older task', 'Older answer', 'Do a new task', 'Working on the new task.',
+    ])
+
+    if (!completionFirst) emit('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } })
+    expect(state.messages.value.map(message => message.text)).toEqual([
+      'Older task', 'Older answer', 'Do a new task', 'Working on the new task.',
+    ])
+    expect(state.messages.value.filter(message => message.id === 'new-user')).toHaveLength(1)
+    expect(state.messages.value.filter(message => message.id === 'new-partial')).toHaveLength(1)
     state.stopRealtimeSync()
   })
 })

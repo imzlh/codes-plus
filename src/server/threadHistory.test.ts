@@ -59,7 +59,7 @@ describe('ThreadHistoryReader', () => {
     expect(server.calls.at(-1)?.params).toMatchObject({ itemsView: 'full', cursor: '10', limit: 10 })
   })
 
-  it('keeps item order and timestamps while fetching saved command/MCP output only on demand', async () => {
+  it('keeps item order and timestamps while deferring saved images and command/MCP output', async () => {
     const server = fakeServer(3, 'paginated')
     const output = 'x'.repeat(5 * 1024 * 1024)
     const itemCalls: Array<Record<string, unknown>> = []
@@ -75,7 +75,10 @@ describe('ThreadHistoryReader', () => {
         if (!params.cursor) {
           reply = {
             data: [
-              { turnId, item: { type: 'userMessage', id: 'prompt', content: [{ type: 'image', url: 'data:image/png;base64,abc' }] } },
+              { turnId, item: { type: 'userMessage', id: 'prompt', content: [
+                params.deferImages ? { type: 'image', imageRef: { turnId, itemId: 'prompt', index: 0 } }
+                  : { type: 'image', url: 'data:image/png;base64,' + output },
+              ] } },
               { turnId, item: { type: 'reasoning', id: 'reason', summary: ['one'] } },
               {
                 turnId, item: defer?.commandExecution ? { ...expanded, aggregatedOutput: null } : expanded,
@@ -112,7 +115,7 @@ describe('ThreadHistoryReader', () => {
     expect(first).toMatchObject({
       threadTurnStartIndex: 1, hasMoreOlder: true,
       thread: { turns: [{ id: 'turn-1' }, { id: 'turn-2', status: 'completed', itemsView: 'full', items: [
-        { id: 'prompt', content: [{ type: 'image', url: 'data:image/png;base64,abc' }] },
+        { id: 'prompt', content: [{ type: 'image', imageRef: { turnId: 'turn-2', itemId: 'prompt', index: 0 } }] },
         { id: 'reason' },
         { id: 'cmd', aggregatedOutput: null, outputDeferred: true, startedAtMs: 12345, completedAtMs: 12456 },
         { id: 'tool', result: { content: [] }, outputDeferred: true },
@@ -122,7 +125,7 @@ describe('ThreadHistoryReader', () => {
     })
     expect(older).toMatchObject({ threadTurnStartIndex: 0, hasMoreOlder: false, thread: { turns: [{ id: 'turn-0' }] } })
     expect(itemCalls).toHaveLength(6)
-    expect(itemCalls.every((params) => params.sortDirection === 'asc' && params.limit === 100 && !params.deferImages)).toBe(true)
+    expect(itemCalls.every((params) => params.sortDirection === 'asc' && params.limit === 100 && params.deferImages === true)).toBe(true)
     expect(server.calls.some(({ params }) => params.itemsView === 'full' || params.includeTurns === true)).toBe(false)
     expect(bytes).toBeLessThan(16 * 1024)
 
@@ -182,6 +185,14 @@ describe('ThreadHistoryReader', () => {
     expect(server.calls.at(-1)?.params).toMatchObject({ itemsView: 'full', limit: 1, cursor: '15' })
   })
 
+  it('rejects an exact image read with a conflicting item owner, even if the row and item ID match', async () => {
+    const reader = new ThreadHistoryReader(async () => ({ data: [{
+      turnId: 'current',
+      item: { turnId: 'earlier', id: 'reused', type: 'userMessage', content: [{ type: 'image', fileId: 'other' }] },
+    }] }))
+    await expect(reader.readItems('thread', 'current', ['reused'], true)).rejects.toThrow('invalid entry')
+  })
+
   it('returns an empty page for a thread that has not materialized', async () => {
     const rpc = async (method: string, raw: unknown): Promise<unknown> => {
       const params = raw as Record<string, unknown>
@@ -197,7 +208,7 @@ describe('ThreadHistoryReader', () => {
 
 describe('ThreadHistoryReader paginated turn changes', () => {
   it('continues from an exclusive anchor and joins refreshed tools before new items without expanding output', async () => {
-    const common = { threadId: 'thread', turnId: 'turn', deferOutput: { commandExecution: true, mcpToolCall: true } }
+    const common = { threadId: 'thread', turnId: 'turn', deferImages: true, deferOutput: { commandExecution: true, mcpToolCall: true } }
     const list = { ...common, limit: 100, sortDirection: 'asc' }
     const calls: unknown[] = []
     const reader = new ThreadHistoryReader(async (method, raw) => {

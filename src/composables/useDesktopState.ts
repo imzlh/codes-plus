@@ -84,12 +84,14 @@ import type {
   CollaborationModeOption,
   ComposerServiceTier,
   CommandExecutionData,
+  HistoryImageFile,
   UiPendingRequestState,
   ReasoningEffort,
   SpeedMode,
   UiFileChange,
   UiLiveOverlay,
   UiMessage,
+  UiMessageImage,
   UiPlanData,
   UiPlanPresentation,
   UiPlanStep,
@@ -922,6 +924,22 @@ function areStringArraysEqual(first?: string[], second?: string[]): boolean {
   return true
 }
 
+function sameMessageImages(left: UiMessageImage[] = [], right: UiMessageImage[] = [], confirmedTurn = false): boolean {
+  return left.length === right.length && left.every((image, index) => {
+    const other = right[index]
+    if (image === other) return true
+    // The server can replace pasted URLs with local URLs or deferred references.
+    // Only a confirmed optimistic turn can use this equivalence. File IDs survive
+    // the round trip and must continue to match their original positions.
+    if (confirmedTurn) {
+      if (typeof image === 'string') return typeof other === 'string' || !other.fileId
+      if (image.fileId) return typeof other !== 'string' && other.fileId === image.fileId
+    }
+    return typeof image !== 'string' && typeof other !== 'string'
+      && image.index === other.index && image.sourceKey === other.sourceKey && image.fileId === other.fileId
+  })
+}
+
 function areSkillArraysEqual(
   first?: Array<{ name: string; path: string }>,
   second?: Array<{ name: string; path: string }>,
@@ -974,6 +992,7 @@ function fileAttachmentsWithLocalImages(
 ): UiMessage['fileAttachments'] {
   const next = Array.isArray(fileAttachments) ? [...fileAttachments] : []
   for (const imageUrl of Array.isArray(imageUrls) ? imageUrls : []) {
+    if (typeof imageUrl !== 'string') continue
     const path = extractLocalImagePathFromUrl(imageUrl.trim())
     if (!path) continue
     if (next.some((attachment) => attachment.path === path)) continue
@@ -1038,7 +1057,7 @@ function areMessageFieldsEqual(first: UiMessage, second: UiMessage): boolean {
     first.role === second.role &&
     first.text === second.text &&
     JSON.stringify(first.turnError) === JSON.stringify(second.turnError) &&
-    areStringArraysEqual(first.images, second.images) &&
+    sameMessageImages(first.images, second.images) &&
     areSkillArraysEqual(first.skills, second.skills) &&
     areUiFileAttachmentsEqual(first.fileAttachments, second.fileAttachments) &&
     areUiFileChangesEqual(first.fileChanges, second.fileChanges) &&
@@ -1127,6 +1146,25 @@ function expandCollabEvents(messages: UiMessage[]): UiMessage[] {
   })
 }
 
+function preserveUserImages(previous: UiMessage, incoming: UiMessage): UiMessage {
+  const direct = previous.images
+  const replay = incoming.images
+  if (!direct?.length || !replay || replay.length !== direct.length
+    || !incoming.turnId || !sameTranscriptItem(previous, incoming)
+    || previous.clientId !== incoming.clientId || previous.text !== incoming.text) return incoming
+  // A paginated snapshot may have deferred images that SSE already delivered.
+  // Only reuse the same unkeyed slots: a keyed read must verify its source,
+  // and a file-only input must keep its identity for history replay.
+  let images: UiMessageImage[] | undefined
+  for (const [index, image] of replay.entries()) {
+    const source = direct[index]
+    if (typeof image === 'string' || image.sourceKey || image.fileId || typeof source !== 'string') continue
+    images ??= replay.slice()
+    images[index] = source
+  }
+  return images ? { ...incoming, images } : incoming
+}
+
 /** A history page can have been captured before the terminal SSE event. */
 function preserveToolResult(previous: UiMessage | undefined, incoming: UiMessage): UiMessage {
   // Image tools can transition between a progress row, a saved image and an
@@ -1136,6 +1174,7 @@ function preserveToolResult(previous: UiMessage | undefined, incoming: UiMessage
   if ((incoming.messageType === 'imageGeneration' || incoming.toolCall?.status === 'completed') && !incoming.generatedImage
     && ((previous?.generatedImage && previous.images?.length) || (previous?.generatedImageRef && !incoming.generatedImageRef))) return previous
   if (!previous || previous.messageType !== incoming.messageType) return incoming
+  if (incoming.messageType === 'userMessage') return preserveUserImages(previous, incoming)
   if (incoming.messageType === 'agentMessage' && previous.text.startsWith(incoming.text)
     && !(incoming.phase === 'final_answer' && previous.phase !== 'final_answer')) {
     return { ...incoming, text: previous.text, phase: incoming.phase ?? previous.phase }
@@ -1220,12 +1259,11 @@ function mergeMessages(
 function optimisticUserMessageMatchesPersisted(optimistic: UiMessage, persisted: UiMessage): boolean {
   if (persisted.clientId || (optimistic.turnId && persisted.turnId && optimistic.turnId !== persisted.turnId)) return false
   const sameImageTurn = !!optimistic.turnId && optimistic.turnId === persisted.turnId
-    && !!optimistic.images?.length && optimistic.images.length === persisted.images?.length
   return optimistic.role === 'user' &&
     persisted.role === 'user' &&
     optimistic.messageType === OPTIMISTIC_USER_MESSAGE_TYPE &&
     optimistic.text === persisted.text &&
-    (sameImageTurn || areStringArraysEqual(optimistic.images, persisted.images)) &&
+    sameMessageImages(optimistic.images, persisted.images, sameImageTurn) &&
     areSkillArraysEqual(optimistic.skills, persisted.skills) &&
     (
       areUiFileAttachmentsEqual(optimistic.fileAttachments, persisted.fileAttachments) ||
@@ -1339,13 +1377,17 @@ function removePersistedLiveMessages(previous: UiMessage[], incoming: UiMessage[
   return next.length === previous.length ? previous : next
 }
 
-function upsertMessage(previous: UiMessage[], nextMessage: UiMessage): UiMessage[] {
+function upsertMessage(previous: UiMessage[], nextMessage: UiMessage, insertAt = previous.length): UiMessage[] {
   const existingIndex = previous.findIndex((message) => sameTranscriptItem(message, nextMessage))
   if (existingIndex < 0) {
-    return [...previous, nextMessage]
+    if (insertAt === previous.length) return [...previous, nextMessage]
+    const next = previous.slice()
+    next.splice(insertAt, 0, nextMessage)
+    return next
   }
 
   const existing = previous[existingIndex]
+  if (nextMessage.messageType === 'userMessage') nextMessage = preserveUserImages(existing, nextMessage)
   if (areMessageFieldsEqual(existing, nextMessage)) {
     return previous
   }
@@ -1353,6 +1395,24 @@ function upsertMessage(previous: UiMessage[], nextMessage: UiMessage): UiMessage
   const next = [...previous]
   next.splice(existingIndex, 1, nextMessage)
   return next
+}
+
+// An acknowledgement can arrive after a later turn has already started.
+// Keep it in the owning turn, ahead of that turn's answer and its disclosure.
+function latePromptPosition(rows: UiMessage[], turnId: string, turnIndex?: number): number {
+  const start = rows.findIndex(row => row.turnId === turnId)
+  if (start >= 0 && !rows.some(row => row.turnId === turnId && row.role === 'user')) return start
+  const answer = findFinalAnswerIndex(rows, turnId)
+  if (answer >= 0) {
+    const marker = rows[answer - 1]
+    return marker?.turnId === turnId && marker.messageType === WORKED_MESSAGE_TYPE ? answer - 1 : answer
+  }
+  for (let index = rows.length - 1; index >= 0; index--) {
+    const row = rows[index]
+    if (row.turnId === turnId) return row.messageType === 'turnError' ? index : index + 1
+    if (turnIndex !== undefined && row.turnIndex !== undefined && row.turnIndex < turnIndex) return index + 1
+  }
+  return 0
 }
 
 function preserveTerminalInteractions(previous: UiMessage | undefined, incoming: UiMessage): UiMessage {
@@ -1956,6 +2016,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
   type SendMessageToThreadOptions = Partial<TurnRunConfig> & {
     mode?: 'steer' | 'queue'
     queueInsertIndex?: number
+    imageFiles?: HistoryImageFile[]
   }
   type SendMessageToNewThreadOptions = Partial<TurnRunConfig> & {
     selectCreatedThread?: boolean
@@ -1971,6 +2032,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     modelId: string
     text: string
     imageUrls: string[]
+    imageFiles?: HistoryImageFile[]
     skills: Array<{ name: string; path: string }>
     fileAttachments: FileAttachment[]
     effort: ReasoningEffort | ''
@@ -3012,8 +3074,13 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       pending.collaborationMode,
     ]
     const serviceTier = serviceTierForModel(pending.modelId, pending.serviceTier)
-    if (serviceTier !== undefined) args.push({ ...pending.permissionOverrides, serviceTier })
-    else if (pending.permissionOverrides) args.push(pending.permissionOverrides)
+    if (serviceTier !== undefined || pending.permissionOverrides || pending.imageFiles) {
+      args.push({
+        ...pending.permissionOverrides,
+        ...(serviceTier !== undefined ? { serviceTier } : {}),
+        ...(pending.imageFiles ? { imageFiles: pending.imageFiles } : {}),
+      })
+    }
     return startThreadTurn(...args)
   }
 
@@ -3043,6 +3110,9 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       try {
         await revertThread(threadId, failedTurnId)
         if (!ownsRetry()) return
+        // A model rejection can arrive before the saved user item. Its
+        // optimistic row belongs to the reverted turn, not the next attempt.
+        removeOptimisticUserMessage(threadId, pending.requestId)
         truncateThreadHistory(threadId, failedTurnId)
         markThreadNeedsResume(threadId)
         removedFailedUserTurn = true
@@ -3075,6 +3145,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
           pending.imageUrls,
           pending.skills,
           pending.fileAttachments,
+          pending.imageFiles,
         )
       }
 
@@ -3370,7 +3441,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     projectGroups.value = mergeThreadGroups(projectGroups.value, flaggedGroups)
   }
 
-  function insertOptimisticThread(threadId: string, cwd: string, firstMessageText: string): void {
+  function insertOptimisticThread(threadId: string, cwd: string, firstMessageText: string, confirmedFork = false): void {
     const nowIso = new Date().toISOString()
     const normalizedCwd = normalizePathForUi(cwd)
     const projectName = toHistoryProjectName(normalizedCwd)
@@ -3386,6 +3457,10 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       preview: firstMessageText,
       unread: false,
       inProgress: false,
+    }
+    // Forks are persisted by the RPC, but a list request may still predate it.
+    if (confirmedFork) {
+      loadedThreadListGroups = mergeThreadGroupPages(loadedThreadListGroups, [{ projectName, threads: [nextThread] }])
     }
 
     const existingGroupIndex = sourceGroups.value.findIndex((group) => group.projectName === projectName)
@@ -4301,17 +4376,21 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     imageUrls: string[],
     skills: Array<{ name: string; path: string }>,
     fileAttachments: FileAttachment[],
+    imageFiles?: HistoryImageFile[],
     steerTurnId?: string,
   ): UiMessage {
     realtimeBatch.flush()
     const persisted = persistedMessagesByThreadId.value[threadId] ?? []
     const anchorId = persisted.length ? transcriptItemKey(persisted[persisted.length - 1]) : ''
     const id = `optimistic-user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    const images: UiMessageImage[] = [...imageUrls]
+    // The gateway prepends the prompt, so image N is content block N+1.
+    for (const { index, fileId } of imageFiles ?? []) images.splice(index, 0, { index: index + 1, fileId })
     const nextMessage: UiMessage = {
       id,
       role: 'user',
       text,
-      images: imageUrls.length > 0 ? [...imageUrls] : undefined,
+      images: images.length ? images : undefined,
       skills: skills.length > 0 ? skills.map((skill) => ({ name: skill.name, path: skill.path })) : undefined,
       fileAttachments: fileAttachments.length > 0
         ? fileAttachments.map((file) => ({ label: file.label, path: file.path }))
@@ -6403,11 +6482,18 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       if (threadId && item?.type === 'userMessage' && readString(item.id)) {
         const turnId = readString(params?.turnId) || readString(params?.turn_id) || activeTurnIdByThreadId.value[threadId]
         const turnIndex = turnId ? turnIndexByTurnIdByThreadId.value[threadId]?.[turnId] : undefined
-        const messages = normalizeThreadItemV2(item as unknown as ThreadItem)
+        if (item.turnId != null && item.turnId !== turnId) return
+        const messages = normalizeThreadItemV2({ ...item, turnId } as unknown as ThreadItem)
         const previous = persistedMessagesByThreadId.value[threadId] ?? []
+        const late = turnId && (settled || isSupersededTurn(threadId, turnId))
+        if (late && turnIndex === undefined && !previous.some(row => row.turnId === turnId)) return
+        const position = late ? latePromptPosition(previous, turnId, turnIndex) : previous.length
         let persisted = previous
-        for (const message of messages) persisted = upsertMessage(persisted, { ...message, turnId, turnIndex })
+        for (const [index, message] of messages.entries()) {
+          persisted = upsertMessage(persisted, { ...message, turnId, turnIndex }, position + index)
+        }
         setPersistedMessagesForThread(threadId, persisted)
+        if (late) return
         for (const message of persisted.slice(previous.length)) rememberLiveMessageOrder(threadId, messageOrderKey(message))
         markThreadMessagesPersisted(threadId, messages)
         return
@@ -7281,6 +7367,16 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     const boundaryMatches = !replace && start > 0 && Object.entries(nextIndices)
       .some(([turnId, index]) => index === start && previousIndices[turnId] === start)
     const activeId = keepActive ? activeTurnIdByThreadId.value[threadId] : page.activeTurnId
+    // A successful local stop can race a history page captured before the
+    // interrupted turn settled. Codex omits partial assistant items from that
+    // page, so keep the accepted turn's local index to preserve its confirmed
+    // user prompt and the live response until the refreshed page catches up.
+    const interruption = manualInterruptByThreadId.value[threadId]
+    const interruptedTurnId = interruption?.accepted ? interruption.turnId : ''
+    if (!replace && interruptedTurnId && previousIndices[interruptedTurnId] !== undefined
+      && nextIndices[interruptedTurnId] === undefined) {
+      nextIndices[interruptedTurnId] = previousIndices[interruptedTurnId]
+    }
     if (!replace && activeId && nextIndices[activeId] === undefined) {
       nextIndices[activeId] = Math.max(previousIndices[activeId] ?? 0, start + Object.keys(nextIndices).length)
     }
@@ -7337,17 +7433,32 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       }
       return preserveToolResult(live, message)
     }) : page.messages
-    const missingUsers: UiMessage[] = []
+    // Consecutive partial pages may alternately omit a steer, its commentary
+    // and its commands. Reinsert missing live rows together by first event.
+    // For work preceding a history-only prompt, preserve its original anchor:
+    // that prompt has no event sequence to place the missing rows against.
+    const missingLive: UiMessage[] = []
     const order = liveMessageOrderByThreadId.value[threadId]
-    const incomingIds = !replace && order ? messageKeys(incoming) : null
-    const history = incomingIds ? previous.filter((message) => {
-      if (message.role !== 'user' || order[messageOrderKey(message)] === undefined || incomingIds.has(transcriptItemKey(message))) return true
-      missingUsers.push(message)
-      return false
-    }) : previous
-    const merged = mergeMessages(history, incoming, { preserveMissing: !replace })
-    setPersistedMessagesForThread(threadId, missingUsers.length
-      ? mergeLiveMessagesIntoTranscript(threadId, merged, [], missingUsers) : merged)
+    let history = previous
+    if (!replace && order) {
+      const incomingIds = messageKeys(incoming)
+      const staticPrompts = new Set<string>()
+      history = []
+      for (let index = previous.length - 1; index >= 0; index--) {
+        const message = previous[index]
+        const key = messageOrderKey(message)
+        if (order[key] === undefined && message.role === 'user' && message.turnId) staticPrompts.add(message.turnId)
+        if (order[key] !== undefined && !incomingIds.has(key) && !(message.turnId && staticPrompts.has(message.turnId))) {
+          missingLive.push(message)
+        } else {
+          history.push(message)
+        }
+      }
+      history.reverse()
+    }
+    const snapshot = mergeMessages(history, incoming, { preserveMissing: !replace })
+    const merged = missingLive.length ? mergeLiveMessagesIntoTranscript(threadId, snapshot, [], missingLive) : snapshot
+    setPersistedMessagesForThread(threadId, merged)
     const replies = liveAgentMessagesByThreadId.value[threadId]
     if (replies?.length) {
       const byId = new Map(incoming.filter(message => message.messageType === 'agentMessage')
@@ -7939,7 +8050,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       const nextThreadId = forkedThread.threadId.trim()
       if (!nextThreadId) return ''
 
-      insertOptimisticThread(nextThreadId, sourceCwd, sourceTitle)
+      insertOptimisticThread(nextThreadId, forkedThread.cwd?.trim() || sourceCwd, sourceTitle, true)
       setThreadModelId(nextThreadId, forkedThread.model)
       setThreadReasoningEffort(nextThreadId, sourceReasoningEffort)
       if (forkedThread.speedMode) observeThreadSpeed(nextThreadId, forkedThread.speedMode)
@@ -7947,9 +8058,8 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
         ...resumedThreadById.value,
         [nextThreadId]: true,
       }
-      setSelectedThreadId(nextThreadId)
-      await loadThreads()
-      await loadMessages(nextThreadId)
+      // Selection follows the route so a late fork cannot take over a different conversation.
+      void loadThreads().catch(() => {})
       return nextThreadId
     } catch (unknownError) {
       error.value = unknownError instanceof Error ? unknownError.message : 'Unknown application error'
@@ -7960,11 +8070,6 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
   async function forkThreadFromTurn(threadId: string, turnIndex: number): Promise<string> {
     const normalizedThreadId = threadId.trim()
     if (!normalizedThreadId || !Number.isInteger(turnIndex) || turnIndex < 0) return ''
-
-    if (isThreadRunning(threadRuntimeById.value[normalizedThreadId])) {
-      error.value = 'Finish the current turn before forking from a response.'
-      return ''
-    }
 
     if (loadedMessagesByThreadId.value[normalizedThreadId] !== true) {
       try {
@@ -7981,6 +8086,16 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       error.value = 'Could not find the selected turn. Reload and try again.'
       return ''
     }
+    if (isThreadRunning(threadRuntimeById.value[normalizedThreadId])) {
+      const activeId = activeTurnIdByThreadId.value[normalizedThreadId]
+      const active = activeId && !activeId.endsWith(':unknown')
+        ? activeId === lastTurnId
+        : !isSettledTurn(normalizedThreadId, lastTurnId) && !sourceMessages.some(row => (row.turnIndex ?? -1) > turnIndex)
+      if (active) {
+        error.value = 'Finish the current turn before forking from a response.'
+        return ''
+      }
+    }
 
     const sourceThread = flattenThreads(sourceGroups.value).find((row) => row.id === normalizedThreadId) ?? null
 
@@ -7993,7 +8108,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       const forkedCwd = forked.cwd.trim() || sourceThread?.cwd?.trim() || ''
       const forkedThreadTitle = toForkedThreadTitle(sourceThread?.title || sourceThread?.preview || 'Untitled thread')
       const sourceReasoningEffort = readReasoningEffortForThread(normalizedThreadId)
-      insertOptimisticThread(forkedThreadId, forkedCwd, forkedThreadTitle)
+      insertOptimisticThread(forkedThreadId, forkedCwd, forkedThreadTitle, true)
       setThreadModelId(forkedThreadId, forked.model)
       setThreadReasoningEffort(forkedThreadId, sourceReasoningEffort)
       if (forked.speedMode) observeThreadSpeed(forkedThreadId, forked.speedMode)
@@ -8012,8 +8127,6 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       setThreadInProgress(forkedThreadId, false)
 
       await renameThreadById(forkedThreadId, forkedThreadTitle)
-      setSelectedThreadId(forkedThreadId)
-      await loadMessages(forkedThreadId)
       void loadThreads().catch(() => {})
       return forkedThreadId
     } catch (unknownError) {
@@ -8177,7 +8290,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
 
   async function submitSteer(
     threadId: string,
-    input: Pick<QueuedMessage, 'text' | 'imageUrls' | 'skills' | 'fileAttachments'>,
+    input: Pick<QueuedMessage, 'text' | 'imageUrls' | 'skills' | 'fileAttachments'> & { imageFiles?: HistoryImageFile[] },
     queueId?: string,
   ): Promise<boolean> {
     if (!isThreadRunning(threadRuntimeById.value[threadId]) || writerLocks.value[threadId]
@@ -8191,7 +8304,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     const epoch = runtimeStateEpoch
     error.value = ''
     clearTransientTurnErrorForThread(threadId)
-    const optimistic = appendOptimisticUserMessage(threadId, input.text, input.imageUrls, input.skills, input.fileAttachments, turnId)
+    const optimistic = appendOptimisticUserMessage(threadId, input.text, input.imageUrls, input.skills, input.fileAttachments, input.imageFiles, turnId)
     try {
       await steerThreadTurn(threadId, turnId, { ...input, clientUserMessageId: optimistic.id }, queueId)
       return epoch === runtimeStateEpoch
@@ -8221,7 +8334,12 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     const targetThreadId = threadId.trim()
     const nextText = text.trim()
     if (writerLocks.value[targetThreadId]) return false
-    if (!targetThreadId || (!nextText && imageUrls.length === 0 && fileAttachments.length === 0)) return false
+    const imageFiles = options.imageFiles?.length
+      ? options.imageFiles.map(({ index, fileId }) => ({ index, fileId })).sort((a, b) => a.index - b.index)
+      : undefined
+    if (!targetThreadId || (!nextText && !imageFiles && imageUrls.length === 0 && fileAttachments.length === 0)) return false
+    // Queues only support URLs. Never silently strip stored images or persist their IDs there.
+    if (imageFiles && options.mode === 'queue') return false
     const runConfig = resolveTurnRunConfig(targetThreadId, options)
     if (findModelOption(runConfig.modelId)?.isSelectable === false) {
       error.value = MODEL_SELECTION_REQUIRED_MESSAGE
@@ -8231,12 +8349,12 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     const mode = options.mode ?? 'steer'
 
     if (continuingThreads.value.has(targetThreadId)) return false
-    const answered = maybeReplyToPendingUserInputRequest(targetThreadId, nextText, imageUrls, skills, fileAttachments)
+    const answered = imageFiles ? null : maybeReplyToPendingUserInputRequest(targetThreadId, nextText, imageUrls, skills, fileAttachments)
     if (answered !== null) return answered
 
     const isInProgress = isThreadRunning(threadRuntimeById.value[targetThreadId]) || Boolean(compactions.value[targetThreadId])
     if (isInProgress && mode === 'steer') {
-      return submitSteer(targetThreadId, { text: nextText, imageUrls, skills, fileAttachments })
+      return submitSteer(targetThreadId, { text: nextText, imageUrls, skills, fileAttachments, ...(imageFiles ? { imageFiles } : {}) })
     }
     if (isInProgress) {
       const epoch = runtimeStateEpoch
@@ -8275,7 +8393,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       }
     }
 
-    return submitTurn(targetThreadId, nextText, imageUrls, skills, fileAttachments, runConfig)
+    return submitTurn(targetThreadId, nextText, imageUrls, skills, fileAttachments, runConfig, false, imageFiles)
   }
 
   async function submitTurn(
@@ -8286,6 +8404,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     fileAttachments: FileAttachment[],
     runConfig: TurnRunConfig,
     continuation = false,
+    imageFiles?: HistoryImageFile[],
   ): Promise<boolean> {
     const epoch = runtimeStateEpoch
     const previousStatus = threadRuntimeById.value[targetThreadId] ?? 'idle'
@@ -8306,6 +8425,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
         fileAttachments,
         runConfig,
         continuation,
+        imageFiles,
       )
     } catch (unknownError) {
       if (continuation && epoch !== runtimeStateEpoch) return false
@@ -8440,6 +8560,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     fileAttachments: FileAttachment[] = [],
     runConfig: TurnRunConfig,
     continuation = false,
+    imageFiles?: HistoryImageFile[],
   ): Promise<void> {
     let { modelId, reasoningEffort } = runConfig
     if (findModelOption(modelId)?.isSelectable === false) {
@@ -8455,6 +8576,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       imageUrls,
       normalizedSkills,
       normalizedFileAttachments,
+      imageFiles,
     )
 
     let pending: PendingTurnRequest = {
@@ -8462,6 +8584,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       modelId,
       text: normalizedText,
       imageUrls: [...imageUrls],
+      imageFiles,
       skills: normalizedSkills,
       fileAttachments: normalizedFileAttachments,
       effort: reasoningEffort,
@@ -8628,7 +8751,10 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       }
       if (activeTurnIdByThreadId.value[threadId] !== turnId) return
       resumedThreadById.value = { ...resumedThreadById.value, [threadId]: true }
-      setThreadInProgress(threadId, false)
+      // Codex does not persist the in-progress assistant item when a turn is
+      // interrupted. Keep the live transcript until the interrupted history
+      // refresh can merge it beside the steer/prompt that owns the response.
+      setThreadInProgress(threadId, false, { preserveLive: true })
       setTurnActivityForThread(threadId, null)
       setTurnErrorForThread(threadId, null)
       if (activeTurnIdByThreadId.value[threadId]) {

@@ -216,7 +216,7 @@ export class ThreadHistoryReader {
     do {
       const method = 'thread/items/list'
       const page = itemPage(await this.rpc(method, {
-        threadId, turnId, cursor, limit: ITEM_BATCH_SIZE, sortDirection: 'asc', deferOutput: DEFER_OUTPUT,
+        threadId, turnId, cursor, limit: ITEM_BATCH_SIZE, sortDirection: 'asc', deferOutput: DEFER_OUTPUT, deferImages: true,
       }), threadId, turnId, method)
       for (const item of page.items) {
         if (seenIds.has(item.id)) throw new HistoryChanged('Thread history returned a duplicate item')
@@ -298,7 +298,7 @@ export class ThreadHistoryReader {
     const itemIds = [...wanted]
     const method = 'thread/items/read'
     const page = itemPage(await this.rpc(method, {
-      threadId, turnId, itemIds, deferOutput: DEFER_OUTPUT,
+      threadId, turnId, itemIds, deferOutput: DEFER_OUTPUT, deferImages: true,
     }), threadId, turnId, method)
     const refreshed = new Map<string, TurnItem>()
     for (const item of page.items) {
@@ -357,15 +357,15 @@ export class ThreadHistoryReader {
     if (!this.unsupported.get(threadId)?.has('read')) {
       try {
         const result = record(await this.rpc('thread/items/read', { threadId, turnId, itemIds, deferImages }))
-        if (!Array.isArray(result?.data) || (result.threadId !== undefined && result.threadId !== threadId)) {
+        if (!Array.isArray(result?.data) || (result.threadId !== undefined && result.threadId !== threadId)
+          || (result.turnId !== undefined && result.turnId !== turnId)) {
           throw new Error('thread/items/read returned an invalid response')
         }
         const data = result.data.filter((entry: unknown) => {
           const row = record(entry)
-          const item = record(row?.item)
-          const itemId = nonempty(item?.id)
-          return row?.turnId === turnId && (row.threadId === undefined || row.threadId === threadId)
-            && row.outputDeferred !== true && item?.outputDeferred !== true && itemId !== null && wanted.delete(itemId)
+          if (row?.turnId !== turnId || (row.threadId !== undefined && row.threadId !== threadId)) return false
+          const item = checkedItem(row.item, threadId, turnId, 'thread/items/read')
+          return row.outputDeferred !== true && item.outputDeferred !== true && wanted.delete(item.id)
         })
         return { threadId, data }
       } catch (error) {
@@ -383,8 +383,8 @@ export class ThreadHistoryReader {
       return {
         threadId,
         data: turn.items.flatMap((item) => {
-          const itemId = nonempty(record(item)?.id)
-          return itemId && wanted.delete(itemId) ? [{ turnId, item }] : []
+          const { id } = checkedItem(item, threadId, turnId, 'thread/turns/list')
+          return wanted.delete(id) ? [{ turnId, item }] : []
         }),
       }
     })

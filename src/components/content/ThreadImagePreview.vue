@@ -43,11 +43,12 @@
     >
       <div v-if="status === 'failed'" role="alert" class="image-modal-error">
         {{ t('Image failed to load') }}
-        <button type="button" @click="status = 'loading'">{{ t('Retry') }}</button>
+        <button type="button" @click="retry">{{ t('Retry') }}</button>
       </div>
-      <template v-else-if="source">
+      <template v-else>
         <IconLoader2 v-if="status === 'loading'" role="status" :aria-label="t('Loading image…')" class="image-modal-loader" />
         <img
+          v-if="source"
           :key="source"
           ref="image"
           class="image-modal-image"
@@ -56,8 +57,8 @@
           :alt="t('Expanded message image')"
           referrerpolicy="no-referrer"
           draggable="false"
-          @load="status = 'ready'"
-          @error="status = 'failed'"
+          @load="settle"
+          @error="settle"
           @click="toggleZoom"
         />
       </template>
@@ -79,25 +80,25 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { IconLoader2, IconZoomIn, IconZoomOut } from '@tabler/icons-vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
-import { toRenderableImageUrl } from '../../utils/imageUrls'
+import type { UiMessageImage } from '../../types/codex'
 import { IconCodexChevronRight, IconCodexPencil, IconCodexX } from '../icons/codex'
+import { useThreadImageSource, type ThreadImageOwner } from './useThreadImageSource'
 
-const props = defineProps<{ images: string[]; initialIndex: number; allowReplace?: boolean }>()
+const props = defineProps<{ images: UiMessageImage[]; owner?: ThreadImageOwner; initialIndex: number; allowReplace?: boolean }>()
 const emit = defineEmits<{ close: []; replace: [index: number, file: File] }>()
 const { t } = useUiLanguage()
 const dialog = ref<HTMLDialogElement | null>(null)
 const stage = ref<HTMLDivElement | null>(null)
 const image = ref<HTMLImageElement | null>(null)
 const index = ref(props.initialIndex)
-const source = computed(() => toRenderableImageUrl(props.images[index.value] ?? ''))
-const status = ref<'loading' | 'ready' | 'failed'>('loading')
+const selected = computed(() => props.images[index.value])
+const { source, status, retry, settle } = useThreadImageSource(() => selected.value, () => props.owner)
 const zoomWidth = ref(0)
 const zoomed = computed(() => zoomWidth.value > 0)
 const picker = ref<HTMLInputElement | null>(null)
 
-watch(source, (url) => {
-  if (!url) emit('close')
-  status.value = 'loading'
+watch(selected, (image) => {
+  if (!image) emit('close')
   zoomWidth.value = 0
 })
 

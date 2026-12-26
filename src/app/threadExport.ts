@@ -1,4 +1,39 @@
-import type { UiMessage, UiThread } from '../types/codex'
+import type { UiImageRef, UiMessage, UiThread } from '../types/codex'
+
+type ExportImageReaders = {
+  user: (turnId: string, itemId: string, image: UiImageRef) => Promise<string>
+  generated: (turnId: string, itemId: string) => Promise<string>
+}
+
+/** Resolve deferred images only for an explicit export. Avoid starting reads for
+ * every image in a long conversation at once, and never mutate the transcript. */
+export async function resolveExportImages(
+  messages: UiMessage[],
+  read: ExportImageReaders,
+  signal: AbortSignal,
+): Promise<UiMessage[] | null> {
+  const result: UiMessage[] = []
+  for (const message of messages) {
+    if (signal.aborted) return null
+    const { images, turnId, id } = message
+    if (turnId && message.generatedImageRef && !images?.length) {
+      const url = await read.generated(turnId, id).catch(() => null)
+      result.push(url ? { ...message, images: [url] } : message)
+    } else if (turnId && message.role === 'user' && images?.length) {
+      const resolved = [...images]
+      for (const [index, image] of images.entries()) {
+        if (typeof image === 'string' || image.fileId) continue
+        if (signal.aborted) return null
+        // Leave unreadable slots as references for the formatter's placeholder.
+        resolved[index] = await read.user(turnId, id, image).catch(() => image)
+      }
+      result.push({ ...message, images: resolved })
+    } else {
+      result.push(message)
+    }
+  }
+  return signal.aborted ? null : result
+}
 
 export function buildThreadMarkdown(thread: Pick<UiThread, 'id' | 'title'>, messages: UiMessage[], exportedAt = new Date()): string {
   const lines: string[] = []
@@ -84,10 +119,12 @@ export function buildThreadMarkdown(thread: Pick<UiThread, 'id' | 'title'>, mess
 
     if (message.images && message.images.length > 0) {
       lines.push('Images:')
-      for (const imageUrl of message.images) {
-        lines.push(`- ${imageUrl}`)
+      for (const image of message.images) {
+        lines.push(typeof image === 'string' ? `- ${image}` : '- [Image unavailable]')
       }
       lines.push('')
+    } else if (message.generatedImageRef) {
+      lines.push('Images:', '- [Image unavailable]', '')
     }
   }
 

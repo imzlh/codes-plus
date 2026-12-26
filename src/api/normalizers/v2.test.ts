@@ -228,6 +228,86 @@ describe('normalizeThreadMessagesV2', () => {
     ])
   })
 
+  it('keeps deferred user images in content order, including local images, text and skills', () => {
+    const ref = { turnId: 'turn-1', itemId: 'mixed', width: 1, height: 1 }
+    const item = {
+      type: 'userMessage', id: ref.itemId, content: [
+        { type: 'localImage', path: '/fixture/one.png' },
+        { type: 'text', text: 'First' },
+        { type: 'image', imageRef: { ...ref, index: 2, sourceKey: 'fixture-2:1' } },
+        { type: 'skill', name: 'design', path: '/fixture/SKILL.md' },
+        { type: 'image', imageRef: { ...ref, index: 4, sourceKey: null } },
+        { type: 'text', text: 'Last' },
+        { type: 'image', fileId: 'attachment' },
+        { type: 'image', url: '/fixture/direct.png', fileId: 'unused', imageRef: { ...ref, index: 7 } },
+      ],
+      images: ['/fixture/duplicate.png'],
+    }
+    const history = normalizeThreadMessagesV2(threadReadResponseWithContent([item as never]))
+    const live = normalizeThreadItemV2({ ...item, turnId: ref.turnId } as never)
+    for (const messages of [history, live]) {
+      expect(messages).toMatchObject([{
+        id: ref.itemId, role: 'user', text: 'First\nLast', skills: [{ name: 'design', path: '/fixture/SKILL.md' }],
+      }])
+      expect(messages[0].images).toEqual([
+        '/codex-local-image?path=%2Ffixture%2Fone.png', { index: 2, sourceKey: 'fixture-2:1' },
+        { index: 4 }, { index: 6, fileId: 'attachment' }, '/codex-local-image?path=%2Ffixture%2Fdirect.png',
+      ])
+    }
+  })
+
+  it('preserves image-only prompts and original indices after the bridge removes private blocks', () => {
+    const messages = normalizeThreadMessagesV2(threadReadResponseWithContent([
+      { type: 'userMessage', id: 'file', content: [{ type: 'image', fileId: 'opaque', imageContentIndex: 1 }] },
+      { type: 'userMessage', id: 'ref', content: [{ type: 'image', imageContentIndex: 3,
+        imageRef: { turnId: 'turn-1', itemId: 'ref', index: 3, sourceKey: 'opaque:0' } }] },
+    ] as never[]))
+    expect(messages).toMatchObject([
+      { id: 'file', text: '', turnId: 'turn-1', images: [{ index: 1, fileId: 'opaque' }] },
+      { id: 'ref', text: '', turnId: 'turn-1', images: [{ index: 3, sourceKey: 'opaque:0' }] },
+    ])
+  })
+
+  it('does not renumber file-only images when the user attached the same image twice', () => {
+    const local = { type: 'localImage', path: '/fixture/repeated.png' }
+    const [message] = normalizeThreadMessagesV2(threadReadResponseWithContent([{
+      type: 'userMessage', id: 'mixed', content: [local, local, { type: 'image', fileId: 'file-three' }],
+    } as never]))
+    const url = '/codex-local-image?path=%2Ffixture%2Frepeated.png'
+    expect(message.images).toEqual([url, url, { index: 2, fileId: 'file-three' }])
+  })
+
+  it('ignores unowned or invalid user image references without falling back to an unrelated file ID', () => {
+    const ref = { turnId: 'turn-1', itemId: 'owner', index: 0, sourceKey: 'secret' }
+    const item = (block: Record<string, unknown>) => ({
+      type: 'userMessage', id: ref.itemId, content: [{ type: 'image', fileId: 'private', ...block }],
+    }) as never
+    expect(normalizeThreadItemV2(item({ imageRef: ref }))).toEqual([])
+    const inputs = [
+      ...[{ itemId: 'other' }, { turnId: 'other' }, { index: 1 }, { index: '0' }, { sourceKey: ' ' }, { sourceKey: 1 }]
+        .map(fields => item({ imageRef: { ...ref, ...fields } })),
+      item({ imageRef: ref, imageContentIndex: -1 }), item({ imageRef: ref, hidden: true }),
+      item({ imageRef: null }), item({ fileId: '  ' }), item({ imageRef: ref, type: 'input_image' }),
+      item({ type: 'unknown', imageRef: ref }), item({ type: 'unknown', fileId: undefined, sourceKey: 'private' }),
+    ]
+    expect(normalizeThreadMessagesV2(threadReadResponseWithContent(inputs))).toEqual([])
+  })
+
+  it('deduplicates upload envelope metadata with deferred images but retains project files', () => {
+    const text = [
+      '# Files mentioned by the user:', '## shot.png: /tmp/codes-uploads/f-1/shot.png',
+      '## shot.png: /project/shot.png', '## My request for Codex:', 'Compare.',
+    ].join('\n')
+    const [message] = normalizeThreadMessagesV2(threadReadResponseWithContent([{
+      type: 'userMessage', id: 'shot', content: [
+        { type: 'text', text }, { type: 'image', imageRef: { turnId: 'turn-1', itemId: 'shot', index: 1 } },
+      ],
+    } as never]))
+    expect(message).toMatchObject({
+      text: 'Compare.', images: [{ index: 1 }], fileAttachments: [{ label: 'shot.png', path: '/project/shot.png' }],
+    })
+  })
+
   it('recovers image-only history when content is missing or has no valid image', () => {
     const items = [
       { type: 'userMessage', id: 'legacy', images: [null, ' ', '/tmp/photo.png'] },

@@ -1202,7 +1202,7 @@ function withoutPrivateFields(item: Record<string, unknown>): Record<string, unk
   return visible ?? item
 }
 
-function publicHistoryItem(item: Record<string, unknown>): Record<string, unknown> {
+function publicHistoryItem(item: Record<string, unknown>, turnId: string, incremental = false): Record<string, unknown> {
   if (item.type === 'reasoning') {
     const summary = Array.isArray(item.summary) ? item.summary.filter(line => typeof line === 'string' && line.trim()) : []
     const progress: Record<string, unknown> = { type: 'reasoning', id: readNonEmptyString(item.id), summary }
@@ -1215,20 +1215,20 @@ function publicHistoryItem(item: Record<string, unknown>): Record<string, unknow
   if (item.type !== 'userMessage' || !Array.isArray(item.content)) return visible
   const content = []
   let changed = false
-  for (const value of item.content) {
+  for (const [index, value] of item.content.entries()) {
     const block = asRecord(value)
-    if (block && (block.type === 'reasoning' || hiddenTurnItem(block))) {
-      changed = true
-      continue
-    }
-    const next = block ? withoutPrivateFields(block) : value
+    if (!block || block.type === 'reasoning' || hiddenTurnItem(block)) continue
+    // Only the original position identifies a saved image. The public array
+    // can be shorter if a preceding block was private or unsupported.
+    const next = publicUserInput(block, item, turnId, index, content.length, incremental)
+    if (!next) continue
     changed ||= next !== value
     content.push(next)
   }
-  return changed ? { ...visible, content } : visible
+  return changed || content.length !== item.content.length ? { ...visible, content } : visible
 }
 
-export async function sanitizeThreadTurnsInlinePayloads(method: string, result: unknown): Promise<unknown> {
+export async function sanitizeThreadTurnsInlinePayloads(method: string, result: unknown, incremental = false): Promise<unknown> {
   if (!THREAD_METHODS_WITH_TURNS.has(method)) return result
 
   const record = asRecord(result)
@@ -1241,7 +1241,7 @@ export async function sanitizeThreadTurnsInlinePayloads(method: string, result: 
   for (let turnIndex = 0; turnIndex < turns.length; turnIndex += 1) {
     const turn = turns[turnIndex]
     const turnRecord = asRecord(turn)
-    const turnId = asNonEmptyString(turnRecord?.id) ?? 'turn'
+    const turnId = readNonEmptyString(turnRecord?.id)
     const items = Array.isArray(turnRecord?.items) ? turnRecord.items : null
     if (!turnRecord || !items) {
       nextTurns.push(turn)
@@ -1264,10 +1264,10 @@ export async function sanitizeThreadTurnsInlinePayloads(method: string, result: 
         if (itemIndex === items.length - 1) hiddenTailId = readNonEmptyString(itemRecord.id)
         continue
       }
-      const split = splitToolImages(publicHistoryItem(itemRecord))
+      const split = splitToolImages(publicHistoryItem(itemRecord, turnId, incremental))
       const visible = hasToolImages(split) ? await resolveToolImages(split, saveToolImage) : split
       const sanitizedItem = await sanitizeInlinePayloadDeep(visible, {
-        turnId,
+        turnId: turnId || 'turn',
         itemId,
         blockIndex: itemIndex + turnIndex,
       })
@@ -1324,7 +1324,7 @@ const PUBLIC_TURN_ITEM_METADATA = [
 ]
 const PUBLIC_USER_INPUT_FIELDS: Record<string, string[]> = {
   text: ['text'],
-  image: ['url', 'fileId', 'detail', 'name'],
+  image: ['url', 'detail', 'name'],
   input_image: ['image_url', 'url', 'detail', 'name'],
   localImage: ['path', 'detail'],
   local_image: ['path', 'detail'],
@@ -1334,15 +1334,36 @@ const PUBLIC_USER_INPUT_FIELDS: Record<string, string[]> = {
   mention: ['name', 'path'],
 }
 
-function publicUserInput(value: unknown): Record<string, string>[] {
-  const block = asRecord(value)
-  const type = block?.type
-  if (!block || typeof type !== 'string' || block.hidden === true || !Object.hasOwn(PUBLIC_USER_INPUT_FIELDS, type)) return []
-  const result: Record<string, string> = { type }
+function publicUserInput(
+  block: Record<string, unknown>, item: Record<string, unknown>, turnId: string,
+  index: number, visibleIndex: number, incremental: boolean,
+): Record<string, unknown> | null {
+  const { type } = block
+  // Full history retains e.g. text elements and file inputs. Narrowly project
+  // image references here too so upstream cannot supply imageContentIndex.
+  const hasImageMetadata = 'imageRef' in block || 'imageContentIndex' in block || (type === 'image' && 'fileId' in block)
+  if (!incremental && !hasImageMetadata) {
+    return withoutPrivateFields(block)
+  }
+  if (typeof type !== 'string' || !Object.hasOwn(PUBLIC_USER_INPUT_FIELDS, type)) return null
+  const result: Record<string, unknown> = { type }
   for (const field of PUBLIC_USER_INPUT_FIELDS[type]) {
     if (typeof block[field] === 'string') result[field] = block[field]
   }
-  return [result]
+  if (type !== 'image' || readNonEmptyString(result.url)) return result
+  const itemId = readNonEmptyString(item.id)
+  if (!turnId || !itemId || (item.turnId != null && item.turnId !== turnId)) return null
+  if ('imageRef' in block) {
+    const ref = asRecord(block.imageRef)
+    if (ref?.turnId !== turnId || ref.itemId !== itemId || ref.index !== index) return null
+    const { sourceKey } = ref
+    if (sourceKey != null && !readNonEmptyString(sourceKey)) return null
+    result.imageRef = { turnId, itemId, index, ...(sourceKey != null ? { sourceKey } : {}) }
+  } else if (readNonEmptyString(block.fileId)) {
+    result.fileId = block.fileId
+  } else return null
+  if (visibleIndex !== index) result.imageContentIndex = index
+  return result
 }
 
 function publicTurnItems(items: Record<string, unknown>[], turnId: string): Record<string, unknown>[] {
@@ -1361,7 +1382,8 @@ function publicTurnItems(items: Record<string, unknown>[], turnId: string): Reco
       }
     }
     if (type === 'userMessage') {
-      next.content = Array.isArray(item.content) ? item.content.flatMap(publicUserInput) : []
+      // Keep full content positions until the common user projection runs.
+      next.content = Array.isArray(item.content) ? item.content : []
       for (const field of ['images', 'localImages', 'local_images']) {
         const images = item[field]
         if (Array.isArray(images)) next[field] = images.filter(image => typeof image === 'string')
@@ -4986,7 +5008,14 @@ class AppServerProcess {
     const projected = this.toolNotificationPreview.project(notification, nThreadId)
     if (!projected) return
     notification = projected
-    const item = asRecord(asRecord(notification.params)?.item)
+    const params = asRecord(notification.params)
+    const item = asRecord(params?.item)
+    if (params && item?.type === 'userMessage') {
+      if (hiddenTurnItem(item) || (item.threadId != null && item.threadId !== nThreadId)) return
+      const turnId = readNonEmptyString(params.turnId ?? params.turn_id)
+      const visible = publicHistoryItem(item, turnId)
+      if (visible !== item) notification = { ...notification, params: { ...params, item: visible } }
+    }
     if (item && hasToolImages(item)) {
       // Start the shared write before caching the event, even with no SSE
       // subscribers. Neither the replay ring nor a captured active tool may
@@ -5094,8 +5123,9 @@ class AppServerProcess {
     const data = []
     for (const row of result.data) {
       const item = asRecord(row.item)
-      const visible = item && await resolveToolImages(splitToolImages(item), saveToolImage)
-      data.push(visible && item !== visible ? { ...row, item: visible } : row)
+      if (!item || hiddenTurnItem(item)) continue
+      const visible = await resolveToolImages(splitToolImages(publicHistoryItem(item, turnId)), saveToolImage)
+      data.push(item !== visible ? { ...row, item: visible } : row)
     }
     return { ...result, data }
   }
@@ -6243,7 +6273,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         const { items, lastItemId } = await appServer.readThreadTurnChanges(threadId, turnId, afterItemId, refreshItemIds)
         const turn = { id: turnId, items: publicTurnItems(items, turnId) }
         const page = { thread: { id: threadId, turns: [turn] } }
-        const sanitized = await sanitizeThreadTurnsInlinePayloads('thread/read', projectThreadToolItems(page))
+        const sanitized = await sanitizeThreadTurnsInlinePayloads('thread/read', projectThreadToolItems(page), true)
         const projected = projectDiffPage(sanitized, deferredDiffs) as typeof page
         return { threadId, turnId, items: projected.thread.turns[0].items, lastItemId }
       }

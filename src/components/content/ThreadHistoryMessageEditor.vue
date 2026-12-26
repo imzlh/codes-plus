@@ -131,6 +131,7 @@ function submit(): void {
   emit('submit', {
     text: text.value.trim(),
     imageUrls: [...imageDraft.value.imageUrls],
+    ...(imageDraft.value.imageFiles ? { imageFiles: imageDraft.value.imageFiles.map(file => ({ ...file })) } : {}),
     fileAttachments: props.draft.fileAttachments.map(file => ({ ...file })),
     skills: props.draft.skills.map(skill => ({ ...skill })),
   })

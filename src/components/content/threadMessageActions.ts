@@ -26,6 +26,7 @@ export function buildCopyableMessageContent(message: UiMessage): string {
   }
 
   const imageLines = (message.images ?? [])
+    .filter((image) => typeof image === 'string')
     .map((imageUrl) => imageUrl.trim())
     .filter((imageUrl) => imageUrl.length > 0)
   if (imageLines.length > 0) {

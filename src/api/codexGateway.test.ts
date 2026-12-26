@@ -5,7 +5,7 @@ import { normalizeThreadItemV2 } from './normalizers/v2'
 import type { UserInput } from './appServerDtos'
 import { deleteProjectSessions, deleteThreadSession, forkThread, getEffectiveModelCatalog, getThreadDetail, pickCodexRateLimitSnapshot, restartCodexCli, resumeThread, revertThread, runProjectAutomation, saveModelCatalogConfig, startThread, startThreadTurn } from './codexGateway'
 import { addQueuedThreadMessage, getThreadQueueState, getWebSearchMode, listLoadedThreads, removeQueuedThreadMessage, reorderQueuedThreadMessage, setCodexSpeedMode, setWebSearchMode, steerThreadTurn } from './codexGateway'
-import { fetchThreadGeneratedImage, getArchivedThreadGroupsPage, getOlderThreadMessages, getThreadGroupsPage, getThreadItem, getThreadMessages, getThreadReviewResult, getThreadSummary, getThreadTurnChanges, updateThreadGoalSettings } from './codexGateway'
+import { fetchThreadGeneratedImage, fetchThreadUserImage, invalidateThreadUserImage, getArchivedThreadGroupsPage, getOlderThreadMessages, getThreadGroupsPage, getThreadItem, getThreadMessages, getThreadReviewResult, getThreadSummary, getThreadTurnChanges, updateThreadGoalSettings } from './codexGateway'
 
 vi.mock('./codexRpcClient')
 
@@ -227,6 +227,84 @@ describe('thread generated image reads', () => {
     await expect(fetchThreadGeneratedImage('thread-retry', 'turn-retry', 'item-retry'))
       .resolves.toBe('data:image/png;base64,aGVsbG8=')
     expect(rpc).toHaveBeenCalledTimes(3)
+  })
+})
+
+describe('user image attachments', () => {
+  const ids = { threadId: 'album', turnId: 'turn', itemId: 'prompt' }
+  const image = '/codex-local-image?path=%2Ffixture%2Fattachment.png'
+
+  it('keeps only matching user references on incremental and exact reads without loading bytes', async () => {
+    const { threadId, turnId, itemId } = ids
+    const ref = { turnId, itemId, index: 1, sourceKey: 'prompt:0' }
+    const item = { type: 'userMessage', id: itemId, content: [
+      { type: 'text', text: 'Compare' }, { type: 'image', imageRef: ref },
+      { type: 'image', imageRef: { ...ref, index: 2, turnId: 'other' } },
+      { type: 'image', fileId: 'opaque' },
+    ] }
+    rpc.mockResolvedValueOnce({ data: [{ turnId, item }] })
+      .mockResolvedValueOnce({ threadId, turnId, lastItemId: itemId, items: [item] })
+    const single = await getThreadItem(threadId, turnId, itemId)
+    const changes = await getThreadTurnChanges(threadId, turnId, '', [])
+    for (const message of [single, ...changes.messages]) {
+      expect(message).toMatchObject({ id: itemId, turnId, text: 'Compare' })
+      expect(message.images).toEqual([{ index: 1, sourceKey: 'prompt:0' }, { index: 3, fileId: 'opaque' }])
+    }
+    expect(changes.messages).toHaveLength(1)
+    expect(rpcRequests().map(call => call.method)).toEqual(['thread/items/read', 'codes/thread/turnChanges'])
+  })
+
+  it('separates original content positions, source identities and generation results in the image cache', async () => {
+    const sources = [{ index: 0 }, { index: 3, sourceKey: 'a+/=:1' }, { index: 3, sourceKey: 'b:1' },
+      { index: 3, fileId: 'file-a' }, { index: 3, fileId: 'file-b' }]
+    rpc.mockResolvedValueOnce({ result: 'aGVsbG8=' })
+    await fetchThreadGeneratedImage('album', 'turn', 'prompt')
+    const urls = sources.map((_, n) => image + n)
+    for (const url of urls) rpc.mockResolvedValueOnce({ url })
+    const fetchAll = () => Promise.all(sources.map(ref => fetchThreadUserImage('album', 'turn', 'prompt', ref)))
+    expect(await fetchAll()).toEqual(urls)
+    expect(await fetchAll()).toEqual(urls)
+    expect(rpcRequests().slice(1)).toEqual(sources.map(({ index, sourceKey }) => ({
+      method: 'thread/images/read', params: { ...ids, index, ...(sourceKey ? { sourceKey } : {}) },
+    })))
+  })
+
+  it('shares a pending thumbnail with the editor and never drops the source key on retry', async () => {
+    const ref = { index: 2, sourceKey: 'original:0' }
+    const controller = new AbortController()
+    const read = (signal?: AbortSignal) => fetchThreadUserImage('album', 'turn', 'prompt', ref, signal)
+    const unavailable = new Error('image is unavailable')
+    rpc.mockRejectedValueOnce(unavailable).mockResolvedValueOnce({ url: image })
+    const preview = read(controller.signal)
+    const edit = read()
+    controller.abort()
+    await expect(preview).rejects.toBe(controller.signal.reason)
+    expect(rpc.mock.calls[0][2]?.aborted).toBe(false)
+    await expect(edit).rejects.toBe(unavailable)
+    expect(rpc).toHaveBeenCalledOnce()
+    await expect(read()).resolves.toBe(image)
+    expect(rpcRequests().map(call => call.params)).toEqual([{ ...ids, ...ref }, { ...ids, ...ref }])
+  })
+
+  it('does not read invalid slots or silently use a generated image for a user attachment', async () => {
+    for (const ref of [{ index: -1 }, { index: 0.5 }, { index: 2 ** 32 }, { index: 2, sourceKey: '' }]) {
+      await expect(fetchThreadUserImage('album', 'turn', 'bad', ref)).rejects.toMatchObject({ code: 'invalid_response' })
+    }
+    expect(rpc).not.toHaveBeenCalled()
+    rpc.mockResolvedValueOnce({ result: image })
+    await expect(fetchThreadUserImage('album', 'turn', 'bad', { index: 0 })).rejects.toMatchObject({ code: 'invalid_response' })
+  })
+
+  it('renews an expired attachment URL without evicting a fresh replacement on a delayed load error', async () => {
+    const args = ['album', 'turn', 'expired', { index: 2, sourceKey: 'client:1' }] as const
+    const fresh = '/codex-local-image?path=%2Ffixture%2Frenewed.png'
+    rpc.mockResolvedValueOnce({ url: image }).mockResolvedValueOnce({ url: fresh })
+    await expect(fetchThreadUserImage(...args)).resolves.toBe(image)
+    invalidateThreadUserImage(...args, image)
+    await expect(fetchThreadUserImage(...args)).resolves.toBe(fresh)
+    invalidateThreadUserImage(...args, image)
+    await expect(fetchThreadUserImage(...args)).resolves.toBe(fresh)
+    expect(rpc).toHaveBeenCalledTimes(2)
   })
 })
 
@@ -503,6 +581,8 @@ describe('thread history RPC', () => {
       [],
       [{ threadId: 'different', turnId: 'turn', item }],
       [{ turnId: 'different', item }],
+      [{ turnId: 'turn', item: { ...item, threadId: 'different' } }],
+      [{ turnId: 'turn', item: { ...item, turnId: 'different' } }],
       [{ turnId: 'turn', item: { ...item, id: 'different' } }],
       [{ turnId: 'turn', item, outputDeferred: true }],
       [{ turnId: 'turn', item: { ...item, outputDeferred: true } }],
@@ -678,6 +758,32 @@ describe('startThreadTurn collaboration mode payloads', () => {
 })
 
 describe('steerThreadTurn', () => {
+  it('resends stored images in their selected slots without placing IDs in the prompt, attachments or settings', async () => {
+    const imageFiles = [{ index: 2, fileId: 'file-b' }, { index: 0, fileId: 'file-a' }]
+    const imageUrls = ['/codex-local-image?path=%2Ftmp%2Fsample.png', 'data:image/png;base64,aGVsbG8=']
+    rpc.mockResolvedValueOnce({ turn: { id: 'active' } }).mockResolvedValueOnce({ turnId: 'active' })
+    await startThreadTurn('thread', 'draw', imageUrls, 'model', undefined, [], [], undefined, { imageFiles, permissions: ':workspace' })
+    await steerThreadTurn('thread', 'active', { text: 'draw', imageUrls, imageFiles })
+    const input = [
+      { type: 'text', text: '# Files mentioned by the user:\n\n## sample.png: /tmp/sample.png\n\n## My request for Codex:\n\ndraw\n', text_elements: [] },
+      { type: 'image', fileId: 'file-a' }, { type: 'localImage', path: '/tmp/sample.png' },
+      { type: 'image', fileId: 'file-b' }, { type: 'image', url: imageUrls[1] },
+    ]
+    expect(rpcRequests()).toStrictEqual([
+      { method: 'turn/start', params: { threadId: 'thread', input, model: 'model', permissions: ':workspace',
+        attachments: [{ label: 'sample.png', path: '/tmp/sample.png', fsPath: '/tmp/sample.png' }] } },
+      { method: 'turn/steer', params: { threadId: 'thread', expectedTurnId: 'active', input } },
+    ])
+  })
+
+  it('rejects invalid stored-image order rather than silently dropping or moving an attachment', async () => {
+    const first = { index: 0, fileId: 'image-id' }
+    for (const imageFiles of [[{ ...first, index: 1 }], [first, first], [{ ...first, fileId: ' ' }]]) {
+      await expect(steerThreadTurn('thread', 'active', { text: '', imageFiles })).rejects.toThrow('Invalid saved image')
+    }
+    expect(rpc).not.toHaveBeenCalled()
+  })
+
   it('steers the active turn with the same mixed input as a new turn, without resending turn settings', async () => {
     const message = {
       text: 'check these',

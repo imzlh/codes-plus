@@ -11,6 +11,7 @@ export type ComposerDraftSnapshot = ComposerImageDraft & {
 export function hasComposerDraftContent(draft: ComposerDraftSnapshot): boolean {
   return draft.text.trim().length > 0
     || draft.imageUrls.length > 0
+    || Boolean(draft.imageFiles?.length)
     || Boolean(draft.incompleteImages?.length)
     || draft.fileAttachments.length > 0
     || draft.skills.length > 0
@@ -29,7 +30,7 @@ export function getDraftStorageKey(threadId: string): string {
 
 /** The composer folder picker can assign a fresh, unbound draft to an empty project. */
 export function assignProjectlessDraft(cwd: string, draft: ComposerDraftSnapshot): boolean {
-  if (typeof window === 'undefined' || !cwd.trim() || !hasComposerDraftContent(draft)) return false
+  if (typeof window === 'undefined' || !cwd.trim() || draft.imageFiles?.length || !hasComposerDraftContent(draft)) return false
   const source = getDraftStorageKey(newThreadDraftId(''))
   const destination = getDraftStorageKey(newThreadDraftId(cwd))
   try {
@@ -44,7 +45,8 @@ export function assignProjectlessDraft(cwd: string, draft: ComposerDraftSnapshot
 }
 
 export function persistDraftForThread(threadId: string, payload: ComposerDraftSnapshot): void {
-  if (typeof window === 'undefined' || !threadId.trim()) return
+  // File IDs belong to an in-memory history edit, never the bottom composer.
+  if (typeof window === 'undefined' || !threadId.trim() || payload.imageFiles?.length) return
   try {
     const key = getDraftStorageKey(threadId.trim())
     if (hasComposerDraftContent(payload)) window.localStorage.setItem(key, JSON.stringify(payload))
@@ -56,7 +58,7 @@ export function persistDraftForThread(threadId: string, payload: ComposerDraftSn
 
 /** A successful send can outlive the composer (e.g. navigation or an approval). */
 export function discardStoredDraft(threadId: string, submitted: ComposerDraftSnapshot, textOnly = false): void {
-  if (typeof window === 'undefined') return
+  if (typeof window === 'undefined' || submitted.imageFiles?.length) return
   try {
     const key = getDraftStorageKey(threadId)
     if (window.localStorage.getItem(key) === JSON.stringify(submitted)) {

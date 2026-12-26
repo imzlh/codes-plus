@@ -1,0 +1,367 @@
+import { computed, nextTick, onBeforeUnmount, ref, watch, type Ref } from 'vue'
+import { captureReadingPosition, readReadingPosition, restoreReadingPosition, saveReadingPosition } from './threadReadingPosition'
+import type { ConversationEntry } from './threadWorkedGrouping'
+
+const WINDOW = 50
+const PAGE = 30
+const LOAD_ABOVE = 64
+const AT_BOTTOM = 2
+const SHOW_JUMP = 112
+
+interface ScrollProps {
+  activeThreadId: string
+  readOnly?: boolean
+  isLoading: boolean
+  hasMorePersistedAbove?: boolean
+  isLoadingPersistedAbove?: boolean
+  loadEarlierMessages?: (id: string) => Promise<void>
+  turnRunning?: boolean
+  liveOverlay: unknown
+}
+
+function bottom(list: HTMLElement): number {
+  return list.scrollHeight - list.clientHeight
+}
+
+// A gesture in a command, tool result or editor belongs to that nested pane
+// until the browser can chain it to the transcript.
+function consumedByChild(event: Event, list: HTMLElement, delta: number): boolean {
+  for (const el of event.composedPath()) {
+    if (el === list) break
+    if (!(el instanceof HTMLElement)) continue
+    const style = getComputedStyle(el)
+    if (!/^(auto|scroll|overlay)$/.test(style.overflowY)) continue
+    if (style.overscrollBehaviorY !== 'auto' || (delta < 0 ? el.scrollTop > 0 : el.scrollTop < bottom(el) - 1)) return true
+  }
+  return false
+}
+
+export function useConversationScroll(
+  props: ScrollProps,
+  container: Ref<HTMLElement | null>,
+  transcript: Ref<ConversationEntry[]>,
+  entryKey: (entry: ConversationEntry) => string,
+  preserveFocus: (list: HTMLElement, threadId: string) => void,
+) {
+  const autoFollowOutput = ref(true)
+  const showJumpToLatestButton = ref(false)
+  const isLoadingMore = ref(false)
+  const historyFailed = ref(false)
+  const renderWindowStart = ref(0)
+  const hasMoreAbove = computed(() => renderWindowStart.value > 0 || !!props.hasMorePersistedAbove)
+  let lastTop = 0
+  let animation = 0
+  let interaction = 0
+  let loadRevision = 0
+  let layoutAnchorRevision: number | undefined
+  let touch: Touch | undefined
+
+  function interrupt(): void {
+    interaction++
+    if (animation) cancelAnimationFrame(animation)
+    animation = 0
+  }
+
+  function pauseForDisclosure(): void {
+    interrupt()
+    autoFollowOutput.value = false
+  }
+
+  function recordPosition(list: HTMLElement): void {
+    lastTop = list.scrollTop
+    showJumpToLatestButton.value = bottom(list) - lastTop > SHOW_JUMP
+  }
+
+  function pinToBottom(list: HTMLElement): void {
+    const end = bottom(list)
+    if (list.scrollTop !== end) list.scrollTop = end
+    lastTop = list.scrollTop
+    showJumpToLatestButton.value = false
+  }
+
+  function onConversationScroll(): void {
+    const list = container.value
+    if (!list || props.isLoading || Math.abs(list.scrollTop - lastTop) < 1) return
+    if (layoutAnchorRevision === interaction) {
+      // Virtual history revealed above; accept browser anchoring while the
+      // intended prompt target is being mounted, unless a user gesture won.
+      recordPosition(list)
+      return
+    }
+    // Actual movement is authoritative, including native Tab/focus scrolling,
+    // selecting text and dragging an overlay scrollbar. A wheel event over an
+    // empty list, on its own, must never stop the next answer following.
+    const upward = list.scrollTop < lastTop
+    interrupt()
+    recordPosition(list)
+    autoFollowOutput.value = bottom(list) - lastTop <= AT_BOTTOM
+    if (upward && lastTop <= LOAD_ABOVE && !autoFollowOutput.value) void loadMoreAbove()
+  }
+
+  function onGesture(event: Event, delta: number): void {
+    const list = container.value
+    if (!list || event.defaultPrevented || !delta || consumedByChild(event, list, delta)) return
+    interrupt()
+    if (delta < 0 && list.scrollTop <= 0 && hasMoreAbove.value) void loadMoreAbove()
+    if (delta > 0 && bottom(list) - list.scrollTop <= AT_BOTTOM) autoFollowOutput.value = true
+  }
+
+  function onConversationWheel(event: WheelEvent): void {
+    if (!event.ctrlKey && !event.shiftKey && Math.abs(event.deltaY) > Math.abs(event.deltaX)) onGesture(event, event.deltaY)
+  }
+
+  function onConversationTouchStart(event: TouchEvent): void {
+    touch = event.touches.length === 1 ? event.touches[0] : undefined
+  }
+
+  function onConversationTouchMove(event: TouchEvent): void {
+    if (!touch || event.touches.length !== 1) return
+    const point = event.touches[0]
+    const dy = touch.clientY - point.clientY
+    const dx = touch.clientX - point.clientX
+    if (Math.max(Math.abs(dx), Math.abs(dy)) < 8) return
+    touch = undefined
+    if (Math.abs(dy) > Math.abs(dx)) onGesture(event, dy)
+  }
+
+  function onConversationKeydown(event: KeyboardEvent): void {
+    const target = event.target
+    if (event.key === 'Tab') { interrupt(); return }
+    if (event.defaultPrevented || event.repeat || event.altKey || !(target instanceof HTMLElement)
+      || target.isContentEditable || target.closest('textarea, input, select')
+      || (event.key === ' ' && target.closest('button, summary'))) return
+    if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey)) onGesture(event, -1)
+    else if (['ArrowDown', 'PageDown', 'End', ' '].includes(event.key)) onGesture(event, 1)
+  }
+
+  function onConversationPointerDown(event: PointerEvent): void {
+    if (event.pointerType !== 'touch') interrupt()
+  }
+
+  // Jump requests from other controls, a running turn, or reduced motion
+  // are immediate. Animate only deliberate short navigation in an idle list.
+  function moveTo(list: HTMLElement, target: number, animate: boolean, follow: boolean): void {
+    interrupt()
+    const distance = target - list.scrollTop
+    const settle = () => {
+      animation = 0
+      autoFollowOutput.value = follow
+      if (follow) pinToBottom(list)
+      else {
+        list.scrollTop = target
+        recordPosition(list)
+      }
+    }
+    if (!animate || Math.abs(distance) <= 24 || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      settle()
+      return
+    }
+    const start = performance.now()
+    const tick = (now: number) => {
+      const remaining = distance * Math.max(0, 1 - (now - start) / 260) ** 3
+      if (Math.abs(remaining) <= 24) return settle()
+      list.scrollTop = target - remaining
+      recordPosition(list)
+      animation = requestAnimationFrame(tick)
+    }
+    animation = requestAnimationFrame(tick)
+  }
+
+  function jumpToLatest(event?: MouseEvent): void {
+    const list = container.value
+    if (!list) return
+    const end = bottom(list)
+    const animate = !!event && !props.turnRunning && !props.liveOverlay && end - list.scrollTop <= 2 * list.clientHeight
+    moveTo(list, end, animate, true)
+  }
+
+  async function jumpToEntry(index: number, instant = false): Promise<void> {
+    const list = container.value
+    const entry = transcript.value[index]
+    if (!list || !entry) return
+    pauseForDisclosure()
+    const revision = interaction
+    const key = entryKey(entry)
+    if (index < renderWindowStart.value) {
+      layoutAnchorRevision = revision
+      renderWindowStart.value = Math.max(0, index - PAGE)
+      instant = true
+      await nextTick()
+    }
+    if (layoutAnchorRevision === revision) layoutAnchorRevision = undefined
+    if (list !== container.value || interaction !== revision) return
+    const row = list.querySelector<HTMLElement>('[data-entry-key="' + CSS.escape(key) + '"]')
+    if (!row) return
+    const delta = row.getBoundingClientRect().top - list.getBoundingClientRect().top
+    const target = Math.min(bottom(list), Math.max(0, list.scrollTop + delta))
+    moveTo(list, target, !instant && Math.abs(delta) < list.clientHeight, false)
+  }
+
+  // The sender only runs this callback after a successful local submission.
+  // Never move a reader who is well up the page or moved while awaiting RPC.
+  function prepareForSubmit(): () => void {
+    const list = container.value
+    if (!list || autoFollowOutput.value || bottom(list) - list.scrollTop > 300) return () => {}
+    const revision = interaction
+    const prompts = '[data-entry-key][data-role="user"]'
+    const previous = Array.from(list.querySelectorAll(prompts)).at(-1)
+    return () => void nextTick(() => {
+      if (revision !== interaction || list !== container.value || autoFollowOutput.value) return
+      const prompt = Array.from(list.querySelectorAll(prompts)).at(-1)
+      if (!prompt || prompt === previous) return
+      const delta = prompt.getBoundingClientRect().top - list.getBoundingClientRect().top
+      const end = bottom(list)
+      const target = Math.min(end, list.scrollTop + Math.max(0, delta))
+      moveTo(list, target, false, end - target <= AT_BOTTOM)
+    })
+  }
+
+  // Capture the visible row immediately before the DOM changes, not when
+  // the request starts: the user and the live tail can both move in between.
+  function keepReading(list: HTMLElement): void {
+    const position = captureReadingPosition(list, renderWindowStart.value)
+    const revision = interaction
+    layoutAnchorRevision = revision
+    void nextTick(() => {
+      if (list === container.value && revision === interaction && !autoFollowOutput.value) {
+        restoreReadingPosition(list, position)
+        recordPosition(list)
+      }
+      if (layoutAnchorRevision === revision) layoutAnchorRevision = undefined
+    })
+  }
+
+  async function loadMoreAbove(): Promise<void> {
+    const list = container.value
+    if (!list || !hasMoreAbove.value || isLoadingMore.value || props.isLoadingPersistedAbove) return
+    pauseForDisclosure()
+    const revision = ++loadRevision
+    isLoadingMore.value = true
+    historyFailed.value = false
+    try {
+      if (renderWindowStart.value > 0) {
+        const position = captureReadingPosition(list, renderWindowStart.value)
+        const readingRevision = interaction
+        layoutAnchorRevision = readingRevision
+        renderWindowStart.value = Math.max(0, renderWindowStart.value - PAGE)
+        await nextTick()
+        if (list === container.value && revision === loadRevision && readingRevision === interaction && !autoFollowOutput.value) {
+          restoreReadingPosition(list, position)
+          recordPosition(list)
+        }
+        if (layoutAnchorRevision === readingRevision) layoutAnchorRevision = undefined
+      } else {
+        await props.loadEarlierMessages?.(props.activeThreadId)
+      }
+    } catch {
+      // The history reader reports the RPC error. Keep this list and offer retry.
+      if (revision === loadRevision) historyFailed.value = true
+    } finally {
+      if (revision === loadRevision) isLoadingMore.value = false
+    }
+  }
+
+  function positionKey(threadId: string): string {
+    return JSON.stringify([props.readOnly === true, threadId])
+  }
+
+  function remember(threadId: string): void {
+    const list = container.value
+    if (!list || !threadId) return
+    saveReadingPosition(positionKey(threadId), autoFollowOutput.value ? null : captureReadingPosition(list, renderWindowStart.value))
+  }
+
+  function openThread(threadId: string): void {
+    interrupt()
+    touch = undefined
+    loadRevision++
+    isLoadingMore.value = false
+    historyFailed.value = false
+    showJumpToLatestButton.value = false
+    const saved = readReadingPosition(positionKey(threadId))
+    autoFollowOutput.value = !saved
+    const latest = Math.max(0, transcript.value.length - WINDOW)
+    renderWindowStart.value = Math.min(saved?.renderStart ?? latest, latest)
+    const revision = interaction
+    void nextTick(() => {
+      const list = container.value
+      if (!list || revision !== interaction || props.isLoading) return
+      if (saved) {
+        restoreReadingPosition(list, saved)
+        recordPosition(list)
+      } else pinToBottom(list)
+    })
+  }
+
+  watch([() => props.activeThreadId, () => props.isLoading, transcript], ([id, loading, rows], [previousId, wasLoading, previous]) => {
+    if (id !== previousId || loading !== wasLoading) {
+      if (wasLoading === false && previousId) remember(previousId)
+      openThread(id)
+      return
+    }
+    if (loading || !previous) return
+    const list = container.value
+    if (list) preserveFocus(list, id)
+    const latest = Math.max(0, rows.length - WINDOW)
+    if (autoFollowOutput.value) {
+      renderWindowStart.value = latest
+    } else {
+      if (list && previous.some((entry, index) => {
+        const next = rows[index]
+        return entry.id !== next?.id || entry.streaming !== next.streaming || entry.groups.length !== next.groups.length
+          || entry.groups[0].messages.length !== next.groups[0].messages.length
+      })) keepReading(list)
+      renderWindowStart.value = Math.min(renderWindowStart.value, latest)
+    }
+  }, { immediate: true })
+
+  // Observe the rows themselves: late images, disclosure transitions, code
+  // highlighting and composer resizing can all move the end without a delta.
+  // There is no continuous rAF lock and no full DOM scan on each token.
+  watch(container, (list, _, onCleanup) => {
+    if (!list || typeof ResizeObserver === 'undefined' || typeof MutationObserver === 'undefined') return
+    const resize = new ResizeObserver(() => {
+      if (container.value !== list) return
+      if (autoFollowOutput.value) pinToBottom(list)
+      else recordPosition(list)
+    })
+    const observe = (row: Element) => resize.observe(row, { box: 'border-box' })
+    observe(list)
+    for (const row of list.children) observe(row)
+    const changes = new MutationObserver(records => {
+      for (const record of records) {
+        for (const row of record.removedNodes) if (row instanceof Element) resize.unobserve(row)
+        for (const row of record.addedNodes) if (row instanceof Element) observe(row)
+      }
+    })
+    changes.observe(list, { childList: true })
+    onCleanup(() => {
+      changes.disconnect()
+      resize.disconnect()
+    })
+  }, { flush: 'post' })
+
+  watch(showJumpToLatestButton, visible => {
+    const list = container.value
+    const focused = document.activeElement
+    if (visible || !list || !focused?.matches('.jump-to-latest-button') || focused.parentElement !== list.parentElement) return
+    const messages = list.querySelectorAll<HTMLElement>('.message-body[data-role="assistant"]:not([inert] *)')
+    const target = messages[messages.length - 1] ?? list
+    if (target !== list) target.tabIndex = -1
+    target.focus({ preventScroll: true })
+  })
+
+  onBeforeUnmount(() => {
+    remember(props.activeThreadId)
+    interrupt()
+    loadRevision++
+    layoutAnchorRevision = undefined
+  })
+
+  return {
+    autoFollowOutput, renderWindowStart, hasMoreAbove, isLoadingMore, historyFailed, loadMoreAbove,
+    showJumpToLatestButton, jumpToLatest, jumpToEntry, prepareForSubmit, pauseForDisclosure,
+    onConversationScroll, onConversationWheel, onConversationTouchStart, onConversationTouchMove,
+    onConversationPointerDown, onConversationKeydown,
+  }
+}

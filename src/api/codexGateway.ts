@@ -47,6 +47,7 @@ import {
 } from './normalizers/v2'
 import type {
   ComposerServiceTier,
+  HistoryImageFile,
   SpeedMode,
   UiAccountEntry,
   UiAccountQuotaStatus,
@@ -55,6 +56,7 @@ import type {
   CollaborationModeOption,
   UiCreditsSnapshot,
   UiFileChange,
+  UiImageRef,
   UiMessage,
   UiProjectGroup,
   UiThread,
@@ -850,7 +852,7 @@ export async function getOlderThreadMessages(threadId: string, beforeTurnId: str
 
 function normalizeTurnItem(item: ThreadItem, turnId: string): UiMessage[] {
   // Deferred image references must name the requested turn as well as the item.
-  const source = 'imageRef' in item ? { ...item, turnId } : item
+  const source = item.type === 'userMessage' || 'imageRef' in item ? { ...item, turnId } : item
   return normalizeThreadItemV2(source)
 }
 
@@ -896,9 +898,12 @@ export async function getThreadItem(threadId: string, turnId: string, itemId: st
     threadId, turnId, itemIds: [itemId], deferImages: true,
   }, signal)
   const entry = Array.isArray(result?.data) && result.data.length === 1 ? result.data[0] : null
+  const raw = asRecord(entry?.item)
   if (entry?.turnId !== turnId || entry.item?.id !== itemId
     || (result.threadId !== undefined && result.threadId !== threadId)
     || (entry.threadId !== undefined && entry.threadId !== threadId)
+    || (raw?.threadId !== undefined && raw.threadId !== threadId)
+    || (raw?.turnId !== undefined && raw.turnId !== turnId)
     || entry.outputDeferred || entry.item.outputDeferred) {
     throw new CodexApiError('Missing or incomplete thread item', { code: 'invalid_response', method })
   }
@@ -907,7 +912,7 @@ export async function getThreadItem(threadId: string, turnId: string, itemId: st
   return { ...message, turnId }
 }
 
-type PendingGeneratedImageRead = {
+type PendingImageRead = {
   key: string
   controller: AbortController
   consumers: number
@@ -915,11 +920,17 @@ type PendingGeneratedImageRead = {
   promise: Promise<string>
 }
 
-const generatedImageReadCache = new Map<string, string>()
-const pendingGeneratedImageReads = new Map<string, PendingGeneratedImageRead>()
-const GENERATED_IMAGE_READ_CACHE_LIMIT = 128
+type ThreadImageKind = 'generated' | 'user'
 
-function normalizeGeneratedImageReadValue(value: unknown, allowBareBase64: boolean): string | null {
+const imageReadCache = new Map<string, string>()
+const pendingImageReads = new Map<string, PendingImageRead>()
+const IMAGE_READ_CACHE_LIMIT = 128
+
+function imageReadKey(kind: ThreadImageKind, threadId: string, turnId: string, itemId: string, ref: UiImageRef): string {
+  return JSON.stringify([kind, threadId, turnId, itemId, ref.index, ref.sourceKey, ref.fileId])
+}
+
+function normalizeImageReadValue(value: unknown, allowBareBase64: boolean): string | null {
   const raw = readString(value)?.trim()
   if (!raw) return null
   if (raw.startsWith('/codex-local-image?')) return raw
@@ -939,20 +950,19 @@ function normalizeGeneratedImageReadValue(value: unknown, allowBareBase64: boole
   return raw.startsWith('file://') || isAbsoluteLikePath(raw) ? toRenderableImageUrl(raw) : null
 }
 
-function generatedImageReadResult(value: unknown): string {
+function imageReadResult(value: unknown, kind: ThreadImageKind): string {
   const reply = asRecord(value)
   const record = asRecord(reply?.data) ?? reply
-  for (const field of ['url', 'result'] as const) {
-    const readable = normalizeGeneratedImageReadValue(record?.[field], field === 'result')
-    if (readable) return readable
-  }
+  const readable = normalizeImageReadValue(record?.url, false)
+    ?? (kind === 'generated' ? normalizeImageReadValue(record?.result, true) : null)
+  if (readable) return readable
   throw new CodexApiError('Thread image read returned no readable image', {
     method: 'thread/images/read',
     code: 'invalid_response',
   })
 }
 
-function consumeGeneratedImageRead(pending: PendingGeneratedImageRead, signal?: AbortSignal): Promise<string> {
+function consumeImageRead(pending: PendingImageRead, signal?: AbortSignal): Promise<string> {
   signal?.throwIfAborted()
   pending.consumers += 1
 
@@ -968,7 +978,7 @@ function consumeGeneratedImageRead(pending: PendingGeneratedImageRead, signal?: 
     const abort = () => {
       if (!finish()) return
       if (!pending.settled && pending.consumers === 0) {
-        if (pendingGeneratedImageReads.get(pending.key) === pending) pendingGeneratedImageReads.delete(pending.key)
+        if (pendingImageReads.get(pending.key) === pending) pendingImageReads.delete(pending.key)
         pending.controller.abort(signal?.reason)
       }
       reject(signal?.reason ?? new DOMException('The operation was aborted', 'AbortError'))
@@ -983,50 +993,73 @@ function consumeGeneratedImageRead(pending: PendingGeneratedImageRead, signal?: 
 }
 
 export function fetchThreadGeneratedImage(threadId: string, turnId: string, itemId: string, signal?: AbortSignal): Promise<string> {
+  return fetchThreadImage('generated', threadId, turnId, itemId, { index: 0 }, signal)
+}
+
+export function fetchThreadUserImage(threadId: string, turnId: string, itemId: string, ref: UiImageRef, signal?: AbortSignal): Promise<string> {
+  return fetchThreadImage('user', threadId, turnId, itemId, ref, signal)
+}
+
+/** A successful RPC can point to a temporary file that has since been cleaned up. */
+export function invalidateThreadUserImage(threadId: string, turnId: string, itemId: string, ref: UiImageRef, failedUrl: string): void {
+  const key = imageReadKey('user', threadId, turnId, itemId, ref)
+  if (imageReadCache.get(key) === failedUrl) imageReadCache.delete(key)
+}
+
+function fetchThreadImage(
+  kind: ThreadImageKind, threadId: string, turnId: string, itemId: string, ref: UiImageRef, signal?: AbortSignal,
+): Promise<string> {
   signal?.throwIfAborted()
-  if (!threadId.trim() || !turnId.trim() || !itemId.trim()) {
-    return Promise.reject(new CodexApiError('Thread image read requires persisted thread, turn, and item IDs', {
+  const { index, sourceKey, fileId } = ref
+  if (!threadId.trim() || !turnId.trim() || !itemId.trim()
+    || !Number.isInteger(index) || index < 0 || index > 0xffffffff
+    || (sourceKey !== undefined && !readString(sourceKey)?.trim())
+    || (fileId !== undefined && !readString(fileId)?.trim())) {
+    return Promise.reject(new CodexApiError('Invalid thread image reference', {
       method: 'thread/images/read',
       code: 'invalid_response',
     }))
   }
 
-  const key = JSON.stringify([threadId, turnId, itemId])
-  const cached = generatedImageReadCache.get(key)
+  // Index addresses the original content array. The optional source key is an
+  // opaque assertion about that slot; never retry without it after a mismatch.
+  const key = imageReadKey(kind, threadId, turnId, itemId, ref)
+  const cached = imageReadCache.get(key)
   if (cached) return Promise.resolve(cached)
 
-  let pending = pendingGeneratedImageReads.get(key)
+  let pending = pendingImageReads.get(key)
   if (!pending) {
     const controller = new AbortController()
-    const request: PendingGeneratedImageRead = {
+    const request: PendingImageRead = {
       key,
       controller,
       consumers: 0,
       settled: false,
       promise: Promise.resolve(''),
     }
-    request.promise = rpcCall<unknown>('thread/images/read', { threadId, turnId, itemId, index: 0 }, controller.signal)
-      .then(generatedImageReadResult)
+    const params = { threadId, turnId, itemId, index, ...(sourceKey !== undefined ? { sourceKey } : {}) }
+    request.promise = rpcCall<unknown>('thread/images/read', params, controller.signal)
+      .then((reply) => imageReadResult(reply, kind))
       .then((imageUrl) => {
         // The bridge normally returns short proxy URLs. Bound the memory cost
         // of fallback inline data when it could not persist an image.
         if (controller.signal.aborted || imageUrl.length > 16 * 1024) return imageUrl
-        generatedImageReadCache.set(key, imageUrl)
-        if (generatedImageReadCache.size > GENERATED_IMAGE_READ_CACHE_LIMIT) {
-          const oldestKey = generatedImageReadCache.keys().next().value
-          if (oldestKey !== undefined) generatedImageReadCache.delete(oldestKey)
+        imageReadCache.set(key, imageUrl)
+        if (imageReadCache.size > IMAGE_READ_CACHE_LIMIT) {
+          const oldestKey = imageReadCache.keys().next().value
+          if (oldestKey !== undefined) imageReadCache.delete(oldestKey)
         }
         return imageUrl
       })
       .finally(() => {
         request.settled = true
-        if (pendingGeneratedImageReads.get(key) === request) pendingGeneratedImageReads.delete(key)
+        if (pendingImageReads.get(key) === request) pendingImageReads.delete(key)
       })
     pending = request
-    pendingGeneratedImageReads.set(key, pending)
+    pendingImageReads.set(key, pending)
   }
 
-  return consumeGeneratedImageRead(pending, signal)
+  return consumeImageRead(pending, signal)
 }
 
 function normalizeReviewLine(value: unknown): UiReviewLine | null {
@@ -1815,16 +1848,20 @@ export async function updateThreadGoalSettings(
 type ThreadTurnInput = {
   text: string
   imageUrls?: string[]
+  imageFiles?: HistoryImageFile[]
   skills?: Array<{ name: string; path: string }>
   fileAttachments?: FileAttachmentParam[]
 }
 
-function buildThreadTurnInput({ text, imageUrls = [], skills = [], fileAttachments = [] }: ThreadTurnInput) {
+// The checked-in UserInput schema predates stored image IDs on turn/start and turn/steer.
+type TurnContent = UserInput | { type: 'image'; fileId: string }
+
+function buildThreadTurnInput({ text, imageUrls = [], imageFiles = [], skills = [], fileAttachments = [] }: ThreadTurnInput) {
   const byPath = new Map<string, FileAttachmentParam>()
   for (const { label, path, fsPath } of fileAttachments) {
     if (!byPath.has(fsPath)) byPath.set(fsPath, { label, path, fsPath })
   }
-  const input: UserInput[] = []
+  const input: TurnContent[] = []
   for (const value of imageUrls) {
     const url = value.trim()
     if (!url) continue
@@ -1835,6 +1872,15 @@ function buildThreadTurnInput({ text, imageUrls = [], skills = [], fileAttachmen
     } else {
       input.push({ type: 'image', url })
     }
+  }
+  // File positions count selected images only, before skill and text blocks.
+  let previousIndex = -1
+  for (const { index, fileId } of [...imageFiles].sort((a, b) => a.index - b.index)) {
+    if (!Number.isInteger(index) || index <= previousIndex || index > input.length || !readString(fileId)?.trim()) {
+      throw new Error('Invalid saved image attachment')
+    }
+    input.splice(index, 0, { type: 'image', fileId })
+    previousIndex = index
   }
   for (const { name, path } of skills) input.push({ type: 'skill', name, path })
   const attachments = [...byPath.values()]
@@ -1853,14 +1899,15 @@ export async function startThreadTurn(
   skills?: Array<{ name: string; path: string }>,
   fileAttachments: FileAttachmentParam[] = [],
   collaborationMode?: CollaborationModeKind,
-  overrides?: ThreadPermissionOverrides & { serviceTier?: ComposerServiceTier },
+  overrides?: ThreadPermissionOverrides & { serviceTier?: ComposerServiceTier; imageFiles?: HistoryImageFile[] },
 ): Promise<string> {
   try {
-    const { input, attachments } = buildThreadTurnInput({ text, imageUrls, skills, fileAttachments })
+    const { imageFiles, ...settings } = overrides ?? {}
+    const { input, attachments } = buildThreadTurnInput({ text, imageUrls, imageFiles, skills, fileAttachments })
     const params: Record<string, unknown> = {
       threadId,
       input,
-      ...await threadRunSettings(model, effort, collaborationMode, overrides),
+      ...await threadRunSettings(model, effort, collaborationMode, settings),
     }
     if (attachments.length > 0) params.attachments = attachments
     const payload = await callRpc<{ turn?: Turn }>('turn/start', params)
@@ -1880,7 +1927,7 @@ export async function steerThreadTurn(
   if (!threadId.trim() || !expectedTurnId.trim()) throw new Error(method + ' requires threadId and expectedTurnId')
   if (queueId !== undefined && !queueId.trim()) throw new Error(method + ' requires queueId')
   const clientUserMessageId = message.clientUserMessageId?.trim()
-  const params: TurnSteerParams = {
+  const params: Omit<TurnSteerParams, 'input'> & { input: TurnContent[] } = {
     threadId: threadId.trim(),
     expectedTurnId: expectedTurnId.trim(),
     ...(clientUserMessageId ? { clientUserMessageId } : {}),

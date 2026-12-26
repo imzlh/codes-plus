@@ -53,6 +53,17 @@ describe('new chat project drafts', () => {
     expect(read('/test/app')).toBeNull()
   })
 
+  it('does not save a history image ID or replace a separate composer draft', () => {
+    const read = mockDraftStorage()
+    const history = { ...empty, imageFiles: [{ index: 0, fileId: 'private-image' }] }
+    expect(hasComposerDraftContent(history)).toBe(true)
+    persistDraftForThread(newThreadDraftId(''), draft)
+    persistDraftForThread(newThreadDraftId(''), history)
+    expect(assignProjectlessDraft('/work/app', history)).toBe(false)
+    expect(read('')).toEqual(draft)
+    expect(read('/work/app')).toBeNull()
+  })
+
   it('does not overwrite the target or move a projectless draft edited in another tab', () => {
     const read = mockDraftStorage()
     const existing = { ...empty, text: 'unrelated project draft' }

@@ -11,7 +11,9 @@ import type {
   UiFileAttachment,
   UiFileChange,
   UiFileChangeStatus,
+  UiImageRef,
   UiMessage,
+  UiMessageImage,
   UiPlanData,
   UiPlanStep,
   UiProjectGroup,
@@ -703,30 +705,54 @@ export function readMessageSentAtIso(item: ThreadItem, turn?: Pick<Turn, 'id'>):
     ?? readTimestampFromRecord(turn as unknown as Record<string, unknown>)
 }
 
+function userImageReference(
+  block: Record<string, unknown>, offset: number, itemId: string, turnId?: string,
+): UiImageRef | null {
+  if (block.type !== 'image' || !turnId?.trim() || typeof itemId !== 'string' || !itemId.trim()) return null
+  // The app-server counts all content blocks. A bridge-filtered message may
+  // have had private blocks removed before this image.
+  const index = block.imageContentIndex === undefined ? offset : block.imageContentIndex
+  if (typeof index !== 'number' || !Number.isInteger(index) || index < offset || index > 0xffffffff) return null
+  if ('imageRef' in block) {
+    const ref = block.imageRef as Record<string, unknown> | null
+    if (ref?.turnId !== turnId || ref.itemId !== itemId || ref.index !== index) return null
+    if (ref.sourceKey == null) return { index }
+    if (typeof ref.sourceKey !== 'string' || !ref.sourceKey.trim()) return null
+    return { index, sourceKey: ref.sourceKey }
+  }
+  return typeof block.fileId === 'string' && block.fileId.trim() ? { index, fileId: block.fileId } : null
+}
+
 function parseUserMessageContent(item: {
   id: string
+  turnId?: unknown
   content?: UserInput[]
   images?: unknown
   local_images?: unknown
   localImages?: unknown
-}): {
+}, turnId?: string): {
   text: string
-  images: string[]
+  images: UiMessageImage[]
   skills: Array<{ name: string; path: string }>
   fileAttachments: UiFileAttachment[]
   rawBlocks: UiMessage[]
 } {
   const content = Array.isArray(item.content) ? item.content : []
   const textChunks: string[] = []
-  const images: string[] = []
+  const images: UiMessageImage[] = []
   const skills: Array<{ name: string; path: string }> = []
   const rawBlocks: UiMessage[] = []
 
   for (const [index, input] of content.entries()) {
     const block = input as Record<string, unknown>
+    if (!block || block.hidden === true) continue
     if (block.type === 'image' || block.type === 'input_image' || block.type === 'localImage' || block.type === 'local_image') {
       const source = [block.url, block.image_url, block.path].find((value): value is string => typeof value === 'string' && !!value.trim())
       if (source) images.push(toRenderableImageUrl(source))
+      else if (item.turnId == null || item.turnId === turnId) {
+        const ref = userImageReference(block, index, item.id, turnId)
+        if (ref) images.push(ref)
+      }
       continue
     }
     if (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
@@ -741,6 +767,9 @@ function parseUserMessageContent(item: {
     }
 
     if (block.type !== 'text' && block.type !== 'skill') {
+      // An unknown input carrying an attachment reference must not display
+      // the opaque identifier as a raw transcript entry.
+      if (block.imageRef != null || block.fileId != null || block.sourceKey != null) continue
       rawBlocks.push({
         id: `${item.id}:user-content:${index}`,
         role: 'user',
@@ -752,7 +781,10 @@ function parseUserMessageContent(item: {
     }
   }
 
-  if (images.length === 0) {
+  // Explicit image blocks are positional, even when two URLs are identical.
+  // Only deduplicate fallback metadata, which can repeat the same attachment.
+  const hasImageContent = images.length > 0
+  if (!hasImageContent) {
     for (const sources of [item.images, item.local_images ?? item.localImages]) {
       if (!Array.isArray(sources)) continue
       for (const source of sources) {
@@ -772,7 +804,10 @@ function parseUserMessageContent(item: {
   const imagePaths = new Set<string>()
   let hasInlineImage = false
   for (const image of images) {
-    if (image.startsWith('data:image/')) hasInlineImage = true
+    if (typeof image !== 'string' || image.startsWith('data:image/')) {
+      hasInlineImage = true
+      continue
+    }
     if (!image.startsWith('/codex-local-image?')) continue
     const path = new URL(image, 'http://localhost').searchParams.get('path')
     if (!path) continue
@@ -787,7 +822,7 @@ function parseUserMessageContent(item: {
 
   return {
     text: textChunks.join('\n').trim(),
-    images: images.length > 1 ? [...new Set(images)] : images,
+    images: !hasImageContent && images.length > 1 ? [...new Set(images)] : images,
     skills,
     fileAttachments,
     rawBlocks,
@@ -994,7 +1029,7 @@ function toUiMessages(item: ThreadItem, turnId?: string): UiMessage[] {
 
   if (item.type === 'userMessage') {
     const clientId = typeof item.clientId === 'string' ? item.clientId.trim() : ''
-    const parsed = parseUserMessageContent(item)
+    const parsed = parseUserMessageContent(item, turnId)
     const automation = parseAutomationHeartbeat(parsed.text)
     const messages: UiMessage[] = []
     const hasRenderableUserContent = parsed.text.length > 0 || parsed.images.length > 0 || parsed.fileAttachments.length > 0 || parsed.skills.length > 0
@@ -1353,7 +1388,7 @@ function toUiMessages(item: ThreadItem, turnId?: string): UiMessage[] {
 
 /** Normalize a single live app-server item with the same rules used for history. */
 export function normalizeThreadItemV2(item: ThreadItem): UiMessage[] {
-  return toUiMessages(item)
+  return toUiMessages(item, 'turnId' in item && typeof item.turnId === 'string' ? item.turnId : undefined)
 }
 
 function normalizeCommandStatus(value: unknown): CommandExecutionData['status'] {

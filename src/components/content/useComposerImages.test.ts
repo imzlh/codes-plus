@@ -51,6 +51,57 @@ describe('composer images', () => {
     vi.mocked(compressComposerImage).mockReset()
   })
 
+  it('keeps an image with only a file ID sendable without a fake preview or upload', () => {
+    const images = useComposerImages()
+    const original = { imageUrls: [], imageFiles: [{ index: 0, fileId: 'opaque-image' }] }
+    images.replaceImages(original)
+    const [image] = images.selectedImages.value
+    expect(image.status).toBe('ready')
+    expect(image.name).not.toContain('opaque-image')
+    expect(images.hasIncompleteImages.value).toBe(false)
+    expect(images.previewImages.value).toEqual([])
+    expect(images.imageDraft.value).toEqual(original)
+    expect(uploadFile).not.toHaveBeenCalled()
+    images.removeImage(image.id)
+    expect(images.imageDraft.value).toEqual({ imageUrls: [] })
+  })
+
+  it('never promotes missing upload metadata from storage to a saved history attachment', () => {
+    const images = useComposerImages()
+    const restored = { imageUrls: [], incompleteImages: [{ index: 0, name: 'first.jpg', fileId: 'not-an-attachment' }] }
+    images.replaceImages(restored)
+    expect(images.hasIncompleteImages.value).toBe(true)
+    expect(images.imageDraft.value).toEqual({ imageUrls: [], incompleteImages: [{ index: 0, name: 'first.jpg' }] })
+  })
+
+  it('retains file-only images in order through failed replacement, draft recovery and gallery edits', async () => {
+    const images = useComposerImages()
+    images.replaceImages({ imageUrls: [sketchUrl], imageFiles: [
+      { index: 0, fileId: 'first' }, { index: 2, fileId: 'last' },
+    ] })
+    const first = pendingUpload()
+    images.attachImage(photo, images.selectedImages.value[0].id)
+    await first.finish(null)
+    const draft = images.imageDraft.value
+    expect(draft).toEqual({ imageUrls: [sketchUrl], imageFiles: [{ index: 2, fileId: 'last' }],
+      incompleteImages: [{ index: 0, name: photo.name }] })
+    images.replaceImages(draft)
+    expect(images.imageDraft.value).toEqual(draft)
+    expect(images.hasIncompleteImages.value).toBe(true)
+    images.removeImage(images.selectedImages.value[0].id)
+    const replacement = pendingUpload()
+    images.replacePreviewImage(0, photo)
+    await replacement.finish('/tmp/photo.png')
+    const photoUrl = '/codex-local-image?path=%2Ftmp%2Fphoto.png'
+    expect(images.imageDraft.value).toEqual({ imageUrls: [photoUrl], imageFiles: [{ index: 1, fileId: 'last' }] })
+    const last = pendingUpload()
+    images.attachImage(sketch, images.selectedImages.value[1].id)
+    await last.finish('/tmp/sketch.png')
+    expect(images.imageDraft.value).toEqual({ imageUrls: [photoUrl, sketchUrl] })
+    expect(images.hasIncompleteImages.value).toBe(false)
+    images.replaceImages({ imageUrls: [] })
+  })
+
   it('blocks sending while compressing, then uploads and retries the same WebP in selection order', async () => {
     const images = useComposerImages()
     const compression = pendingCompression()

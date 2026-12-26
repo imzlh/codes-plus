@@ -1,4 +1,4 @@
-import type { UiMessage } from '../types/codex'
+import type { HistoryImageFile, UiImageRef, UiMessage } from '../types/codex'
 import { isAbsoluteLikePath, normalizePathForUi } from '../pathUtils.js'
 
 export type TurnDraftFile = { label: string; path: string; fsPath: string }
@@ -6,6 +6,7 @@ export type TurnDraftFile = { label: string; path: string; fsPath: string }
 export type TurnDraft = {
   text: string
   imageUrls: string[]
+  imageFiles?: HistoryImageFile[]
   fileAttachments: TurnDraftFile[]
   skills: Array<{ name: string; path: string }>
 }
@@ -30,15 +31,36 @@ export function cloneTurnDraft(draft: TurnDraft): TurnDraft {
   return {
     text: draft.text,
     imageUrls: [...draft.imageUrls],
+    ...(draft.imageFiles?.length ? { imageFiles: draft.imageFiles.map(file => ({ ...file })) } : {}),
     fileAttachments: draft.fileAttachments.map((file) => ({ ...file })),
     skills: draft.skills.map((skill) => ({ ...skill })),
   }
 }
 
-export function draftFromUserMessage(message: UiMessage, cwd = ''): TurnDraft {
+/** A deferred image becomes unreadable after thread/revert. Resolve every
+ * such slot before allowing a history mutation; durable file IDs can be reused. */
+export async function draftFromUserMessage(
+  message: UiMessage,
+  cwd: string,
+  readImage: (ref: UiImageRef) => Promise<string>,
+): Promise<TurnDraft> {
+  const imageFiles: HistoryImageFile[] = []
+  const imageUrls: Array<string | Promise<string>> = []
+  for (const [index, image] of (message.images ?? []).entries()) {
+    if (typeof image === 'string') imageUrls.push(image)
+    else if (image.fileId) imageFiles.push({ index, fileId: image.fileId })
+    else imageUrls.push(readImage(image))
+  }
+  const resolvedUrls = await Promise.all(imageUrls)
+  // A remote URL can be shown in a browser but turn/start rejects it. Never
+  // discard a turn for a draft that cannot be replayed by this app-server.
+  if (resolvedUrls.some(url => !url.trim() || /^https?:/iu.test(url.trimStart()))) {
+    throw new Error('Image failed to load')
+  }
   return {
     text: message.text,
-    imageUrls: [...(message.images ?? [])],
+    imageUrls: resolvedUrls,
+    ...(imageFiles.length ? { imageFiles } : {}),
     fileAttachments: (message.fileAttachments ?? []).map((file) => ({
       label: file.label,
       path: file.path,

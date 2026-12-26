@@ -455,6 +455,14 @@
                     <span>{{ t(selectedQueueError) }}</span>
                     <button type="button" :aria-label="t('Close')" @click="dismissQueueError"><IconCodexX /></button>
                   </div>
+                  <div v-if="historyImageError" class="thread-writer-lock" role="alert">
+                    <span>{{ t('Image failed to load') }}</span>
+                    <button type="button" :aria-label="t('Close')" @click="historyImageError = false"><IconCodexX /></button>
+                  </div>
+                  <div v-else-if="historyImageRead" class="thread-writer-lock" role="status">
+                    <span>{{ t('Loading image…') }}</span>
+                    <button type="button" @click="historyImageRead.abort()">{{ t('Cancel') }}</button>
+                  </div>
                   <div v-for="edit in deferredQueueEdits.get(selectedThreadId)" :key="edit.message.id"
                     class="thread-writer-lock queue-draft-recovery" role="status">
                     <span class="truncate">{{ t('Removed from the queue') }} · {{ edit.message.text || t('Edit queued message') }}</span>
@@ -706,7 +714,11 @@
       </div>
     </div>
   </Teleport>
-  <div v-if="archivedUndoThread" class="conversation-action-toast" role="status" aria-live="polite">
+  <div v-if="forkError" class="conversation-action-toast" role="alert">
+    <span>{{ t(forkError) }}</span>
+    <button type="button" :aria-label="t('Close')" @click="forkError = ''"><IconCodexX class="size-4" /></button>
+  </div>
+  <div v-else-if="archivedUndoThread" class="conversation-action-toast" role="status" aria-live="polite">
     <span>{{ t('Thread archived') }}</span>
     <button type="button" @click="undoArchiveThread">{{ t('Undo') }}</button>
   </div>
@@ -765,6 +777,7 @@ import {
 import {
   buildExportFileName,
   buildThreadMarkdown,
+  resolveExportImages,
 } from './app/threadExport'
 import { isActiveWriterError, ThreadGoalSubmissionError, useDesktopState } from './composables/useDesktopState'
 import { useMobile } from './composables/useMobile'
@@ -781,6 +794,8 @@ import {
   createPermanentWorktree,
   createWorktree,
   createProjectlessThreadDirectory,
+  fetchThreadGeneratedImage,
+  fetchThreadUserImage,
   getGitBranchState,
   getGitRepositoryStatus,
   getWorktreeBranchOptions,
@@ -799,7 +814,7 @@ import {
   findLatestUserTurn,
   type TurnDraft,
 } from './app/turnHistoryActions'
-import type { ComposerServiceTier, ReasoningEffort, SpeedMode, UiServerRequest, UiServerRequestReply, UiThreadTokenUsage } from './types/codex'
+import type { ComposerServiceTier, ReasoningEffort, SpeedMode, UiMessage, UiServerRequest, UiServerRequestReply, UiThreadTokenUsage } from './types/codex'
 import { goalCommandAction, goalObjectiveError, type ThreadGoal, type ThreadGoalEdit, type ThreadGoalStatus } from './api/threadGoal'
 import type { ComposerDraftPayload, SubmitPayload as ThreadSubmitPayload, ThreadComposerExposed } from './components/content/ThreadComposer.vue'
 import type { ComposerHistoryMessage } from './components/content/composerInputHistory'
@@ -1033,14 +1048,19 @@ onUnmounted(onThreadPermissionSettings(pendingPermissions.receiveSettings))
 const busyGoalContexts = ref(new Set<string>())
 const goalError = ref<{ contextId: string; message: string } | null>(null)
 const goalReplacement = ref('')
+const pendingForks = new Set<string>()
+const forkError = ref('')
 const archivedUndoThread = ref<{ id: string; title: string } | null>(null)
 let archivedUndoTimer: ReturnType<typeof setTimeout> | null = null
-const threadConversationRef = ref<{ jumpToLatest: () => void } | null>(null)
+const threadConversationRef = ref<{ jumpToLatest: () => void; prepareForSubmit: () => () => void } | null>(null)
 const editingQueueIndices = new Map<string, number>()
 const deferredQueueEdits = ref(new Map<string, ThreadQueueRemoval[]>())
 const historyEdits = ref(new Map<string, HistoryMessageEditState>())
 const undoneTurnsByThreadId = ref<Record<string, UndoneTurnState[]>>({})
 const isHistoryActionInFlight = ref(false)
+const historyImageRead = shallowRef<AbortController>()
+const historyImageError = ref(false)
+let exportImageRead: AbortController | undefined
 const isRouteSyncInProgress = ref(false)
 const directoryTryInFlightKey = ref('')
 let hasPendingRouteSync = false
@@ -1250,6 +1270,17 @@ const isVirtualKeyboardOpen = computed(() => {
   return layoutViewportHeight.value - visualViewportHeight.value > 120
 })
 const isSelectedThreadInProgress = computed(() => !isHomeRoute.value && selectedThreadInProgress.value)
+function cancelHistoryReads(): void {
+  historyImageRead.value?.abort()
+  historyImageError.value = false
+  exportImageRead?.abort()
+}
+watch([selectedThreadId, routeThreadId], cancelHistoryReads, { flush: 'sync' })
+watch([isSelectedThreadInProgress, selectedThreadWriterLocked, () => draftSubmissions.isPending(selectedThreadId.value)], () => {
+  historyImageRead.value?.abort()
+  historyImageError.value = false
+}, { flush: 'sync' })
+onUnmounted(cancelHistoryReads)
 const hasRunningTasks = computed(() => isSendingMessage.value || isSelectedThreadInProgress.value
   || projectGroups.value.some(group => group.threads.some(thread => thread.inProgress)))
 const { supported: screenWakeLockSupported, unavailable: screenWakeLockUnavailable } = useScreenWakeLock(keepScreenAwake, hasRunningTasks)
@@ -1289,7 +1320,10 @@ const {
   saveTelegramConfig,
 } = useTelegramConfig()
 const { homeDirectory, loadHomeDirectory } = useHomeDirectory()
-watch(() => route.fullPath, () => { showInspectorPanel.value = false })
+watch(() => route.fullPath, () => {
+  showInspectorPanel.value = false
+  forkError.value = ''
+})
 const inspectorPlanProgress = computed(() => buildInspectorPlanProgress(filteredMessages.value))
 const showInspectorProgressSection = computed(() => inspectorPlanProgress.value !== null)
 const inspectorProgressItems = computed(() => inspectorPlanProgress.value?.items ?? [])
@@ -1671,7 +1705,7 @@ async function onExportThread(threadId: string): Promise<void> {
     await router.push({ name: 'thread', params: { threadId } })
   }
   await nextTick()
-  onExportChat()
+  if (selectedThreadId.value === threadId) await onExportChat()
 }
 
 async function performThreadAction(action: 'rename' | 'archive' | 'delete', threadId: string, title: string): Promise<void> {
@@ -1695,15 +1729,29 @@ async function undoArchiveThread(): Promise<void> {
   }
 }
 
-async function onForkThread(threadId: string): Promise<void> {
-  const nextThreadId = await forkThreadById(threadId)
-  if (!nextThreadId) return
-  if (!isHomeRoute.value) {
-    await router.push({ name: 'thread', params: { threadId: nextThreadId } })
-  } else {
-    await router.replace({ name: 'thread', params: { threadId: nextThreadId } })
+async function onForkThread(threadId: string, turnIndex?: number): Promise<void> {
+  if (pendingForks.has(threadId)) return
+  const sourceRoute = router.currentRoute.value
+  pendingForks.add(threadId)
+  forkError.value = ''
+  try {
+    const nextThreadId = turnIndex === undefined
+      ? await forkThreadById(threadId)
+      : await forkThreadFromTurn(threadId, turnIndex)
+    if (sourceRoute !== router.currentRoute.value) return
+    if (!nextThreadId) {
+      forkError.value = desktopError.value === 'Finish the current turn before forking from a response.'
+        ? desktopError.value
+        : 'Could not fork this conversation. Try again.'
+      return
+    }
+    const destination = { name: 'thread', params: { threadId: nextThreadId } }
+    if (isHomeRoute.value) await router.replace(destination)
+    else await router.push(destination)
+    if (isMobile.value) setSidebarCollapsed(true)
+  } finally {
+    pendingForks.delete(threadId)
   }
-  if (isMobile.value) setSidebarCollapsed(true)
 }
 
 function onStartNewThread(projectName: string): void {
@@ -1870,14 +1918,8 @@ async function handleServerRequestResponse(
   }
 }
 
-async function onForkThreadFromMessage(payload: { threadId: string; turnIndex: number }): Promise<void> {
-  const forkedThreadId = await forkThreadFromTurn(payload.threadId, payload.turnIndex)
-  if (!forkedThreadId) return
-  await router.push({ name: 'thread', params: { threadId: forkedThreadId } })
-  if (selectedThreadId.value !== forkedThreadId) {
-    await selectThread(forkedThreadId)
-  }
-  if (isMobile.value) setSidebarCollapsed(true)
+function onForkThreadFromMessage(payload: { threadId: string; turnIndex: number }): void {
+  if (routeThreadId.value === payload.threadId) void onForkThread(payload.threadId, payload.turnIndex)
 }
 
 function setSidebarCollapsed(nextValue: boolean): void {
@@ -2056,10 +2098,49 @@ function removeUndoneTurn(threadId: string, turnId: string): void {
   }
 }
 
+async function prepareHistoryDraft(threadId: string, message: UiMessage): Promise<TurnDraft | null> {
+  const turnId = message.turnId
+  if (!turnId || routeThreadId.value !== threadId || selectedThreadWriterLocked.value) return null
+  const controller = new AbortController()
+  historyImageError.value = false
+  try {
+    const draft = await draftFromUserMessage(message, composerCwd.value, image => {
+      historyImageRead.value = controller
+      return fetchThreadUserImage(threadId, turnId, message.id, image, controller.signal)
+    })
+    if (controller.signal.aborted || selectedThreadId.value !== threadId || routeThreadId.value !== threadId
+      || selectedThreadWriterLocked.value || !filteredMessages.value.includes(message)) return null
+    return draft
+  } catch {
+    if (!controller.signal.aborted) historyImageError.value = true
+    controller.abort()
+    return null
+  } finally {
+    historyImageRead.value = undefined
+  }
+}
+
+// Capture the reader before the optimistic prompt is inserted. A late response
+// must not move a different transcript, even after navigating away and back.
+function prepareTranscriptScroll(threadId: string, action: 'submit' | 'history'): (() => void) | undefined {
+  const conversation = threadConversationRef.value
+  if (!conversation || routeThreadId.value !== threadId) return
+  if (action === 'submit' && isSelectedThreadInProgress.value) return
+  const sourceRoute = router.currentRoute.value
+  const reveal = action === 'history' ? conversation.jumpToLatest : conversation.prepareForSubmit()
+  return () => {
+    void nextTick(() => {
+      if (sourceRoute === router.currentRoute.value && selectedThreadId.value === threadId
+        && conversation === threadConversationRef.value) reveal()
+    })
+  }
+}
+
 async function submitEditedHistoryMessage(payload: TurnDraft): Promise<void> {
   const threadId = selectedThreadId.value
   const edit = historyEdit.value
   if (!edit || edit.sending || !canSendHistoryEdit.value) return
+  const revealEdit = prepareTranscriptScroll(threadId, 'history')
   edit.draft = payload
   edit.sending = true
   isHistoryActionInFlight.value = true
@@ -2070,7 +2151,8 @@ async function submitEditedHistoryMessage(payload: TurnDraft): Promise<void> {
         edit.reverted = true
         clearUndoneTurns(threadId)
       }
-      return sendMessageToThread(threadId, payload.text, payload.imageUrls, payload.skills, payload.fileAttachments, runConfig)
+      return sendMessageToThread(threadId, payload.text, payload.imageUrls, payload.skills, payload.fileAttachments,
+        payload.imageFiles ? { ...runConfig, imageFiles: payload.imageFiles } : runConfig)
     })
     if (sent) historyEdits.value.delete(threadId)
   } catch (error) {
@@ -2078,7 +2160,7 @@ async function submitEditedHistoryMessage(payload: TurnDraft): Promise<void> {
   } finally {
     edit.sending = false
     isHistoryActionInFlight.value = false
-    if (edit.reverted && selectedThreadId.value === threadId) void nextTick(() => threadConversationRef.value?.jumpToLatest())
+    if (edit.reverted) revealEdit?.()
   }
 }
 
@@ -2108,19 +2190,22 @@ async function undoLatestTurn(): Promise<void> {
     return
   }
 
-  // Capture both the thread and cwd before the async rollback. Selection can
-  // change while the server is restoring history.
+  // A new turn can arrive while images are being read. Only undo the exact
+  // message that was last when the user invoked the action.
   const turnId = latestUser.turnId.trim()
-  const draft = draftFromUserMessage(latestUser, composerCwd.value)
+  const revealUndo = isMobile.value ? prepareTranscriptScroll(threadId, 'history') : undefined
   isHistoryActionInFlight.value = true
   try {
+    const draft = await prepareHistoryDraft(threadId, latestUser)
+    if (!draft || selectedThreadId.value !== threadId || isSelectedThreadInProgress.value || isSendingMessage.value
+      || isRollingBack.value || draftSubmissions.isPending(threadId) || latestUser !== findLatestUserTurn(filteredMessages.value)) return
     const rolledBack = await rollbackSelectedThread(turnId)
     if (!rolledBack) {
       reportHistoryActionError(desktopError.value || t('Failed to undo the latest turn.'))
       return
     }
     appendUndoneTurn({ threadId, turnId, draft })
-    if (selectedThreadId.value === threadId) scheduleMobileConversationJumpToLatest()
+    revealUndo?.()
   } finally {
     isHistoryActionInFlight.value = false
   }
@@ -2143,6 +2228,7 @@ async function redoUndoneTurn(): Promise<void> {
   }
   const hasContent = undone.draft.text.trim().length > 0
     || undone.draft.imageUrls.length > 0
+    || Boolean(undone.draft.imageFiles?.length)
     || undone.draft.fileAttachments.length > 0
     || undone.draft.skills.length > 0
   if (!hasContent) {
@@ -2163,6 +2249,7 @@ async function redoUndoneTurn(): Promise<void> {
   }
 
   const draft = cloneTurnDraft(undone.draft)
+  const revealRedo = isMobile.value ? prepareTranscriptScroll(threadId, 'history') : undefined
   isHistoryActionInFlight.value = true
   try {
     const sent = await submitWithPermissions(runConfig => sendMessageToThread(
@@ -2171,11 +2258,11 @@ async function redoUndoneTurn(): Promise<void> {
       draft.imageUrls,
       draft.skills,
       draft.fileAttachments,
-      runConfig,
+      draft.imageFiles ? { ...runConfig, imageFiles: draft.imageFiles } : runConfig,
     ))
     if (!sent) return
     removeUndoneTurn(threadId, undone.turnId)
-    scheduleMobileConversationJumpToLatest()
+    revealRedo?.()
   } catch (error) {
     reportHistoryActionError(error instanceof Error ? error.message : t('Failed to redo the undone turn'))
   } finally {
@@ -2189,11 +2276,12 @@ async function onContinueInterruptedTurn(source: 'manual' | 'restart'): Promise<
     || draftSubmissions.isPending(threadId) || isGoalBusy.value || isHistoryActionInFlight.value) return
   if (source === 'manual' && !canResumeManuallyInterruptedTurn.value) return
   if (source === 'restart' && (!selectedInterruptedTurnId.value || selectedManualInterruptedTurnId.value)) return
+  const revealPrompt = prepareTranscriptScroll(threadId, 'submit')
   try {
     const sent = await submitWithPermissions(runConfig => continueInterruptedTurn(t('Continue the interrupted task from where you left off.'), runConfig))
     if (sent) {
       clearUndoneTurns(threadId)
-      if (selectedThreadId.value === threadId) scheduleMobileConversationJumpToLatest()
+      revealPrompt?.()
     }
   } catch (error) {
     if (!isActiveWriterError(error)) desktopError.value = error instanceof Error ? error.message : t('Failed to send message')
@@ -2237,7 +2325,7 @@ async function submitThreadMessage(payload: ThreadSubmitPayload): Promise<boolea
   }
   const threadId = selectedThreadId.value
   if (!threadId) return false
-  if (!isSelectedThreadInProgress.value || payload.mode !== 'steer') scheduleMobileConversationJumpToLatest()
+  const revealPrompt = prepareTranscriptScroll(threadId, 'submit')
   const queueInsertIndex = payload.mode === 'queue' ? editingQueueIndices.get(threadId) : undefined
   const sent = await submitWithPermissions(runConfig => sendMessageToThread(
     threadId,
@@ -2252,18 +2340,27 @@ async function submitThreadMessage(payload: ThreadSubmitPayload): Promise<boolea
     },
   ))
   if (!sent) return false
+  revealPrompt?.()
   clearUndoneTurns(threadId)
   editingQueueIndices.delete(threadId)
   return true
 }
 
-function onEditHistoryMessage(payload: { messageId: string; turnId: string; draft: TurnDraft }): void {
+async function onEditHistoryMessage(payload: { messageId: string; turnId: string }): Promise<void> {
   const threadId = selectedThreadId.value
-  if (isHomeRoute.value || !threadId || !payload.turnId.trim() || historyEdit.value || draftSubmissions.isPending(threadId)) return
+  if (isHomeRoute.value || !threadId || !payload.turnId.trim() || historyEdit.value || isHistoryActionInFlight.value
+    || isRollingBack.value || draftSubmissions.isPending(threadId)) return
   const message = filteredMessages.value.find((candidate) => candidate.role === 'user'
     && candidate.id === payload.messageId && candidate.turnId === payload.turnId)
   if (!message) return
-  historyEdits.value.set(threadId, { ...payload, reverted: false, sending: false })
+  isHistoryActionInFlight.value = true
+  try {
+    const draft = await prepareHistoryDraft(threadId, message)
+    if (!draft || selectedThreadId.value !== threadId || historyEdit.value || draftSubmissions.isPending(threadId)) return
+    historyEdits.value.set(threadId, { ...payload, draft, reverted: false, sending: false })
+  } finally {
+    isHistoryActionInFlight.value = false
+  }
 }
 
 async function onEditQueuedMessage(messageId: string): Promise<void> {
@@ -2322,25 +2419,6 @@ function restoreQueuedDraft(edit: ThreadQueueRemoval, confirmed = false): void {
   setSelectedCollaborationMode(message.collaborationMode)
   composer.hydrateDraft(payload)
   dismissQueuedDraft(edit)
-}
-
-
-function scheduleMobileConversationJumpToLatest(): void {
-  if (!isMobile.value || isHomeRoute.value) return
-
-  const jumpToLatest = () => {
-    threadConversationRef.value?.jumpToLatest()
-  }
-
-  jumpToLatest()
-  void nextTick(() => {
-    jumpToLatest()
-    if (typeof window === 'undefined') return
-    window.requestAnimationFrame(() => {
-      jumpToLatest()
-      window.requestAnimationFrame(jumpToLatest)
-    })
-  })
 }
 
 function onSelectNewThreadFolder(cwd: string): void {
@@ -2891,7 +2969,7 @@ async function onComposerCommand(command: ComposerSlashCommand): Promise<void> {
       return
     }
     case 'export':
-      onExportChat()
+      await onExportChat()
       return
     case 'prompt':
       if (isHomeRoute.value) {
@@ -2938,29 +3016,41 @@ function onRetryTurn(turnId?: string): void {
   const failedUserMessage = failedPrompt.value
   if (failedUserMessage?.turnId !== stableTurnId) return
 
-  onEditHistoryMessage({
+  void onEditHistoryMessage({
     messageId: failedUserMessage.id,
     turnId: stableTurnId,
-    draft: draftFromUserMessage(failedUserMessage, composerCwd.value),
   })
 }
 
-function onImplementPlan(payload: { turnId: string }): void {
-  if (isHomeRoute.value || !selectedThreadId.value || selectedThreadWriterLocked.value || !permissionsReady.value) return
+async function onImplementPlan(payload: { turnId: string }): Promise<void> {
+  const threadId = selectedThreadId.value
+  if (isHomeRoute.value || !threadId || selectedThreadWriterLocked.value || !permissionsReady.value) return
+  const revealPrompt = prepareTranscriptScroll(threadId, 'submit')
   setSelectedCollaborationMode('default')
-  scheduleMobileConversationJumpToLatest()
-  void submitWithPermissions(runConfig => sendMessageToThread(selectedThreadId.value, 'Implement', [], [], [], runConfig)).catch(() => {
+  try {
+    const sent = await submitWithPermissions(runConfig => sendMessageToThread(threadId, 'Implement', [], [], [], runConfig))
+    if (sent) revealPrompt?.()
+  } catch {
     // The shared send path already reports the failure or locks the thread.
-  })
+  }
 }
 
 
-function onExportChat(): void {
+async function onExportChat(): Promise<void> {
   if (route.name !== 'thread' || typeof document === 'undefined') return
   const thread = selectedThread.value
-  if (!thread || filteredMessages.value.length === 0) return
+  if (!thread || routeThreadId.value !== thread.id || filteredMessages.value.length === 0) return
   const exportedAt = new Date()
-  const markdown = buildThreadMarkdown(thread, filteredMessages.value, exportedAt)
+  exportImageRead?.abort()
+  const controller = new AbortController()
+  exportImageRead = controller
+  const exportMessages = await resolveExportImages(filteredMessages.value, {
+    user: (turnId, itemId, image) => fetchThreadUserImage(thread.id, turnId, itemId, image, controller.signal),
+    generated: (turnId, itemId) => fetchThreadGeneratedImage(thread.id, turnId, itemId, controller.signal),
+  }, controller.signal)
+  if (exportImageRead === controller) exportImageRead = undefined
+  if (!exportMessages || controller.signal.aborted) return
+  const markdown = buildThreadMarkdown(thread, exportMessages, exportedAt)
   const fileName = buildExportFileName(thread.title, exportedAt)
   const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' })
   const objectUrl = URL.createObjectURL(blob)
@@ -3363,7 +3453,6 @@ async function submitFirstMessageForNewThread(
     pendingPermissions.consume(runConfig.permissionOverrides)
     if (homeDraftRevision !== revision) return true
     await router.replace({ name: 'thread', params: { threadId } })
-    scheduleMobileConversationJumpToLatest()
     return true
   } catch (error) {
     if (goalDraft && error instanceof ThreadGoalSubmissionError) {
@@ -3404,7 +3493,6 @@ async function onTryDirectoryItem(payload: DirectoryTryItemPayload): Promise<voi
     const threadId = await sendMessageToNewThread(text, targetCwd, [], skills, [], runConfig)
     if (!threadId || route.fullPath !== routeFullPathAtSubmit) return
     await router.replace({ name: 'thread', params: { threadId } })
-    scheduleMobileConversationJumpToLatest()
   } catch {
     // Error is already reflected in shared thread state.
   } finally {
