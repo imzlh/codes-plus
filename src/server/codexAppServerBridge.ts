@@ -165,6 +165,26 @@ const DEFAULT_API_PERF_MS_THRESHOLD = 300
 const DEFAULT_API_PERF_BODY_MB_THRESHOLD = 1
 const MB_DIVISOR = 1024 * 1024
 
+type SsePerfMethodStats = { frames: number; bytes: number }
+
+export function formatSsePerfSummary(input: {
+  notificationFrames: number
+  notificationBytes: number
+  wireBytes: number
+  mediaEvents: number
+  mediaQueued: number
+  queueOverflows: number
+  closeReason: string
+  methods: ReadonlyMap<string, SsePerfMethodStats>
+}): string {
+  const methods = [...input.methods.entries()]
+    .sort((left, right) => right[1].bytes - left[1].bytes)
+    .slice(0, 8)
+    .map(([method, stats]) => `${method}:${stats.frames}/${stats.bytes}`)
+    .join(',') || 'none'
+  return `[codex-api-sse] frames=${input.notificationFrames}, wireMB=${(input.wireBytes / MB_DIVISOR).toFixed(1)}, scheduledMB=${(input.notificationBytes / MB_DIVISOR).toFixed(1)}, media=${input.mediaEvents}, mediaQueued=${input.mediaQueued}, queueOverflows=${input.queueOverflows}, reason=${input.closeReason}, methods=${methods}`
+}
+
 type SessionRecoveredFileChange = {
   path: string
   operation: 'add' | 'delete' | 'update'
@@ -6571,6 +6591,21 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         let blocked = false
         let readyDrained = false
         let closed = false
+        const ssePerf = API_PERF_LOGGING_ENABLED ? {
+          notificationFrames: 0,
+          notificationBytes: 0,
+          mediaEvents: 0,
+          mediaQueued: 0,
+          queueOverflows: 0,
+          closeReason: 'client',
+          methods: new Map<string, SsePerfMethodStats>(),
+        } : null
+        let ssePerfLogged = false
+        const logSsePerf = (): void => {
+          if (!ssePerf || ssePerfLogged) return
+          ssePerfLogged = true
+          console.info(formatSsePerfSummary({ ...ssePerf, wireBytes: responseBodyBytes }))
+        }
 
         function writeFrame(frame: string): void {
           // Backpressure still accepts this frame. Queue only subsequent frames.
@@ -6601,13 +6636,26 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
           }
           const bytes = Buffer.byteLength(frame)
           if (pending.length >= SSE_PENDING_FRAME_LIMIT || pendingBytes + bytes > SSE_PENDING_BYTES_LIMIT) {
-            endStream()
+            if (ssePerf) { ssePerf.queueOverflows++; ssePerf.closeReason = 'frame_or_byte_limit' }
+            endStream('frame_or_byte_limit')
             return
           }
           pending.push({ frame, bytes })
           pendingBytes += bytes
         }
-        const batch = createSseNotificationBatch((notification) => writeSse(`data: ${JSON.stringify(notification)}\n\n`))
+        const batch = createSseNotificationBatch((notification) => {
+          const frame = `data: ${JSON.stringify(notification)}\n\n`
+          if (ssePerf) {
+            const bytes = Buffer.byteLength(frame)
+            ssePerf.notificationFrames++
+            ssePerf.notificationBytes += bytes
+            const current = ssePerf.methods.get(notification.method) ?? { frames: 0, bytes: 0 }
+            current.frames++
+            current.bytes += bytes
+            ssePerf.methods.set(notification.method, current)
+          }
+          writeSse(frame)
+        })
         const encode = url.searchParams.get('projection') === '1' ? createSseSnapshotEncoder() : null
         const deferDiff = url.searchParams.get('deferDiff') === '1'
         // Only an asynchronous image write holds up delivery. Keep snapshot
@@ -6641,7 +6689,14 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
           if (!media && !waiting.length) return deliver(event)
           const bytes = media ? 0 : Buffer.byteLength(JSON.stringify(event))
           if (waiting.length >= SSE_PENDING_FRAME_LIMIT || waitingBytes + bytes > SSE_PENDING_BYTES_LIMIT
-            || (media && waitingMedia >= SSE_PENDING_MEDIA_LIMIT)) return endStream()
+            || (media && waitingMedia >= SSE_PENDING_MEDIA_LIMIT)) {
+            if (ssePerf) {
+              ssePerf.queueOverflows++
+              ssePerf.closeReason = media && waitingMedia >= SSE_PENDING_MEDIA_LIMIT ? 'media_limit' : 'frame_or_byte_limit'
+            }
+            return endStream(ssePerf?.closeReason ?? 'frame_or_byte_limit')
+          }
+          if (ssePerf && media) ssePerf.mediaEvents++
           if (media) {
             let pendingImage = mediaProjections.get(event)
             if (!pendingImage) {
@@ -6649,12 +6704,13 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
               mediaProjections.set(event, pendingImage)
             }
             waitingMedia++
+            if (ssePerf) ssePerf.mediaQueued++
             waiting.push({ event: pendingImage, bytes })
           } else {
             waitingBytes += bytes
             waiting.push({ event, bytes })
           }
-          if (waiting.length === 1) void flushMedia().catch(endStream)
+          if (waiting.length === 1) void flushMedia().catch(() => endStream('media_error'))
         })
         const heartbeat = setInterval(() => {
           batch.flush()
@@ -6664,6 +6720,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         function close(): void {
           if (closed) return
           closed = true
+          logSsePerf()
           pending.length = 0
           waiting.length = 0
           pendingBytes = 0
@@ -6677,8 +6734,9 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
           unsubscribe()
           stopExternalThreadEventsIfUnused()
         }
-        function endStream(): void {
+        function endStream(reason = 'server_close'): void {
           if (closed) return
+          if (ssePerf) ssePerf.closeReason = reason
           if (readyDrained && !blocked) batch.flush()
           close()
           try {

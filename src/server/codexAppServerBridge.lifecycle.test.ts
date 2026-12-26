@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createSseNotificationDecoder } from '../api/sseNotificationProjection'
-import { createCodexBridgeMiddleware } from './codexAppServerBridge'
+import { createCodexBridgeMiddleware, formatSsePerfSummary } from './codexAppServerBridge'
 
 const keeperMode = vi.hoisted(() => ({ enabled: false }))
 vi.mock('node:child_process', () => ({ spawn: () => new FakeCli() }))
@@ -12,6 +12,39 @@ const files = vi.hoisted(() => new Map<string, string>())
 const watchDirectory = vi.hoisted(() => vi.fn((_directory: string, _options: unknown, _notify: (event: string, name: string) => void) =>
   Object.assign(new EventEmitter(), { close: vi.fn() })))
 const mediaDirectory = vi.hoisted(() => vi.fn(async () => {}))
+
+describe('SSE performance summary', () => {
+  it('reports aggregate wire size and only method names, never payload text', () => {
+    const summary = formatSsePerfSummary({
+      notificationFrames: 3,
+      notificationBytes: 1234,
+      wireBytes: 4567,
+      mediaEvents: 2,
+      mediaQueued: 2,
+      queueOverflows: 1,
+      closeReason: 'media_limit',
+      methods: new Map([
+        ['item/agentMessage/delta', { frames: 2, bytes: 1200 }],
+        ['item/completed', { frames: 1, bytes: 34 }],
+      ]),
+    })
+    expect(summary).toContain('[codex-api-sse]')
+    expect(summary).toContain('wireMB=0.0')
+    expect(summary).toContain('reason=media_limit')
+    expect(summary).toContain('item/agentMessage/delta:2/1200')
+    expect(summary).not.toContain('secret payload')
+  })
+
+  it('keeps SSE summary logging disabled by default', async () => {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {})
+    const bridge = createBridge()
+    await request(bridge, 'events', undefined, { deferTermination: true })
+    bridge.closeEventStreams()
+    expect(info.mock.calls.some(([value]) => String(value).includes('[codex-api-sse]'))).toBe(false)
+    info.mockRestore()
+  })
+})
+
 vi.mock('node:fs/promises', () => ({
   mkdir: mediaDirectory,
   readFile: async (path: string) => files.get(path) ?? '{}',
