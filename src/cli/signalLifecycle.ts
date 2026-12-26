@@ -4,7 +4,7 @@ import type { ServerInstance } from '../server/httpServer.js'
 export function createDrainingHttpServer(listener: RequestListener, options: {
   rpc?: ServerInstance['rpc']
   closeEventStreams: () => void
-  dispose: () => void
+  dispose: () => void | Promise<void>
   drainMs?: number
 }) {
   let accepting = true
@@ -59,7 +59,7 @@ export function createDrainingHttpServer(listener: RequestListener, options: {
         // Bun's close callback can also wait for idle keep-alive sockets.
         await Promise.all([waitForRequests(), rpcDrained])
       } finally {
-        options.dispose()
+        await options.dispose()
       }
     })
     return shutdownPromise

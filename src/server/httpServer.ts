@@ -7,7 +7,7 @@ import { createAuthSession } from './authMiddleware.js'
 import { createLocalResourceMiddleware } from './localResourceMiddleware.js'
 import { createRpcWebSocket } from './rpcWs.js'
 import { createFrontendStaticMiddleware } from './frontendStatic.js'
-import { API_PERF_LOGGING_ENABLED } from './codexAppServerBridge.js'
+import { API_PERF_LOGGING_ENABLED, flushApiPerfDiagnostics, logApiPerf } from './apiPerfDiagnostics.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const distDir = join(__dirname, '..', '..', 'dist')
@@ -21,7 +21,7 @@ export type ServerInstance = {
   app: Express
   rpc: ReturnType<typeof createRpcWebSocket>
   closeEventStreams: () => void
-  dispose: () => void
+  dispose: () => Promise<void>
 }
 
 function renderFrontendMissingHtml(message: string, details?: string[]): string {
@@ -47,7 +47,10 @@ export function createServer(options: ServerOptions = {}): ServerInstance {
   const app = express()
   const bridge = createCodexBridgeMiddleware()
   const authSession = options.password ? createAuthSession(options.password) : null
-  const rpc = createRpcWebSocket(bridge.dispatchRpc, authSession?.isRequestAuthorized, { enabled: API_PERF_LOGGING_ENABLED })
+  const rpc = createRpcWebSocket(bridge.dispatchRpc, authSession?.isRequestAuthorized, {
+    enabled: API_PERF_LOGGING_ENABLED,
+    log: logApiPerf,
+  })
 
   // 1. Auth middleware (if password is set)
   if (authSession) {
@@ -58,7 +61,7 @@ export function createServer(options: ServerOptions = {}): ServerInstance {
   app.use(bridge)
 
   // 3. Local file/image browsing endpoints shared with the Vite dev server.
-  const localResources = createLocalResourceMiddleware({ enabled: API_PERF_LOGGING_ENABLED })
+  const localResources = createLocalResourceMiddleware({ enabled: API_PERF_LOGGING_ENABLED, log: logApiPerf })
   app.use((req, res, next) => localResources(req, res, next))
 
   const hasFrontendAssets = existsSync(spaEntryFile)
@@ -96,11 +99,12 @@ export function createServer(options: ServerOptions = {}): ServerInstance {
     app,
     rpc,
     closeEventStreams: () => bridge.closeEventStreams(),
-    dispose: () => {
+    dispose: async () => {
       void rpc.drain(0)
       localResources.flushTrafficDiagnostics?.()
       localResources.dispose?.()
       bridge.dispose()
+      await flushApiPerfDiagnostics()
     },
   }
 }

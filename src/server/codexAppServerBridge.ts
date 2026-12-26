@@ -21,6 +21,7 @@ import { RuntimeTurns } from './runtimeTurns.js'
 import { watchExternalThreadEvents } from './externalThreadEvents.js'
 import { createSseNotificationBatch } from './sseNotificationBatch.js'
 import { createSseSnapshotEncoder, projectBrowserNotification } from './sseNotificationProjection.js'
+import { API_PERF_LOGGING_ENABLED, logApiPerf } from './apiPerfDiagnostics.js'
 import { DeferredDiffStore } from './deferredDiffStore.js'
 import { projectDiffNotification, projectDiffPage } from './deferredDiffProjection.js'
 import { hasToolImages, projectThreadToolItems, resolveToolImages, splitToolImages, ToolNotificationPreview } from './toolOutputProjection.js'
@@ -52,7 +53,6 @@ import { normalizeQueuedPermissionOverrides } from '../queuedPermissions.js'
 import { isAbsoluteLikePath } from '../pathUtils.js'
 import {
   ENV_KEYS,
-  readBooleanEnvConfig,
   readFirstTrimmedEnv,
   readIntegerEnv,
   readNumberEnvConfig,
@@ -811,7 +811,6 @@ async function mergeSessionSkillInputsIntoThreadResult(
   }
 }
 
-export const API_PERF_LOGGING_ENABLED = readBooleanEnvConfig(ENV_KEYS.apiPerfLogging, false)
 const SSE_PENDING_FRAME_LIMIT = 256
 const SSE_PENDING_BYTES_LIMIT = 512 * 1024
 const SSE_PENDING_MEDIA_LIMIT = 8
@@ -6591,7 +6590,6 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
       ? parsedContentLength
       : null
     let responseBodyBytes = 0
-    let rpcMethod: string | null = null
     const originalWrite = res.write.bind(res)
     const originalEnd = res.end.bind(res)
     res.write = ((chunk: unknown, encoding?: unknown, cb?: unknown) => {
@@ -6613,8 +6611,10 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
       const shouldLog = durationMs > API_PERF_MS_THRESHOLD || bodyMbValue > API_PERF_BODY_MB_THRESHOLD
       if (!shouldLog) return
       didLog = true
-      const rpcPart = rpcMethod ? `, rpcMethod=${rpcMethod}` : ''
-      console.info(`[codex-api-perf] ${requestMethod} ${requestPath} -> ${res.statusCode} (${durationMs}ms, bodyMB=${bodyMbValue.toFixed(1)}${rpcPart})`)
+      const safeMethod = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].includes(requestMethod)
+        ? requestMethod
+        : 'OTHER'
+      void logApiPerf(`[codex-api-perf] api method=${safeMethod} status=${res.statusCode} durationMs=${durationMs} bodyMB=${bodyMbValue.toFixed(1)}`)
     }
     res.once('finish', logApiRequestDuration)
     res.once('close', logApiRequestDuration)
@@ -6655,7 +6655,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         const logSsePerf = (): void => {
           if (!ssePerf || ssePerfLogged) return
           ssePerfLogged = true
-          console.info(formatSsePerfSummary({ ...ssePerf, wireBytes: responseBodyBytes }))
+          void logApiPerf(formatSsePerfSummary({ ...ssePerf, wireBytes: responseBodyBytes }))
         }
 
         function writeFrame(frame: string): void {
@@ -6884,8 +6884,6 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         if (payload != null && API_PERF_LOGGING_ENABLED) {
           requestBodyBytes = Buffer.byteLength(JSON.stringify(payload), 'utf8')
         }
-        const method = asRecord(payload)?.method
-        rpcMethod = typeof method === 'string' ? method : null
         const reply = await dispatchRpc(payload)
         setJson(res, reply.status, reply.body)
         return
