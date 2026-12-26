@@ -10,7 +10,7 @@
 
 </div>
 
-**CodeS Plus** 是 [CodeS](https://github.com/Apricity7117/CodeS) 的升级版（fork），由社区独立维护，非 OpenAI 官方客户端。Web 服务和 `codex app-server` 运行在项目所在的电脑上。你可以从浏览器继续已有会话，查看命令输出和文件变更，也可以在手机上处理审批。
+**CodeS Plus** 是 [imzlh](https://github.com/imzlh) 独立维护的 [CodeS](https://github.com/Apricity7117/CodeS) 升级版（fork），非 OpenAI 官方客户端。Web 服务和 `codex app-server` 运行在项目所在的电脑上。你可以从浏览器继续已有会话，查看命令输出和文件变更，也可以在手机上处理审批。
 
 ## 快速开始
 
@@ -140,8 +140,8 @@ bun run build      # 类型检查后生成 dist/ 和预压缩的静态资源
 
 [项目结构](./PROJECT_SPEC.md) · [CLI 与后台续跑测试](./docs/tests/cli-runtime.md) · [会话和 Git 测试](./docs/tests/threads-git.md) · [界面回归测试](./docs/tests/ui-regressions.md)
 
-## 来源与许可
+## 维护者、来源与许可
 
-[CodeS Plus](https://github.com/imzlh/codes-plus) 从 [Apricity7117/CodeS](https://github.com/Apricity7117/CodeS) 分支而来。上游项目基于 [friuns2/codex-mobile](https://github.com/friuns2/codex-mobile)。感谢原作者和上游贡献者。
+[CodeS Plus](https://github.com/imzlh/codes-plus) 由 [imzlh](https://github.com/imzlh) 维护，直接上游是 [Apricity7117/CodeS](https://github.com/Apricity7117/CodeS)。
 
-[MIT License](./LICENSE) · Copyright 2026 Pavel Voronin, Igor Levochkin
+CodeS 基于 Pavel Voronin 和 Igor Levochkin 开发的 [friuns2/codex-mobile](https://github.com/friuns2/codex-mobile)。CodeS Plus 沿用 [MIT 许可证](./LICENSE)，保留原项目的版权声明。
