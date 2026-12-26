@@ -16,9 +16,23 @@ import type {
   UiPlanStep,
   UiProjectGroup,
   UiThread,
+  UiThreadRuntimeStatus,
+  UiToolCallData,
+  UiCollabAgentState,
+  UiCollabAgentStatus,
+  UiSubAgentActivity,
+  UiSubAgentActivityKind,
+  UiSubAgentGroup,
+  UiSubAgentGroupStatus,
 } from '../../types/codex'
-import { normalizePathForComparison, normalizePathForUi, toHistoryProjectName } from '../../pathUtils.js'
-import { formatTurnDuration } from '../../utils/turnDuration'
+import { getPathLeafName, isAbsoluteLikePath, normalizePathForComparison, normalizePathForUi, toHistoryProjectName } from '../../pathUtils.js'
+import { inlineGeneratedImageUrl, normalizeFileUrlToPath, toRenderableImageUrl } from '../../utils/imageUrls'
+import { formatTurnDuration, readTimestampMs } from '../../utils/turnDuration'
+import { sortThreads, threadTimestamp, type ThreadSortMode } from '../../utils/threadOrder'
+import { activityTurnKey, findWorkedAnswerIndex, isImageGeneration, normalizeCommandActions, transcriptItemKey } from '../../utils/turnActivity'
+import { parseTurnDiff, readDeferredDiff } from '../../composables/turnDiff'
+import { countFileChangeLines } from '../../utils/fileChangeCounts'
+import { normalizeTurnError, turnErrorMessage } from '../threadErrors'
 
 function toIso(seconds: number): string {
   return new Date(seconds * 1000).toISOString()
@@ -32,41 +46,62 @@ function toRawPayload(value: unknown): string {
   }
 }
 
-const FILE_ATTACHMENT_LINE = /^##\s+(.+?):\s+(.+?)\s*$/
-const FILES_MENTIONED_MARKER = /^#\s*files mentioned by the user\s*:?\s*$/i
-const ASSISTANT_FILE_CHANGE_HEADING = /^(?:#{1,6}\s*)?(?:本次修改文件(?:和操作)?(?:如下)?|修改文件和操作)\s*[:：]?\s*$/u
-
-function extractFileAttachments(value: string): UiFileAttachment[] {
-  const markerIdx = value.split('\n').findIndex((line) => FILES_MENTIONED_MARKER.test(line.trim()))
-  if (markerIdx < 0) return []
-  const lines = value.split('\n').slice(markerIdx + 1)
-  const attachments: UiFileAttachment[] = []
-  for (const line of lines) {
-    const trimmed = line.trim()
-    if (!trimmed) continue
-    const m = trimmed.match(FILE_ATTACHMENT_LINE)
-    if (!m) break
-    const label = m[1]?.trim()
-    const path = m[2]?.trim().replace(/\s+\((?:lines?\s+\d+(?:-\d+)?)\)\s*$/, '')
-    if (label && path) attachments.push({ label, path })
-  }
-  return attachments
+function hasDeferredOutput(item: Record<string, unknown>): boolean {
+  return item.outputDeferred === true
 }
 
-function extractCodexUserRequestText(value: string): string {
-  const markerRegex = /(?:^|\n)\s{0,3}#{0,6}\s*my request for codex\s*:?\s*/giu
-  const matches = Array.from(value.matchAll(markerRegex))
-  if (matches.length === 0) {
-    return value.trim()
-  }
+const FILES_MENTIONED_MARKER = '# Files mentioned by the user:'
+const FILE_ATTACHMENT_LINE = /^## (.+?): (.+)$/u
+const ASSISTANT_FILE_CHANGE_HEADING = /^(?:#{1,6}\s*)?(?:本次修改文件(?:和操作)?(?:如下)?|修改文件和操作)\s*[:：]?\s*$/u
 
-  const lastMatch = matches.at(-1)
-  if (!lastMatch || typeof lastMatch.index !== 'number') {
-    return value.trim()
+// Both turn/start and turn/steer prepend this envelope to a single text input.
+// Never scan the request body: a quoted example could become an attachment on redo.
+function parseAttachmentEnvelope(value: string): { request: string; attachments: UiFileAttachment[] } | null {
+  if (!value?.startsWith(FILES_MENTIONED_MARKER)) return null
+  const lines = value.split('\n')
+  if (lines[0].trimEnd() !== FILES_MENTIONED_MARKER) return null
+  const attachments: UiFileAttachment[] = []
+  for (let index = 1; index < lines.length; index++) {
+    const line = lines[index].trimEnd()
+    if (!line) continue
+    if (line === '## My request for Codex:') {
+      if (!attachments.length) return null
+      return { attachments, request: lines.slice(index + 1).join('\n').trim() }
+    }
+    const match = line.match(FILE_ATTACHMENT_LINE)
+    if (!match) return null
+    const label = match[1]?.trim()
+    const path = match[2]?.trim().replace(/\s+\((?:lines?\s+\d+(?:-\d+)?)\)\s*$/, '')
+    if (!label || !path) return null
+    // Relative file mentions use their filename; an arbitrary heading such
+    // as "## Design: notes" does not identify a file to attach.
+    if (!isAbsoluteLikePath(path) && label !== path && label !== getPathLeafName(path)) return null
+    attachments.push({ label, path })
   }
+  return null
+}
 
-  const markerOffset = lastMatch.index + lastMatch[0].length
-  return value.slice(markerOffset).trim()
+function isUploadedImage({ path, label }: UiFileAttachment): boolean {
+  if (!isAbsoluteLikePath(path)) return false
+  const uploaded = path.replace(/\\/gu, '/').match(/\/codes-uploads\/f-[a-z0-9]+\/([^/]+\.(?:png|jpe?g|gif|webp|avif|bmp|svg))$/iu)
+  return uploaded?.[1] === label
+}
+
+function attachmentPreview(value: string): string {
+  const envelope = parseAttachmentEnvelope(value)
+  if (!envelope) return value
+  const { request, attachments } = envelope
+  if (request) return request
+  return attachments.some(isUploadedImage) ? '[Image]' : attachments[0]?.label ?? value
+}
+
+function parseAutomationHeartbeat(value: string): { automationId: string; instructions: string } | null {
+  const match = /^<codex_automation>\s*<automation_id>([^<]*)<\/automation_id>\s*<current_time_iso>[^<]*<\/current_time_iso>\s*<instructions>([\s\S]*?)<\/instructions>\s*<\/codex_automation>\s*$/u.exec(value.trim())
+  if (!match) return null
+  const decode = (text: string) => text.replace(/&lt;/gu, '<').replace(/&gt;/gu, '>').replace(/&amp;/gu, '&')
+  const automationId = decode(match[1] ?? '').trim()
+  const instructions = decode(match[2] ?? '').trim()
+  return automationId && instructions ? { automationId, instructions } : null
 }
 
 function toLocalImageUrl(path: string): string {
@@ -76,17 +111,548 @@ function toLocalImageUrl(path: string): string {
 function toImageGenerationUrl(value: string): string {
   const trimmed = value.trim()
   if (!trimmed) return ''
-  if (
-    trimmed.startsWith('data:') ||
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('/codex-local-image?')
-  ) {
-    return trimmed
+  if (/^https?:\/\//iu.test(trimmed)) {
+    try {
+      const url = new URL(trimmed)
+      if (url.hostname && (url.protocol === 'http:' || url.protocol === 'https:')) return trimmed
+    } catch {}
+    return ''
   }
-  const compact = trimmed.replace(/\s+/gu, '')
-  if (!/^[A-Za-z0-9+/]+={0,2}$/u.test(compact)) return ''
-  return `data:image/png;base64,${compact}`
+  if (trimmed.startsWith('/codex-local-image?')) return trimmed
+  return inlineGeneratedImageUrl(trimmed) ?? ''
+}
+
+function hasImageGenerationOutput(item: Record<string, unknown>): boolean {
+  const path = item.type === 'imageView' ? item.path : item.savedPath ?? item.saved_path
+  if (typeof path === 'string' && path.trim()) return true
+  if (typeof item.fileId === 'string' && item.fileId.trim()) return true
+  return typeof item.result === 'string' && !!toImageGenerationUrl(item.result)
+}
+
+function imageGenerationStatus(item: Record<string, unknown>): UiToolCallData['status'] {
+  const status = typeof item.status === 'string' ? item.status.trim().toLowerCase() : ''
+  if (['cancelled', 'canceled', 'interrupted', 'aborted'].includes(status)) return 'interrupted'
+  if (status === 'failed' || status === 'error' || item.failure) return 'failed'
+  if (['in_progress', 'inprogress', 'generating', 'pending', 'queued', 'running'].includes(status)) return 'inProgress'
+  if (status === 'completed' || status === 'complete' || item.completedAtMs != null || hasImageGenerationOutput(item)) return 'completed'
+  return 'inProgress'
+}
+
+function hasGeneratedImageReference(item: Record<string, unknown>, turnId?: string): boolean {
+  if (item.type !== 'imageGeneration' && item.type !== 'image_generation') return false
+  if (typeof item.fileId === 'string' && item.fileId.trim()) return true
+  const ref = item.imageRef as Record<string, unknown> | undefined
+  // The reference indicates a deferred result. Only the enclosing message
+  // supplies coordinates for thread/images/read, never the nested payload.
+  return ref?.index === 0 && typeof ref.itemId === 'string' && !!ref.itemId.trim() && ref.itemId === item.id
+    && typeof ref.turnId === 'string' && !!ref.turnId.trim()
+    && (turnId === undefined || ref.turnId === turnId)
+    && (item.turnId == null || ref.turnId === item.turnId)
+}
+
+function imageGenerationMessage(id: string, item: Record<string, unknown>, turnId?: string): UiMessage {
+  const status = imageGenerationStatus(item)
+  const prompt = item.revisedPrompt ?? item.revised_prompt
+  const toolCall: UiToolCallData = {
+    kind: 'generic', name: 'Image generation', status,
+    ...(typeof prompt === 'string' && prompt ? { detail: prompt } : {}),
+    ...(item.failure ? { output: toRawPayload(item.failure) } : {}),
+  }
+  if (status === 'completed') {
+    const path = item.type === 'imageView' ? item.path : item.savedPath ?? item.saved_path
+    const url = typeof path === 'string' && path.trim()
+      ? toLocalImageUrl(path.trim())
+      : typeof item.result === 'string' ? toImageGenerationUrl(item.result) : ''
+    if (url) {
+      return { id, role: 'assistant', text: '', images: [url], messageType: 'imageView', generatedImage: true, toolCall }
+    }
+  }
+  const generatedImageRef = status === 'completed' && hasGeneratedImageReference(item, turnId)
+  return {
+    id, role: 'system', text: toolCall.name, messageType: 'imageGeneration', toolCall,
+    ...(generatedImageRef ? { generatedImageRef: true } : {}),
+  }
+}
+
+function normalizeSubAgentActivityKind(value: unknown): UiSubAgentActivity['kind'] | null {
+  return value === 'started' || value === 'interacted' || value === 'interrupted' || value === 'completed'
+    ? value
+    : null
+}
+
+function displaySubAgentName(agentPath: string): string | null {
+  const leaf = agentPath
+    .split('/')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0 && part !== 'root')
+    .at(-1)
+    ?.replace(/[_-]+/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .toLowerCase()
+  return leaf ? leaf[0].toUpperCase() + leaf.slice(1) : null
+}
+
+function displaySubAgentStatus(kind: UiSubAgentActivityKind): NonNullable<UiSubAgentActivity['displayStatus']> {
+  const statuses: Record<UiSubAgentActivityKind, NonNullable<UiSubAgentActivity['displayStatus']>> = {
+    started: 'active',
+    interacted: 'updated',
+    interrupted: 'interrupted',
+    completed: 'completed',
+  }
+  return statuses[kind]
+}
+
+function normalizeSubAgentActivity(item: ThreadItem): UiSubAgentActivity | null {
+  const raw = item as unknown as Record<string, unknown>
+  const kind = normalizeSubAgentActivityKind(raw.kind)
+  const agentThreadId = typeof raw.agentThreadId === 'string' ? raw.agentThreadId.trim() : ''
+  const agentPath = typeof raw.agentPath === 'string' ? raw.agentPath.trim() : ''
+  if (!kind || !agentThreadId) return null
+  return {
+    kind,
+    agentThreadId,
+    agentPath,
+    displayName: displaySubAgentName(agentPath),
+    displayStatus: displaySubAgentStatus(kind),
+    isMessage: kind === 'interacted',
+    model: typeof raw.model === 'string' ? raw.model : null,
+    reasoningEffort: typeof raw.reasoningEffort === 'string' ? raw.reasoningEffort : null,
+    startedAtMs: typeof raw.startedAtMs === 'number' && Number.isFinite(raw.startedAtMs) ? raw.startedAtMs : null,
+    completedAtMs: typeof raw.completedAtMs === 'number' && Number.isFinite(raw.completedAtMs) ? raw.completedAtMs : null,
+  }
+}
+
+function shortSubAgentId(threadId: string): string {
+  const normalized = threadId.trim()
+  if (normalized.length <= 16) return normalized
+  return normalized.slice(0, 8) + '…' + normalized.slice(-5)
+}
+
+function displaySubAgentFallback(threadId: string): string {
+  const shortId = shortSubAgentId(threadId)
+  return shortId ? `Agent ${shortId}` : 'Agent'
+}
+
+/** Canonicalize agent ids before using them as map keys or rendering rows. */
+function normalizeAgentThreadId(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+type CollaborationEvent = {
+  id: string
+  topLevelId: string
+  message: UiMessage
+  toolCall: UiToolCallData
+  hidden?: boolean
+}
+
+/** Older snapshots omitted action; infer it from the localized action name. */
+function collaborationAction(toolCall: UiToolCallData): string {
+  const action = toolCall.action?.trim()
+  if (action) return action
+  const name = toolCall.name.toLowerCase()
+  if (name.includes('spawn') || name.includes('create')) return 'spawnAgent'
+  if (name.includes('resume')) return 'resumeAgent'
+  if (name.includes('close')) return 'closeAgent'
+  if (name.includes('wait')) return 'wait'
+  if (name.includes('send') || name.includes('message')) return 'sendInput'
+  return ''
+}
+
+function isEmptyWait(toolCall: UiToolCallData): boolean {
+  return collaborationAction(toolCall) === 'wait'
+    && (toolCall.status === 'inProgress' || toolCall.status === 'completed')
+    && receiverIds(toolCall).length === 0
+}
+
+function actionTracksAgent(action: string | undefined): boolean {
+  return action === 'spawnAgent'
+    || action === 'resumeAgent'
+    || action === 'sendInput'
+    || action === 'followupTask'
+}
+
+function receiverIds(toolCall: UiToolCallData): string[] {
+  // `receiverThreadIds` and `agentsStates` are separate fields in the wire
+  // item. The normalizer projects the latter into `agents`/`agentIds`, but
+  // older snapshots can contain either shape. Match the official D(e) helper:
+  // union every source, remove blanks/duplicates, then sort deterministically.
+  return [...new Set([
+    ...(toolCall.receiverThreadIds ?? []),
+    ...(toolCall.agentIds ?? []),
+    ...(toolCall.agents ?? []).map((agent) => agent.threadId),
+  ]
+    .map(normalizeAgentThreadId)
+    .filter(Boolean))]
+    .sort()
+}
+
+function legacyAgentStatus(status: UiCollabAgentStatus | null | undefined): UiSubAgentGroupStatus {
+  if (status === 'running') return 'working'
+  if (status === 'pendingInit') return 'waiting'
+  if (status === 'errored') return 'failed'
+  if (status === 'notFound') return 'unavailable'
+  if (status === 'shutdown') return 'stopped'
+  if (status === 'interrupted') return 'interrupted'
+  if (status === 'unknown' || status == null) return 'waiting'
+  return 'done'
+}
+
+function legacyActivityStatus(activity: UiSubAgentActivity): UiSubAgentGroupStatus {
+  if (activity.kind === 'started') return 'working'
+  if (activity.kind === 'interacted') return 'updated'
+  if (activity.kind === 'interrupted') return 'interrupted'
+  return 'done'
+}
+
+function officialAgentStatus(status: UiCollabAgentStatus | null | undefined): UiSubAgentGroupStatus | undefined {
+  if (status === 'pendingInit' || status === 'running') return 'working'
+  if (status === 'completed') return 'done'
+  if (status === 'interrupted') return 'interrupted'
+  if (status === 'errored') return 'failed'
+  if (status === 'shutdown') return 'stopped'
+  if (status === 'notFound') return 'unavailable'
+  return undefined
+}
+
+function officialActivityStatus(activity: UiSubAgentActivity): UiSubAgentGroupStatus {
+  if (activity.kind === 'started') return 'working'
+  if (activity.kind === 'interacted') return 'updated'
+  if (activity.kind === 'interrupted') return 'interrupted'
+  return 'done'
+}
+
+function eventAgentRows(event: CollaborationEvent): UiSubAgentGroup[] {
+  const activity = event.toolCall.subAgentActivity
+  if (activity) {
+    const threadId = normalizeAgentThreadId(activity.agentThreadId)
+    if (!threadId) return []
+    return [{
+      threadId,
+      displayName: activity.displayName ?? displaySubAgentName(activity.agentPath) ?? displaySubAgentFallback(threadId),
+      agentPath: activity.agentPath,
+      status: legacyActivityStatus(activity),
+      activityKind: activity.kind,
+      message: null,
+      model: activity.model,
+    }]
+  }
+  const states = new Map((event.toolCall.agents ?? []).flatMap((agent) => {
+    const threadId = normalizeAgentThreadId(agent.threadId)
+    return threadId ? [[threadId, agent] as const] : []
+  }))
+  const ids = receiverIds(event.toolCall)
+  return ids.map((threadId) => ({
+    threadId,
+    displayName: displaySubAgentFallback(threadId),
+    agentPath: null,
+    status: legacyAgentStatus(states.get(threadId)?.status),
+    message: states.get(threadId)?.message ?? null,
+  }))
+}
+
+function eventRecord(
+  event: CollaborationEvent,
+  knownAgents: ReadonlyMap<string, UiSubAgentGroup>,
+): NonNullable<UiToolCallData['collabEvents']>[number] {
+  const rows = eventAgentRows(event).map((agent) => {
+    const known = knownAgents.get(agent.threadId)
+    return {
+      ...agent,
+      displayName: known?.displayName ?? agent.displayName,
+      agentPath: known?.agentPath ?? agent.agentPath,
+      ...(known?.model ? { model: known.model } : {}),
+      ...(known?.agentRole ? { agentRole: known.agentRole } : {}),
+    }
+  })
+  const { collabEvents: _collabEvents, turnSubagentStatuses: _statuses, ...call } = event.toolCall
+  return {
+    id: event.id,
+    toolCall: {
+      ...call,
+      ...(rows.length > 0 ? { subagentGroup: rows } : {}),
+    },
+    ...(event.hidden ? { hidden: true } : {}),
+  }
+}
+
+function officialTurnStatuses(events: readonly CollaborationEvent[]): Record<string, UiSubAgentGroupStatus> {
+  const statuses = new Map<string, UiSubAgentGroupStatus>()
+  for (const event of events) {
+    const activity = event.toolCall.subAgentActivity
+    if (activity) {
+      const threadId = normalizeAgentThreadId(activity.agentThreadId)
+      if (!threadId) continue
+      const status = officialActivityStatus(activity)
+      if (status !== 'updated' || !statuses.has(threadId)) {
+        statuses.set(threadId, status)
+      }
+      continue
+    }
+    if (event.toolCall.status === 'completed' && actionTracksAgent(collaborationAction(event.toolCall))) {
+      for (const threadId of receiverIds(event.toolCall)) statuses.set(threadId, 'working')
+    }
+    for (const agent of event.toolCall.agents ?? []) {
+      const threadId = normalizeAgentThreadId(agent.threadId)
+      if (!threadId) continue
+      const mapped = officialAgentStatus(agent.status)
+      if (!mapped) continue
+      const previous = statuses.get(threadId)
+      if (collaborationAction(event.toolCall) === 'closeAgent' && agent.status === 'notFound'
+        && previous && ['done', 'interrupted', 'failed', 'stopped'].includes(previous)) {
+        continue
+      }
+      statuses.set(threadId, mapped)
+    }
+  }
+  return Object.fromEntries(statuses)
+}
+
+function aggregateAgentRows(events: readonly CollaborationEvent[]): UiSubAgentGroup[] {
+  const statuses = officialTurnStatuses(events)
+  const names = new Map<string, string>()
+  const paths = new Map<string, string>()
+  const messagesByAgent = new Map<string, string | null>()
+  const kinds = new Map<string, UiSubAgentActivityKind>()
+  const models = new Map<string, string | null>()
+  const order: string[] = []
+  const add = (threadId: string) => {
+    const normalized = normalizeAgentThreadId(threadId)
+    if (normalized && !order.includes(normalized)) order.push(normalized)
+  }
+
+  for (const event of events) {
+    const activity = event.toolCall.subAgentActivity
+    if (activity) {
+      const threadId = normalizeAgentThreadId(activity.agentThreadId)
+      if (!threadId) continue
+      add(threadId)
+      const name = activity.displayName ?? displaySubAgentName(activity.agentPath)
+      if (name) names.set(threadId, name)
+      paths.set(threadId, activity.agentPath)
+      kinds.set(threadId, activity.kind)
+      if (activity.model) models.set(threadId, activity.model)
+      continue
+    }
+    for (const threadId of receiverIds(event.toolCall)) add(threadId)
+    for (const agent of event.toolCall.agents ?? []) {
+      const threadId = normalizeAgentThreadId(agent.threadId)
+      if (threadId && agent.message != null) messagesByAgent.set(threadId, agent.message)
+    }
+    if (collaborationAction(event.toolCall) === 'spawnAgent' && event.toolCall.model) {
+      for (const threadId of receiverIds(event.toolCall)) models.set(threadId, event.toolCall.model)
+    }
+  }
+
+  return order.map((threadId) => ({
+    threadId,
+    displayName: names.get(threadId) ?? displaySubAgentFallback(threadId),
+    agentPath: paths.get(threadId) ?? null,
+    status: statuses[threadId] ?? 'updated',
+    ...(kinds.has(threadId) ? { activityKind: kinds.get(threadId) } : {}),
+    message: messagesByAgent.get(threadId) ?? null,
+    ...(models.has(threadId) ? { model: models.get(threadId) ?? null } : {}),
+  }))
+}
+
+function splitsCollaborationScope(message: UiMessage): boolean {
+  const type = message.messageType ?? ''
+  // These are the transcript boundaries used by Codex's subagent projection.
+  // Ordinary tool activity and inspected images keep the current scope. A plan
+  // item is a proposed plan; todo-list progress is not a transcript boundary.
+  if (isImageGeneration(message) || message.role === 'user') return true
+  if (type === 'reasoning' || type === 'reasoning.live' || type === 'imageView' || type === 'todoList') return false
+  if (message.role === 'assistant' && (!type || type === 'agentMessage' || type === 'agentMessage.live')) return true
+  return type === 'plan' || type === 'worked' || type === 'historyGap'
+    || type === 'contextCompaction' || type === 'mcpServerElicitation'
+    || type === 'userInputResponse' || type === 'modelChanged'
+    || type === 'systemError' || type === 'streamError'
+    || type === 'permissionRequest' || type === 'turnDiff'
+}
+
+/**
+ * Project related agent actions and lifecycle notifications into scoped
+ * disclosures. A visible transcript message opens a new scope for subsequent
+ * actions; lifecycle updates remain with the action that assigned that agent.
+ * Lifecycle-only scopes also get a disclosure, including TUI-created agents
+ * whose spawn action is absent from the app-server snapshot. Existing groups
+ * are expanded first so applying the projection again is safe.
+ */
+export function groupCollaborationMessages(messages: UiMessage[], parentThreadId?: string | null): UiMessage[] {
+  const scopes = new Map<string, CollaborationEvent[]>()
+  const scopeStateByTurn = new Map<string, {
+    boundary: number
+    actionScopes: Map<string, number>
+    agentScopes: Map<string, number>
+  }>()
+  const normalizedParentThreadId = parentThreadId?.trim() ?? ''
+  const topLevelCollabIds = new Set<string>()
+
+  for (const [sourceIndex, message] of messages.entries()) {
+    const turnKey = activityTurnKey(message)
+    if (!turnKey) continue
+    let scopeState = scopeStateByTurn.get(turnKey)
+    if (!scopeState) {
+      scopeState = { boundary: sourceIndex, actionScopes: new Map(), agentScopes: new Map() }
+      scopeStateByTurn.set(turnKey, scopeState)
+    }
+    if (message.toolCall?.kind !== 'collab') {
+      if (splitsCollaborationScope(message)) scopeState.boundary = sourceIndex + 1
+      if (message.messageType === 'historyGap') scopeState.agentScopes.clear()
+      continue
+    }
+    const isAction = message.messageType === 'collabAgentToolCall'
+    const activity = message.toolCall.subAgentActivity
+    if (!isAction && !activity) continue
+    if (activity && normalizedParentThreadId
+      && normalizeAgentThreadId(activity.agentThreadId) === normalizedParentThreadId) continue
+    const topLevelId = transcriptItemKey(message)
+    topLevelCollabIds.add(topLevelId)
+    const events: CollaborationEvent[] = []
+    const embedded = message.toolCall.collabEvents
+    if (embedded && embedded.length > 0) {
+      if (!embedded.some((event) => event.id === message.id)) {
+        const { collabEvents: _collabEvents, ...rootToolCall } = message.toolCall
+        events.push({ id: message.id, topLevelId, message, toolCall: rootToolCall })
+      }
+      for (const nested of embedded) {
+        // A previous normalization pass may have attached a child-thread's
+        // parent activity before the current thread metadata was available.
+        // Remove it when the parent id is now known, including nested events.
+        if (normalizedParentThreadId
+          && normalizeAgentThreadId(nested.toolCall.subAgentActivity?.agentThreadId) === normalizedParentThreadId) {
+          continue
+        }
+        events.push({
+          id: nested.id,
+          topLevelId,
+          message,
+          toolCall: nested.toolCall,
+          ...(nested.hidden ? { hidden: true } : {}),
+        })
+      }
+    } else {
+      events.push({ id: message.id, topLevelId, message, toolCall: message.toolCall })
+    }
+    for (const event of events) {
+      const eventActivity = event.toolCall.subAgentActivity
+      let scope: number
+      if (eventActivity) {
+        const agentId = normalizeAgentThreadId(eventActivity.agentThreadId)
+        scope = scopeState.agentScopes.get(agentId) ?? scopeState.boundary
+        scopeState.agentScopes.set(agentId, scope)
+      } else {
+        scope = scopeState.actionScopes.get(event.id) ?? scopeState.boundary
+        scopeState.actionScopes.set(event.id, scope)
+        if (actionTracksAgent(collaborationAction(event.toolCall))) {
+          for (const agentId of receiverIds(event.toolCall)) {
+            scopeState.agentScopes.set(agentId, Math.max(scope, scopeState.agentScopes.get(agentId) ?? scope))
+          }
+        }
+      }
+      const scopeKey = turnKey + '|scope:' + scope
+      const scopedEvents = scopes.get(scopeKey) ?? []
+      scopedEvents.push(event)
+      scopes.set(scopeKey, scopedEvents)
+    }
+  }
+
+  const rootByTopLevelId = new Map<string, UiMessage>()
+  const hiddenTopLevelIds = new Set<string>()
+  // Names and spawn models are identities shared by all scopes in a turn.
+  // Their status remains scoped; a later action must not rewrite older work.
+  const identitiesByTurn = new Map<string, Map<string, UiSubAgentGroup>>()
+  const eventsByTurn = new Map<string, CollaborationEvent[]>()
+  for (const scopedEvents of scopes.values()) {
+    const turnKey = activityTurnKey(scopedEvents[0]!.message)
+    eventsByTurn.set(turnKey, [...(eventsByTurn.get(turnKey) ?? []), ...scopedEvents])
+  }
+  for (const [turnKey, events] of eventsByTurn) {
+    identitiesByTurn.set(turnKey, new Map(aggregateAgentRows(events).map((agent) => [agent.threadId, agent])))
+  }
+
+  for (const eventsWithDuplicates of scopes.values()) {
+    const eventById = new Map<string, CollaborationEvent>()
+    for (const event of eventsWithDuplicates) {
+      if (isEmptyWait(event.toolCall)) {
+        // A completed wait with no targets is omitted by the official
+        // projection. When it came from an embedded event, only that nested
+        // event disappears; hiding its top-level owner would remove the whole
+        // agent disclosure.
+        if (event.id === event.message.id) hiddenTopLevelIds.add(event.topLevelId)
+        continue
+      }
+      const previous = eventById.get(event.id)
+      if (previous && previous.topLevelId !== event.topLevelId) hiddenTopLevelIds.add(event.topLevelId)
+      eventById.set(event.id, previous ? {
+        ...event,
+        topLevelId: previous.topLevelId,
+        message: previous.message,
+      } : event)
+    }
+    const events = [...eventById.values()]
+    const actionEvents = events.filter((event) => !event.toolCall.subAgentActivity)
+    const root = events[0]
+    if (!root) continue
+    const trackedAgentIds = new Set(actionEvents
+      .filter((event) => actionTracksAgent(collaborationAction(event.toolCall)))
+      .flatMap((event) => receiverIds(event.toolCall)))
+    for (const event of events) {
+      event.hidden = Boolean(event.toolCall.subAgentActivity
+        && trackedAgentIds.has(event.toolCall.subAgentActivity.agentThreadId))
+    }
+
+    // Lifecycle records for a receiver already owned by a spawn/resume/input
+    // action are bookkeeping and are hidden by the official projection. Keep
+    // them in the status aggregation, but expose only visible nested actions in
+    // the child disclosure.
+    const identities = identitiesByTurn.get(activityTurnKey(root.message))
+    const aggregateRows = aggregateAgentRows(events).map((agent) => {
+      const identity = identities?.get(agent.threadId)
+      return {
+        ...agent,
+        displayName: identity?.displayName ?? agent.displayName,
+        agentPath: identity?.agentPath ?? agent.agentPath,
+        ...(identity?.model ? { model: identity.model } : {}),
+        ...(identity?.agentRole ? { agentRole: identity.agentRole } : {}),
+      }
+    })
+    const knownAgents = new Map(aggregateRows.map((agent) => [agent.threadId, agent]))
+    const { collabEvents: _collabEvents, ...rootSourceCall } = root.toolCall
+    const rootCall: UiToolCallData = {
+      ...rootSourceCall,
+      subagentGroup: aggregateRows,
+      turnSubagentStatuses: officialTurnStatuses(events),
+      // Include the root first. ThreadToolCallCard renders this array as the
+      // nested action disclosure, so omitting it would make the first action
+      // disappear when a turn has a second multi-agent action.
+      collabEvents: events.map((event) => eventRecord(event, knownAgents)),
+    }
+    rootByTopLevelId.set(root.topLevelId, {
+      ...root.message,
+      text: rootCall.name,
+      toolCall: rootCall,
+    })
+    hiddenTopLevelIds.delete(root.topLevelId)
+    for (const event of events) {
+      if (event.topLevelId !== root.topLevelId) hiddenTopLevelIds.add(event.topLevelId)
+    }
+  }
+
+  const emittedIds = new Set<string>()
+  return messages.flatMap((message) => {
+    if (message.toolCall?.kind !== 'collab') return [message]
+    const key = transcriptItemKey(message)
+    if (!topLevelCollabIds.has(key)) return [message]
+    if (hiddenTopLevelIds.has(key)) return []
+    const root = rootByTopLevelId.get(key)
+    if (root) {
+      if (emittedIds.has(key)) return []
+      emittedIds.add(key)
+    }
+    return root ? [root] : [message]
+  })
 }
 
 function toIsoTimestamp(value: unknown): string | undefined {
@@ -131,39 +697,39 @@ function readTimestampFromRecord(record: Record<string, unknown> | null | undefi
     ?? readUuidV7Timestamp(record.id)
 }
 
-function readMessageSentAtIso(item: ThreadItem, turn: Turn | undefined): string | undefined {
+export function readMessageSentAtIso(item: ThreadItem, turn?: Pick<Turn, 'id'>): string | undefined {
   return readTimestampFromRecord(item as unknown as Record<string, unknown>)
     ?? readTimestampFromRecord(turn as unknown as Record<string, unknown>)
 }
 
-function parseUserMessageContent(
-  itemId: string,
-  content: UserInput[] | undefined,
-): {
+function parseUserMessageContent(item: {
+  id: string
+  content?: UserInput[]
+  images?: unknown
+  local_images?: unknown
+  localImages?: unknown
+}): {
   text: string
   images: string[]
   skills: Array<{ name: string; path: string }>
   fileAttachments: UiFileAttachment[]
   rawBlocks: UiMessage[]
 } {
-  if (!Array.isArray(content)) {
-    return { text: '', images: [], skills: [], fileAttachments: [], rawBlocks: [] }
-  }
-
+  const content = Array.isArray(item.content) ? item.content : []
   const textChunks: string[] = []
   const images: string[] = []
   const skills: Array<{ name: string; path: string }> = []
   const rawBlocks: UiMessage[] = []
 
-  for (const [index, block] of content.entries()) {
+  for (const [index, input] of content.entries()) {
+    const block = input as Record<string, unknown>
+    if (block.type === 'image' || block.type === 'input_image' || block.type === 'localImage' || block.type === 'local_image') {
+      const source = [block.url, block.image_url, block.path].find((value): value is string => typeof value === 'string' && !!value.trim())
+      if (source) images.push(toRenderableImageUrl(source))
+      continue
+    }
     if (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
       textChunks.push(block.text)
-    }
-    if (block.type === 'image' && typeof block.url === 'string' && block.url.trim().length > 0) {
-      images.push(block.url.trim())
-    }
-    if (block.type === 'localImage' && typeof block.path === 'string' && block.path.trim().length > 0) {
-      images.push(toLocalImageUrl(block.path.trim()))
     }
     if (block.type === 'skill') {
       const name = typeof block.name === 'string' ? block.name.trim() : ''
@@ -173,9 +739,9 @@ function parseUserMessageContent(
       }
     }
 
-    if (block.type !== 'text' && block.type !== 'image' && block.type !== 'localImage' && block.type !== 'skill') {
+    if (block.type !== 'text' && block.type !== 'skill') {
       rawBlocks.push({
-        id: `${itemId}:user-content:${index}`,
+        id: `${item.id}:user-content:${index}`,
         role: 'user',
         text: '',
         messageType: `userContent.${block.type}`,
@@ -185,12 +751,42 @@ function parseUserMessageContent(
     }
   }
 
-  const fullText = textChunks.join('\n')
-  const fileAttachments = extractFileAttachments(fullText)
+  if (images.length === 0) {
+    for (const sources of [item.images, item.local_images ?? item.localImages]) {
+      if (!Array.isArray(sources)) continue
+      for (const source of sources) {
+        if (typeof source === 'string' && source.trim()) images.push(toRenderableImageUrl(source))
+      }
+    }
+  }
+
+  const envelope = parseAttachmentEnvelope(textChunks[0] ?? '')
+  if (envelope) textChunks[0] = envelope.request
+  const attachments = envelope?.attachments ?? []
+  if (images.length === 0) {
+    for (const file of attachments) {
+      if (isUploadedImage(file)) images.push(toRenderableImageUrl(file.path))
+    }
+  }
+  const imagePaths = new Set<string>()
+  let hasInlineImage = false
+  for (const image of images) {
+    if (image.startsWith('data:image/')) hasInlineImage = true
+    if (!image.startsWith('/codex-local-image?')) continue
+    const path = new URL(image, 'http://localhost').searchParams.get('path')
+    if (!path) continue
+    const normalized = normalizePathForComparison(normalizeFileUrlToPath(path))
+    if (normalized.includes('/codes-inline-media/inline-image-')) hasInlineImage = true
+    imagePaths.add(normalized)
+  }
+  const fileAttachments = attachments.filter(
+    (file) => !(hasInlineImage && isUploadedImage(file))
+      && !imagePaths.has(normalizePathForComparison(normalizeFileUrlToPath(file.path))),
+  )
 
   return {
-    text: extractCodexUserRequestText(fullText),
-    images,
+    text: textChunks.join('\n').trim(),
+    images: images.length > 1 ? [...new Set(images)] : images,
     skills,
     fileAttachments,
     rawBlocks,
@@ -343,33 +939,6 @@ function extractAssistantFileChanges(value: string): UiFileChange[] {
   }))
 }
 
-function countContentLines(value: string): number {
-  if (!value) return 0
-  const normalized = value.replace(/\r\n/g, '\n')
-  const trimmed = normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized
-  if (!trimmed) return 0
-  return trimmed.split('\n').length
-}
-
-function countUnifiedDiffLines(value: string): { addedLineCount: number; removedLineCount: number } {
-  let addedLineCount = 0
-  let removedLineCount = 0
-
-  for (const line of value.replace(/\r\n/g, '\n').split('\n')) {
-    if (!line) continue
-    if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) continue
-    if (line.startsWith('+')) {
-      addedLineCount += 1
-      continue
-    }
-    if (line.startsWith('-')) {
-      removedLineCount += 1
-    }
-  }
-
-  return { addedLineCount, removedLineCount }
-}
-
 export function normalizeFileChangeStatus(value: unknown): UiFileChangeStatus {
   if (value === 'failed' || value === 'declined' || value === 'completed') return value
   return 'inProgress'
@@ -380,6 +949,7 @@ export function toUiFileChanges(changes: unknown): UiFileChange[] {
   const normalized: UiFileChange[] = []
 
   for (const row of rows) {
+    if (!row || typeof row !== 'object') continue
     const change = row as Record<string, unknown>
     const path = typeof change.path === 'string' ? change.path : ''
     const diff = typeof change.diff === 'string' ? change.diff : ''
@@ -389,16 +959,10 @@ export function toUiFileChanges(changes: unknown): UiFileChange[] {
       continue
     }
 
-    const movedToPath =
-      operationType === 'update' && typeof kind?.move_path === 'string'
-        ? kind.move_path
-        : null
+    const movePath = kind?.move_path ?? kind?.movePath
+    const movedToPath = operationType === 'update' && typeof movePath === 'string' ? movePath : null
 
-    const counts = operationType === 'update'
-      ? countUnifiedDiffLines(diff)
-      : operationType === 'add'
-        ? { addedLineCount: countContentLines(diff), removedLineCount: 0 }
-        : { addedLineCount: 0, removedLineCount: countContentLines(diff) }
+    const counts = readDeferredDiff(change) ?? countFileChangeLines(diff, operationType)
 
     normalized.push({
       path,
@@ -412,32 +976,39 @@ export function toUiFileChanges(changes: unknown): UiFileChange[] {
   return normalized
 }
 
-function toUiMessages(item: ThreadItem): UiMessage[] {
+function toUiMessages(item: ThreadItem, turnId?: string): UiMessage[] {
   if (item.type === 'agentMessage') {
+    const raw = item as unknown as Record<string, unknown>
+    const phase = typeof raw.phase === 'string' && raw.phase.trim().length > 0 ? raw.phase.trim() : undefined
     return [
       {
         id: item.id,
         role: 'assistant',
         text: item.text,
         messageType: item.type,
+        ...(phase ? { phase } : {}),
       },
     ]
   }
 
   if (item.type === 'userMessage') {
-    const parsed = parseUserMessageContent(item.id, item.content as UserInput[] | undefined)
+    const clientId = typeof item.clientId === 'string' ? item.clientId.trim() : ''
+    const parsed = parseUserMessageContent(item)
+    const automation = parseAutomationHeartbeat(parsed.text)
     const messages: UiMessage[] = []
     const hasRenderableUserContent = parsed.text.length > 0 || parsed.images.length > 0 || parsed.fileAttachments.length > 0 || parsed.skills.length > 0
 
     if (hasRenderableUserContent) {
       messages.push({
         id: item.id,
+        ...(clientId ? { clientId } : {}),
         role: 'user',
-        text: parsed.text,
+        text: automation ? automation.instructions : parsed.text,
         images: parsed.images,
         skills: parsed.skills.length > 0 ? parsed.skills : undefined,
         fileAttachments: parsed.fileAttachments.length > 0 ? parsed.fileAttachments : undefined,
         messageType: item.type,
+        ...(automation ? { automation } : {}),
       })
     }
 
@@ -447,6 +1018,12 @@ function toUiMessages(item: ThreadItem): UiMessage[] {
     }
 
     return messages
+  }
+
+  const rawItem = item as unknown as Record<string, unknown>
+  if (rawItem.type === 'imageGeneration' || rawItem.type === 'image_generation'
+    || (item.type === 'imageView' && rawItem.generatedImage === true)) {
+    return [imageGenerationMessage(item.id, rawItem, turnId)]
   }
 
   if (item.type === 'imageView') {
@@ -463,24 +1040,11 @@ function toUiMessages(item: ThreadItem): UiMessage[] {
     ]
   }
 
-  {
-    const rawItem = item as unknown as Record<string, unknown>
-    if (rawItem.type === 'imageGeneration' || rawItem.type === 'image_generation') {
-      const result = typeof rawItem.result === 'string' ? toImageGenerationUrl(rawItem.result) : ''
-      if (!result) return []
-      return [
-        {
-          id: item.id,
-          role: 'assistant',
-          text: '',
-          images: [result],
-          messageType: 'imageView',
-        },
-      ]
-    }
-  }
-
   if (item.type === 'reasoning') {
+    // Reasoning is an internal model state. The Codex transcript keeps it out
+    // of the message stream and renders only the live thinking indicator.
+    // Keeping summary text here makes private chain-of-thought look like a
+    // normal assistant response and also creates duplicate rows on resume.
     return []
   }
 
@@ -500,41 +1064,275 @@ function toUiMessages(item: ThreadItem): UiMessage[] {
 
   if (item.type === 'commandExecution') {
     const raw = item as Record<string, unknown>
+    const outputDeferred = hasDeferredOutput(raw)
     const status = normalizeCommandStatus(raw.status)
     const cmd = typeof raw.command === 'string' ? raw.command : ''
     const cwd = typeof raw.cwd === 'string' ? raw.cwd : null
+    const processId = typeof raw.processId === 'string' ? raw.processId : null
     const aggregatedOutput = typeof raw.aggregatedOutput === 'string' ? raw.aggregatedOutput : ''
     const exitCode = typeof raw.exitCode === 'number' ? raw.exitCode : null
+    const durationMs = typeof raw.durationMs === 'number' && Number.isFinite(raw.durationMs) ? Math.max(0, raw.durationMs) : null
     return [
       {
         id: item.id,
         role: 'system' as const,
         text: cmd,
         messageType: 'commandExecution',
-        commandExecution: { command: cmd, cwd, status, aggregatedOutput, exitCode },
+        ...(outputDeferred ? { outputDeferred: true } : {}),
+        commandExecution: { command: cmd, actions: normalizeCommandActions(raw.commandActions), cwd, processId, status, aggregatedOutput, exitCode, durationMs },
       },
     ]
   }
 
   if (item.type === 'fileChange') {
-    const fileChanges = toUiFileChanges(item.changes)
-    const fileChangeStatus = normalizeFileChangeStatus(item.status)
-    if (fileChanges.length === 0 || fileChangeStatus !== 'completed') {
-      return []
-    }
+    if (!item.id) return []
     return [
       {
         id: item.id,
         role: 'system',
         text: '',
         messageType: 'fileChange',
-        fileChangeStatus,
-        fileChanges,
+        fileChangeStatus: normalizeFileChangeStatus(item.status),
+        fileChanges: toUiFileChanges(item.changes),
       },
     ]
   }
 
-  return []
+  if (item.type === 'mcpToolCall') {
+    const raw = item as unknown as Record<string, unknown>
+    const outputDeferred = hasDeferredOutput(raw)
+    const status = raw.status === 'failed' ? 'failed' : raw.status === 'completed' ? 'completed' : 'inProgress'
+    const error = raw.error && typeof raw.error === 'object' ? (raw.error as Record<string, unknown>).message : ''
+    const result = raw.result && typeof raw.result === 'object' ? raw.result as Record<string, unknown> : null
+    const resultContent = Array.isArray(result?.content)
+      ? result.content.map((part) => {
+          if (typeof part === 'string') return part
+          if (!part || typeof part !== 'object') return ''
+          const value = part as Record<string, unknown>
+          if (typeof value.text === 'string') return value.text
+          return outputDeferred ? '' : toRawPayload(part)
+        }).filter(Boolean).join('\n')
+      : ''
+    const output = typeof error === 'string' && error ? error : resultContent || (outputDeferred ? '' : result ? toRawPayload(result) : '')
+    const server = typeof raw.server === 'string' ? raw.server : 'MCP'
+    const tool = typeof raw.tool === 'string' ? raw.tool : 'tool'
+    const toolCall: UiToolCallData = { kind: 'mcp', name: server + ' · ' + tool, status, detail: raw.arguments === undefined ? '' : 'Input: ' + toRawPayload(raw.arguments), output }
+    return [{ id: item.id, role: 'system', text: toolCall.name, messageType: 'mcpToolCall', ...(outputDeferred ? { outputDeferred: true } : {}), toolCall }]
+  }
+
+  if (item.type === 'collabAgentToolCall') {
+    const raw = item as unknown as Record<string, unknown>
+    const status = raw.status === 'interrupted' ? 'interrupted'
+      : raw.status === 'failed' ? 'failed' : raw.status === 'completed' ? 'completed' : 'inProgress'
+    const toolName = typeof raw.tool === 'string' ? raw.tool : 'agent'
+    const labels: Record<string, string> = { spawnAgent: 'Spawn agent', sendInput: 'Send input', resumeAgent: 'Resume agent', wait: 'Wait for agents', closeAgent: 'Close agent' }
+    const agentIds = Array.isArray(raw.receiverThreadIds)
+      ? raw.receiverThreadIds
+        .filter((id): id is string => typeof id === 'string')
+        .map((id) => id.trim())
+        .filter(Boolean)
+      : []
+    const senderThreadId = typeof raw.senderThreadId === 'string' && raw.senderThreadId.trim().length > 0
+      ? raw.senderThreadId.trim()
+      : null
+    const prompt = typeof raw.prompt === 'string' ? raw.prompt : ''
+    const rawStates = raw.agentsStates && typeof raw.agentsStates === 'object'
+      ? raw.agentsStates as Record<string, unknown>
+      : {}
+    const normalizedStates = new Map(
+      Object.entries(rawStates)
+        .map(([threadId, state]) => [threadId.trim(), state] as const)
+        .filter(([threadId]) => threadId.length > 0),
+    )
+    const receiverIds = [...new Set([...agentIds, ...normalizedStates.keys()])].sort()
+    const agents: UiCollabAgentState[] = receiverIds.map((threadId) => {
+      const stateValue = normalizedStates.get(threadId)
+      const state = stateValue && typeof stateValue === 'object' ? stateValue as Record<string, unknown> : {}
+      const knownStatuses = ['pendingInit', 'running', 'completed', 'errored', 'shutdown', 'notFound', 'interrupted']
+      const rawStatus = typeof state.status === 'string' ? state.status : ''
+      const normalizedStatus: UiCollabAgentState['status'] = knownStatuses.includes(rawStatus)
+        ? rawStatus as UiCollabAgentState['status']
+        : 'unknown'
+      return {
+        threadId,
+        status: normalizedStatus,
+        message: typeof state.message === 'string' ? state.message : null,
+      }
+    })
+    // The desktop renderer suppresses bookkeeping-only waits. They carry no
+    // receiver or agent state and otherwise produce duplicate empty rows.
+    if (toolName === 'wait' && (status === 'inProgress' || status === 'completed')
+      && receiverIds.length === 0 && agents.length === 0) {
+      return []
+    }
+    const toolCall: UiToolCallData = {
+      kind: 'collab',
+      name: labels[toolName] ?? toolName,
+      action: toolName,
+      model: typeof raw.model === 'string' ? raw.model : null,
+      status,
+      detail: prompt,
+      senderThreadId,
+      receiverThreadIds: [...new Set(agentIds)].sort(),
+      agentIds: receiverIds,
+      agents,
+    }
+    return [{ id: item.id, role: 'system', text: toolCall.name, messageType: 'collabAgentToolCall', rawPayload: toRawPayload(item), toolCall }]
+  }
+
+  if ((item as unknown as Record<string, unknown>).type === 'subAgentActivity') {
+    const activity = normalizeSubAgentActivity(item)
+    if (!activity) return []
+    const isCompleted = activity.completedAtMs !== null || activity.kind === 'completed' || activity.kind === 'interrupted'
+    const status = isCompleted ? 'completed' : 'inProgress'
+    const agentStatus: UiCollabAgentState['status'] = activity.kind === 'interrupted'
+      ? 'shutdown'
+      : isCompleted ? 'completed' : 'running'
+    const toolCall: UiToolCallData = {
+      kind: 'collab',
+      name: 'Sub-agent ' + activity.kind,
+      status,
+      detail: '',
+      agentIds: [activity.agentThreadId],
+      agents: [{ threadId: activity.agentThreadId, status: agentStatus, message: activity.agentPath }],
+      subAgentActivity: activity,
+    }
+    return [{
+      id: item.id,
+      role: 'system',
+      text: toolCall.name,
+      messageType: 'subAgentActivity',
+      rawPayload: toRawPayload(item),
+      toolCall,
+    }]
+  }
+
+  if (rawItem.type === 'turnDiff') {
+    if (typeof rawItem.diff !== 'string') return []
+    return [{ id: item.id, role: 'system', text: '', messageType: 'turnDiff', fileChanges: parseTurnDiff(rawItem.diff, rawItem.fileChanges) }]
+  }
+
+  if (rawItem.type === 'dynamicToolCall') {
+    const outputDeferred = hasDeferredOutput(rawItem)
+    const status = rawItem.status === 'failed' ? 'failed' : rawItem.status === 'completed' ? 'completed' : 'inProgress'
+    const namespace = typeof rawItem.namespace === 'string' ? rawItem.namespace.trim() : ''
+    const tool = typeof rawItem.tool === 'string' ? rawItem.tool.trim() : 'Dynamic tool'
+    const name = namespace ? `${namespace} · ${tool}` : tool
+    const detail = rawItem.arguments === undefined ? '' : `Input: ${toRawPayload(rawItem.arguments)}`
+    const contentItems = Array.isArray(rawItem.contentItems) ? rawItem.contentItems : []
+    const output = contentItems.map((content) => {
+      if (!content || typeof content !== 'object') return ''
+      const record = content as Record<string, unknown>
+      if (typeof record.text === 'string') return record.text
+      if (typeof record.imageUrl === 'string') return record.imageUrl
+      if (typeof record.audioUrl === 'string') return record.audioUrl
+      return outputDeferred ? '' : toRawPayload(content)
+    }).filter(Boolean).join('\n')
+    const toolCall: UiToolCallData = { kind: 'generic', name, status, detail, output }
+    return [{ id: item.id, role: 'system', text: name, messageType: 'dynamicToolCall', ...(outputDeferred ? { outputDeferred: true } : {}), toolCall }]
+  }
+
+  if (rawItem.type === 'functionCallOutput') {
+    const outputDeferred = hasDeferredOutput(rawItem)
+    const namespace = typeof rawItem.namespace === 'string' ? rawItem.namespace.trim() : ''
+    const functionName = typeof rawItem.name === 'string' ? rawItem.name.trim() : 'Function output'
+    const name = namespace ? `${namespace} · ${functionName}` : functionName
+    const outputValue = rawItem.output
+    const output = typeof outputValue === 'string'
+      ? outputValue
+      : Array.isArray(outputValue)
+        ? outputValue.map((content) => {
+            if (!content || typeof content !== 'object') return ''
+            const record = content as Record<string, unknown>
+            if (typeof record.text === 'string') return record.text
+            if (typeof record.image_url === 'string') return record.image_url
+            if (typeof record.audio_url === 'string') return record.audio_url
+            return outputDeferred ? '' : toRawPayload(content)
+          }).filter(Boolean).join('\n')
+        : outputDeferred ? '' : toRawPayload(outputValue)
+    const toolCall: UiToolCallData = { kind: 'generic', name, status: 'completed', output }
+    return [{ id: item.id, role: 'system', text: name, messageType: 'functionCallOutput', ...(outputDeferred ? { outputDeferred: true } : {}), toolCall }]
+  }
+
+  if (rawItem.type === 'hookPrompt') {
+    const fragments = Array.isArray(rawItem.fragments) ? rawItem.fragments : []
+    const detail = fragments.map((fragment) => {
+      if (!fragment || typeof fragment !== 'object') return ''
+      return typeof (fragment as Record<string, unknown>).text === 'string'
+        ? (fragment as Record<string, unknown>).text as string
+        : toRawPayload(fragment)
+    }).filter(Boolean).join('\n\n')
+    const toolCall: UiToolCallData = { kind: 'generic', name: 'Hook prompt', status: 'completed', detail }
+    return [{ id: item.id, role: 'system', text: toolCall.name, messageType: 'hookPrompt', rawPayload: toRawPayload(item), toolCall }]
+  }
+
+  if (rawItem.type === 'sleep') {
+    const durationMs = typeof rawItem.durationMs === 'number' && Number.isFinite(rawItem.durationMs)
+      ? Math.max(0, rawItem.durationMs)
+      : null
+    const startedAtMs = readTimestampMs(rawItem.startedAtMs ?? rawItem.startedAt ?? rawItem.started_at)
+    const completedAtMs = readTimestampMs(rawItem.completedAtMs ?? rawItem.completedAt ?? rawItem.completed_at)
+    const rawStatus = typeof rawItem.status === 'string' ? rawItem.status.toLowerCase() : ''
+    const isComplete = completedAtMs !== null || ['completed', 'complete', 'failed', 'interrupted', 'aborted'].includes(rawStatus)
+    const status: UiToolCallData['status'] = rawStatus === 'failed'
+      ? 'failed'
+      : rawStatus === 'interrupted' || rawStatus === 'aborted'
+        ? 'interrupted'
+        : isComplete ? 'completed' : 'inProgress'
+    const detail = durationMs === null ? undefined : `Duration: ${formatTurnDuration(durationMs)}`
+    const toolCall: UiToolCallData = { kind: 'generic', name: 'Sleep', status, detail }
+    return [{
+      id: item.id, role: 'system', text: toolCall.name, messageType: 'sleep',
+      rawPayload: toRawPayload(item), toolCall, sleep: { startedAtMs, completedAtMs, durationMs },
+    }]
+  }
+
+  if (item.type === 'webSearch') {
+    const raw = item as unknown as Record<string, unknown>
+    const action = raw.action && typeof raw.action === 'object' ? raw.action as Record<string, unknown> : null
+    const actionType = typeof action?.type === 'string' ? action.type : 'search'
+    const query = typeof raw.query === 'string' ? raw.query : typeof action?.query === 'string' ? action.query : ''
+    const toolCall: UiToolCallData = { kind: 'webSearch', name: 'Web search', status: 'completed', detail: query, query, action: actionType }
+    return [{ id: item.id, role: 'system', text: query || 'Web search', messageType: 'webSearch', rawPayload: toRawPayload(item), toolCall }]
+  }
+
+  if (item.type === 'enteredReviewMode' || item.type === 'exitedReviewMode') {
+    const raw = item as unknown as Record<string, unknown>
+    const review = typeof raw.review === 'string' ? raw.review : ''
+    const entering = item.type === 'enteredReviewMode'
+    const toolCall: UiToolCallData = { kind: 'review', name: entering ? 'Review started' : 'Review finished', status: 'completed', detail: review }
+    return [{ id: item.id, role: 'system', text: review, messageType: item.type, rawPayload: toRawPayload(item), toolCall }]
+  }
+
+  if (item.type === 'contextCompaction') {
+    // Bridge snapshots can contain an unfinished compaction. Its only UI is
+    // the live status line; it must never become a completed transcript row.
+    if (rawItem.completedAtMs === null || rawItem.status === 'inProgress') return []
+    const toolCall: UiToolCallData = { kind: 'contextCompaction', name: 'Context compacted', status: 'completed' }
+    return [{ id: item.id, role: 'system', text: 'Context compacted', messageType: item.type, rawPayload: toRawPayload(item), toolCall }]
+  }
+
+  // Keep items introduced by newer app-server versions visible to the UI.
+  // The item union is generated from the current schema, but the wire format
+  // can contain a newer discriminator before this client is updated. Preserve
+  // its complete payload so the conversation can render or export it instead
+  // of silently dropping it.
+  const itemType = typeof rawItem.type === 'string' && rawItem.type.trim().length > 0
+    ? rawItem.type
+    : 'unknown'
+  return [{
+    id: typeof rawItem.id === 'string' ? rawItem.id : '',
+    role: 'system',
+    text: '',
+    messageType: itemType,
+    rawPayload: toRawPayload(item),
+    isUnhandled: true,
+  }]
+}
+
+/** Normalize a single live app-server item with the same rules used for history. */
+export function normalizeThreadItemV2(item: ThreadItem): UiMessage[] {
+  return toUiMessages(item)
 }
 
 function normalizeCommandStatus(value: unknown): CommandExecutionData['status'] {
@@ -543,12 +1341,25 @@ function normalizeCommandStatus(value: unknown): CommandExecutionData['status'] 
   return 'completed'
 }
 
-function pickThreadName(summary: Thread): string {
+function pickThreadName(summary: Thread, preview: string): string {
   const rawSummary = summary as Record<string, unknown>
+  const rawSource = rawSummary.source && typeof rawSummary.source === 'object'
+    ? rawSummary.source as Record<string, unknown>
+    : null
+  const rawSubAgentSource = rawSource?.subAgent && typeof rawSource.subAgent === 'object'
+    ? rawSource.subAgent as Record<string, unknown>
+    : null
+  const spawn = rawSubAgentSource?.thread_spawn ?? rawSubAgentSource?.threadSpawn
+  const rawSubAgent = spawn && typeof spawn === 'object' ? spawn as Record<string, unknown> : rawSubAgentSource
   const direct = [
     rawSummary.name,
     rawSummary.title,
-    summary.preview,
+    preview,
+    rawSummary.agentNickname,
+    rawSubAgent?.agentNickname,
+    rawSubAgent?.agent_nickname,
+    rawSubAgent?.agentPath,
+    rawSubAgent?.agent_path,
   ]
   for (const candidate of direct) {
     if (typeof candidate === 'string' && candidate.trim().length > 0) {
@@ -558,13 +1369,22 @@ function pickThreadName(summary: Thread): string {
   return ''
 }
 
-function toThreadTitle(summary: Thread): string {
-  const named = pickThreadName(summary)
-  return named.length > 0 ? named : 'Untitled thread'
+function isRunningStatus(value: unknown): boolean {
+  const status = value && typeof value === 'object'
+    ? (value as Record<string, unknown>).type
+    : value
+  return status === 'active' || status === 'running' || status === 'inProgress' || status === 'in_progress'
 }
 
 function isTurnInProgress(turn: Turn | null | undefined): boolean {
-  return turn?.status === 'inProgress'
+  return isRunningStatus(turn?.status)
+}
+
+function explicitActiveTurnId(thread: Record<string, unknown>): string {
+  for (const value of [thread.activeTurnId, thread.active_turn_id]) {
+    if (typeof value === 'string' && value.trim()) return value.trim()
+  }
+  return ''
 }
 
 const WORKED_MESSAGE_TYPE = 'worked'
@@ -573,57 +1393,24 @@ function readFiniteNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
 
-function readTimestampMs(value: unknown): number | null {
-  const numericValue = readFiniteNumber(value)
-  if (numericValue === null) return null
-  return numericValue > 10_000_000_000 ? numericValue : numericValue * 1000
-}
-
-function readTurnDurationMs(turn: Turn): number {
+function readTurnDurationMs(turn: Turn): number | null {
   const rawTurn = turn as unknown as Record<string, unknown>
   const durationMs = readFiniteNumber(rawTurn.durationMs)
-  if (durationMs !== null) return Math.max(0, durationMs)
+  if (durationMs !== null && durationMs > 0) return durationMs
 
   const startedAtMs = readTimestampMs(rawTurn.startedAt)
   const completedAtMs = readTimestampMs(rawTurn.completedAt)
-  if (startedAtMs !== null && completedAtMs !== null) {
-    return Math.max(0, completedAtMs - startedAtMs)
-  }
-
-  return 0
-}
-
-function isHistoricalFinalAssistantCandidate(message: UiMessage): boolean {
-  return message.role === 'assistant'
-    && message.messageType !== WORKED_MESSAGE_TYPE
-    && message.messageType !== 'agentMessage.live'
-    && message.text.trim().length > 0
-}
-
-function findHistoricalFinalAssistantIndex(messages: UiMessage[]): number {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (isHistoricalFinalAssistantCandidate(messages[index])) return index
-  }
-  return -1
-}
-
-function isHistoricalWorkedProcessMessage(message: UiMessage): boolean {
-  if (message.role === 'system') {
-    return message.messageType === 'commandExecution'
-      || message.messageType === 'fileChange'
-  }
-  return message.role === 'assistant'
-    && message.messageType !== WORKED_MESSAGE_TYPE
-    && message.messageType !== 'agentMessage.live'
-    && message.text.trim().length > 0
+  return startedAtMs !== null && completedAtMs !== null && completedAtMs > startedAtMs
+    ? completedAtMs - startedAtMs : null
 }
 
 function buildHistoricalWorkedMessage(turn: Turn, turnIndex: number): UiMessage {
-  const turnId = typeof turn.id === 'string' && turn.id.trim().length > 0 ? turn.id.trim() : `turn-${turnIndex}`
+  const turnId = turn.id?.trim() || undefined
+  const durationMs = readTurnDurationMs(turn)
   return {
-    id: `turn-summary:${turnId}`,
+    id: 'turn-summary:' + (turnId ?? 'index:' + turnIndex),
     role: 'system',
-    text: `Worked for ${formatTurnDuration(readTurnDurationMs(turn))}`,
+    text: durationMs === null ? 'Worked' : `Worked for ${formatTurnDuration(durationMs)}`,
     messageType: WORKED_MESSAGE_TYPE,
     turnId,
     turnIndex,
@@ -634,25 +1421,65 @@ function insertHistoricalWorkedMessage(turn: Turn, turnIndex: number, messages: 
   if (turn.status !== 'completed') return messages
   if (messages.some((message) => message.messageType === WORKED_MESSAGE_TYPE)) return messages
 
-  const finalAssistantIndex = findHistoricalFinalAssistantIndex(messages)
+  const finalAssistantIndex = findWorkedAnswerIndex(messages)
   if (finalAssistantIndex < 0) return messages
-
-  const hasProcessMessage = messages.some((message, index) => index !== finalAssistantIndex && isHistoricalWorkedProcessMessage(message))
-  if (!hasProcessMessage) return messages
 
   const next = [...messages]
   next.splice(finalAssistantIndex, 0, buildHistoricalWorkedMessage(turn, turnIndex))
   return next
 }
 
-function readThreadInProgress(summary: Thread): boolean {
-  const rawSummary = summary as Record<string, unknown>
-  if (rawSummary.inProgress === true) return true
-  if (rawSummary.status === 'inProgress' || rawSummary.turnStatus === 'inProgress') return true
+export function isThreadRunning(status: UiThreadRuntimeStatus | undefined): boolean {
+  return status === 'working' || status === 'awaiting-approval' || status === 'awaiting-response'
+}
 
-  const turns = Array.isArray(summary.turns) ? summary.turns : []
-  const lastTurn = turns.at(-1)
-  return isTurnInProgress(lastTurn)
+export function normalizeThreadStatus(status: unknown): UiThreadRuntimeStatus | null {
+  const record = status && typeof status === 'object' ? status as Record<string, unknown> : null
+  const type = record?.type ?? status
+  if (type === 'systemError') return 'error'
+  if (type === 'notLoaded' || type === 'idle') return type
+  if (!isRunningStatus(type)) return null
+  const flags = Array.isArray(record?.activeFlags) ? record.activeFlags : []
+  if (flags.includes('waitingOnUserInput')) return 'awaiting-response'
+  if (flags.includes('waitingOnApproval')) return 'awaiting-approval'
+  return 'working'
+}
+
+export function readThreadRuntimeStatus(summary: Thread): UiThreadRuntimeStatus {
+  const raw = summary as Record<string, unknown>
+  const runtime = normalizeThreadStatus(raw.status)
+  // An external writer can already be active when history still ends with
+  // the previous turn. A system error similarly beats a stale running turn.
+  if (runtime && (runtime === 'error' || isThreadRunning(runtime))) return runtime
+  const latest = Array.isArray(summary.turns) ? summary.turns.at(-1) : null
+  const turnStatus = raw.turnStatus ?? latest?.status
+  if (raw.inProgress === true || isRunningStatus(turnStatus)) return 'working'
+  if (turnStatus === 'failed') return 'error'
+  if (turnStatus === 'interrupted') return 'interrupted'
+  if (runtime === 'notLoaded') return 'notLoaded'
+  // thread/list omits turns. Only a loaded thread with an existing prompt,
+  // or a confirmed successful turn, is ready. Empty threads remain unmarked.
+  if (turnStatus === 'completed' || (runtime === 'idle' && summary.preview?.trim())) return 'ready'
+  return 'idle'
+}
+
+export function readParentThreadId(summary: Thread): string {
+  const rawSummary = summary as Record<string, unknown>
+  const source = rawSummary.source && typeof rawSummary.source === 'object'
+    ? rawSummary.source as Record<string, unknown>
+    : null
+  const subAgent = source?.subAgent && typeof source.subAgent === 'object'
+    ? source.subAgent as Record<string, unknown>
+    : null
+  const spawn = subAgent?.thread_spawn ?? subAgent?.threadSpawn
+  const threadSpawn = spawn && typeof spawn === 'object' ? spawn as Record<string, unknown> : subAgent
+  // parentThreadId identifies a child agent. forkedFromId and attachedToThreadId
+  // represent independent threads and must never open the agent panel.
+  for (const field of [rawSummary.parentThreadId, threadSpawn?.parent_thread_id, threadSpawn?.parentThreadId]) {
+    const id = normalizeAgentThreadId(field)
+    if (id && id !== summary.id) return id
+  }
+  return ''
 }
 
 function toUiThread(summary: Thread): UiThread {
@@ -667,19 +1494,27 @@ function toUiThread(summary: Thread): UiThread {
     rawSummary.worktreePath !== undefined ||
     comparableCwd.includes('/.codex/worktrees/') ||
     comparableCwd.includes('/.git/worktrees/')
+  const parentThreadId = readParentThreadId(summary)
+  const runtimeStatus = readThreadRuntimeStatus(summary)
+  const preview = attachmentPreview(summary.preview)
 
   return {
     id: summary.id,
-    title: toThreadTitle(summary),
+    title: pickThreadName(summary, preview) || 'Untitled thread',
     projectName: toHistoryProjectName(cwd),
     path,
     cwd,
+    ...(parentThreadId ? { parentThreadId } : {}),
     hasWorktree,
     createdAtIso: toIso(summary.createdAt),
     updatedAtIso: toIso(summary.updatedAt),
-    preview: summary.preview,
+    ...(typeof rawSummary.recencyAt === 'number' && Number.isFinite(rawSummary.recencyAt)
+      ? { recencyAtIso: toIso(rawSummary.recencyAt) } : {}),
+    preview,
     unread: false,
-    inProgress: readThreadInProgress(summary),
+    runtimeStatus,
+    ...(runtimeStatus === 'error' && normalizeThreadStatus(rawSummary.status) === 'error' ? { systemError: true } : {}),
+    inProgress: isThreadRunning(runtimeStatus),
   }
 }
 
@@ -688,10 +1523,20 @@ export function normalizeThreadSummaryV2(payload: ThreadReadResponse): UiThread 
 }
 
 export function normalizeThreadSummariesV2(payload: ThreadListResponse): UiThread[] {
-  return payload.data.map(toUiThread)
+  return payload.data.map((summary) => {
+    const thread = toUiThread(summary)
+    // An external writer can finish without loading this thread here. Its
+    // explicit list outcome is a badge, not evidence that we own the writer.
+    const raw = summary as Record<string, unknown>
+    if (thread.runtimeStatus === 'notLoaded' && raw.turnStatus === 'completed'
+      && !explicitActiveTurnId(raw) && !isTurnInProgress(summary.turns?.at(-1))) {
+      thread.runtimeStatus = 'ready'
+    }
+    return thread
+  })
 }
 
-function groupThreadsByProject(threads: UiThread[]): UiProjectGroup[] {
+function groupThreadsByProject(threads: UiThread[], sortMode: ThreadSortMode): UiProjectGroup[] {
   const projectNameByKey = new Map<string, string>()
   const grouped = new Map<string, UiThread[]>()
   for (const thread of threads) {
@@ -708,48 +1553,78 @@ function groupThreadsByProject(threads: UiThread[]): UiProjectGroup[] {
   return Array.from(grouped.entries())
     .map(([key, projectThreads]) => ({
       projectName: projectNameByKey.get(key) ?? projectThreads[0]?.projectName ?? 'Projectless',
-      threads: projectThreads.sort(
-        (a, b) => new Date(b.updatedAtIso).getTime() - new Date(a.updatedAtIso).getTime(),
-      ),
+      threads: sortThreads(projectThreads, sortMode),
     }))
     .sort((a, b) => {
-      const aLast = new Date(a.threads[0]?.updatedAtIso ?? 0).getTime()
-      const bLast = new Date(b.threads[0]?.updatedAtIso ?? 0).getTime()
+      const aLast = threadTimestamp(a.threads[0], sortMode)
+      const bLast = threadTimestamp(b.threads[0], sortMode)
       return bLast - aLast
     })
 }
 
-export function normalizeThreadGroupsV2(payload: ThreadListResponse): UiProjectGroup[] {
-  const uiThreads = payload.data.map(toUiThread)
-  return groupThreadsByProject(uiThreads)
+export function normalizeThreadGroupsV2(payload: ThreadListResponse, sortMode: ThreadSortMode = 'updated'): UiProjectGroup[] {
+  return groupThreadsByProject(normalizeThreadSummariesV2(payload), sortMode)
 }
 
 export function normalizeThreadMessagesV2(payload: ThreadReadResponse, baseTurnIndex = 0): UiMessage[] {
+  const parentThreadId = readParentThreadId(payload.thread)
   const turns = Array.isArray(payload.thread.turns) ? payload.thread.turns : []
+  const activeTurnId = readActiveTurnIdFromResponse(payload)
   const messages: UiMessage[] = []
   for (let turnOffset = 0; turnOffset < turns.length; turnOffset++) {
     const turnIndex = baseTurnIndex + turnOffset
     const turn = turns[turnOffset]
-    const turnId = typeof turn?.id === 'string' ? turn.id : undefined
+    const turnId = turn?.id?.trim() || undefined
     const items = Array.isArray(turn.items) ? turn.items : []
     const turnMessages: UiMessage[] = []
     for (const item of items) {
+      if (item.type === 'contextCompaction' && turn.status !== 'completed'
+        && typeof (item as Record<string, unknown>).completedAtMs !== 'number') continue
+      if (item.type === 'reasoning') {
+        const previous = turnMessages.at(-1)
+        if (previous?.messageType === 'sleep' && previous.toolCall?.status === 'inProgress') {
+          previous.toolCall.status = 'completed'
+        }
+      }
       const sentAtIso = readMessageSentAtIso(item, turn)
-      for (const msg of toUiMessages(item)) {
+      for (const msg of toUiMessages(item, turnId)) {
+        if (msg.messageType === 'imageGeneration' && msg.toolCall?.status === 'inProgress'
+          && turn.id !== activeTurnId) {
+          if (turn.status === 'failed') msg.toolCall.status = 'failed'
+          else if (turn.status === 'interrupted' || turn.status === 'completed') msg.toolCall.status = 'interrupted'
+        }
         turnMessages.push({ ...msg, ...(sentAtIso ? { sentAtIso } : {}), turnId, turnIndex })
       }
     }
-    messages.push(...insertHistoricalWorkedMessage(turn, turnIndex, turnMessages))
+    const { diff: patch, fileChanges } = turn as Record<string, unknown>
+    if (typeof patch === 'string') {
+      turnMessages.push({
+        id: (turnId ?? 'index:' + turnIndex) + ':diff',
+        role: 'system', text: '', messageType: 'turnDiff', turnId, turnIndex,
+        fileChanges: parseTurnDiff(patch, fileChanges),
+      })
+    }
+    const groupedMessages = groupCollaborationMessages(turnMessages, parentThreadId)
+    const turnError = normalizeTurnError((turn as unknown as Record<string, unknown>).error, {
+      turnId,
+      willRetry: false,
+    })
+    if (turnError && turn.status === 'failed') {
+      groupedMessages.push(turnErrorMessage(turnError, turnIndex))
+    }
+    // An external writer can still own a turn marked completed on a stale
+    // page. Only a live final_answer can disclose its work until it settles.
+    messages.push(...(turnId === activeTurnId ? groupedMessages : insertHistoricalWorkedMessage(turn, turnIndex, groupedMessages)))
   }
   return messages
 }
 
 export function readThreadInProgressFromResponse(payload: ThreadReadResponse): boolean {
-  const turns = Array.isArray(payload.thread.turns) ? payload.thread.turns : []
-  return isTurnInProgress(turns.at(-1))
+  return isThreadRunning(readThreadRuntimeStatus(payload.thread))
 }
 
 export function readActiveTurnIdFromResponse(payload: ThreadReadResponse): string {
+  if (!readThreadInProgressFromResponse(payload)) return ''
   const turns = Array.isArray(payload.thread.turns) ? payload.thread.turns : []
   for (let index = turns.length - 1; index >= 0; index -= 1) {
     const turn = turns[index]
@@ -757,5 +1632,5 @@ export function readActiveTurnIdFromResponse(payload: ThreadReadResponse): strin
       return turn.id.trim()
     }
   }
-  return ''
+  return explicitActiveTurnId(payload.thread)
 }

@@ -1,0 +1,1616 @@
+import { EventEmitter, once } from 'node:events'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { join } from 'node:path'
+import { PassThrough, Readable } from 'node:stream'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createSseNotificationDecoder } from '../api/sseNotificationProjection'
+import { createCodexBridgeMiddleware } from './codexAppServerBridge'
+
+const keeperMode = vi.hoisted(() => ({ enabled: false }))
+vi.mock('node:child_process', () => ({ spawn: () => new FakeCli() }))
+const files = vi.hoisted(() => new Map<string, string>())
+const watchDirectory = vi.hoisted(() => vi.fn((_directory: string, _options: unknown, _notify: (event: string, name: string) => void) =>
+  Object.assign(new EventEmitter(), { close: vi.fn() })))
+const mediaDirectory = vi.hoisted(() => vi.fn(async () => {}))
+vi.mock('node:fs/promises', () => ({
+  mkdir: mediaDirectory,
+  readFile: async (path: string) => files.get(path) ?? '{}',
+  writeFile: async (path: string, content: string) => { files.set(path, content) },
+  stat: async (path: string) => ({ size: Buffer.byteLength(files.get(path) ?? ''), mtimeMs: 1 }),
+  open: async (path: string) => ({
+    stat: async () => ({ size: Buffer.byteLength(files.get(path) ?? ''), isFile: () => true }),
+    read: async (buffer: Buffer, offset: number, length: number, start: number) => ({
+      bytesRead: Buffer.from(files.get(path) ?? '').copy(buffer, offset, start, start + length),
+    }),
+    close: async () => {},
+  }),
+  readdir: async () => [],
+}))
+vi.mock('node:fs', () => ({
+  readFileSync: () => '{}', existsSync: () => false,
+  constants: { O_RDONLY: 0, O_NOFOLLOW: 1, O_NONBLOCK: 2 },
+  lstatSync: () => ({ isDirectory: () => true }),
+  readdirSync: (path: string) => path.endsWith('sessions') ? ['2026'] : path.endsWith('2026') ? ['12'] : ['26'],
+  watch: watchDirectory,
+}))
+vi.mock('./codexClientInfo', () => ({
+  resolveCodexTuiRuntime: () => ({ command: 'fake-cli', clientInfo: { name: 'test', version: '1' } }),
+}))
+vi.mock('./modelCatalog', () => ({ watchModelCatalogConfigFile: () => vi.fn(), handleModelCatalogRoutes: () => false }))
+vi.mock('./telegramThreadBridge', () => ({ TelegramThreadBridge: class { stop = vi.fn() } }))
+vi.mock(import('./codexAppServerKeeper.js'), async (importOriginal) => ({
+  ...await importOriginal(),
+  getCodeSAppServerSocketPath: () => '/tmp/codes-lifecycle-test.sock',
+  supportsAppServerKeeper: () => keeperMode.enabled,
+}))
+
+type Bridge = ReturnType<typeof createCodexBridgeMiddleware>
+const bridges: Bridge[] = []
+const children: FakeCli[] = []
+
+class FakeCli extends EventEmitter {
+  pid = process.pid
+  stdin = new PassThrough()
+  stdout = new PassThrough()
+  stderr = new PassThrough()
+  kill = vi.fn()
+  methods: string[] = []
+
+  constructor() {
+    super()
+    children.push(this)
+    this.stdin.on('data', (chunk) => {
+      const { id, method } = JSON.parse(chunk.toString())
+      this.methods.push(method)
+      if (method === 'initialize') this.send({ id, result: { userAgent: 'test' } })
+      if (method === 'thread/loaded/list') this.send({ id, result: { data: ['live'] } })
+    })
+  }
+
+  send(value: unknown) {
+    this.stdout.write(JSON.stringify(value) + '\n')
+  }
+}
+
+function createBridge() {
+  const bridge = createCodexBridgeMiddleware()
+  bridges.push(bridge)
+  return bridge
+}
+
+async function request(bridge: Bridge, path: string, rpcMethod?: string, options?: {
+  method?: 'GET' | 'POST' | 'PUT'
+  body?: unknown
+  writeResult?: () => boolean
+  deferTermination?: boolean
+}) {
+  const body = rpcMethod ? { method: rpcMethod } : options?.body
+  const req = Object.assign(Readable.from(body === undefined ? [] : [JSON.stringify(body)]), {
+    method: options?.method ?? (rpcMethod ? 'POST' : 'GET'), url: '/codex-api/' + path, headers: {},
+  })
+  const chunks: string[] = []
+  const end = vi.fn((chunk?: string) => {
+    if (chunk) chunks.push(chunk)
+    response.writableEnded = true
+    if (!options?.deferTermination) response.emit('finish')
+  })
+  const destroy = vi.fn(() => {
+    response.destroyed = true
+    if (!options?.deferTermination) response.emit('close')
+  })
+  const response = Object.assign(new EventEmitter(), {
+    statusCode: 0,
+    writableEnded: false,
+    destroyed: false,
+    setHeader: vi.fn(),
+    write: (chunk: string) => {
+      chunks.push(chunk)
+      return options?.writeResult?.() ?? true
+    },
+    end,
+    destroy,
+  })
+  await bridge(req as unknown as IncomingMessage, response as unknown as ServerResponse, () => { throw new Error('Unhandled route') })
+  return { response, chunks, end, destroy }
+}
+
+function sendAgentDelta(delta: string, itemId = 'answer'): void {
+  children[0].send({ method: 'item/agentMessage/delta', params: { threadId: 'live', turnId: 'turn', itemId, delta } })
+}
+
+function eventNotifications(chunks: string[]) {
+  return chunks.filter((chunk) => chunk.startsWith('data: ')).map((chunk) => JSON.parse(chunk.slice('data: '.length)))
+}
+
+function eventDeltas(chunks: string[]): string[] {
+  return eventNotifications(chunks).map((notification) => notification.params.delta)
+}
+
+beforeEach(() => {
+  vi.useFakeTimers()
+  vi.stubGlobal('__codexRemoteSharedBridge__', undefined)
+})
+
+afterEach(() => {
+  keeperMode.enabled = false
+  for (const bridge of bridges.splice(0)) bridge.dispose()
+  children.length = 0
+  watchDirectory.mockClear()
+  mediaDirectory.mockReset()
+  files.clear()
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
+
+describe('explicit app-server restarts', () => {
+  beforeEach(() => {
+    vi.stubEnv('CODES_DISABLE_APP_SERVER_KEEPER', '1')
+  })
+
+  afterEach(() => {
+    vi.unstubAllEnvs()
+  })
+
+  async function expectRestartBlocked(bridge: Bridge) {
+    const runtimeId = bridge.getRuntimeId()
+    const listener = vi.fn()
+    bridge.subscribeNotifications(listener)
+    const settings = await request(bridge, 'app-server/restart', undefined, { method: 'POST' })
+    expect(settings.response.statusCode).toBe(409)
+    expect(JSON.parse(settings.chunks[0]).error).toMatch(/busy/i)
+    const refresh = await request(bridge, 'accounts/refresh', undefined, { method: 'POST' })
+    expect(refresh.response.statusCode).toBe(409)
+    expect(JSON.parse(refresh.chunks[0]).error).toBe('account_refresh_blocked')
+    expect(bridge.getRuntimeId()).toBe(runtimeId)
+    expect(children).toHaveLength(1)
+    expect(children[0].kill).not.toHaveBeenCalled()
+    expect(listener).not.toHaveBeenCalled()
+  }
+
+  it('blocks settings restart and account refresh during a running turn', async () => {
+    const bridge = createBridge()
+    await request(bridge, 'rpc', 'thread/loaded/list')
+    children[0].send({ method: 'turn/started', params: { threadId: 'live', turn: { id: 'turn' } } })
+    await expectRestartBlocked(bridge)
+  })
+
+  it('preserves pending approvals when settings restart and account refresh are blocked', async () => {
+    const bridge = createBridge()
+    await request(bridge, 'rpc', 'thread/loaded/list')
+    const approval = { id: 1000, method: 'item/commandExecution/requestApproval', params: { threadId: 'live' } }
+    children[0].send(approval)
+    await expectRestartBlocked(bridge)
+    const pending = await request(bridge, 'server-requests/pending')
+    expect(JSON.parse(pending.chunks[0]).data).toMatchObject([approval])
+  })
+
+  it('lets an outstanding RPC finish after rejecting settings restart and account refresh', async () => {
+    const bridge = createBridge()
+    await request(bridge, 'rpc', 'thread/loaded/list')
+    const started = once(children[0].stdin, 'data')
+    const pending = request(bridge, 'rpc', 'config/read')
+    const [chunk] = await started
+    await expectRestartBlocked(bridge)
+    children[0].send({ id: JSON.parse(chunk.toString()).id, result: { config: {} } })
+    expect((await pending).response.statusCode).toBe(200)
+  })
+
+  it('restarts once from settings after the turn finishes and reports the new runtime', async () => {
+    const bridge = createBridge()
+    await request(bridge, 'rpc', 'thread/loaded/list')
+    const previousId = bridge.getRuntimeId()
+    const params = { threadId: 'live', turn: { id: 'turn' } }
+    children[0].send({ method: 'turn/started', params })
+    children[0].send({ method: 'turn/completed', params })
+    const listener = vi.fn()
+    bridge.subscribeNotifications(listener)
+    const restarted = await request(bridge, 'app-server/restart', undefined, { method: 'POST' })
+    expect(restarted.response.statusCode).toBe(200)
+    expect(children).toHaveLength(2)
+    expect(children[0].kill).toHaveBeenCalledWith('SIGTERM')
+    expect(children[1].methods).toEqual(['initialize', 'initialized'])
+    expect(bridge.getRuntimeId()).not.toBe(previousId)
+    expect(listener).toHaveBeenCalledOnce()
+    expect(listener.mock.calls[0][0]).toMatchObject({
+      method: 'codes/appServer/restarted', params: { runtimeId: bridge.getRuntimeId() },
+    })
+  })
+})
+
+describe('shared bridge RPC dispatch', () => {
+  it('restores only confirmed list outcomes from the runtime tail without fetching turns or changing ownership', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    const child = children[0]
+    const event = (type: string, turn_id = 'last', extra = {}) => JSON.stringify({
+      type: 'event_msg', payload: { type, turn_id, ...extra },
+    }) + '\n'
+    const start = event('task_started')
+    const done = event('task_complete', 'last', { completed_at: 1798253912, last_agent_message: 'Private response' })
+    const failure = event('task_complete', 'last', { completed_at: 1798253912, error: { message: 'Private failure' } })
+    const row = (id: string, raw: string, patch = {}) => {
+      const path = '/mock/rollout-' + id + '.jsonl'
+      files.set(path, raw)
+      return { id, path, status: { type: 'notLoaded' }, turns: [], ...patch }
+    }
+    const data = [
+      row('ok', start + done), row('failed', start + failure), row('stopped', start + event('turn_aborted')),
+      row('tail-only', done), row('new', start + done + event('task_started', 'live') + failure),
+      row('waiting', start + done, { status: { type: 'active', activeFlags: ['waitingOnUserInput'] } }),
+      row('other-active', start + done, { activeTurnId: 'live' }), row('busy', start + done, { inProgress: true }),
+      row('known', start + done, { turnStatus: 'failed' }), row('error', start + done, { status: { type: 'systemError' } }),
+      row('history', start + done, { turns: [{ id: 'other', status: 'interrupted' }] }),
+      row('preview', '', { preview: 'Looks done' }), row('rolled-back', start + done + event('thread_rolled_back')),
+      row('foreign', event('task_complete', 'last', { thread_id: 'other' })),
+      row('unknown', start + done + JSON.stringify({ type: 'turn_context', payload: { turn_id: 'live' } })),
+      row('unidentified', JSON.stringify({ type: 'turn_context', payload: { turn_id: 'live' } }) + '\n' + event('task_complete', '')),
+      row('unrelated', JSON.stringify({ type: 'session_meta', payload: { id: 'different' } }) + '\n' + start + done),
+    ]
+    child.stdin.on('data', chunk => {
+      const { id, method } = JSON.parse(chunk.toString())
+      child.send({ id, result: method === 'thread/list' ? { data, nextCursor: 'cursor' } : { thread: data[0] } })
+    })
+    const expected = [
+      { ...data[0], turnStatus: 'completed' }, { ...data[1], turnStatus: 'failed' },
+      { ...data[2], turnStatus: 'interrupted' }, { ...data[3], turnStatus: 'completed' },
+      { ...data[4], status: { type: 'active', activeFlags: [] }, activeTurnId: 'live', inProgress: true },
+      ...data.slice(5),
+    ]
+    for (let i = 0; i < 2; i += 1) {
+      const response = await bridge.dispatchRpc({ method: 'thread/list' })
+      expect(response).toEqual({ status: 200, body: { result: { data: expected, nextCursor: 'cursor' } } })
+    }
+    expect(child.methods).toEqual(['initialize', 'initialized', 'thread/list', 'thread/list'])
+    const detail = await bridge.dispatchRpc({ method: 'thread/read', params: { threadId: 'ok', includeTurns: false } })
+    expect(detail).toEqual({ status: 200, body: { result: { thread: data[0] } } })
+  })
+
+  function queueActions(bridge: Bridge, threadId = 'live') {
+    return {
+      add: (message: unknown, index?: number) => bridge.dispatchRpc({ method: 'codes/queue/add', params: { threadId, message, index } }),
+      remove: (queueId: string) => bridge.dispatchRpc({ method: 'codes/queue/remove', params: { threadId, queueId } }),
+      reorder: (queueId: string, targetId: string) => bridge.dispatchRpc({ method: 'codes/queue/reorder', params: { threadId, queueId, targetId } }),
+    }
+  }
+
+  it('shares external activity with the queue but sends repeated content hints only to observing bridges', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    const ids = { threadId: 'live', turnId: 'external' }
+    const start = JSON.stringify({ type: 'event_msg', payload: { type: 'task_started', turn_id: ids.turnId } }) + '\n'
+    const message = JSON.stringify({ type: 'event_msg', payload: { type: 'agent_message', message: 'private text' } }) + '\n'
+    const path = '/mock/external.jsonl'
+    files.set(path, start)
+    children[0].stdin.on('data', chunk => {
+      const { id } = JSON.parse(chunk.toString())
+      children[0].send({ id, result: { thread: { id: ids.threadId, path, status: { type: 'notLoaded' } } } })
+    })
+    const queue = queueActions(bridge)
+    expect((await queue.add({ id: 'queued', text: 'later' })).status).toBe(200)
+    await vi.advanceTimersByTimeAsync(1)
+    const watchers = watchDirectory.mock.calls.length
+    const [directory, , notify] = watchDirectory.mock.calls.at(-1)!
+    const file = 'rollout-live.jsonl'
+    const rollout = join(directory, file)
+    const first = await request(bridge, 'events?projection=1')
+    const second = await request(bridge, 'events')
+    const observer = vi.fn()
+    bridge.subscribeNotifications(observer)
+    const other = vi.fn()
+    createBridge().subscribeNotifications(other)
+    expect(watchDirectory).toHaveBeenCalledTimes(watchers)
+    files.set(rollout, start + message)
+    notify('rename', file)
+    await vi.advanceTimersByTimeAsync(150)
+    files.set(rollout, start + message.repeat(2))
+    notify('change', file)
+    await vi.advanceTimersByTimeAsync(150)
+    const signal = { method: 'codes/thread/itemsChanged', params: ids, atIso: expect.any(String) }
+    for (const stream of [first, second]) {
+      const events = eventNotifications(stream.chunks)
+      expect(events[0]).toMatchObject({ method: 'codes/thread/activity', params: { ...ids, status: { type: 'active' } } })
+      expect(events.slice(1)).toEqual([signal, signal])
+      expect(stream.chunks.join('')).not.toContain('private text')
+      stream.response.emit('close')
+    }
+    files.set(rollout, start + message.repeat(3))
+    notify('change', file)
+    await vi.advanceTimersByTimeAsync(150)
+    expect(observer).toHaveBeenCalledTimes(3)
+    expect(other).not.toHaveBeenCalled()
+    const buffer = await request(bridge, 'thread-stream-events?threadId=live')
+    expect(JSON.parse(buffer.chunks[0])).toEqual({ events: [] })
+    expect(children[0].methods).toEqual(['initialize', 'initialized', 'thread/read'])
+    const watcher = watchDirectory.mock.results.at(-1)!.value
+    expect(watcher.close).not.toHaveBeenCalled()
+    expect((await queue.remove('queued')).status).toBe(200)
+    expect(watcher.close).toHaveBeenCalledOnce()
+  })
+
+  it('never dispatches a deleted image from a stale queue snapshot', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    const child = children[0]
+    const starts: unknown[] = []
+    child.stdin.on('data', (chunk) => {
+      const { id, method, params } = JSON.parse(chunk.toString())
+      if (method === 'turn/start') starts.push(params.input)
+      child.send({ id, result: method === 'thread/read' ? { thread: { status: { type: 'idle' } } } : {} })
+    })
+    const image = { id: 'old', text: 'with image', modelId: 'test', imageUrls: ['/codex-local-image?path=%2Ffixture%2Fimage.png'] }
+    const fresh = { id: 'new', text: 'without image', modelId: 'test' }
+    const a = queueActions(bridge)
+    const b = queueActions(createBridge())
+    expect(await a.add(image)).toEqual({ status: 200, body: { result: { ok: true } } })
+    expect(await a.remove(image.id)).toMatchObject({ status: 200, body: { result: { message: image, index: 0 } } })
+    // An old browser can no longer write an entire queue snapshot. New ones
+    // cannot retry a deleted add or reorder a stale ID back into the queue.
+    const stale = await request(bridge, 'thread-queue-state', undefined, { method: 'PUT', body: { live: [image, fresh] } })
+    expect(stale.response.statusCode).toBe(405)
+    expect((await b.add(image)).status).toBe(409)
+    expect((await b.add(fresh)).status).toBe(200)
+    expect((await b.reorder(image.id, fresh.id)).status).toBe(409)
+    expect((await b.reorder(fresh.id, image.id)).status).toBe(409)
+    expect((await b.remove(image.id)).status).toBe(409)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(starts).toEqual([[{ type: 'text', text: fresh.text }]])
+  })
+
+  it('merges concurrent tabs by queue ID and only broadcasts the affected thread after each change', async () => {
+    const bridge = createBridge()
+    const tabA = queueActions(bridge)
+    const tabB = queueActions(createBridge())
+    const unrelated = queueActions(bridge, 'other')
+    const first = { id: '1', text: 'first' }
+    const second = { id: '2', text: 'second' }
+    const other = { id: '1', text: 'other thread' }
+    const listener = vi.fn()
+    bridge.subscribeNotifications(listener)
+    const replies = await Promise.all([tabA.add(first), unrelated.add(other), tabB.add(second), tabA.add(first)])
+    expect(replies.map(reply => reply.status)).toEqual([200, 200, 200, 200])
+    expect((await tabB.add({ ...first, imageUrls: ['stale-image'] })).status).toBe(409)
+    expect(await tabB.reorder('2', '1')).toEqual({ status: 200, body: { result: { ok: true } } })
+    expect(await tabA.remove('1')).toMatchObject({ status: 200, body: { result: { message: first, index: 1 } } })
+    const third = { id: '3', text: 'third' }
+    const edited = { id: '4', text: 'edited' }
+    expect((await tabB.add(third)).status).toBe(200)
+    expect((await tabA.add(edited, 1)).status).toBe(200)
+    const state = await request(bridge, 'thread-queue-state')
+    expect(JSON.parse(state.chunks[0]).data).toMatchObject({ live: [second, edited, third], other: [other] })
+    expect(listener.mock.calls.map(([event]) => event.params)).toMatchObject([
+      { threadId: 'live', queue: [first] },
+      { threadId: 'other', queue: [other] },
+      { threadId: 'live', queue: [first, second] },
+      { threadId: 'live', queue: [second, first] },
+      { threadId: 'live', queue: [second] },
+      { threadId: 'live', queue: [second, third] },
+      { threadId: 'live', queue: [second, edited, third] },
+    ])
+    expect(children).toHaveLength(0)
+  })
+
+  it('rejects incomplete queue mutations before writing or initializing Codex', async () => {
+    const bridge = createBridge()
+    const queue = queueActions(bridge)
+    const message = { id: 'id', text: 'message' }
+    for (const reply of await Promise.all([
+      queue.add({ id: 'id' }), queue.add({ text: 'no id' }), queue.add(message, -1), queue.add(message, 0.5),
+      queue.remove(' '), queue.reorder('id', ''), queueActions(bridge, '').add(message),
+    ])) expect(reply).toMatchObject({ status: 400, code: -32602 })
+    expect(JSON.parse((await request(bridge, 'thread-queue-state')).chunks[0]).data).toEqual({})
+    expect(children).toHaveLength(0)
+  })
+
+  it('does not acknowledge or broadcast a removal if committing it fails', async () => {
+    const bridge = createBridge()
+    const queue = queueActions(bridge)
+    const image = { id: 'image', imageUrls: ['https://fixture.invalid/image.png'] }
+    expect((await queue.add(image)).status).toBe(200)
+    const listener = vi.fn()
+    bridge.subscribeNotifications(listener)
+    const write = vi.spyOn(files, 'set').mockImplementationOnce(() => { throw new Error('disk full') })
+    try {
+      expect(await queue.remove(image.id)).toMatchObject({ status: 502, body: { error: 'disk full' } })
+    } finally {
+      write.mockRestore()
+    }
+    expect(listener).not.toHaveBeenCalled()
+    expect(await queue.remove(image.id)).toMatchObject({ status: 200, body: { result: { message: image, index: 0 } } })
+    expect(listener).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      method: 'thread/queue/changed', params: { threadId: 'live', queue: [] },
+    }))
+  })
+
+  it('consumes one queued steer, broadcasts its removal and rejects duplicate delivery from another tab', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    const child = children[0]
+    const calls: unknown[] = []
+    child.stdin.on('data', (chunk) => {
+      const { id, method, params } = JSON.parse(chunk.toString())
+      calls.push({ method, params })
+      child.send({ id, result: { turnId: 'turn' } })
+    })
+    const queued = { id: 'queued', text: 'same text' }
+    const { add } = queueActions(bridge)
+    expect((await add(queued)).status).toBe(200)
+    const { chunks } = await request(bridge, 'events?projection=1')
+    const input = [{ type: 'text', text: queued.text, text_elements: [] }]
+    const params = { threadId: 'live', expectedTurnId: 'turn', input, clientUserMessageId: 'optimistic-id' }
+    const steer = { method: 'codes/queue/steer', params: { ...params, queueId: queued.id } }
+    expect(await bridge.dispatchRpc(steer)).toEqual({ status: 200, body: { result: { turnId: 'turn' } } })
+    const empty = { method: 'thread/queue/changed', params: { threadId: 'live', queue: [] } }
+    expect(eventNotifications(chunks).map(createSseNotificationDecoder())).toMatchObject([empty])
+
+    expect((await add(queued)).status).toBe(409)
+    expect(eventNotifications(chunks).map(createSseNotificationDecoder())).toMatchObject([empty])
+
+    // Other tabs may still submit fresh work without reintroducing the old ID.
+    const fresh = { ...queued, id: 'fresh' }
+    expect((await add(fresh)).status).toBe(200)
+    const snapshot = await request(bridge, 'thread-queue-state')
+    expect(JSON.parse(snapshot.chunks[0])).toEqual({ data: { live: [expect.objectContaining(fresh)] } })
+    expect(eventNotifications(chunks).map(createSseNotificationDecoder()).at(-1)).toMatchObject({
+      method: 'thread/queue/changed', params: { threadId: 'live', queue: [fresh] },
+    })
+    const later = { ...queued, id: 'later' }
+    expect((await add(later)).status).toBe(200)
+    const reconciled = await request(bridge, 'thread-queue-state')
+    expect(JSON.parse(reconciled.chunks[0]).data.live).toMatchObject([fresh, later])
+    expect(await bridge.dispatchRpc(steer)).toMatchObject({ status: 409 })
+    expect(calls).toEqual([{ method: 'turn/steer', params }])
+  })
+
+  it('rejects incomplete and unknown queued steers before forwarding them to Codex', async () => {
+    const bridge = createBridge()
+    const method = 'codes/queue/steer'
+    const ids = { threadId: 'live', queueId: 'missing', expectedTurnId: 'turn' }
+    const input = [{ type: 'text', text: 'prompt', text_elements: [] }]
+    for (const params of [
+      { queueId: ids.queueId, expectedTurnId: ids.expectedTurnId, input },
+      { threadId: ids.threadId, expectedTurnId: ids.expectedTurnId, input },
+      { threadId: ids.threadId, queueId: ids.queueId, input },
+      { ...ids, input: [] },
+    ]) {
+      expect(await bridge.dispatchRpc({ method, params })).toMatchObject({ status: 400, code: -32602 })
+    }
+    expect(await bridge.dispatchRpc({ method, params: { ...ids, input } })).toMatchObject({ status: 409 })
+    expect(children).toHaveLength(0)
+  })
+
+  it('does not replay a queued steer when Codex exits after receiving it but before acknowledging it', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    const child = children[0]
+    const queued = { id: 'queued', text: 'steer' }
+    expect((await queueActions(bridge).add(queued)).status).toBe(200)
+    const sent = once(child.stdin, 'data')
+    const reply = bridge.dispatchRpc({
+      method: 'codes/queue/steer',
+      params: {
+        threadId: 'live', expectedTurnId: 'turn', queueId: queued.id,
+        input: [{ type: 'text', text: queued.text, text_elements: [] }],
+      },
+    })
+    const [chunk] = await sent
+    expect(JSON.parse(chunk.toString()).method).toBe('turn/steer')
+    child.emit('exit', 1)
+    expect(await reply).toMatchObject({ status: 502 })
+    const snapshot = await request(bridge, 'thread-queue-state')
+    expect(JSON.parse(snapshot.chunks[0])).toEqual({ data: {} })
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(children).toHaveLength(1)
+  })
+
+  it('handles local methods and rejects invalid input before initializing Codex', async () => {
+    const bridge = createBridge()
+    expect(await bridge.dispatchRpc(null)).toMatchObject({ status: 400, code: -32600 })
+    expect(await bridge.dispatchRpc({ method: 'thread/read', params: { includeTurns: true } })).toEqual({
+      status: 400, code: -32602, body: { error: 'Missing threadId' },
+    })
+    const title = await bridge.dispatchRpc({ method: 'generate-thread-title' })
+    expect(title).toEqual({ status: 200, body: { result: { title: '' } } })
+    const http = await request(bridge, 'rpc', 'generate-thread-title')
+    expect(JSON.parse(http.chunks[0])).toEqual(title.body)
+    expect(children).toHaveLength(0)
+  })
+
+  it('retains the upstream error code while keeping the HTTP error body compatible', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'thread/loaded/list' })
+    const child = children[0]
+    child.stdin.on('data', (chunk) => {
+      const { id } = JSON.parse(chunk.toString())
+      child.send({ id, error: { code: -32601, message: 'Unknown method' } })
+    })
+    const dispatched = await bridge.dispatchRpc({ method: 'unknown' })
+    expect(dispatched).toEqual({ status: 502, code: -32601, body: { error: 'Unknown method' } })
+    const http = await request(bridge, 'rpc', 'unknown')
+    expect(http.response.statusCode).toBe(dispatched.status)
+    expect(JSON.parse(http.chunks[0])).toEqual(dispatched.body)
+  })
+
+  it('loads only one page of turn details for a full thread read', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    const child = children[0]
+    const reads: unknown[] = []
+    const turns = Array.from({ length: 30 }, (_, index) => ({ id: 'turn-' + (30 - index), items: [], status: 'completed' }))
+    child.stdin.on('data', (chunk) => {
+      const { id, method, params } = JSON.parse(chunk.toString())
+      reads.push({ method, params })
+      const result = method === 'thread/read'
+        ? { thread: { id: 'live', historyMode: 'legacy', turns: [] } }
+        : { data: turns.slice(0, params.limit), nextCursor: null }
+      child.send({ id, result })
+    })
+    const reply = await bridge.dispatchRpc({ method: 'thread/read', params: { threadId: 'live', includeTurns: true } })
+    expect(reply).toMatchObject({ status: 200, body: { result: { threadTurnStartIndex: 20, hasMoreOlder: true } } })
+    expect(reads).toMatchObject([
+      { method: 'thread/read', params: { includeTurns: false } },
+      { method: 'thread/turns/list', params: { itemsView: 'notLoaded' } },
+      { method: 'thread/turns/list', params: { itemsView: 'full', limit: 10 } },
+    ])
+  })
+
+  it('shares pending approvals and restart protection with the HTTP bridge', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    const runtimeId = bridge.getRuntimeId()
+    const approval = { id: 0, method: 'item/commandExecution/requestApproval', params: { threadId: 'live' } }
+    children[0].send(approval)
+    const pending = await request(bridge, 'server-requests/pending')
+    expect(await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })).toEqual({
+      status: 200, body: { result: JSON.parse(pending.chunks[0]) },
+    })
+    expect(await bridge.dispatchRpc({ method: 'codes/appServer/restart' })).toMatchObject({ status: 409 })
+    expect(bridge.getRuntimeId()).toBe(runtimeId)
+    const invalid = await bridge.dispatchRpc({ method: 'codes/serverRequests/respond', params: {} })
+    expect(invalid).toMatchObject({ status: 400, code: -32602 })
+    const legacy = await request(bridge, 'server-requests/respond', 'invalid')
+    expect(legacy.response.statusCode).toBe(502)
+    expect(JSON.parse(legacy.chunks[0])).toEqual(invalid.body)
+    const params = { id: 0, runtimeId, result: { decision: 'cancel' } }
+    const reply = await bridge.dispatchRpc({ method: 'codes/serverRequests/respond', params })
+    expect(reply).toEqual({ status: 200, body: { result: { ok: true } } })
+    expect(JSON.parse((await request(bridge, 'server-requests/pending')).chunks[0])).toEqual({ data: [] })
+    expect(await bridge.dispatchRpc({ method: 'codes/appServer/restart' })).toMatchObject({
+      status: 200, body: { result: { ok: true, restartedAtIso: expect.any(String) } },
+    })
+    expect(bridge.getRuntimeId()).not.toBe(runtimeId)
+  })
+})
+
+describe('external turn changes', () => {
+  const method = 'codes/thread/turnChanges'
+  const ids = { threadId: 'live', turnId: 'current' }
+
+  it('rejects invalid requests before starting the CLI', async () => {
+    const bridge = createBridge()
+    for (const params of [
+      undefined, {}, { ...ids, turnId: ' ' }, { ...ids, threadId: ' live' }, { ...ids, threadId: 42 }, { ...ids, afterItemId: null },
+      { ...ids, refreshItemIds: 'call' }, { ...ids, refreshItemIds: ['call', 2] }, { ...ids, refreshItemIds: [' '] },
+      { ...ids, refreshItemIds: Array.from({ length: 101 }, (_, index) => 'call-' + index) },
+    ]) {
+      expect(await bridge.dispatchRpc({ method, params })).toMatchObject({ status: 400, code: -32602 })
+    }
+    expect(children).toHaveLength(0)
+  })
+
+  it('projects only the refreshed and new public items in order, preserving the upstream cursor', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    const calls: unknown[] = []
+    const diff = '+hello\n'.repeat(34_000)
+    const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII='
+    const command = { type: 'commandExecution', id: 'older', status: 'completed', command: 'pwd', aggregatedOutput: null }
+    const generation = { type: 'imageGeneration', id: 'draw', status: 'completed', fileId: 'opaque' }
+    const answer = { type: 'agentMessage', id: 'text', text: 'Working', phase: 'commentary' }
+    const hidden = { type: 'reasoning', text: 'private', content: ['private'], summary: ['private'] }
+    const added = [
+      { item: { id: 'user', type: 'userMessage', content: [
+        hidden, { type: 'text', text: 'hello', rawResponseItem: hidden }, { type: 'image', url: png, reasoning: hidden },
+      ] } },
+      { item: { id: 'tool', type: 'commandExecution', aggregatedOutput: 'x'.repeat(10_000) } },
+      { item: { ...generation, rawResponseItem: hidden } },
+      { item: { id: 'raw', type: 'rawResponseItem', payload: 'private' } },
+      { item: { id: 'edit', type: 'fileChange', changes: [{ path: 'file.ts', kind: { type: 'update' }, diff }] } },
+      { item: { ...answer, id: 'internal', hidden: true, text: 'private' } },
+      { item: { ...answer, rawReasoning: 'private' }, startedAtMs: 250, completedAtMs: null },
+      { item: { ...answer, id: 'shown', text: 'Public', moderation: { moderated: true, display: { mode: 'show', version: 1 } } } },
+      { item: { id: 'last', ...hidden } },
+    ]
+    children[0].stdin.on('data', chunk => {
+      const call = JSON.parse(chunk.toString())
+      calls.push(call)
+      const rows = call.method === 'thread/items/list' ? added : [{ item: command, outputDeferred: true }]
+      children[0].send({ id: call.id, result: { data: rows.map(row => ({ ...ids, ...row })) } })
+    })
+    const reply = await bridge.dispatchRpc({ method, params: { ...ids, afterItemId: 'anchor', refreshItemIds: ['older'] } })
+    expect(calls).toMatchObject([
+      { method: 'thread/items/list', params: { ...ids, cursor: { type: 'item', itemId: 'anchor' } } },
+      { method: 'thread/items/read', params: { ...ids, itemIds: ['older'] } },
+    ])
+    if (reply.status !== 200) throw new Error(reply.body.error)
+    expect(reply.body.result).toEqual({ ...ids, lastItemId: 'last', items: [
+      { ...command, outputDeferred: true },
+      { id: 'user', type: 'userMessage', content: [
+        { type: 'text', text: 'hello' }, { type: 'image', url: expect.stringContaining('/codex-local-image?') },
+      ] },
+      { id: 'tool', type: 'commandExecution', aggregatedOutput: expect.stringMatching(/^x{1,4096}$/u), outputDeferred: true },
+      generation,
+      { id: 'edit', type: 'fileChange', changes: [expect.objectContaining({ diff: '', addedLineCount: 34_000, diffRef: expect.any(String) })] },
+      { ...answer, startedAtMs: 250, completedAtMs: null },
+      { ...answer, id: 'shown', text: 'Public' },
+    ] })
+  })
+
+  it('projects only generated image references for the requested turn and owning item at index zero', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    const image = (id: string) => ({ type: 'imageGeneration', id, status: 'completed' })
+    const ref = { turnId: ids.turnId, itemId: 'draw', index: 0 }
+    const items = [
+      { ...image('draw'), imageRef: { ...ref, sourceKey: 'private', width: 800, extra: 'private' } },
+      { ...image('another'), imageRef: ref },
+      { ...image('stale'), imageRef: { ...ref, itemId: 'stale', turnId: 'older' } },
+      { ...image('wrong-index'), imageRef: { ...ref, itemId: 'wrong-index', index: 1 } },
+    ]
+    children[0].stdin.on('data', chunk => {
+      const call = JSON.parse(chunk.toString())
+      children[0].send({ id: call.id, result: { data: items.map(item => ({ ...ids, item })) } })
+    })
+    const reply = await bridge.dispatchRpc({ method, params: ids })
+    if (reply.status !== 200) throw new Error(reply.body.error)
+    expect(reply.body.result).toEqual({ ...ids, lastItemId: 'wrong-index', items: [
+      { ...image('draw'), imageRef: ref }, image('another'), image('stale'), image('wrong-index'),
+    ] })
+  })
+
+  it('advances past a hidden tail without replacing the stored history snapshot', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    const child = children[0]
+    const original = { thread: { id: ids.threadId, turns: [], status: { type: 'notLoaded' } } }
+    const params = { threadId: ids.threadId, includeTurns: false }
+    const read = { method: 'thread/read', params }
+    let initial = true
+    child.stdin.on('data', chunk => {
+      const call = JSON.parse(chunk.toString())
+      if (call.method === 'thread/read') {
+        if (initial) child.send({ id: call.id, result: original })
+        else child.send({ id: call.id, error: { message: 'Failed to read thread: rollout is empty' } })
+        initial = false
+        return
+      }
+      const data = ['hide', 'block'].map(mode => ({
+        ...ids,
+        item: { id: mode, type: 'agentMessage', text: 'private', moderation: { moderated: true, display: { mode, version: 1 } } },
+      }))
+      child.send({ id: call.id, result: { data: call.params.cursor ? [] : data } })
+    })
+    const before = await bridge.dispatchRpc(read)
+    expect(before).toEqual({ status: 200, body: { result: original } })
+    const empty = { status: 200, body: { result: { ...ids, items: [], lastItemId: 'block' } } }
+    expect(await bridge.dispatchRpc({ method, params: ids })).toEqual(empty)
+    expect(await bridge.dispatchRpc({ method, params: { ...ids, afterItemId: 'block' } })).toEqual(empty)
+    expect(await bridge.dispatchRpc(read)).toEqual(before)
+    expect(child.methods.slice(2)).toEqual(['thread/read', 'thread/items/list', 'thread/items/list', 'thread/read'])
+  })
+})
+
+describe('live tools in paged history', () => {
+  async function openTurn(source: 'notification' | 'keeper' = 'notification') {
+    keeperMode.enabled = source === 'keeper'
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    const child = children[0]
+    const threadId = 'live'
+    const turnId = 'current'
+    const current = { id: turnId, items: [], status: 'inProgress', itemsView: 'notLoaded' }
+    const older = { ...current, id: 'earlier', status: 'completed' }
+    const rows: Array<{ item: Record<string, unknown>; outputDeferred?: boolean }> = [
+      { item: { type: 'userMessage', id: 'question', content: [{ type: 'text', text: 'initial' }] } },
+      { item: { type: 'agentMessage', id: 'before', phase: 'commentary', text: 'Checking.' } },
+    ]
+    const calls: unknown[] = []
+    child.stdin.on('data', chunk => {
+      const { id, method, params } = JSON.parse(chunk.toString())
+      calls.push({ method, params })
+      const result = method === 'thread/read'
+        ? { thread: { id: threadId, status: { type: 'active' }, historyMode: 'paginated', turns: [] } }
+        : method === 'thread/turns/list'
+          ? { data: [current, older], nextCursor: null }
+          : { data: params.turnId === turnId ? rows.map(row => ({ turnId, ...row })) : [], nextCursor: null }
+      child.send({ id, result })
+    })
+    const emit = (method: string, item: Record<string, unknown>, source = turnId) =>
+      child.send({ method, params: { threadId, turnId: source, item } })
+    const turn = (method: string, id = turnId) => child.send({ method, params: { threadId, turn: { id } } })
+    if (source === 'notification') turn('turn/started')
+    async function page(options = {}) {
+      const reply = await bridge.dispatchRpc({ method: 'thread/turn-page', params: { threadId, limit: 1, ...options } })
+      if (reply.status !== 200) throw new Error(reply.body.error)
+      const result = reply.body.result as { thread: { turns: { items: Record<string, unknown>[] }[] } }
+      return result.thread.turns[0].items
+    }
+    return { bridge, calls, emit, page, rows, turn, current }
+  }
+
+  const command = { type: 'commandExecution', id: 'call_0', command: 'sleep 1', status: 'inProgress', aggregatedOutput: null }
+  const compaction = { type: 'contextCompaction', id: 'compact', startedAtMs: 100, completedAtMs: null }
+  const generation = { type: 'imageGeneration', id: 'draw', status: 'inProgress', startedAtMs: 100 }
+
+  it('restores only the running image generation before a steer and defers to persisted images', async () => {
+    const { emit, page, rows } = await openTurn()
+    const follow = { type: 'userMessage', id: 'steer', startedAtMs: 200, content: [{ type: 'text', text: 'continue' }] }
+    rows.splice(0, rows.length, { item: follow })
+    const item = { type: 'imageGeneration', id: 'draw', status: 'in_progress', revisedPrompt: 'private', result: 'x'.repeat(150_000) }
+    children[0].send({ method: 'item/started', params: { threadId: 'live', turnId: 'current', startedAtMs: 100, item } })
+    emit('item/started', { ...item, id: 'other' }, 'earlier')
+    expect(await page()).toEqual([generation, follow])
+    expect(await page({ mode: 'review' })).toEqual([])
+    const result = { type: 'imageView', id: 'draw', generatedImage: true, path: '/mock/dot.png' }
+    rows.unshift({ item: result })
+    expect(await page()).toEqual([result, follow])
+    emit('item/completed', result)
+    rows.shift()
+    expect(await page()).toEqual([follow])
+  })
+
+  it('restores an image generation from keeper READY only while it is active', async () => {
+    const { rows, page, emit, turn } = await openTurn('keeper')
+    rows.length = 0
+    const active = { threadId: 'live', turnId: 'current' }
+    children[0].send({
+      codesKeeper: 'ready', runtimeId: 'fixture-runtime', activeTurns: [active],
+      activeTools: [
+        { ...active, item: { ...generation, result: 'preview' } },
+        { ...active, item: { ...generation, id: 'finished', status: 'completed' } },
+        { ...active, turnId: 'other', item: { ...generation, id: 'stale' } },
+      ],
+    })
+    expect(await page()).toEqual([generation])
+    emit('item/completed', { ...generation, status: 'failed', failure: { message: 'stopped' } })
+    expect(await page()).toEqual([])
+    emit('item/started', { ...generation, id: 'second' })
+    turn('turn/completed')
+    expect(await page()).toEqual([])
+  })
+
+  it.each([
+    ['error', { turnId: 'current', willRetry: false }],
+    ['thread/status/changed', { status: { type: 'idle' } }],
+    ['thread/status/changed', { status: { type: 'systemError' } }],
+  ])('clears only pending generation on %s, tolerating retries and context compaction', async (method, params) => {
+    const { emit, page, rows } = await openTurn()
+    rows.length = 0
+    emit('item/started', command)
+    emit('item/started', generation)
+    children[0].send({ method: 'error', params: { threadId: 'live', turnId: 'earlier', willRetry: false } })
+    children[0].send({ method: 'error', params: { threadId: 'live', turnId: 'current', willRetry: true } })
+    children[0].send({ method: 'thread/compacted', params: { threadId: 'live', turnId: 'current' } })
+    expect(await page()).toEqual([command, generation])
+    children[0].send({ method, params: { threadId: 'live', ...params } })
+    expect(await page()).toEqual([command])
+  })
+
+  it('keeps public reasoning summaries and future tools but removes private history before sending a page', async () => {
+    const { page, rows } = await openTurn()
+    const initial = rows.map(row => row.item)
+    const future = { type: 'futureTool', id: 'tool', result: { text: 'public result' } }
+    const summary = { type: 'reasoning', id: 'progress', startedAtMs: 10, completedAtMs: null, summary: ['**Checking**'] }
+    const publicText = { type: 'text', text: 'keep me', text_elements: [] }
+    const user = { id: 'second-user', type: 'userMessage', content: [publicText] }
+    const answer = { id: 'answer', type: 'agentMessage', phase: 'final_answer', text: 'public answer' }
+    const privateReason = { ...summary, content: ['private'], encryptedContent: 'private', summary: ['**Checking**', { text: 'private' }] }
+    rows.push(
+      { item: future },
+      { item: { ...user, content: [{ ...publicText, rawResponseItem: 'private' }, privateReason] } },
+      { item: { type: 'rawResponse', id: 'raw', payload: 'private' } },
+      { item: { type: 'rawResponseItem', id: 'raw-item', item: 'private' } },
+      { item: { ...answer, id: 'hidden', hidden: true, text: 'private' } },
+      { item: { ...answer, rawReasoning: 'private' } },
+      { item: privateReason },
+    )
+    expect(await page({ deferDiff: true })).toEqual([...initial, future, user, answer, summary])
+  })
+
+  it('retains a hidden tail cursor on initial, reconnected and completed pages without adding a reasoning marker', async () => {
+    const { bridge, current, rows, turn } = await openTurn()
+    const sleep = { type: 'sleep', id: 'wait', status: 'inProgress', completedAtMs: null }
+    rows.splice(0, rows.length, { item: sleep })
+    const payload = { method: 'thread/turn-page', params: { threadId: 'live', limit: 1, deferDiff: true } }
+    for (const mode of ['hide', 'block']) {
+      rows.push({ item: { type: 'agentMessage', id: mode, text: 'private', moderation: { display: { mode } } } })
+      const reply = await bridge.dispatchRpc(payload)
+      expect(reply).toMatchObject({ status: 200, body: { result: { thread: { turns: [{ items: [sleep], lastItemId: mode }] } } } })
+      expect(JSON.stringify(reply)).not.toContain('private')
+    }
+    current.status = 'completed'
+    turn('turn/completed')
+    rows.shift()
+    const expected = { thread: { turns: [{ id: 'current', status: 'completed', items: [], lastItemId: 'block' }] } }
+    expect(await bridge.dispatchRpc(payload)).toMatchObject({ status: 200, body: { result: expected } })
+    const http = await request(bridge, 'thread-turn-page?threadId=live&limit=1')
+    expect(JSON.parse(http.chunks[0]).result).toMatchObject(expected)
+  })
+
+  it('negotiates deferred patches on history reads without changing raw pages or forwarding bridge flags', async () => {
+    const { bridge, page, calls, rows } = await openTurn()
+    const diff = '+file content\n'.repeat(24_000)
+    const item = { type: 'fileChange', id: 'edit', status: 'completed', changes: [{ path: 'test.ts', kind: { type: 'update' }, diff }] }
+    rows.push({ item })
+    const deferred = await page({ deferDiff: true })
+    const [change] = deferred.at(-1)?.changes as Array<{ diffRef: string }>
+    expect(change).toMatchObject({ diff: '', diffRef: expect.any(String), addedLineCount: 24_000 })
+    expect((await page()).at(-1)).toEqual(item)
+    expect(JSON.stringify(calls)).not.toContain('deferDiff')
+
+    const read = { method: 'codes/diff/read', params: { ref: change.diffRef, offset: diff.length - 13 } }
+    expect(await bridge.dispatchRpc(read)).toMatchObject({ status: 200, body: { result: { text: diff.slice(-13), total: diff.length } } })
+    expect(await bridge.dispatchRpc({ method: 'thread/delete', params: { threadId: 'live' } })).toMatchObject({ status: 200 })
+    expect(await bridge.dispatchRpc(read)).toMatchObject({ status: 502, body: { error: expect.any(String) } })
+    expect(children[0].methods).not.toContain('codes/diff/read')
+  })
+
+  it('keeps only the active compaction marker on refresh until its persisted result arrives', async () => {
+    const { emit, page, rows, calls } = await openTurn()
+    rows.length = 0
+    emit('item/started', { ...compaction, summary: 'x'.repeat(150_000) })
+    emit('item/started', { ...compaction, id: 'other' }, 'earlier')
+    expect(await page()).toEqual([compaction])
+    expect(calls).toHaveLength(3)
+    expect(await page({ mode: 'review' })).toEqual([])
+    expect(await page({ beforeTurnId: 'current' })).toEqual([])
+    const completed = { ...compaction, completedAtMs: 150 }
+    emit('item/completed', completed)
+    expect(await page()).toEqual([])
+    rows.push({ item: completed })
+    expect(await page()).toEqual([completed])
+  })
+
+  it('restores a single active compaction from READY without a second start event', async () => {
+    const { bridge, rows, page, calls, turn } = await openTurn('keeper')
+    rows.length = 0
+    const listener = vi.fn()
+    bridge.subscribeNotifications(listener)
+    const active = { threadId: 'live', turnId: 'current' }
+    children[0].send({
+      codesKeeper: 'ready', runtimeId: 'fixture-runtime', activeTurns: [active],
+      activeTools: [
+        { ...active, item: compaction },
+        { ...active, item: { ...compaction, id: 'finished', completedAtMs: 150 } },
+        { ...active, turnId: 'earlier', item: { ...compaction, id: 'wrong-turn' } },
+      ],
+    })
+    expect(await page()).toEqual([compaction])
+    expect(calls).toHaveLength(3)
+    expect(listener).not.toHaveBeenCalled()
+    turn('turn/completed')
+    expect(await page()).toEqual([])
+  })
+
+  it.each([
+    ['error', { turnId: 'current', willRetry: false }],
+    ['thread/compacted', { turnId: 'current' }],
+    ['thread/status/changed', { status: { type: 'idle' } }],
+    ['thread/status/changed', { status: { type: 'systemError' } }],
+  ])('clears a pending compaction on %s without removing unrelated tools', async (method, params) => {
+    const { emit, page, rows } = await openTurn()
+    rows.length = 0
+    emit('item/started', command)
+    emit('item/started', compaction)
+    children[0].send({ method: 'error', params: { threadId: 'live', turnId: 'earlier', willRetry: false } })
+    children[0].send({ method: 'error', params: { threadId: 'live', turnId: 'current', willRetry: true } })
+    expect(await page()).toEqual([command, compaction])
+    children[0].send({ method, params: { threadId: 'live', ...params } })
+    expect(await page()).toEqual([command])
+  })
+
+  it('retains a running command across a refresh and yields to its persisted deferred result before a steer', async () => {
+    const { calls, emit, page, rows } = await openTurn()
+    emit('item/started', command)
+    expect(await page()).toEqual([rows[0].item, rows[1].item, command])
+    expect(calls).toMatchObject([
+      { method: 'thread/read', params: { includeTurns: false } },
+      { method: 'thread/turns/list', params: { itemsView: 'notLoaded' } },
+      { method: 'thread/items/list', params: { turnId: 'current', deferOutput: { commandExecution: true } } },
+    ])
+    const completed = { ...command, status: 'completed', exitCode: 0 }
+    emit('item/completed', { ...completed, aggregatedOutput: 'x'.repeat(50_000) })
+    emit('item/started', command)
+    const updated = await page()
+    expect(updated).toHaveLength(3)
+    expect(updated[2]).toMatchObject({ id: command.id, status: 'completed', outputDeferred: true })
+    expect(String(updated[2].aggregatedOutput).length).toBeLessThanOrEqual(4096)
+    const follow = { type: 'userMessage', id: 'steer', content: [{ type: 'text', text: 'follow up' }] }
+    rows.push({ item: completed, outputDeferred: true }, { item: follow })
+    expect(await page()).toEqual([rows[0].item, rows[1].item, { ...completed, outputDeferred: true }, follow])
+  })
+
+  it('keeps parallel calls in start order while snapshots lag, without copying attachments or other turns', async () => {
+    const { emit, page, rows, current, turn } = await openTurn()
+    const parallel = { ...command, id: 'parallel' }
+    emit('item/started', command)
+    emit('item/started', parallel)
+    emit('item/completed', { ...command, status: 'completed' })
+    emit('item/started', { type: 'userMessage', id: 'file', content: [{ type: 'image', url: 'data:image/png;base64,xxx' }] })
+    emit('item/started', { ...command, id: 'previous' }, 'earlier')
+    const ids = async (options = {}) => (await page(options)).map(row => row.id)
+    expect(await ids()).toEqual(['question', 'before', 'call_0', 'parallel'])
+    rows.push({ item: { ...parallel, status: 'completed' } })
+    expect(await ids()).toEqual(['question', 'before', 'call_0', 'parallel'])
+    expect(await ids({ mode: 'review' })).toEqual([])
+    expect(await ids({ beforeTurnId: 'current' })).toEqual([])
+    current.status = 'interrupted'
+    expect(await ids()).toEqual(['question', 'before', 'parallel'])
+    current.status = 'inProgress'
+    turn('turn/completed')
+    expect(await ids()).toEqual(['question', 'before', 'parallel'])
+  })
+
+  it('updates a stale execution snapshot in place and anchors missing tools ahead of a newer steer', async () => {
+    const { emit, rows, page } = await openTurn()
+    const running = { ...command, startedAtMs: 20 }
+    const tool = { id: 'mcp', type: 'mcpToolCall', server: 'local', tool: 'search', status: 'inProgress', startedAtMs: 21 }
+    const follow = { type: 'userMessage', id: 'steer', startedAtMs: 25, content: [{ type: 'text', text: 'continue' }] }
+    rows.push({ item: running }, { item: follow })
+    emit('item/completed', { ...running, status: 'completed', exitCode: 0 }, 'earlier')
+    emit('item/started', running)
+    emit('item/started', tool)
+    emit('item/started', { ...tool, id: 'large', arguments: { image: 'x'.repeat(140_000) } })
+    const completed = { ...running, status: 'completed', exitCode: 0, aggregatedOutput: 'done' }
+    emit('item/completed', completed)
+    expect(await page()).toEqual([rows[0].item, rows[1].item, completed, tool, follow])
+
+    // A revert event can beat an old in-flight history page back to the UI.
+    children[0].send({ method: 'thread/reverted', params: { threadId: 'live' } })
+    expect(await page()).toEqual(rows.map(row => row.item))
+  })
+
+  it('restores untimed tools between commentary and steering messages while item history lags', async () => {
+    const { emit, page, rows } = await openTurn()
+    const mcp = { type: 'mcpToolCall', id: 'inspect', server: 'local', tool: 'inspect', status: 'inProgress' }
+    const failed = { ...mcp, status: 'failed', error: { message: 'Unavailable' } }
+    const after = { type: 'agentMessage', id: 'after', phase: 'commentary', text: 'Trying another tool.' }
+    const dynamic = { type: 'dynamicToolCall', id: 'check', tool: 'check', status: 'inProgress' }
+    const follow = { type: 'userMessage', id: 'steer', content: [{ type: 'text', text: 'Continue' }] }
+    emit('item/started', mcp)
+    emit('item/started', { ...after, text: '' })
+    emit('item/completed', failed)
+    emit('item/completed', after)
+    emit('item/started', dynamic)
+    emit('item/started', follow)
+    emit('item/completed', follow)
+
+    const initial = rows.map(row => row.item)
+    rows.push({ item: after }, { item: follow })
+    expect(await page()).toEqual([...initial, failed, after, dynamic, follow])
+    rows.splice(2, 0, { item: failed })
+    expect(await page()).toEqual([...initial, failed, after, dynamic, follow])
+  })
+})
+
+describe('keeper handoff before browser subscription', () => {
+  beforeEach(() => { keeperMode.enabled = true })
+
+  function attach(runtimeId = 'same-runtime') {
+    children[0].send({ codesKeeper: 'ready', runtimeId, activeTurns: [
+      { threadId: 'live', turnId: 'turn' }, { threadId: 'other', turnId: 'elsewhere' },
+    ] })
+  }
+
+  it('retains only unfinished assistant deltas when a background RPC attaches before concurrent SSE clients', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    attach()
+    const child = children[0]
+    const ids = { threadId: 'live', turnId: 'turn' }
+    child.send({ method: 'item/reasoning/textDelta', params: { ...ids, itemId: 'reasoning', delta: 'private' } })
+    child.send({ method: 'item/agentMessage/delta', params: { ...ids, turnId: 'stale', itemId: 'answer', delta: 'stale' } })
+    child.send({ method: 'item/commandExecution/outputDelta', params: { ...ids, itemId: 'cmd', delta: 'bulk output' } })
+    child.send({ method: 'item/agentMessage/delta', params: { ...ids, itemId: 'before', delta: 'persisted' } })
+    child.send({ method: 'item/completed', params: { ...ids, item: { id: 'before', type: 'agentMessage', text: 'persisted' } } })
+    child.send({ method: 'item/agentMessage/delta', params: { ...ids, itemId: 'answer', phase: 'commentary', delta: 'kept', extra: 'not for replay' } })
+    sendAgentDelta(' early')
+    child.send({ id: 707, method: 'item/commandExecution/requestApproval', params: { ...ids, command: 'approval' } })
+    const subscriptions = [request(bridge, 'events?projection=1'), request(bridge, 'events')]
+    sendAgentDelta(' live')
+    const streams = await Promise.all(subscriptions)
+    vi.advanceTimersByTime(32)
+    for (const { chunks } of streams) {
+      expect(chunks[0]).toContain('event: ready')
+      expect(chunks[0]).toContain('same-runtime')
+      expect(eventDeltas(chunks).join('')).toBe('kept early live')
+      expect(eventNotifications(chunks)[0].params).toEqual({ ...ids, itemId: 'answer', phase: 'commentary', delta: 'kept' })
+      expect(chunks.join('')).not.toMatch(/private|persisted|stale|bulk output|approval|not for replay/u)
+    }
+    expect(await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })).toMatchObject({
+      body: { result: { data: [{ id: 707, runtimeId: 'same-runtime' }] } },
+    })
+    const later = await request(bridge, 'events?projection=1')
+    vi.advanceTimersByTime(32)
+    expect(eventDeltas(later.chunks)).toEqual([])
+    expect(child.methods).toEqual(['initialize', 'initialized'])
+  })
+
+  it('streams once when the SSE subscription itself attaches to the keeper', async () => {
+    const bridge = createBridge()
+    const opening = request(bridge, 'events?projection=1')
+    attach()
+    sendAgentDelta('in handshake')
+    const first = await opening
+    first.response.emit('close')
+    const next = await request(bridge, 'events?projection=1')
+    vi.advanceTimersByTime(32)
+    expect(eventDeltas(first.chunks)).toEqual(['in handshake'])
+    expect(eventDeltas(next.chunks)).toEqual([])
+  })
+
+  it('keeps the handoff ahead of live traffic if READY is backpressured', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    attach()
+    sendAgentDelta('early')
+    const writeResult = vi.fn(() => true).mockReturnValueOnce(false)
+    const opening = request(bridge, 'events?projection=1', undefined, { writeResult })
+    sendAgentDelta(' while opening')
+    const { response, chunks } = await opening
+    sendAgentDelta(' after ready')
+    vi.advanceTimersByTime(32)
+    expect(chunks).toHaveLength(1)
+    response.emit('drain')
+    expect(eventDeltas(chunks).join('')).toBe('early while opening after ready')
+  })
+
+  it('retries the handoff once if the connection closes before READY drains', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    attach()
+    sendAgentDelta('early')
+    const opening = request(bridge, 'events?projection=1', undefined, { writeResult: () => false })
+    sendAgentDelta(' while opening')
+    const first = await opening
+    sendAgentDelta(' after ready')
+    vi.advanceTimersByTime(32)
+    expect(first.chunks).toHaveLength(1)
+    expect(first.chunks[0]).toContain('event: ready')
+    first.response.emit('close')
+
+    const retry = await request(bridge, 'events?projection=1')
+    vi.advanceTimersByTime(32)
+    expect(eventDeltas(retry.chunks).join('')).toBe('early while opening after ready')
+    retry.response.emit('close')
+    const later = await request(bridge, 'events?projection=1')
+    vi.advanceTimersByTime(32)
+    expect(eventDeltas(later.chunks)).toEqual([])
+  })
+
+  it('drops an overflowing turn instead of joining a truncated suffix to previous text', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    attach()
+    sendAgentDelta('prefix')
+    sendAgentDelta('界'.repeat(22_000))
+    sendAgentDelta('suffix')
+    children[0].send({ method: 'item/agentMessage/delta', params: { threadId: 'other', turnId: 'elsewhere', itemId: 'answer', delta: 'unrelated' } })
+    const { chunks } = await request(bridge, 'events?projection=1')
+    vi.advanceTimersByTime(32)
+    expect(eventDeltas(chunks)).toEqual(['unrelated'])
+  })
+
+  it('discards obsolete handoff text before forwarding the latest runtime and active items', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    attach('prior')
+    sendAgentDelta('previous runtime')
+    attach('latest')
+    sendAgentDelta('obsolete')
+    children[0].send({ method: 'turn/completed', params: { threadId: 'live', turn: { id: 'turn' } } })
+    children[0].send({ method: 'item/agentMessage/delta', params: { threadId: 'other', turnId: 'elsewhere', itemId: 'answer', delta: 'kept' } })
+    const { chunks } = await request(bridge, 'events?projection=1')
+    vi.advanceTimersByTime(32)
+    expect(eventDeltas(chunks)).toEqual(['kept'])
+    expect(chunks[0]).toContain('latest')
+  })
+})
+
+describe('keeper active tool recovery', () => {
+  it('hydrates a matching READY tool into page merging without emitting or requesting extra RPCs', async () => {
+    keeperMode.enabled = true
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    const child = children[0]
+    const calls: string[] = []
+    child.stdin.on('data', chunk => {
+      const { id, method, params } = JSON.parse(chunk.toString())
+      if (method === 'initialize' || method === 'initialized') return
+      calls.push(method)
+      if (method === 'thread/read') {
+        child.send({ id, result: { thread: { id: 'live', historyMode: 'paginated', turns: [] } } })
+      } else if (method === 'thread/turns/list') {
+        child.send({ id, result: { data: [{ id: 'current', items: [], status: 'inProgress', itemsView: params.itemsView }], nextCursor: null } })
+      } else if (method === 'thread/items/list') {
+        child.send({ id, result: { threadId: 'live', data: [], nextCursor: null } })
+      }
+    })
+    const listener = vi.fn()
+    bridge.subscribeNotifications(listener)
+    const tool = { id: 'restored-command', type: 'commandExecution', status: 'inProgress', command: 'sleep 1', startedAtMs: 42 }
+    child.send({
+      codesKeeper: 'ready', runtimeId: 'fixture-runtime',
+      activeTurns: [{ threadId: 'live', turnId: 'current' }, { threadId: 'other', turnId: 'other-turn' }],
+      activeTools: [
+        { threadId: 'live', turnId: 'current', item: tool },
+        { threadId: 'live', turnId: 'old-turn', item: { ...tool, id: 'wrong-turn' } },
+        { threadId: 'other', turnId: 'other-turn', item: { ...tool, id: 'other-thread' } },
+        { threadId: 'live', turnId: 'current', item: { ...tool, id: 'too-large', command: '🧪'.repeat(512) } },
+      ],
+    })
+
+    const page = await bridge.dispatchRpc({ method: 'thread/turn-page', params: { threadId: 'live', limit: 1 } })
+    expect(page).toMatchObject({ status: 200, body: { result: { thread: { turns: [{ items: [
+      tool,
+      { id: 'too-large', type: 'commandExecution', status: 'inProgress', startedAtMs: 42 },
+    ] }] } } } })
+    expect(calls).toEqual(['thread/read', 'thread/turns/list', 'thread/items/list'])
+    expect(listener).not.toHaveBeenCalled()
+  })
+})
+
+describe('thread page token usage', () => {
+  function tokenCount(last: number | null) {
+    const breakdown = { input_tokens: 3, cached_input_tokens: 1, output_tokens: 2, reasoning_output_tokens: 1 }
+    const info = last === null ? null : {
+      model_context_window: 200_000,
+      total_token_usage: { ...breakdown, total_tokens: 140_000 },
+      last_token_usage: { ...breakdown, total_tokens: last },
+    }
+    return JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info } }) + '\n'
+  }
+
+  async function setupPages() {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    const child = children[0]
+    const calls: unknown[] = []
+    const turns = ['newer', 'older'].map(id => ({ id, items: [], status: 'completed' }))
+    child.stdin.on('data', chunk => {
+      const { id, method, params } = JSON.parse(chunk.toString())
+      const threadId = params.threadId
+      calls.push({ method, params })
+      const start = Number(params.cursor) || 0
+      const result = method === 'thread/read'
+        ? {
+            thread: { id: threadId, historyMode: 'legacy', path: '/' + threadId, turns: [] },
+            ...(threadId === 'upstream' ? { tokenUsage: { modelContextWindow: 400_000 } } : {}),
+          }
+        : {
+            data: turns.slice(start, start + params.limit),
+            nextCursor: start + params.limit < turns.length ? String(start + params.limit) : null,
+          }
+      child.send({ id, result })
+    })
+    async function page(threadId: string, options = {}) {
+      const reply = await bridge.dispatchRpc({ method: 'thread/turn-page', params: { threadId, limit: 1, ...options } })
+      if (reply.status !== 200) throw new Error(reply.body.error)
+      return reply.body.result
+    }
+    return { page, calls }
+  }
+
+  it('adds the latest valid count to the newest page without requesting extra RPCs or changing older pages', async () => {
+    const { page, calls } = await setupPages()
+    files.set('/latest', tokenCount(324) + tokenCount(14_000) + tokenCount(null) + '{"type":')
+    expect(await page('latest')).toMatchObject({
+      threadTurnStartIndex: 1, hasMoreOlder: true,
+      tokenUsage: {
+        modelContextWindow: 200_000,
+        total: { totalTokens: 140_000 },
+        last: { totalTokens: 14_000, inputTokens: 3, cachedInputTokens: 1, outputTokens: 2, reasoningOutputTokens: 1 },
+      },
+    })
+    expect(calls).toMatchObject([
+      { method: 'thread/read', params: { includeTurns: false } },
+      { method: 'thread/turns/list', params: { itemsView: 'notLoaded' } },
+      { method: 'thread/turns/list', params: { itemsView: 'full', limit: 1 } },
+    ])
+    const older = await page('latest', { beforeTurnId: 'newer' })
+    expect(older).toMatchObject({ threadTurnStartIndex: 0, hasMoreOlder: false })
+    expect(older).not.toHaveProperty('tokenUsage')
+    expect(await page('latest', { mode: 'review' })).not.toHaveProperty('tokenUsage')
+  })
+
+  it('isolates cached usage by session and respects upstream values and rollbacks', async () => {
+    const { page } = await setupPages()
+    files.set('/first', tokenCount(810) + ' '.repeat(17_000) + '\n')
+    files.set('/second', tokenCount(0))
+    files.set('/empty', tokenCount(null))
+    files.set('/upstream', tokenCount(920))
+    expect(await page('first')).toMatchObject({ tokenUsage: { last: { totalTokens: 810 } } })
+    expect(await page('second')).toMatchObject({ tokenUsage: { last: { totalTokens: 0 } } })
+    expect(await page('empty')).not.toHaveProperty('tokenUsage')
+    expect(await page('upstream')).toMatchObject({ tokenUsage: { modelContextWindow: 400_000 } })
+    expect(await page('first')).toMatchObject({ tokenUsage: { last: { totalTokens: 810 } } })
+    files.set('/first', files.get('/first') + tokenCount(null))
+    expect(await page('first')).toMatchObject({ tokenUsage: { last: { totalTokens: 810 } } })
+    files.set('/first', files.get('/first') + tokenCount(925))
+    expect(await page('first')).toMatchObject({ tokenUsage: { last: { totalTokens: 925 } } })
+    files.set('/first', files.get('/first') + '{"type":"event_msg","payload":{"type":"thread_rolled_back"}}\n')
+    expect(await page('first')).toHaveProperty('tokenUsage', null)
+  })
+})
+
+describe('app-server lifecycle', () => {
+  it('awaits cold initialization before returning the pending request array', async () => {
+    const bridge = createBridge()
+    const { chunks, response } = await request(bridge, 'server-requests/pending')
+    expect(response.statusCode).toBe(200)
+    expect(JSON.parse(chunks[0])).toEqual({ data: [] })
+    expect(children[0].methods).toEqual(['initialize', 'initialized'])
+  })
+
+  it('keeps the same CLI through overlapping middleware during a dev server restart', async () => {
+    const old = createBridge()
+    await request(old, 'rpc', 'thread/loaded/list')
+    const replacement = createBridge()
+    old.dispose()
+    old.dispose()
+    expect(children[0].kill).not.toHaveBeenCalled()
+    const { chunks } = await request(replacement, 'rpc', 'thread/loaded/list')
+    expect(JSON.parse(chunks[0])).toEqual({ result: { data: ['live'] } })
+    expect(children).toHaveLength(1)
+    expect(children[0].methods).toEqual(['initialize', 'initialized', 'thread/loaded/list', 'thread/loaded/list'])
+    replacement.dispose()
+    expect(children[0].kill).toHaveBeenCalledWith('SIGTERM')
+  })
+
+  it('streams the runtime identity and notifications until the SSE client disconnects', async () => {
+    const bridge = createBridge()
+    const { response, chunks } = await request(bridge, 'events')
+    expect(response.setHeader).toHaveBeenCalledWith('Content-Type', expect.stringContaining('text/event-stream'))
+    expect(chunks[0]).toMatch(/^event: ready\ndata: /u)
+    expect(JSON.parse(chunks[0].split('data: ')[1])).toEqual({ ok: true, runtimeId: bridge.getRuntimeId() })
+    await request(bridge, 'rpc', 'thread/loaded/list')
+    const update = { method: 'thread/status/changed', params: { threadId: 'live', status: { type: 'active' } } }
+    children[0].send(update)
+    expect(JSON.parse(chunks[1].slice('data: '.length))).toMatchObject(update)
+    response.emit('close')
+    children[0].send(update)
+    vi.advanceTimersByTime(25000)
+    expect(chunks).toHaveLength(2)
+  })
+
+  it('flushes a blocked SSE client in order across drains without delaying other clients', async () => {
+    const bridge = createBridge()
+    await request(bridge, 'rpc', 'thread/loaded/list')
+    const writeResult = vi.fn(() => true).mockReturnValueOnce(true).mockReturnValueOnce(false).mockReturnValueOnce(false)
+    const slow = await request(bridge, 'events', undefined, { writeResult })
+    const fast = await request(bridge, 'events')
+    for (const delta of ['first', 'second', 'third']) {
+      sendAgentDelta(delta)
+      vi.advanceTimersByTime(32)
+    }
+
+    expect(eventDeltas(fast.chunks)).toEqual(['first', 'second', 'third'])
+    expect(eventDeltas(slow.chunks)).toEqual(['first'])
+    expect(slow.response.listenerCount('drain')).toBe(1)
+    slow.response.emit('drain')
+    expect(eventDeltas(slow.chunks)).toEqual(['first', 'second'])
+    expect(slow.response.listenerCount('drain')).toBe(1)
+    slow.response.emit('drain')
+    expect(eventDeltas(slow.chunks)).toEqual(['first', 'second', 'third'])
+    expect(slow.response.listenerCount('drain')).toBe(0)
+  })
+
+  it('keeps streaming under continuous input with a bounded one-second wire budget', async () => {
+    const bridge = createBridge()
+    await request(bridge, 'rpc', 'thread/loaded/list')
+    const { chunks } = await request(bridge, 'events')
+    const token = '雪\n '
+    for (let elapsed = 0; elapsed < 1000; elapsed += 1) {
+      sendAgentDelta(token)
+      vi.advanceTimersByTime(1)
+      if (elapsed === 31) expect(eventDeltas(chunks)).toEqual([token.repeat(32)])
+    }
+    vi.advanceTimersByTime(32)
+    expect(eventDeltas(chunks).join('')).toBe(token.repeat(1000))
+    expect(Buffer.byteLength(chunks.join(''))).toBeLessThan(20_000)
+  })
+
+  it('applies the browser projection only to opted-in SSE subscribers', async () => {
+    const bridge = createBridge()
+    await request(bridge, 'rpc', 'thread/loaded/list')
+    const legacy = await request(bridge, 'events')
+    const browser = await request(bridge, 'events?projection=1')
+    const params = { threadId: 'live', turnId: 'turn', itemId: 'reason' }
+    const raw = { method: 'item/reasoning/textDelta', params: { ...params, delta: 'private' } }
+    const summary = { method: 'item/reasoning/summaryTextDelta', params: { ...params, summaryIndex: 0, delta: 'public' } }
+    children[0].send(raw)
+    children[0].send(summary)
+    vi.advanceTimersByTime(32)
+    expect(eventNotifications(legacy.chunks)).toMatchObject([raw, summary])
+    expect(eventNotifications(browser.chunks)).toMatchObject([summary])
+  })
+
+  it('shares a deferred diff between opted-in streams and RPC while preserving the original notification', async () => {
+    const bridge = createBridge()
+    await request(bridge, 'rpc', 'thread/loaded/list')
+    const browsers = await Promise.all([request(bridge, 'events?projection=1&deferDiff=1'), request(bridge, 'events?projection=1&deferDiff=1')])
+    const existing = await request(bridge, 'events?projection=1')
+    const internal = vi.fn()
+    bridge.subscribeNotifications(internal)
+    const diff = 'diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -0,0 +1,50000 @@\n' + '+hello\n'.repeat(50_000)
+    const event = { method: 'turn/diff/updated', params: { threadId: 'live', turnId: 'turn', diff } }
+    children[0].send(event)
+    expect(internal).toHaveBeenCalledWith(expect.objectContaining(event))
+    expect(eventNotifications(existing.chunks).map(createSseNotificationDecoder())).toMatchObject([event])
+    const refs = browsers.map(({ chunks }) => {
+      expect(chunks.join('').length).toBeLessThan(2048)
+      const [decoded] = eventNotifications(chunks).map(createSseNotificationDecoder())
+      expect(decoded).toMatchObject({ method: event.method, params: { diff: '', fileChanges: [{ path: 'a', addedLineCount: 50_000 }] } })
+      return (decoded?.params as { fileChanges: Array<{ diffRef: string }> }).fileChanges[0].diffRef
+    })
+    expect(refs[0]).toBe(refs[1])
+    const read = { method: 'codes/diff/read', params: { ref: refs[0], offset: 0 } }
+    const replacement = createBridge()
+    bridge.dispose()
+    expect(await replacement.dispatchRpc(read)).toMatchObject({ status: 200, body: { result: { total: diff.length } } })
+    expect(await replacement.dispatchRpc({ method: read.method, params: { ref: refs[0], offset: -1 } })).toMatchObject({ status: 400, code: -32602 })
+    children[0].send({ method: 'thread/deleted', params: { threadId: 'live' } })
+    expect(await replacement.dispatchRpc(read)).toMatchObject({ status: 502, body: { error: expect.any(String) } })
+    expect(children[0].methods).not.toContain('codes/diff/read')
+  })
+
+  it('only merges adjacent deltas with the same stream, phase and summary index', async () => {
+    const bridge = createBridge()
+    await request(bridge, 'rpc', 'thread/loaded/list')
+    const { chunks } = await request(bridge, 'events')
+    const emit = (delta: string, extra = {}, method = 'item/agentMessage/delta') => {
+      children[0].send({ method, params: { threadId: 'live', turnId: 'turn', itemId: 'item', delta, ...extra } })
+    }
+    emit('first')
+    emit(' ')
+    emit('other', { threadId: 'other' })
+    emit('back')
+    emit('turn', { turnId: 'another' })
+    emit('item', { turnId: 'another', itemId: 'second' })
+    emit('phase', { turnId: 'another', itemId: 'second', phase: 'final_answer' })
+    emit('one', { summaryIndex: 0 }, 'item/reasoning/summaryTextDelta')
+    emit('!', { summaryIndex: 0 }, 'item/reasoning/summaryTextDelta')
+    emit('two', { summaryIndex: 1 }, 'item/reasoning/summaryTextDelta')
+    emit('no id', { itemId: '' })
+    emit('no id', { itemId: '' })
+    expect(eventDeltas(chunks)).toEqual(['first ', 'other', 'back', 'turn', 'item', 'phase', 'one!', 'two', 'no id', 'no id'])
+  })
+
+  it('counts escaped and UTF-8 bytes in merged deltas and cancels the timer on disconnect', async () => {
+    const bridge = createBridge()
+    await request(bridge, 'rpc', 'thread/loaded/list')
+    const timersBefore = vi.getTimerCount()
+    const { chunks, response } = await request(bridge, 'events')
+    const part = '雪\n'.repeat(400)
+    sendAgentDelta(part)
+    sendAgentDelta(part)
+    sendAgentDelta('🧪'.repeat(25))
+    expect(eventDeltas(chunks)).toEqual([part + part])
+    response.emit('close')
+    expect(vi.getTimerCount()).toBe(timersBefore)
+    vi.advanceTimersByTime(100)
+    expect(chunks).toHaveLength(2)
+  })
+
+  it('delivers approvals, final text and lifecycle in order behind rapid deltas and 5 MiB tool output', async () => {
+    const bridge = createBridge()
+    await request(bridge, 'rpc', 'thread/loaded/list')
+    const writeResult = vi.fn(() => true).mockReturnValueOnce(false)
+    const { chunks, response, destroy } = await request(bridge, 'events?projection=1', undefined, { writeResult })
+    const threadId = 'live'
+    const turnId = 'turn'
+    const itemId = 'command'
+    const child = children[0]
+    const delta = 'x'.repeat(5 * 1024 * 1024)
+    child.send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } })
+    child.send({ method: 'item/commandExecution/outputDelta', params: { threadId, turnId, itemId, delta: 'stdout: ' } })
+    child.send({ method: 'item/commandExecution/outputDelta', params: { threadId, turnId, itemId, delta } })
+    const tool = { id: itemId, type: 'commandExecution', status: 'completed', aggregatedOutput: delta }
+    child.send({ method: 'item/completed', params: { threadId, turnId, item: tool } })
+    for (let count = 0; count < 2000; count += 1) sendAgentDelta('a')
+    const approval = { id: 71, method: 'item/commandExecution/requestApproval', params: { threadId, turnId, itemId } }
+    child.send(approval)
+    sendAgentDelta('after approval')
+    child.send({ method: 'serverRequest/resolved', params: { requestId: approval.id } })
+    const final = { id: 'answer', type: 'agentMessage', text: 'Authoritative final answer.' }
+    child.send({ method: 'item/completed', params: { threadId, turnId, item: final } })
+    child.send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, items: [tool, final] } } })
+
+    expect(destroy).not.toHaveBeenCalled()
+    expect(chunks).toHaveLength(1)
+    response.emit('drain')
+    expect(eventNotifications(chunks)).toMatchObject([
+      { method: 'turn/started' },
+      { method: 'item/commandExecution/outputDelta', params: { delta: expect.stringMatching(/^stdout: x+/u), outputDeferred: true } },
+      { method: 'item/completed', params: { item: { id: itemId, outputDeferred: true } } },
+      { method: 'item/agentMessage/delta', params: { delta: 'a'.repeat(2000) } },
+      { method: 'server/request', params: approval },
+      { method: 'item/agentMessage/delta', params: { delta: 'after approval' } },
+      { method: 'serverRequest/resolved', params: { requestId: approval.id } },
+      { method: 'item/completed', params: { item: final } },
+      { method: 'turn/completed', params: { turn: { id: turnId } } },
+    ])
+    expect(Buffer.byteLength(chunks.join(''))).toBeLessThan(10_000)
+  })
+
+  it.each(['frames', 'UTF-8 bytes'])('disconnects a blocked SSE client that exceeds the queued %s limit', async (limit) => {
+    const bridge = createBridge()
+    await request(bridge, 'rpc', 'thread/loaded/list')
+    const timersBefore = vi.getTimerCount()
+    const slow = await request(bridge, 'events', undefined, { writeResult: () => false, deferTermination: true })
+    const delta = limit === 'frames' ? 'small' : '界'.repeat(90000)
+    const queued = limit === 'frames' ? 256 : 1
+    for (let index = 0; index < queued; index += 1) sendAgentDelta(delta, String(index))
+    vi.advanceTimersByTime(32)
+    expect(slow.destroy).not.toHaveBeenCalled()
+    expect(slow.chunks).toHaveLength(1)
+
+    sendAgentDelta(delta)
+    vi.advanceTimersByTime(32)
+    expect(slow.destroy).toHaveBeenCalledOnce()
+    expect(slow.response.listenerCount('drain')).toBe(0)
+    expect(vi.getTimerCount()).toBe(timersBefore)
+    slow.response.emit('drain')
+    sendAgentDelta('late')
+    expect(slow.chunks).toHaveLength(1)
+  })
+
+  it('cleans up open and blocked SSE streams immediately during shutdown', async () => {
+    const bridge = createBridge()
+    await request(bridge, 'rpc', 'thread/loaded/list')
+    const timersBefore = vi.getTimerCount()
+    const open = await request(bridge, 'events', undefined, { deferTermination: true })
+    const slow = await request(bridge, 'events', undefined, { writeResult: () => false, deferTermination: true })
+    sendAgentDelta('during')
+    expect(vi.getTimerCount()).toBeGreaterThan(timersBefore)
+
+    bridge.closeEventStreams()
+    bridge.closeEventStreams()
+    expect(open.end).toHaveBeenCalledOnce()
+    expect(slow.destroy).toHaveBeenCalledOnce()
+    expect(slow.response.listenerCount('drain')).toBe(0)
+    expect(vi.getTimerCount()).toBe(timersBefore)
+    slow.response.emit('drain')
+    sendAgentDelta('late')
+    expect(eventDeltas(open.chunks)).toEqual(['during'])
+    expect(slow.chunks).toHaveLength(1)
+    expect((await request(bridge, 'events')).response.statusCode).toBe(503)
+  })
+
+  it.each(['exit', 'EPIPE'])('drops stale requests and reinitializes after %s', async (failure) => {
+    const bridge = createBridge()
+    const listener = vi.fn()
+    bridge.subscribeNotifications(listener)
+    await request(bridge, 'rpc', 'thread/loaded/list')
+    const previousId = bridge.getRuntimeId()
+    const child = children[0]
+    child.send({ id: 1000, method: 'item/commandExecution/requestApproval', params: { threadId: 'live' } })
+    expect(JSON.parse((await request(bridge, 'server-requests/pending')).chunks[0]).data).toHaveLength(1)
+    const started = once(child.stdin, 'data')
+    const pending = request(bridge, 'rpc', 'config/read')
+    await started
+    if (failure === 'exit') child.emit('exit', 1)
+    else child.stdin.emit('error', Object.assign(new Error('broken pipe'), { code: 'EPIPE' }))
+    expect((await pending).response.statusCode).toBe(502)
+    expect(JSON.parse((await request(bridge, 'server-requests/pending')).chunks[0]).data).toEqual([])
+    expect(bridge.getRuntimeId()).not.toBe(previousId)
+    expect(listener).toHaveBeenLastCalledWith(expect.objectContaining({
+      method: 'codes/appServer/exited', params: { runtimeId: bridge.getRuntimeId() },
+    }))
+    listener.mockClear()
+    const { response } = await request(bridge, 'rpc', 'thread/loaded/list')
+    expect(response.statusCode).toBe(200)
+    expect(children[1].methods).toEqual(['initialize', 'initialized', 'thread/loaded/list'])
+    child.send({ method: 'thread/closed', params: { threadId: 'live' } })
+    child.emit('exit', 1)
+    expect(listener).not.toHaveBeenCalled()
+  })
+})
+
+describe('live browser media', () => {
+  const ids = { threadId: 'live', turnId: 'turn' }
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII='
+  const data = 'data:image/png;base64,' + png
+  const media = { id: 'folder/item', type: 'imageGeneration', result: png, revisedPrompt: 'test' }
+  const user = { id: 'user', type: 'userMessage', content: [{ type: 'text', text: 'hello' }, { type: 'image', url: data, name: 'a.png' }] }
+  const event = (item: unknown, method = 'item/completed') => children[0].send({ method, params: { ...ids, item } })
+  const decode = (chunks: string[]) => eventNotifications(chunks).map(createSseNotificationDecoder())
+
+  it('reads an exact saved image and only replaces inline bytes after local storage succeeds', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    const read = { method: 'thread/images/read', params: { ...ids, itemId: media.id, index: 0 } }
+    const remote = { url: 'https://example.test/dot.png' }
+    const replies = [{ result: png }, { url: data }, remote, { result: png }]
+    const calls: unknown[] = []
+    children[0].stdin.on('data', chunk => {
+      const { id, method, params } = JSON.parse(chunk.toString())
+      calls.push({ method, params })
+      children[0].send({ id, result: replies.shift() })
+    })
+    for (const field of ['result', 'url']) {
+      const reply = await bridge.dispatchRpc(read)
+      expect(reply).toMatchObject({ status: 200, body: { result: { [field]: expect.stringContaining('/codex-local-image?') } } })
+      expect(JSON.stringify(reply)).not.toContain(png)
+    }
+    expect(await bridge.dispatchRpc(read)).toEqual({ status: 200, body: { result: remote } })
+    mediaDirectory.mockRejectedValueOnce(new Error('full'))
+    expect(await bridge.dispatchRpc(read)).toEqual({ status: 200, body: { result: { result: png } } })
+    expect(calls).toEqual([read, read, read, read])
+  })
+
+  it('keeps user and generated images ahead of later text and completion while sharing each write across browsers', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'thread/loaded/list' })
+    const first = await request(bridge, 'events?projection=1&deferDiff=1')
+    const second = await request(bridge, 'events?projection=1')
+    const local = { ...user, content: [{ type: 'localImage', path: '/mock/local.png' }] }
+    event(local)
+    expect(decode(first.chunks)).toMatchObject([{ params: { item: local } }])
+    expect(mediaDirectory).not.toHaveBeenCalled()
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    mediaDirectory.mockReturnValueOnce(gate)
+    event(user, 'item/started')
+    // The user message first walks its nested content. Let it reach the
+    // blocked write before emitting generated images with a direct result.
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mediaDirectory).toHaveBeenCalledOnce()
+    event(media, 'item/started')
+    event(media)
+    sendAgentDelta('after')
+    children[0].send({ method: 'turn/completed', params: { ...ids, turn: { id: 'turn', items: [media, user] } } })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(eventNotifications(first.chunks)).toHaveLength(1)
+    release()
+    await vi.advanceTimersByTimeAsync(100)
+    expect(mediaDirectory).toHaveBeenCalledTimes(3)
+    for (const { chunks } of [first, second]) {
+      expect(chunks.join('')).not.toContain(png)
+      expect(decode(chunks)).toMatchObject([
+        { params: { item: local } },
+        { method: 'item/started', params: { item: { id: 'user', content: [{ text: 'hello' }, { name: 'a.png', url: expect.stringContaining('inline-image-') }] } } },
+        { method: 'item/started', params: { item: { type: 'imageGeneration', result: expect.stringContaining('/codex-local-image?') } } },
+        { method: 'item/completed', params: { item: { id: media.id, type: 'imageView', generatedImage: true, path: expect.stringMatching(/generated-image-[0-9a-f]+[.]png$/), revisedPrompt: 'test' } } },
+        { method: 'item/agentMessage/delta', params: { delta: 'after' } },
+        { method: 'turn/completed', params: { turn: { items: [] } } },
+      ])
+    }
+  })
+
+  it('retains the original media when storage fails and stops delivery after disconnect', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'thread/loaded/list' })
+    const { chunks } = await request(bridge, 'events?projection=1')
+    const gone = await request(bridge, 'events?projection=1')
+    mediaDirectory.mockRejectedValue(new Error('full'))
+    event(media)
+    event(user)
+    const failed = { id: 'failed', type: 'imageGeneration', status: 'failed', failure: { message: 'stopped' } }
+    event(failed)
+    gone.response.emit('close')
+    await vi.advanceTimersByTimeAsync(100)
+    expect(decode(chunks)).toMatchObject([media, user, failed].map(item => ({ params: { item } })))
+    expect(eventNotifications(gone.chunks)).toEqual([])
+  })
+
+  it('bounds events waiting behind an image and never emits a late suffix on overflow', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'thread/loaded/list' })
+    const { chunks, end } = await request(bridge, 'events?projection=1')
+    event(media)
+    for (let i = 0; i < 260; i++) sendAgentDelta('x')
+    expect(end).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(100)
+    expect(eventNotifications(chunks)).toEqual([])
+  })
+})

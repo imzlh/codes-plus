@@ -1,197 +1,136 @@
 <template>
-  <button
-    type="button"
-    class="cmd-row"
-    :class="[
-      statusClass,
-      {
-        'cmd-expanded': expanded,
-        'cmd-compact': compact,
-        'cmd-row-grouped-item': grouped,
-      },
-    ]"
-    @click="$emit('toggle')"
-  >
-    <span class="cmd-chevron" :class="{ 'cmd-chevron-open': expanded }">▶</span>
-    <code class="cmd-label">{{ commandText }}</code>
-    <span class="cmd-status">{{ statusLabel }}</span>
-  </button>
-  <div
-    class="cmd-output-wrap"
-    :class="{
-      'cmd-output-visible': expanded,
-      'cmd-output-grouped': grouped,
-      'cmd-output-empty': !hasOutput,
-    }"
-  >
-    <div class="cmd-output-inner">
-      <pre
-        class="cmd-output"
-        :class="{ 'cmd-output-condensed': condensedOutput }"
-        v-text="outputText"
-      ></pre>
+  <div class="command-execution" :data-status="execution?.status">
+    <div class="command-execution-heading">
+      <button
+        class="command-execution-row"
+        type="button"
+        :data-tooltip="label"
+        :aria-expanded="!!disclosure"
+        :aria-controls="outputId"
+        @click="$emit('toggle')"
+      >
+        <component :is="icon" class="command-execution-icon" />
+        <ThinkingShimmer
+          v-if="live"
+          variant="activity"
+          start-with-sweep
+          :message="label"
+          :active="textAnimationsEnabled"
+          class="command-execution-label"
+        />
+        <span v-else class="command-execution-label">{{ label }}</span>
+        <span v-if="failure" class="command-execution-status">{{ failure }}</span>
+        <IconCodexChevronRight class="command-execution-chevron" />
+      </button>
+      <slot name="progress" />
     </div>
+    <ThreadDisclosure :id="outputId" :expanded="!!disclosure" class="command-execution-output-wrap">
+      <div class="command-execution-output-inner">
+        <pre class="command-text" dir="ltr">{{ command }}</pre>
+        <ThreadToolOutput :message="message" :thread-id="threadId" :output="execution?.aggregatedOutput" :disclosure="disclosure" />
+        <pre v-if="interactionText" class="command-execution-output" dir="ltr">{{ interactionText }}</pre>
+      </div>
+    </ThreadDisclosure>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, useId } from 'vue'
 import type { UiMessage } from '../../types/codex'
+import { useUiLanguage } from '../../composables/useUiLanguage'
+import { IconCodexChevronRight, IconCodexFolder, IconCodexNotebook, IconCodexSearch, IconCodexTerminal } from '../icons/codex'
+import ThreadToolOutput from './ThreadToolOutput.vue'
+import ThinkingShimmer from './ThinkingShimmer.vue'
+import ThreadDisclosure from './ThreadDisclosure.vue'
+import type { ItemDisclosure } from './threadDisclosureState'
+import { activitySummary, displayCommand } from './activitySummary'
 
-const props = withDefaults(defineProps<{
+const props = defineProps<{
   message: UiMessage
-  expanded: boolean
-  compact?: boolean
-  condensedOutput?: boolean
-  statusLabel: string
-  statusClass: string
-  grouped?: boolean
-}>(), {
-  compact: false,
-  condensedOutput: false,
-  grouped: false,
+  disclosure?: ItemDisclosure
+  threadId: string
+  live: boolean
+  textAnimationsEnabled: boolean
+}>()
+defineEmits<{ toggle: [] }>()
+const { t, uiLanguage } = useUiLanguage()
+const outputId = useId()
+const execution = computed(() => props.message.commandExecution)
+const command = computed(() => displayCommand(execution.value?.command || props.message.text))
+const action = computed(() => execution.value?.actions?.length === 1 ? execution.value.actions[0] : null)
+const summary = computed(() => activitySummary(
+  [props.message],
+  execution.value?.status === 'inProgress',
+  uiLanguage.value,
+  t,
+))
+const icon = computed(() => {
+  if (action.value?.type === 'listFiles') return IconCodexFolder
+  if (summary.value.icon === 'read') return IconCodexNotebook
+  if (summary.value.icon === 'search') return IconCodexSearch
+  return IconCodexTerminal
+})
+const label = computed(() => {
+  const item = action.value
+  const running = execution.value?.status === 'inProgress'
+  if (item?.type === 'read' && item.name) return t(running ? 'Reading {name}' : 'Read {name}', { name: compactLabel(item.name) })
+  if (item?.type === 'search' && item.query) return t(running ? 'Searching for {query}' : 'Searched for {query}', { query: compactLabel(item.query) })
+  if (item?.type === 'listFiles' && item.path) return t(running ? 'Listing {path}' : 'Listed {path}', { path: compactLabel(item.path) })
+  if (summary.value.icon !== 'command' || !command.value) return summary.value.label
+  return t(running ? 'Running {command}' : 'Ran {command}', { command: compactLabel(command.value) })
+})
+const failure = computed(() => {
+  const ce = execution.value
+  if (!ce) return ''
+  if (ce.status === 'declined') return t('Declined')
+  if (ce.status === 'interrupted') return t('Stopped')
+  if (ce.exitCode != null && ce.exitCode !== 0) return t('Exit {code}', { code: ce.exitCode })
+  return ce.status === 'failed' ? t('Failed') : ''
 })
 
-defineEmits<{
-  toggle: []
-}>()
+const interactionText = computed(() => (execution.value?.terminalInteractions ?? [])
+  .map((interaction) => 'stdin: ' + interaction.stdin).join('\n'))
 
-const commandText = computed(() => props.message.commandExecution?.command || '(command)')
-const hasOutput = computed(() => (props.message.commandExecution?.aggregatedOutput ?? '').trim().length > 0)
-const outputText = computed(() => props.message.commandExecution?.aggregatedOutput || '(no output)')
+function compactLabel(value: string): string {
+  const line = value.slice(0, 160).split(/\r?\n/u, 1)[0] ?? ''
+  return line.length < value.length ? line.replace(/[\uD800-\uDBFF]$/u, '') + '…' : line
+}
 </script>
 
 <style scoped>
 @reference "tailwindcss";
 
-.cmd-row {
-  @apply flex w-full cursor-pointer items-center gap-2 rounded-lg border px-3 py-1.5 text-left transition;
-  background-color: var(--codex-file-summary-bg);
-  border-color: var(--codex-file-summary-border);
+.command-execution { @apply flex w-full min-w-0 flex-col; }
+.command-execution-heading { @apply flex min-w-0 items-center; }
+.command-execution-row {
+  @apply inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1 self-start border-0 bg-transparent p-0 text-left;
+  font-size: var(--codex-chat-font-size);
+  line-height: calc(var(--codex-chat-font-size) + 8px);
+  color: var(--codex-activity-text);
 }
-
-.cmd-row:hover {
-  background-color: var(--codex-file-summary-hover);
-}
-
-.cmd-row.cmd-compact {
-  gap: 0.375rem;
-  padding: 0.375rem 0.625rem;
-  border-radius: 0.625rem;
-}
-
-.cmd-row.cmd-compact .cmd-chevron {
-  font-size: 9px;
-}
-
-.cmd-row.cmd-compact .cmd-label {
-  font-size: 0.75rem;
-}
-
-.cmd-row.cmd-compact .cmd-status {
-  max-width: 4.5rem;
-  font-size: 0.75rem;
-}
-
-.cmd-row.cmd-expanded {
-  @apply rounded-b-none;
-}
-
-.cmd-chevron {
-  @apply flex-shrink-0 text-[10px] text-zinc-400 transition-transform duration-150;
-}
-
-.cmd-chevron-open {
-  transform: rotate(90deg);
-}
-
-.cmd-label {
-  @apply min-w-0 flex-1 truncate font-mono text-xs text-zinc-700;
-}
-
-.cmd-status {
-  @apply max-w-24 flex-shrink-0 truncate text-right text-[11px] font-medium;
-}
-
-.cmd-status-running .cmd-status {
-  @apply text-amber-600;
-}
-
-.cmd-status-ok .cmd-status {
-  color: var(--codex-success-fg);
-}
-
-.cmd-status-error .cmd-status {
-  color: var(--codex-muted-text);
-}
-
-.cmd-output-wrap {
-  @apply rounded-b-lg;
-  display: grid;
-  grid-template-rows: 0fr;
-  width: 100%;
-  background-color: transparent;
-  border: 0 solid transparent;
-  border-top: none;
-  transition: grid-template-rows 300ms ease-out, border-color 300ms ease-out;
-}
-
-.cmd-output-wrap.cmd-output-visible {
-  grid-template-rows: 1fr;
-  background-color: var(--codex-file-summary-bg);
-  border-width: 0 1px 1px;
-  border-color: var(--codex-file-summary-border);
-}
-
-.cmd-output-inner {
-  min-height: 0;
-  overflow: hidden;
-}
-
-.cmd-output-wrap.cmd-output-visible.cmd-output-empty .cmd-output-inner {
-  min-height: 2.5rem;
-}
-
-.cmd-output {
-  @apply m-0 max-h-60 overflow-y-auto whitespace-pre-wrap break-words px-3 py-2;
+.command-execution-row:hover, .command-execution-row:focus-visible { color: var(--codex-text); }
+.command-execution-icon { @apply me-1 size-4 shrink-0; }
+.command-execution-label { @apply min-w-0 truncate; }
+.command-execution-status { @apply ms-1 shrink-0 text-xs; color: var(--codex-muted-text); }
+.command-execution-chevron { @apply size-3 shrink-0 opacity-0 transition duration-150; }
+.command-execution-row:is(:hover, :focus-visible, [aria-expanded='true']) .command-execution-chevron { opacity: 1; }
+.command-execution-row[aria-expanded='true'] .command-execution-chevron { transform: rotate(90deg); }
+.command-execution-output-inner {
+  @apply mt-2 mb-1 min-w-0 overflow-hidden rounded-xl px-4 py-3;
   color: var(--codex-text);
+  background-color: var(--codex-execution-output-bg);
+  box-shadow: inset 0 0 0 1px var(--codex-border);
+}
+.command-text, .command-execution-output {
+  @apply m-0 max-h-60 overflow-y-auto whitespace-pre-wrap p-0;
+  overflow-wrap: anywhere;
   font-family: var(--codex-code-font-family);
   font-size: var(--codex-code-font-size);
-  line-height: 1.55;
+  line-height: 1.5;
 }
-
-.cmd-output-wrap.cmd-output-empty .cmd-output {
-  color: var(--codex-muted-text);
-}
-
-.cmd-output.cmd-output-condensed {
-  max-height: 9rem;
-}
-
-.cmd-row.cmd-row-grouped-item {
-  @apply min-h-10 rounded-none border-0 px-3 py-2 shadow-none;
-  background-color: transparent;
-}
-
-.cmd-row.cmd-row-grouped-item:hover {
-  background-color: var(--codex-file-summary-hover);
-}
-
-.cmd-row.cmd-row-grouped-item.cmd-expanded {
-  border-bottom-right-radius: 0;
-  border-bottom-left-radius: 0;
-}
-
-.cmd-row.cmd-row-grouped-item .cmd-label {
-  @apply text-[13px];
-}
-
-.cmd-row.cmd-row-grouped-item .cmd-status {
-  @apply ml-auto max-w-28 text-xs font-medium;
-}
-
-.cmd-output-wrap.cmd-output-grouped.cmd-output-visible {
-  border-width: 1px 0 0;
-  border-color: var(--codex-file-row-border);
+.command-text { @apply mb-2; color: var(--codex-muted-text); }
+@media (hover: none) { .command-execution-chevron { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .command-execution-chevron { transition: none; }
 }
 </style>

@@ -3,7 +3,7 @@
     <div class="content-leading" :class="{ 'is-accent': accent }">
       <slot name="leading" />
     </div>
-    <h1 class="content-title" :class="{ 'is-accent': accent }" :title="title">{{ title }}</h1>
+    <h1 class="content-title" :class="{ 'is-accent': accent }" :data-tooltip="title">{{ title }}</h1>
     <div class="content-actions">
       <slot name="actions" />
     </div>
@@ -21,19 +21,19 @@ defineProps<{
 @reference "tailwindcss";
 
 .content-header {
-  @apply relative z-10 w-full min-w-0 flex items-center gap-2 sm:gap-3 px-2 sm:px-3 py-2;
+  @apply relative z-10 w-full min-w-0 flex items-center gap-2 sm:gap-3 px-3 sm:px-6 py-2;
   background-color: var(--codex-bg);
   min-height: var(--codex-toolbar-height);
 }
 
 .content-title {
   @apply m-0 min-w-0 max-w-[min(72ch,100%)] flex-1 truncate font-medium leading-6;
-  font-size: var(--codex-text-sm);
+  font-size: var(--codex-ui-font-size);
   color: var(--codex-text);
 }
 
 .content-title.is-accent {
-  @apply text-lg font-semibold leading-7 tracking-[-0.01em] sm:text-[1.4rem];
+  @apply text-base font-semibold leading-6 tracking-[-0.01em];
   color: var(--codex-text);
 }
 

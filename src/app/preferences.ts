@@ -1,5 +1,4 @@
 import {
-  ACCOUNTS_SECTION_COLLAPSED_STORAGE_KEY,
   CHAT_WIDTH_KEY,
   CODE_BLOCK_SCROLLBARS_ENABLED_KEY,
   DARK_MODE_KEY,
@@ -8,8 +7,7 @@ import {
   DICTATION_ENABLED_KEY,
   DICTATION_LANGUAGE_KEY,
   IN_PROGRESS_SEND_MODE_KEY,
-  INSPECTOR_PANEL_OPEN_STORAGE_KEY,
-  LIVE_REASONING_TEXT_ENABLED_KEY,
+  LAST_CHAT_KEY,
   SEND_WITH_ENTER_KEY,
   SIDEBAR_COLLAPSED_STORAGE_KEY,
   TEXT_ANIMATIONS_ENABLED_KEY,
@@ -17,14 +15,14 @@ import {
 } from './appConfig'
 import type { ChatWidthMode, DarkModePreference, InProgressSendMode } from './appTypes'
 
-function loadBoolPref(key: string, fallback: boolean): boolean {
+export function loadBoolPref(key: string, fallback: boolean): boolean {
   if (typeof window === 'undefined') return fallback
   const value = window.localStorage.getItem(key)
   if (value === null) return fallback
   return value === '1'
 }
 
-function saveBoolPref(key: string, value: boolean): void {
+export function saveBoolPref(key: string, value: boolean): void {
   if (typeof window === 'undefined') return
   window.localStorage.setItem(key, value ? '1' : '0')
 }
@@ -50,14 +48,6 @@ export function saveTextAnimationsPref(value: boolean): void {
   saveBoolPref(TEXT_ANIMATIONS_ENABLED_KEY, value)
 }
 
-export function loadLiveReasoningTextPref(): boolean {
-  return loadBoolPref(LIVE_REASONING_TEXT_ENABLED_KEY, true)
-}
-
-export function saveLiveReasoningTextPref(value: boolean): void {
-  saveBoolPref(LIVE_REASONING_TEXT_ENABLED_KEY, value)
-}
-
 export function loadCodeBlockScrollbarsPref(): boolean {
   return loadBoolPref(CODE_BLOCK_SCROLLBARS_ENABLED_KEY, true)
 }
@@ -67,7 +57,7 @@ export function saveCodeBlockScrollbarsPref(value: boolean): void {
 }
 
 export function loadDictationEnabledPref(): boolean {
-  return loadBoolPref(DICTATION_ENABLED_KEY, true)
+  return loadBoolPref(DICTATION_ENABLED_KEY, false)
 }
 
 export function saveDictationEnabledPref(value: boolean): void {
@@ -151,24 +141,11 @@ export function saveSidebarCollapsed(value: boolean): void {
   saveBoolPref(SIDEBAR_COLLAPSED_STORAGE_KEY, value)
 }
 
-export function loadInspectorPanelOpen(): boolean {
-  if (typeof window === 'undefined') return true
-  const value = window.localStorage.getItem(INSPECTOR_PANEL_OPEN_STORAGE_KEY)
-  if (value === null) return window.innerWidth >= 920
-  return value === '1'
+export function loadLastChatId(): string {
+  if (typeof window === 'undefined') return ''
+  return window.localStorage.getItem(LAST_CHAT_KEY)?.trim() ?? ''
 }
 
-export function saveInspectorPanelOpen(value: boolean): void {
-  saveBoolPref(INSPECTOR_PANEL_OPEN_STORAGE_KEY, value)
-}
-
-export function loadAccountsSectionCollapsed(): boolean {
-  if (typeof window === 'undefined') return true
-  const value = window.localStorage.getItem(ACCOUNTS_SECTION_COLLAPSED_STORAGE_KEY)
-  if (value === null) return true
-  return value === '1'
-}
-
-export function saveAccountsSectionCollapsed(value: boolean): void {
-  saveBoolPref(ACCOUNTS_SECTION_COLLAPSED_STORAGE_KEY, value)
+export function saveLastChatId(threadId: string): void {
+  saveStringPref(LAST_CHAT_KEY, threadId)
 }

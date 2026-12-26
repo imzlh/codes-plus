@@ -1,0 +1,128 @@
+<template>
+  <article
+    class="turn-error-row"
+    :class="{ 'stream-error': live && error.willRetry, 'system-error': !live || !error.willRetry }"
+    :data-will-retry="error.willRetry ? 'true' : 'false'"
+    :data-error-kind="errorKind"
+    :role="error.willRetry ? 'status' : 'alert'"
+  >
+    <div class="turn-error-content">
+      <p class="turn-error-summary">{{ summaryText }}</p>
+      <details v-if="error.additionalDetails" class="turn-error-details">
+        <summary>{{ t('Error details') }}</summary>
+        <p>{{ error.additionalDetails }}</p>
+      </details>
+      <div v-if="action && !readOnly" class="turn-error-actions">
+        <button
+          v-if="action === 'select-model'"
+          type="button"
+          class="turn-error-action"
+          data-error-action="select-model"
+          @click="emit('select-model')"
+        >
+          {{ t('Choose another model') }}
+        </button>
+        <button
+          v-else
+          type="button"
+          class="turn-error-action"
+          data-error-action="retry"
+          @click="emit('retry')"
+        >
+          {{ t('Retry') }}
+        </button>
+      </div>
+    </div>
+  </article>
+</template>
+
+<script setup lang="ts">
+import { computed } from 'vue'
+import type { UiTurnError } from '../../types/codex'
+import { useUiLanguage } from '../../composables/useUiLanguage'
+import { classifyThreadError, threadErrorAction, threadErrorSummaryKey } from './threadErrorPresentation'
+
+const props = withDefaults(defineProps<{
+  error: UiTurnError
+  live?: boolean
+  allowRetry?: boolean
+  readOnly?: boolean
+}>(), { live: false, allowRetry: false })
+
+const emit = defineEmits<{
+  'select-model': []
+  retry: []
+}>()
+
+const { t } = useUiLanguage()
+
+const errorKind = computed(() => classifyThreadError(props.error))
+const action = computed(() => threadErrorAction(props.error, props.live, props.allowRetry))
+const summaryText = computed(() => {
+  const summary = threadErrorSummaryKey(props.error, props.live)
+  const progress = props.error.willRetry && /^Reconnecting(?:\.\.\.)?\s+(\d+\/\d+)$/u.exec(props.error.message)?.[1]
+  return progress ? t(summary) + ' ' + progress : t(summary)
+})
+</script>
+
+<style scoped>
+@reference "tailwindcss";
+
+.turn-error-row {
+  @apply w-full max-w-[min(48rem,100%)] py-1;
+  color: var(--codex-muted-text);
+}
+
+.turn-error-content {
+  @apply flex min-w-0 flex-col items-start gap-2;
+}
+
+.turn-error-summary {
+  @apply m-0 whitespace-pre-wrap break-words text-sm leading-5;
+  overflow-wrap: anywhere;
+}
+
+.stream-error .turn-error-summary {
+  color: var(--codex-description-text, var(--codex-muted-text));
+}
+
+.system-error .turn-error-summary {
+  color: var(--codex-text);
+}
+
+.turn-error-details {
+  @apply w-full max-w-full text-sm leading-5;
+}
+
+.turn-error-details summary {
+  @apply w-fit cursor-pointer;
+  color: var(--codex-muted-text);
+}
+
+.turn-error-details p {
+  @apply m-0 mt-1 whitespace-pre-wrap break-words;
+  color: var(--codex-muted-text);
+  overflow-wrap: anywhere;
+}
+
+.turn-error-actions {
+  @apply flex flex-wrap gap-2;
+}
+
+.turn-error-action {
+  @apply inline-flex cursor-pointer items-center rounded-md border px-3 py-1.5 text-xs transition;
+  border-color: var(--codex-border-heavy, var(--codex-border));
+  color: var(--codex-text);
+  background: var(--codex-control-bg, transparent);
+}
+
+.turn-error-action:hover,
+.turn-error-action:focus-visible {
+  background: var(--codex-control-hover);
+  outline: none;
+}
+
+.turn-error-action:focus-visible {
+  box-shadow: 0 0 0 2px var(--codex-focus-ring);
+}
+</style>

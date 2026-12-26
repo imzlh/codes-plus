@@ -1,8 +1,6 @@
 import type { ChatWidthMode, ChatWidthPreset, TranslateFunction } from './appTypes'
 
 export const SIDEBAR_COLLAPSED_STORAGE_KEY = 'codex-web-local.sidebar-collapsed.v1'
-export const ACCOUNTS_SECTION_COLLAPSED_STORAGE_KEY = 'codex-web-local.accounts-section-collapsed.v1'
-export const INSPECTOR_PANEL_OPEN_STORAGE_KEY = 'codex-web-local.inspector-panel-open.v1'
 export const SEND_WITH_ENTER_KEY = 'codex-web-local.send-with-enter.v1'
 export const IN_PROGRESS_SEND_MODE_KEY = 'codex-web-local.in-progress-send-mode.v1'
 export const DARK_MODE_KEY = 'codex-web-local.dark-mode.v1'
@@ -11,16 +9,17 @@ export const DICTATION_CLICK_TO_TOGGLE_KEY = 'codex-web-local.dictation-click-to
 export const DICTATION_AUTO_SEND_KEY = 'codex-web-local.dictation-auto-send.v1'
 export const DICTATION_LANGUAGE_KEY = 'codex-web-local.dictation-language.v1'
 export const TEXT_ANIMATIONS_ENABLED_KEY = 'codex-web-local.text-animations-enabled.v1'
-export const LIVE_REASONING_TEXT_ENABLED_KEY = 'codex-web-local.live-reasoning-text-enabled.v1'
 export const CODE_BLOCK_SCROLLBARS_ENABLED_KEY = 'codex-web-local.code-block-scrollbars-enabled.v1'
 export const CHAT_WIDTH_KEY = 'codex-web-local.chat-width.v1'
-
-export const MOBILE_RESUME_RELOAD_MIN_HIDDEN_MS = 400
+export const RESTORE_LAST_CHAT_KEY = 'codes.restore-last-chat'
+export const SHOW_CONTEXT_WINDOW_USAGE_KEY = 'codes.show-context-window-usage'
+export const LAST_CHAT_KEY = 'codes.last-chat'
+export const KEEP_SCREEN_AWAKE_KEY = 'codes.keep-screen-awake'
 
 export const CHAT_WIDTH_PRESETS: Record<ChatWidthMode, ChatWidthPreset> = {
   standard: {
     label: 'Standard',
-    columnMax: '45rem',
+    columnMax: '48rem',
     cardMax: '76ch',
   },
   wide: {
@@ -146,7 +145,6 @@ export function buildSettingsHelp(t: TranslateFunction) {
     chatWidth: t('Choose how wide the conversation column and composer can grow on desktop screens.'),
     codeBlockScrollbars: t('Show or hide horizontal scrollbars in long code blocks without disabling horizontal scrolling.'),
     textAnimations: t('Show shimmer animations on thinking and running status text.'),
-    liveReasoningText: t('Show the latest live reasoning summary below the thinking timer.'),
     dictationEnabled: t('Show voice input controls in the composer.'),
     dictationClickToToggle: t('Use click-to-start and click-to-stop dictation instead of hold-to-talk.'),
     dictationAutoSend: t('Automatically send transcribed dictation when recording stops.'),

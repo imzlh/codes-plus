@@ -1,4 +1,5 @@
 import type { UiMessage, UiPlanStep } from '../../types/codex'
+import { isFileChangeActivity } from '../../utils/turnActivity'
 
 export type ThreadPlanData = {
   explanation: string
@@ -61,7 +62,25 @@ export function showPlanCardInThread(message: UiMessage): boolean {
 }
 
 export function showMessageInThread(message: UiMessage): boolean {
-  return !isPlanMessage(message) || showPlanCardInThread(message)
+  if (message.messageType === 'sleep') return false
+  // A turn diff replaces the previous summary. It isn't a tool or a break
+  // between adjacent tool calls, even when it arrives mid-stream.
+  if (message.messageType === 'turnDiff') return false
+  if (message.messageType === 'fileChange') return isFileChangeActivity(message)
+  // Keep internal reasoning records out of every transcript surface.
+  if (message.messageType === 'reasoning' || message.messageType === 'reasoning.live') return false
+  if (isPlanMessage(message)) return showPlanCardInThread(message)
+  return Boolean(
+    message.text.trim()
+    || message.images?.length
+    || message.skills?.length
+    || message.fileAttachments?.length
+    || message.fileChanges?.length
+    || message.toolCall
+    || message.commandExecution
+    || message.automation
+    || message.isUnhandled
+  )
 }
 
 export function planCardTitle(message: UiMessage): string {

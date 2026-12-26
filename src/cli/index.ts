@@ -1,4 +1,5 @@
-import { createServer } from 'node:http'
+#!/usr/bin/env bun
+import type { Server } from 'node:http'
 import { chmodSync, existsSync, mkdirSync } from 'node:fs'
 import { readFile, stat, writeFile } from 'node:fs/promises'
 import { homedir, networkInterfaces } from 'node:os'
@@ -19,11 +20,12 @@ import {
   resolveAppServerRuntimeConfig,
 } from '../server/appServerRuntimeConfig.js'
 import { createServer as createApp } from '../server/httpServer.js'
+import { createDrainingHttpServer } from './signalLifecycle.js'
 import { generatePassword } from '../server/password.js'
 import { spawnSyncCommand } from '../utils/commandInvocation.js'
 import { ENV_KEYS, PROJECT_DEFAULTS, readFirstTrimmedEnv, readTrimmedEnv, setEnvValues } from '../config/env.js'
 
-const program = new Command().name('codes').description('CodeS web interface for Codex app-server')
+const program = new Command().name('codes').description('CodeS Plus web interface for Codex app-server')
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_CLI_PORT = String(PROJECT_DEFAULTS.cli.port)
 
@@ -33,7 +35,7 @@ function getCodexHomePath(): string {
 
 async function readCliVersion(): Promise<string> {
   try {
-    const packageJsonPath = join(__dirname, '..', 'package.json')
+    const packageJsonPath = join(__dirname, '..', '..', 'package.json')
     const raw = await readFile(packageJsonPath, 'utf8')
     const parsed = JSON.parse(raw) as { version?: unknown }
     return typeof parsed.version === 'string' ? parsed.version : 'unknown'
@@ -148,7 +150,7 @@ function getAccessibleUrls(port: number, bindHost: string): string[] {
   return Array.from(urls)
 }
 
-function listenWithFallback(server: ReturnType<typeof createServer>, startPort: number, host: string): Promise<number> {
+function listenWithFallback(server: Server, startPort: number, host: string): Promise<number> {
   return new Promise((resolve, reject) => {
     const attempt = (port: number) => {
       const onError = (error: NodeJS.ErrnoException) => {
@@ -275,18 +277,34 @@ async function startServer(options: {
   const generatedPasswordPath = password && passwordResolution.generated
     ? await persistGeneratedPassword(password)
     : null
-  const { app, dispose, attachWebSocket } = createApp({ password })
-  const server = createServer(app)
-  attachWebSocket(server)
+  const instance = createApp({ password })
+  const { server, shutdown } = createDrainingHttpServer(instance.app, instance)
   const bindHost = resolveCliHost()
   const port = await listenWithFallback(server, requestedPort, bindHost)
   setEnvValues(ENV_KEYS.serverPort, String(port))
 
+  let shutdownStarted = false
+  const handleSignal = (signal: NodeJS.Signals) => {
+    if (shutdownStarted) return
+    shutdownStarted = true
+    console.log(`\nShutting down after ${signal}...`)
+    void shutdown().then(
+      () => process.exit(0),
+      (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error)
+        console.error(`CodeS Plus shutdown cleanup failed: ${message}`)
+        process.exit(1)
+      },
+    )
+  }
+  process.on('SIGINT', () => handleSignal('SIGINT'))
+  process.on('SIGTERM', () => handleSignal('SIGTERM'))
+
   const lines = [
     '',
-    'CodeS is running!',
+    'CodeS Plus is running!',
     `  Version:  ${version}`,
-    '  App:      CodeS',
+    '  App:      CodeS Plus',
     '',
     `  Bind:     http://${bindHost}:${String(port)}`,
     `  Codex sandbox: ${runtimeConfig.sandboxMode}`,
@@ -312,22 +330,6 @@ async function startServer(options: {
   lines.push('')
   console.log(lines.join('\n'))
   if (options.open) openBrowser(`http://localhost:${String(port)}`)
-
-  function shutdown() {
-    console.log('\nShutting down...')
-    server.close(() => {
-      dispose()
-      process.exit(0)
-    })
-    // Force exit after timeout
-    setTimeout(() => {
-      dispose()
-      process.exit(1)
-    }, 5000).unref()
-  }
-
-  process.on('SIGINT', shutdown)
-  process.on('SIGTERM', shutdown)
 }
 
 async function runLogin() {
@@ -395,12 +397,12 @@ program
 
 program.command('login').description('Install/check Codex CLI and run `codex login`').action(runLogin)
 
-program.command('help').description('Show CodeS command help').action(() => {
+program.command('help').description('Show CodeS Plus command help').action(() => {
   program.outputHelp()
 })
 
 program.parseAsync(process.argv).catch((error) => {
   const message = error instanceof Error ? error.message : String(error)
-  console.error(`\nFailed to run CodeS: ${message}`)
+  console.error(`\nFailed to run CodeS Plus: ${message}`)
   process.exit(1)
 })

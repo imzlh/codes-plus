@@ -1,3 +1,4 @@
+import { t } from '../../composables/useUiLanguage'
 import { toRenderableImageUrl } from './threadFileLinks'
 import type { InlineSegment } from './threadInlineSegments'
 import { parseMessageBlocksWithMarkdownIt } from './threadMarkdownItParser'
@@ -87,10 +88,12 @@ function renderInlineSegmentsAsHtml(text: string, options: MessageBlockRenderOpt
         return `<s class="message-strikethrough-text">${escapeHtml(segment.value)}</s>`
       }
       if (segment.kind === 'file') {
-        return `<a class="message-file-link" href="${escapeHtml(options.toBrowseUrl(segment.path))}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(segment.path)}">${escapeHtml(segment.displayPath)}</a>`
+        const tooltip = segment.title || segment.path
+        return `<a class="message-file-link" href="${escapeHtml(options.toBrowseUrl(segment.path))}" target="_blank" rel="noopener noreferrer" data-tooltip="${escapeHtml(tooltip)}">${escapeHtml(segment.displayPath)}</a>`
       }
       if (segment.kind === 'url') {
-        return `<a class="message-file-link" href="${escapeHtml(segment.href)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(segment.href)}">${escapeHtml(segment.value)}</a>`
+        const tooltip = segment.title || segment.href
+        return `<a class="message-file-link" href="${escapeHtml(segment.href)}" target="_blank" rel="noopener noreferrer" data-tooltip="${escapeHtml(tooltip)}">${escapeHtml(segment.value)}</a>`
       }
       if (segment.kind === 'math') {
         const displayClass = segment.displayMode ? ' message-math-inline-display' : ''
@@ -179,8 +182,9 @@ export function renderMessageBlockAsHtml(block: MessageBlock, options: MessageBl
   }
   if (block.kind === 'codeBlock') {
     const language = `<span class="message-code-language">${escapeHtml(formatCodeLanguageLabel(block.language))}</span>`
+    const copyLabel = escapeHtml(t('Copy code'))
     const copyButton = (
-      '<button class="message-code-copy" type="button" data-code-copy="true" aria-label="Copy code" title="Copy code">' +
+      `<button class="message-code-copy" type="button" data-code-copy="true" aria-label="${copyLabel}" data-tooltip="${copyLabel}">` +
       CODE_COPY_ICON_HTML +
       CODE_COPIED_ICON_HTML +
       '</button>'
@@ -193,7 +197,7 @@ export function renderMessageBlockAsHtml(block: MessageBlock, options: MessageBl
   if (block.kind === 'thematicBreak') {
     return '<hr class="message-divider">'
   }
-  return `<img class="message-image-preview message-markdown-image" src="${escapeHtml(block.url)}" alt="${escapeHtml(block.alt || 'Embedded message image')}" loading="lazy">`
+  return `<img class="message-image-preview message-markdown-image" src="${escapeHtml(block.url)}" alt="${escapeHtml(block.alt || t('Image preview'))}" loading="lazy">`
 }
 
 export function renderMarkdownBlocksAsHtml(text: string, options: MessageBlockRenderOptions): string {

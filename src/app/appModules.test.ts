@@ -13,8 +13,6 @@ import {
   DICTATION_ENABLED_KEY,
   DICTATION_LANGUAGE_KEY,
   IN_PROGRESS_SEND_MODE_KEY,
-  INSPECTOR_PANEL_OPEN_STORAGE_KEY,
-  LIVE_REASONING_TEXT_ENABLED_KEY,
   SEND_WITH_ENTER_KEY,
 } from './appConfig'
 import { buildDirectoryTryPrompt, getDirectoryTryItemKey } from './directoryTry'
@@ -25,13 +23,10 @@ import {
   loadDictationEnabledPref,
   loadDictationLanguagePref,
   loadInProgressSendModePref,
-  loadInspectorPanelOpen,
-  loadLiveReasoningTextPref,
   loadSendWithEnterPref,
   normalizeToWhisperLanguage,
   saveDictationEnabledPref,
   saveCodeBlockScrollbarsPref,
-  saveLiveReasoningTextPref,
   saveSendWithEnterPref,
 } from './preferences'
 import { buildExportFileName, buildThreadMarkdown } from './threadExport'
@@ -82,9 +77,9 @@ function createLocalStorage(seed: Record<string, string> = {}): Storage {
   }
 }
 
-function stubWindow(seed: Record<string, string> = {}, innerWidth = 1024): Storage {
+function stubWindow(seed: Record<string, string> = {}): Storage {
   const localStorage = createLocalStorage(seed)
-  vi.stubGlobal('window', { innerWidth, localStorage })
+  vi.stubGlobal('window', { localStorage })
   return localStorage
 }
 
@@ -99,8 +94,7 @@ describe('preferences', () => {
     expect(loadInProgressSendModePref()).toBe('steer')
     expect(loadChatWidthPref()).toBe('standard')
     expect(loadCodeBlockScrollbarsPref()).toBe(true)
-    expect(loadDictationEnabledPref()).toBe(true)
-    expect(loadLiveReasoningTextPref()).toBe(true)
+    expect(loadDictationEnabledPref()).toBe(false)
     expect(loadDictationLanguagePref()).toBe('auto')
   })
 
@@ -111,8 +105,7 @@ describe('preferences', () => {
       [IN_PROGRESS_SEND_MODE_KEY]: 'invalid',
       [CHAT_WIDTH_KEY]: 'extra-wide',
       [CODE_BLOCK_SCROLLBARS_ENABLED_KEY]: '0',
-      [DICTATION_ENABLED_KEY]: '0',
-      [LIVE_REASONING_TEXT_ENABLED_KEY]: '0',
+      [DICTATION_ENABLED_KEY]: '1',
       [DICTATION_LANGUAGE_KEY]: 'zh-CN',
     })
 
@@ -121,8 +114,7 @@ describe('preferences', () => {
     expect(loadInProgressSendModePref()).toBe('queue')
     expect(loadChatWidthPref()).toBe('extra-wide')
     expect(loadCodeBlockScrollbarsPref()).toBe(false)
-    expect(loadDictationEnabledPref()).toBe(false)
-    expect(loadLiveReasoningTextPref()).toBe(false)
+    expect(loadDictationEnabledPref()).toBe(true)
     expect(loadDictationLanguagePref()).toBe('zh')
   })
 
@@ -132,21 +124,10 @@ describe('preferences', () => {
     saveSendWithEnterPref(false)
     saveDictationEnabledPref(false)
     saveCodeBlockScrollbarsPref(false)
-    saveLiveReasoningTextPref(false)
 
     expect(localStorage.getItem(SEND_WITH_ENTER_KEY)).toBe('0')
     expect(localStorage.getItem(DICTATION_ENABLED_KEY)).toBe('0')
     expect(localStorage.getItem(CODE_BLOCK_SCROLLBARS_ENABLED_KEY)).toBe('0')
-    expect(localStorage.getItem(LIVE_REASONING_TEXT_ENABLED_KEY)).toBe('0')
-  })
-
-  it('defaults inspector visibility from the viewport when no preference exists', () => {
-    stubWindow({}, 800)
-    expect(loadInspectorPanelOpen()).toBe(false)
-
-    vi.unstubAllGlobals()
-    stubWindow({ [INSPECTOR_PANEL_OPEN_STORAGE_KEY]: '1' }, 800)
-    expect(loadInspectorPanelOpen()).toBe(true)
   })
 
   it('normalizes Whisper language tags', () => {
@@ -208,6 +189,38 @@ describe('threadExport', () => {
         '',
       ].join('\n'),
     )
+  })
+
+  it('includes unhandled item payloads in markdown exports', () => {
+    const rawPayload = JSON.stringify({ type: 'futureTool', id: 'tool-1', result: { value: 'retained' } }, null, 2)
+    const markdown = buildThreadMarkdown({ id: 'thread-1', title: 'Unknown item' }, [{
+      id: 'tool-1',
+      role: 'system',
+      text: '',
+      messageType: 'futureTool',
+      rawPayload,
+      isUnhandled: true,
+    }])
+
+    expect(markdown).toContain('## SYSTEM\n\n```json\n' + rawPayload + '\n```\n')
+  })
+
+  it('includes collaboration tool details and agent status in markdown exports', () => {
+    const markdown = buildThreadMarkdown({ id: 'thread-1', title: 'Agents' }, [{
+      id: 'agent-activity',
+      role: 'system',
+      text: 'Sub-agent completed',
+      toolCall: {
+        kind: 'collab',
+        name: 'Sub-agent completed',
+        status: 'completed',
+        detail: 'Activity: completed\nPath: /root/reviewer',
+        agents: [{ threadId: 'agent-thread', status: 'completed', message: '/root/reviewer' }],
+      },
+    }])
+
+    expect(markdown).toContain('Tool call:\n- Name: Sub-agent completed\n- Status: completed')
+    expect(markdown).toContain('- agent-thread: completed (/root/reviewer)')
   })
 
   it('builds stable markdown export file names', () => {

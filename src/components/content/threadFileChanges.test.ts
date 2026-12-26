@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { UiFileChange, UiMessage } from '../../types/codex'
+import { transcriptItemKey } from '../../utils/turnActivity'
 import {
   aggregateFileChanges,
   buildDiffViewerLines,
@@ -7,10 +8,12 @@ import {
   buildFileChangeDeltaParts,
   diffViewerMarker,
   displayFileChangePath,
+  fileChangeActivityRows,
   fileChangeOperationLabel,
   fileChangeOperationTone,
   fileChangeSummaryLabel,
   fileChangeSummaryStatusParts,
+  fileChangeSummaryTotals,
   formatFileChangeCountLabel,
   formatFileChangeDelta,
   hasDiffViewerContent,
@@ -19,6 +22,7 @@ import {
   isFileChangeMessage,
   readActiveDiffViewerChange,
   readFileChangeMessageSummary,
+  summarizeTurnChanges,
 } from './threadFileChanges'
 
 function fileChange(options: Partial<UiFileChange> = {}): UiFileChange {
@@ -47,7 +51,7 @@ function message(options: Partial<UiMessage> = {}): UiMessage {
 
 describe('thread file change utilities', () => {
   it('detects completed file change messages and builds message summaries', () => {
-    const completed = message()
+    const completed = message({ fileChanges: [fileChange({ diff: '+new', addedLineCount: 1 })] })
     expect(isFileChangeMessage(completed)).toBe(true)
     expect(readFileChangeMessageSummary(completed)).toEqual({
       changes: completed.fileChanges,
@@ -59,7 +63,31 @@ describe('thread file change utilities', () => {
     expect(readFileChangeMessageSummary(message({ fileChanges: [] }))).toBeNull()
   })
 
-  it('merges repeated paths and sorts by operation priority then path', () => {
+  it('keeps running previews separate from applied changes for the same path', () => {
+    const applied = fileChange({ diff: '+done', addedLineCount: 1 })
+    const pending = fileChange({ diff: '-done\n+pending', addedLineCount: 1, removedLineCount: 1 })
+    const completed = message({ turnId: 'one', fileChanges: [applied] })
+    const editing = message({ turnId: 'one', id: 'next', fileChangeStatus: 'inProgress', fileChanges: [pending, fileChange({ path: 'empty.ts' })] })
+    expect(readFileChangeMessageSummary(editing)).toMatchObject({ source: 'preview', changes: [pending] })
+    expect(buildDiffViewerLines(pending).map(line => [line.kind, line.oldLine, line.newLine])).toEqual([
+      ['remove', null, null], ['add', null, null],
+    ])
+    expect(fileChangeActivityRows(editing, key => key).map(row => row.change)).toEqual([pending, null])
+    expect(summarizeTurnChanges([completed, editing], 'one').live?.changes).toEqual([applied])
+    expect(summarizeTurnChanges([editing], 'one').live).toBeNull()
+    expect(readFileChangeMessageSummary(message())).toBeNull()
+  })
+
+  it.each(['declined', 'failed'] as const)('does not count a %s patch or offer it as an applied diff', fileChangeStatus => {
+    const patch = fileChange({ diff: '+not applied', addedLineCount: 1 })
+    const edit = message({ turnId: 'one', fileChanges: [patch], fileChangeStatus })
+    const answer = message({ id: 'answer', turnId: 'one', messageType: 'agentMessage', text: 'Done.', fileChanges: [patch] })
+    expect(readFileChangeMessageSummary(edit)).toBeNull()
+    expect(fileChangeActivityRows(edit, key => key)[0].change).toBeNull()
+    expect(summarizeTurnChanges([edit, answer]).byTurnId.size).toBe(0)
+  })
+
+  it('merges repeated paths in first-seen patch order', () => {
     const changes = aggregateFileChanges([
       fileChange({
         path: 'src/b.ts',
@@ -90,8 +118,8 @@ describe('thread file change utilities', () => {
 
     expect(changes.map((change) => `${change.operation}:${change.path}`)).toEqual([
       'add:src/b.ts',
-      'update:src/c.ts',
       'delete:src/a.ts',
+      'update:src/c.ts',
     ])
     expect(changes[0]).toMatchObject({
       path: 'src/b.ts',
@@ -100,6 +128,109 @@ describe('thread file change utilities', () => {
       addedLineCount: 6,
       removedLineCount: 1,
     })
+  })
+
+  it('keeps ordered patches when a file has both inline and deferred edits', () => {
+    const refA = 'a'.repeat(64)
+    const refB = 'b'.repeat(64)
+    const first = fileChange({ diff: '+first', addedLineCount: 1 })
+    const large = fileChange({ diffRef: refA, removedLineCount: 5000 })
+    const [before] = aggregateFileChanges([first, large])
+    const [after] = aggregateFileChanges([fileChange({ diff: '+between', addedLineCount: 1 }), fileChange({ diffRef: refB, addedLineCount: 2 })])
+    const [merged] = aggregateFileChanges([before, after, fileChange({ diff: '-last', removedLineCount: 1 })])
+    expect(merged).toEqual(fileChange({
+      diffParts: [
+        { diff: '+first' }, { diff: '', diffRef: refA }, { diff: '+between' },
+        { diff: '', diffRef: refB }, { diff: '-last' },
+      ],
+      addedLineCount: 4, removedLineCount: 5001,
+    }))
+    expect(hasDiffViewerContent(merged)).toBe(true)
+    expect(before.diffParts).toHaveLength(2)
+    expect(aggregateFileChanges([large, large])[0].diffRef).toBe(refA)
+    const context = fileChange({ diff: ' unchanged' })
+    const [repeated] = aggregateFileChanges([large, context, first, large])
+    expect(repeated.diffParts).toEqual([
+      { diff: '', diffRef: refA }, { diff: ' unchanged' }, { diff: '+first' }, { diff: '', diffRef: refA },
+    ])
+  })
+
+  it('allows deferred previews and retains binary and mode-only edits without line counts', () => {
+    const binary = fileChange({ path: 'assets/logo.bin', diffRef: 'a'.repeat(64) })
+    const mode = fileChange({ path: 'run', diff: 'old mode 100644\nnew mode 100755' })
+    const pending = message({ turnId: 'one', fileChangeStatus: 'inProgress', fileChanges: [binary] })
+    expect(fileChangeActivityRows(pending, key => key)[0].change).toEqual(binary)
+    expect(readFileChangeMessageSummary(pending)?.changes).toEqual([binary])
+    expect(summarizeTurnChanges([pending], 'one').live).toBeNull()
+    const snapshot = message({ turnId: 'one', messageType: 'turnDiff', fileChanges: [binary, mode] })
+    expect(summarizeTurnChanges([snapshot], 'one').live?.changes).toEqual([binary, mode])
+  })
+
+  it('pairs each answer with only its own aggregate and excludes placeholder changes', () => {
+    const messages = ['first', 'second'].flatMap((turnId, index) => [
+      message({
+        id: turnId + ':edit', turnId,
+        fileChanges: [
+          fileChange({ path: 'empty.ts', diff: '@@ -1,1 +1,1 @@\n unchanged' }),
+          fileChange({ path: turnId + '.ts', diff: '+new', addedLineCount: index + 1 }),
+        ],
+      }),
+      message({ id: turnId + ':answer', messageType: 'agentMessage', text: 'Complete.', turnId }),
+    ])
+
+    const summary = summarizeTurnChanges(messages)
+    expect(summary.byTurnId.size).toBe(2)
+    expect(summary.byAnswer[transcriptItemKey(messages[1])]).toBe(summary.byTurnId.get('first'))
+    expect(summary.byAnswer[transcriptItemKey(messages[3])]).toBe(summary.byTurnId.get('second'))
+    expect(summary.byAnswer[transcriptItemKey(messages[1])].changes.map(change => change.path)).toEqual(['first.ts'])
+    expect(fileChangeSummaryTotals(summary.byAnswer[transcriptItemKey(messages[3])])).toEqual({ added: 2, removed: 0 })
+    expect(readFileChangeMessageSummary(messages[0])?.turnId).toBe('first')
+  })
+
+  it('can review a legacy indexed turn without guessing a writable turn id', () => {
+    const messages = [
+      message({ turnIndex: 4, fileChanges: [fileChange({ diff: '-old', removedLineCount: 1 })] }),
+      message({ id: 'answer', turnIndex: 4, messageType: 'agentMessage', text: 'Complete.' }),
+    ]
+    const changes = summarizeTurnChanges(messages)
+
+    expect(changes.byAnswer[transcriptItemKey(messages[1])].changes).toHaveLength(1)
+    expect(changes.byAnswer[transcriptItemKey(messages[1])].turnId).toBeUndefined()
+    expect(changes.byTurnId.size).toBe(0)
+  })
+
+  it('keeps per-answer and unanswered changes separate when turns reuse item ids and edit the same path', () => {
+    const shared = 'src/shared.ts'
+    const makeTurn = (turnId: string, added: number, unanswered: boolean): UiMessage[] => {
+      const edit = message({
+        id: 'edit-item', turnId, fileChanges: [fileChange({ path: shared, diff: '+' + turnId, addedLineCount: added })],
+      })
+      return unanswered ? [edit] : [edit, message({
+        id: 'answer-item', turnId, messageType: 'agentMessage', text: 'Done.',
+      })]
+    }
+    const prior = makeTurn('prior', 1, false)
+    const current = makeTurn('current', 2, false)
+    const pending = makeTurn('pending', 3, true)
+    const summary = summarizeTurnChanges([...prior, ...current, ...pending])
+    const priorKey = transcriptItemKey(prior[1])
+    const currentKey = transcriptItemKey(current[1])
+    const pendingKey = transcriptItemKey(pending[0])
+
+    expect(Object.keys(summary.byAnswer)).toEqual([priorKey, currentKey])
+    expect(summary.byAnswer[priorKey].changes).toMatchObject([{ path: shared, diff: '+prior', addedLineCount: 1 }])
+    expect(summary.byAnswer[currentKey].changes).toMatchObject([{ path: shared, diff: '+current', addedLineCount: 2 }])
+    expect(summary.byLastItem.get(pendingKey)?.changes).toMatchObject([{ path: shared, diff: '+pending', addedLineCount: 3 }])
+  })
+
+  it('counts replayed tool ids only once and stays compact while a final answer is streaming', () => {
+    const edit = message({ turnId: 'live', fileChanges: [fileChange({ diff: '+new', addedLineCount: 1 })] })
+    const final = message({ id: 'answer', turnId: 'live', messageType: 'agentMessage.live', phase: 'final_answer', text: 'Done' })
+    const result = summarizeTurnChanges([edit, edit, final], 'live')
+    expect(result.byAnswer).toEqual({})
+    expect(result.live?.sourceMessageIds).toEqual([edit.id])
+    expect(fileChangeSummaryTotals(result.live)).toEqual({ added: 1, removed: 0 })
+    expect(summarizeTurnChanges([edit, final]).byAnswer[transcriptItemKey(final)]).toEqual(result.live)
   })
 
   it('formats operation labels, deltas, summaries, and copied text', () => {

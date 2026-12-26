@@ -1,7 +1,7 @@
 <template>
   <div
     class="message-text-flow"
-    v-memo="[messageId, blocks, cwd, highlightVersion, mathRenderVersion, imageFailureVersion]"
+    v-memo="[messageId, blocks, cwd, highlightVersion, mathRenderVersion, uiLanguage]"
   >
     <template v-for="(block, blockIndex) in blocks" :key="`block-${blockIndex}`">
       <p v-if="block.kind === 'paragraph'" class="message-text">
@@ -75,8 +75,8 @@
             class="message-code-copy"
             type="button"
             data-code-copy="true"
-            aria-label="Copy code"
-            title="Copy code"
+            :aria-label="t('Copy code')"
+            :data-tooltip="t('Copy code')"
           >
             <IconCodexCopy class="message-code-copy-icon message-code-copy-icon--copy" aria-hidden="true" />
             <IconCodexCheckMd class="message-code-copy-icon message-code-copy-icon--check" aria-hidden="true" />
@@ -90,21 +90,13 @@
         v-html="renderMathToHtml(block.value, true)"
       />
       <hr v-else-if="block.kind === 'thematicBreak'" class="message-divider" />
-      <p v-else-if="isMarkdownImageFailed(messageId, blockIndex)" class="message-text">{{ block.markdown }}</p>
-      <button
+      <ThreadImageThumbnail
         v-else
-        class="message-image-button"
-        type="button"
-        @click="$emit('open-image', block.url)"
-      >
-        <img
-          class="message-image-preview message-markdown-image"
-          :src="block.url"
-          :alt="block.alt || 'Embedded message image'"
-          loading="lazy"
-          @error="$emit('image-error', messageId, blockIndex)"
-        />
-      </button>
+        :src="block.url"
+        :alt="block.alt || t('Image preview')"
+        variant="markdown"
+        @open="openImage(blockIndex)"
+      />
     </template>
   </div>
 </template>
@@ -119,29 +111,34 @@ import type { ListItem, MessageBlock } from './threadMarkdownBlocks'
 import type { InlineSegment } from './threadInlineSegments'
 import { renderMathToHtml } from './threadMath'
 import ThreadInlineSegments from './ThreadInlineSegments.vue'
+import ThreadImageThumbnail from './ThreadImageThumbnail.vue'
+import { useUiLanguage } from '../../composables/useUiLanguage'
 import {
   IconCodexCheckMd,
   IconCodexCopy,
 } from '../icons/codex'
 
-defineProps<{
+const { t, uiLanguage } = useUiLanguage()
+const props = defineProps<{
   messageId: string
   blocks: MessageBlock[]
   cwd: string
   highlightVersion: number
   mathRenderVersion: number
-  imageFailureVersion: number
   getInlineSegments: (text: string) => InlineSegment[]
   toBrowseUrl: (pathValue: string) => string
   renderListItemContentAsHtml: (item: ListItem) => string
   renderHighlightedCodeAsHtml: (language: string, value: string) => string
-  isMarkdownImageFailed: (messageId: string, blockIndex: number) => boolean
 }>()
 
-defineEmits<{
-  'open-image': [imageUrl: string]
-  'image-error': [messageId: string, blockIndex: number]
+const emit = defineEmits<{
+  'open-image': [images: string[], index: number]
 }>()
+
+function openImage(blockIndex: number): void {
+  const images = props.blocks.filter((block) => block.kind === 'image')
+  emit('open-image', images.map((block) => block.url), images.findIndex((block) => block === props.blocks[blockIndex]))
+}
 </script>
 
 <style scoped>
@@ -187,7 +184,7 @@ defineEmits<{
 }
 
 .message-blockquote {
-  @apply m-0 break-words rounded-r-lg border-l-4 border-slate-300 bg-slate-50/70 py-1 pl-4 whitespace-pre-wrap text-slate-700;
+  @apply m-0 break-words rounded-lg bg-slate-50/70 px-3 py-1 whitespace-pre-wrap text-slate-700;
   font-size: var(--codex-chat-font-size);
   line-height: var(--codex-chat-line-height);
   overflow-wrap: anywhere;
@@ -247,13 +244,13 @@ defineEmits<{
 
 .message-table-head-cell,
 .message-table-cell {
-  @apply border-b border-l border-slate-200 px-3 py-2 align-top break-words whitespace-pre-wrap;
+  @apply border-b border-e border-slate-200 px-3 py-2 align-top break-words whitespace-pre-wrap;
   overflow-wrap: anywhere;
 }
 
-.message-table-head-cell:first-child,
-.message-table-cell:first-child {
-  @apply border-l-0;
+.message-table-head-cell:last-child,
+.message-table-cell:last-child {
+  @apply border-e-0;
 }
 
 .message-table-head-cell {
@@ -379,18 +376,6 @@ defineEmits<{
 
 .message-divider {
   @apply m-0 h-px border-0 bg-slate-300/80;
-}
-
-.message-image-button {
-  @apply block overflow-hidden rounded-xl border border-slate-300 bg-white p-0 transition hover:border-slate-400;
-}
-
-.message-image-preview {
-  @apply block h-16 w-16 object-cover;
-}
-
-.message-markdown-image {
-  @apply h-auto w-auto max-h-[min(460px,62vh)] max-w-[min(560px,85vw)] object-contain bg-white;
 }
 
 .message-list-item-content :deep(.message-text),

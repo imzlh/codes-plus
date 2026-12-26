@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 import { access, readFile } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -29,8 +29,8 @@ async function run() {
   await access(wavPath, constants.R_OK)
 
   const server = spawn(
-    'node',
-    ['dist-cli/index.js', '--port', String(port), '--no-password', '--no-open'],
+    'bun',
+    ['src/cli/index.ts', '--port', String(port), '--no-password', '--no-open'],
     {
       cwd: rootDir,
       stdio: ['ignore', 'pipe', 'pipe'],

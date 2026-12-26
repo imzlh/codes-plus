@@ -1,60 +1,69 @@
 <template>
   <section v-if="request" class="thread-pending-request">
     <article
+      :key="[request.runtimeId, request.id].join(':')"
       class="thread-pending-request-shell"
       :class="{ 'thread-pending-request-shell--no-top-radius': hasQueueAbove }"
     >
       <template v-if="isApprovalRequest(request)">
+        <header class="thread-pending-request-approval-context">
+          <component :is="approvalContextIcon(request)" class="thread-pending-request-approval-icon" aria-hidden="true" />
+          <span>{{ t(approvalContextLabel(request.method) ?? 'Awaiting approval') }}</span>
+        </header>
         <p class="thread-pending-request-title">{{ requestPanelPrompt(request) }}</p>
-        <p
+        <p v-if="approvalHint" class="thread-pending-request-approval-hint" role="note">
+          {{ t(approvalHint) }}
+        </p>
+        <pre
           v-if="requestPreview(request)"
           class="thread-pending-request-command-line"
-          :title="requestPreview(request)"
-        >
-          {{ requestPreview(request) }}
-        </p>
+          :data-tooltip="requestPreview(request)"
+        ><code>{{ requestPreview(request) }}</code></pre>
 
-        <section class="thread-pending-request-approval">
-          <div class="thread-pending-request-options" role="radiogroup" :aria-label="t('Approval choices')">
+        <section v-if="approvalDecisions.length" class="thread-pending-request-approval-actions">
+          <button
+            v-if="approvalDecisions.includes('decline')"
+            type="button"
+            class="thread-pending-request-deny"
+            @click="onRespondApproval(request, 'decline')"
+          >
+            {{ t('Deny') }}
+          </button>
+          <button
+            v-if="approvalDecisions.includes('cancel')"
+            type="button"
+            class="thread-pending-request-deny thread-pending-request-cancel"
+            @click="onRespondApproval(request, 'cancel')"
+          >
+            {{ t('Cancel turn') }}
+          </button>
+          <div v-if="primaryDecision" class="thread-pending-request-allow-split">
             <button
-              v-for="(option, index) in approvalOptions"
-              :key="option.id"
               type="button"
-              class="thread-pending-request-option"
-              :class="{ 'is-selected': selectedApprovalDecision === option.id }"
-              :aria-pressed="selectedApprovalDecision === option.id"
-              @click="onSelectApprovalOption(option.id)"
+              class="thread-pending-request-allow"
+              @click="onRespondApproval(request, primaryDecision)"
             >
-              <span class="thread-pending-request-option-index">{{ index + 1 }}.</span>
-              <span class="thread-pending-request-option-label">{{ option.label }}</span>
+              {{ approvalOptionLabel(request, primaryDecision) }}
             </button>
+            <details v-if="moreDecisions.length" class="thread-pending-request-allow-menu">
+              <summary :aria-label="t('More approval options')" :data-tooltip="t('More approval options')">
+                <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5 7.5 5 5 5-5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" /></svg>
+              </summary>
+              <div class="thread-pending-request-allow-menu-items" role="menu">
+                <button
+                  v-for="(decision, index) in moreDecisions"
+                  :key="index"
+                  type="button"
+                  role="menuitem"
+                  @click="onRespondApproval(request, decision)"
+                >
+                  {{ approvalOptionLabel(request, decision) }}
+                </button>
+              </div>
+            </details>
           </div>
-
-          <footer class="thread-pending-request-footer thread-pending-request-footer--approval">
-            <label
-              class="thread-pending-request-inline-input"
-              :class="{ 'is-active': selectedApprovalDecision === 'decline' || approvalFreeformText.length > 0 }"
-            >
-              <span class="thread-pending-request-option-index">3.</span>
-              <input
-                class="thread-pending-request-inline-control"
-                type="text"
-                :value="approvalFreeformText"
-                :placeholder="t('No, and tell Codex what to do differently')"
-                @focus="onFocusApprovalOther"
-                @input="onApprovalOtherInput"
-                @keydown="onApprovalOtherKeydown($event, request)"
-              />
-            </label>
-
-            <button type="button" class="thread-pending-request-secondary" @click="onRespondApproval(request, 'cancel')">
-              {{ t('Skip') }}
-            </button>
-            <button type="button" class="thread-pending-request-primary" @click="onSubmitApproval(request)">
-              {{ t('Send') }}
-            </button>
-          </footer>
         </section>
+        <p v-else class="thread-pending-request-approval-hint" role="status">{{ t('No supported approval options are available.') }}</p>
       </template>
 
       <template v-else>
@@ -250,14 +259,18 @@
 import { computed, ref, watch } from 'vue'
 import type { UiServerRequest, UiServerRequestReply } from '../../types/codex'
 import { useUiLanguage } from '../../composables/useUiLanguage'
-import { isImeComposingKeydown, shouldHandleEnterKeydown } from '../../utils/keyboard'
-
-type ApprovalDecision = 'accept' | 'acceptForSession' | 'decline' | 'cancel'
-
-type ApprovalOption = {
-  id: Exclude<ApprovalDecision, 'cancel' | 'decline'>
-  label: string
-}
+import {
+  IconCodexFolder,
+  IconCodexShieldExclamation,
+  IconCodexTerminal,
+} from '../icons/codex'
+import {
+  approvalContextLabel,
+  availableApprovalDecisions,
+  buildApprovalReply,
+  commandApprovalHint,
+  type ApprovalDecision,
+} from './approvalPresentation'
 
 type ParsedToolQuestion = {
   id: string
@@ -294,13 +307,48 @@ const emit = defineEmits<{
   respondServerRequest: [payload: UiServerRequestReply]
 }>()
 
-const selectedApprovalDecision = ref<ApprovalDecision>('accept')
-const approvalFreeformText = ref('')
 const toolQuestionAnswers = ref<Record<string, string>>({})
 const toolQuestionOtherAnswers = ref<Record<string, string>>({})
 const mcpElicitationAnswers = ref<Record<string, string | number | boolean | string[] | null>>({})
 const mcpElicitationValidationError = ref('')
 const { t } = useUiLanguage()
+const approvalHint = computed(() => props.request ? commandApprovalHint(props.request) : null)
+const approvalDecisions = computed(() => props.request ? availableApprovalDecisions(props.request) : [])
+const primaryDecision = computed(() => approvalDecisions.value.includes('accept')
+  ? 'accept'
+  : approvalDecisions.value.find((decision) => decision !== 'decline' && decision !== 'cancel'))
+const moreDecisions = computed(() => approvalDecisions.value.filter((decision) => (
+  decision !== 'decline' && decision !== 'cancel' && decision !== primaryDecision.value
+)))
+
+const approvalContextIcons = {
+  Terminal: IconCodexTerminal,
+  'File changes': IconCodexFolder,
+  Permissions: IconCodexShieldExclamation,
+}
+
+function approvalContextIcon(request: UiServerRequest): typeof IconCodexTerminal {
+  const label = approvalContextLabel(request.method) ?? 'Terminal'
+  return approvalContextIcons[label]
+}
+
+function approvalOptionLabel(request: UiServerRequest, decision: ApprovalDecision): string {
+  if (decision === 'accept') return t('Allow once')
+  if (typeof decision === 'object') {
+    if ('acceptWithExecpolicyAmendment' in decision) {
+      const prefix = decision.acceptWithExecpolicyAmendment.execpolicy_amendment.map(formatCommandToken).join(' ')
+      return t('Always allow commands starting with {prefix}', { prefix })
+    }
+    const { action, host } = decision.applyNetworkPolicyAmendment.network_policy_amendment
+    return t(action === 'allow' ? 'Always allow {host}' : 'Always block {host}', { host })
+  }
+  const params = asRecord(request.params)
+  return t(params?.conversationId || params?.conversation_id ? 'Allow for conversation' : 'Allow for session')
+}
+
+function respond(request: UiServerRequest, reply: UiServerRequestReply): void {
+  emit('respondServerRequest', { ...reply, runtimeId: request.runtimeId ?? reply.runtimeId })
+}
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -321,24 +369,17 @@ function formatCommandToken(value: string): string {
 }
 
 function readCommandPreview(params: Record<string, unknown>): string {
-  const commandActions = Array.isArray(params.commandActions) ? params.commandActions : []
-  const actionCommand = commandActions
-    .map((action) => asRecord(action))
-    .map((action) => readString(action?.command))
-    .find((value) => value.length > 0)
-  if (actionCommand) return actionCommand.replace(/\s+/g, ' ').trim()
-
+  // An action can describe only part of a compound command. Show the full text verbatim.
+  if (typeof params.command === 'string' && params.command.trim()) return params.command
   if (Array.isArray(params.command)) {
-    const parts = params.command
-      .filter((part): part is string => typeof part === 'string')
-      .map((part) => part.trim())
-      .filter((part) => part.length > 0)
+    const parts = params.command.filter((part): part is string => typeof part === 'string')
     if (parts.length > 0) {
       return parts.map((part) => formatCommandToken(part)).join(' ')
     }
   }
 
-  return unwrapApprovalCommand(readString(params.command))
+  const actions = Array.isArray(params.commandActions) ? params.commandActions : []
+  return actions.map((action) => readString(asRecord(action)?.command)).filter(Boolean).join('\n')
 }
 
 function isCommandApprovalRequest(request: UiServerRequest): boolean {
@@ -377,30 +418,17 @@ function requestPanelTitle(request: UiServerRequest): string {
 function requestPanelPrompt(request: UiServerRequest): string {
   const explicit = readRequestReason(request)
   if (explicit) return explicit
-  if (isCommandApprovalRequest(request)) return 'Do you want to run this command?'
-  if (isFileApprovalRequest(request)) return 'Do you want to make these changes?'
-  if (isPermissionsApprovalRequest(request)) return 'Do you want to grant these permissions?'
+  if (isCommandApprovalRequest(request)) {
+    const params = asRecord(request.params)
+    if (params?.kind === 'writeStdin') return t('Send input to the existing terminal?')
+    const host = readString(asRecord(params?.networkApprovalContext)?.host)
+    return host ? t('Allow network access to {host}?', { host }) : t('Do you want to run this command?')
+  }
+  if (isFileApprovalRequest(request)) return t('Do you want to make these changes?')
+  if (isPermissionsApprovalRequest(request)) return t('Do you want to grant these permissions?')
   if (isMcpElicitationRequest(request)) return 'An MCP server needs your input before Codex can continue.'
   if (request.method === 'item/tool/requestUserInput') return 'Codex needs your answer before it can continue.'
   return 'Codex is waiting for a response before it can continue.'
-}
-
-function unwrapApprovalCommand(value: string): string {
-  const trimmed = value.trim()
-  if (!trimmed) return ''
-
-  const powershellMatch = trimmed.match(/-Command\s+(.+)$/i)
-  const rawCommand = powershellMatch?.[1]?.trim() ?? trimmed
-  const unquoted = rawCommand.startsWith('"') && rawCommand.endsWith('"')
-    ? rawCommand.slice(1, -1)
-    : rawCommand
-
-  return unquoted
-    .replace(/\\"/g, '"')
-    .replace(/`"/g, '"')
-    .replace(/""/g, '"')
-    .replace(/\s+/g, ' ')
-    .trim()
 }
 
 function requestPreview(request: UiServerRequest): string {
@@ -450,36 +478,13 @@ function formatPermissionsPreview(value: unknown): string {
   return parts.join(' • ')
 }
 
-function approvalOptionsForRequest(request: UiServerRequest | null): ApprovalOption[] {
-  if (!request || !isApprovalRequest(request)) return []
-  return [
-    { id: 'accept', label: 'Yes' },
-    { id: 'acceptForSession', label: 'Yes for Session' },
-  ]
-}
-
-const approvalOptions = computed(() => approvalOptionsForRequest(props.request))
-
 watch(
-  () => props.request?.id ?? 0,
+  [() => props.request?.id, () => props.request?.runtimeId],
   () => {
-    approvalFreeformText.value = ''
     toolQuestionAnswers.value = {}
     toolQuestionOtherAnswers.value = {}
     mcpElicitationAnswers.value = {}
     mcpElicitationValidationError.value = ''
-    selectedApprovalDecision.value = approvalOptions.value[0]?.id ?? 'accept'
-  },
-  { immediate: true },
-)
-
-watch(
-  approvalOptions,
-  (nextOptions) => {
-    if (selectedApprovalDecision.value === 'decline') return
-    if (!nextOptions.some((option) => option.id === selectedApprovalDecision.value)) {
-      selectedApprovalDecision.value = nextOptions[0]?.id ?? 'accept'
-    }
   },
   { immediate: true },
 )
@@ -831,77 +836,9 @@ function buildMcpElicitationContent(request: UiServerRequest): Record<string, un
   return content
 }
 
-function onSelectApprovalOption(decision: ApprovalOption['id']): void {
-  selectedApprovalDecision.value = decision
-}
-
-function onFocusApprovalOther(): void {
-  selectedApprovalDecision.value = 'decline'
-}
-
-function onApprovalOtherInput(event: Event): void {
-  const target = event.target
-  if (!(target instanceof HTMLInputElement)) return
-  approvalFreeformText.value = target.value
-  selectedApprovalDecision.value = 'decline'
-}
-
 function onRespondApproval(request: UiServerRequest, decision: ApprovalDecision): void {
-  if (isPermissionsApprovalRequest(request)) {
-    if (decision === 'decline' || decision === 'cancel') {
-      emit('respondServerRequest', {
-        id: request.id,
-        error: {
-          code: -32000,
-          message: decision === 'cancel' ? 'Cancelled from CodeS.' : 'Declined from CodeS.',
-        },
-      })
-      return
-    }
-
-    const permissions = asRecord(asRecord(request.params)?.permissions) ?? {}
-    emit('respondServerRequest', {
-      id: request.id,
-      result: {
-        permissions,
-        scope: decision === 'acceptForSession' ? 'session' : 'turn',
-      },
-    })
-    return
-  }
-
-  emit('respondServerRequest', {
-    id: request.id,
-    result: { decision },
-  })
-}
-
-function onSubmitApproval(request: UiServerRequest): void {
-  const note = approvalFreeformText.value.trim()
-  const decision: ApprovalDecision = note.length > 0 ? 'decline' : selectedApprovalDecision.value
-
-  if (isPermissionsApprovalRequest(request)) {
-    onRespondApproval(request, decision)
-    return
-  }
-
-  emit('respondServerRequest', {
-    id: request.id,
-    result: {
-      decision,
-    },
-    followUpMessageText: note || undefined,
-  })
-}
-
-function onApprovalOtherKeydown(event: KeyboardEvent, request: UiServerRequest): void {
-  if (isImeComposingKeydown(event)) {
-    event.stopPropagation()
-    return
-  }
-  if (!shouldHandleEnterKeydown(event)) return
-  event.preventDefault()
-  onSubmitApproval(request)
+  if (!approvalDecisions.value.includes(decision)) return
+  respond(request, buildApprovalReply(request, decision))
 }
 
 function onRespondMcpElicitation(request: UiServerRequest, action: 'accept' | 'decline' | 'cancel'): void {
@@ -917,7 +854,7 @@ function onRespondMcpElicitation(request: UiServerRequest, action: 'accept' | 'd
     result.content = buildMcpElicitationContent(request)
   }
 
-  emit('respondServerRequest', {
+  respond(request, {
     id: request.id,
     result,
   })
@@ -934,14 +871,14 @@ function onRespondToolRequestUserInput(request: UiServerRequest): void {
     answers[question.id] = { answers: values }
   }
 
-  emit('respondServerRequest', {
+  respond(request, {
     id: request.id,
     result: { answers },
   })
 }
 
 function onRespondToolCallFailure(request: UiServerRequest): void {
-  emit('respondServerRequest', {
+  respond(request, {
     id: request.id,
     result: {
       success: false,
@@ -956,7 +893,7 @@ function onRespondToolCallFailure(request: UiServerRequest): void {
 }
 
 function onRespondToolCallSuccess(request: UiServerRequest): void {
-  emit('respondServerRequest', {
+  respond(request, {
     id: request.id,
     result: {
       success: true,
@@ -966,14 +903,14 @@ function onRespondToolCallSuccess(request: UiServerRequest): void {
 }
 
 function onRespondEmptyResult(request: UiServerRequest): void {
-  emit('respondServerRequest', {
+  respond(request, {
     id: request.id,
     result: {},
   })
 }
 
 function onRejectUnknownRequest(request: UiServerRequest): void {
-  emit('respondServerRequest', {
+  respond(request, {
     id: request.id,
     error: {
       code: -32000,
@@ -1014,6 +951,96 @@ function onRejectUnknownRequest(request: UiServerRequest): void {
   @apply m-0 text-[clamp(0.94rem,2vw,1.2rem)] leading-relaxed text-zinc-50 whitespace-pre-wrap break-words;
 }
 
+.thread-pending-request-approval-context {
+  @apply mb-3 inline-flex items-center gap-2 text-sm text-zinc-400;
+}
+
+.thread-pending-request-approval-icon {
+  @apply size-[1.05rem] shrink-0;
+}
+
+.thread-pending-request-approval-actions {
+  @apply mt-4 flex flex-wrap gap-2;
+}
+
+.thread-pending-request-deny,
+.thread-pending-request-allow,
+.thread-pending-request-allow-menu > summary {
+  @apply flex h-11 items-center justify-center rounded-full border text-sm font-medium transition;
+}
+
+.thread-pending-request-deny {
+  @apply min-w-24 flex-1 border-zinc-700 bg-transparent text-zinc-300 hover:border-zinc-500 hover:bg-zinc-800;
+}
+
+.thread-pending-request-approval-hint {
+  @apply mt-2 mb-0 text-sm leading-relaxed text-zinc-400;
+}
+
+.thread-pending-request-allow-split {
+  @apply relative flex min-w-28 flex-1 overflow-visible rounded-full bg-sky-600 text-white shadow-sm;
+}
+
+.thread-pending-request-allow {
+  @apply min-w-0 flex-1 border-sky-500 bg-transparent px-3 text-white hover:bg-sky-500;
+}
+
+.thread-pending-request-allow:not(:only-child) {
+  @apply rounded-e-none;
+}
+
+.thread-pending-request-allow-menu {
+  @apply relative shrink-0;
+}
+
+.thread-pending-request-allow-menu > summary {
+  @apply size-11 cursor-pointer rounded-s-none rounded-e-full border-sky-500 border-s-0 bg-transparent px-3 text-white list-none;
+}
+
+.thread-pending-request-allow-menu > summary::-webkit-details-marker {
+  display: none;
+}
+
+.thread-pending-request-allow-menu > summary svg {
+  @apply size-4;
+}
+
+.thread-pending-request-allow-menu[open] > summary svg {
+  transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  /* The shell is keyed by request. Dismiss it immediately on resolution so
+     there is never a stale action over the newly restored composer. */
+  .thread-pending-request-shell {
+    animation: request-arrive 160ms cubic-bezier(.2, .75, .25, 1);
+  }
+
+  .thread-pending-request-shell--no-top-radius {
+    --request-offset: 0px;
+  }
+
+  .thread-pending-request-allow-menu > summary svg {
+    transition: transform 130ms ease-out;
+  }
+
+  .thread-pending-request-allow-menu[open] .thread-pending-request-allow-menu-items {
+    animation: request-arrive 120ms ease-out;
+  }
+}
+
+@keyframes request-arrive {
+  from { opacity: .55; transform: translateY(var(--request-offset, 4px)); }
+}
+
+.thread-pending-request-allow-menu-items {
+  @apply absolute end-0 bottom-[calc(100%+0.5rem)] z-20 min-w-44 w-max max-w-[min(22rem,75vw)] rounded-xl border border-zinc-700 bg-zinc-900 p-1 shadow-2xl;
+}
+
+.thread-pending-request-allow-menu-items button {
+  @apply w-full rounded-lg px-3 py-2 text-left text-sm break-words text-zinc-100 hover:bg-zinc-800;
+}
+
 .thread-pending-request-counter {
   @apply shrink-0 rounded-full border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400;
 }
@@ -1021,6 +1048,14 @@ function onRejectUnknownRequest(request: UiServerRequest): void {
 .thread-pending-request-command-line,
 .thread-pending-request-preview {
   @apply mt-3 rounded-xl bg-zinc-800/85 px-4 py-3 text-sm font-medium text-zinc-100;
+}
+
+.thread-pending-request-command-line {
+  @apply max-h-32 overflow-auto whitespace-pre-wrap break-words font-mono text-[13px] leading-relaxed;
+}
+
+.thread-pending-request-command-line code {
+  font-family: inherit;
 }
 
 .thread-pending-request-preview-code {

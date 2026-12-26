@@ -22,18 +22,55 @@ export function buildThreadMarkdown(thread: Pick<UiThread, 'id' | 'title'>, mess
       lines.push('')
     }
 
+    if (message.isUnhandled && message.rawPayload) {
+      lines.push('```json')
+      lines.push(message.rawPayload)
+      lines.push('```')
+      lines.push('')
+    }
+
     if (message.commandExecution) {
       lines.push('```text')
       lines.push(`command: ${message.commandExecution.command}`)
       lines.push(`status: ${message.commandExecution.status}`)
+      if (message.commandExecution.processId) {
+        lines.push(`processId: ${message.commandExecution.processId}`)
+      }
       if (message.commandExecution.cwd) {
         lines.push(`cwd: ${message.commandExecution.cwd}`)
       }
       if (message.commandExecution.exitCode !== null) {
         lines.push(`exitCode: ${message.commandExecution.exitCode}`)
       }
+      for (const interaction of message.commandExecution.terminalInteractions ?? []) {
+        lines.push(`stdin: ${interaction.stdin}`)
+      }
       lines.push(message.commandExecution.aggregatedOutput || '(no output)')
       lines.push('```')
+      lines.push('')
+    }
+
+    if (message.toolCall) {
+      lines.push('Tool call:')
+      lines.push(`- Name: ${message.toolCall.name}`)
+      lines.push(`- Status: ${message.toolCall.status}`)
+      if (message.toolCall.detail?.trim()) {
+        lines.push('')
+        lines.push(message.toolCall.detail.trim())
+      }
+      if (message.toolCall.agents && message.toolCall.agents.length > 0) {
+        lines.push('')
+        lines.push('Agents:')
+        for (const agent of message.toolCall.agents) {
+          lines.push(`- ${agent.threadId}: ${agent.status}${agent.message ? ` (${agent.message})` : ''}`)
+        }
+      }
+      if (message.toolCall.output?.trim()) {
+        lines.push('')
+        lines.push('```text')
+        lines.push(message.toolCall.output.trim())
+        lines.push('```')
+      }
       lines.push('')
     }
 

@@ -1,81 +1,103 @@
 <template>
-  <div class="worked-separator-wrap" aria-live="polite">
-    <button type="button" class="worked-separator" @click="$emit('toggle-worked')">
-      <span class="worked-separator-line" aria-hidden="true" />
-      <span class="worked-chevron" :class="{ 'worked-chevron-open': expanded }">▶</span>
-      <p class="worked-separator-text">{{ message.text }}</p>
-      <span class="worked-separator-line" aria-hidden="true" />
+  <template v-if="!message">
+    <slot v-for="group in groups" :key="group.id" :group="group" />
+  </template>
+  <div v-else class="worked-separator-wrap">
+    <button
+      type="button"
+      class="worked-separator"
+      :data-turn-disclosure-button="groups[0].id"
+      :aria-expanded="expanded"
+      :aria-controls="controlledIds"
+      @click="$emit('toggle-worked')"
+    >
+      <span class="worked-separator-text">{{ label }}</span>
+      <IconCodexChevronRight class="worked-chevron" />
     </button>
-    <div v-if="expanded" class="worked-details">
-      <div
-        v-for="item in processMessages"
-        :key="`worked-process-${item.id}`"
-        class="worked-cmd-item"
+    <template v-for="run in runs" :key="run.groups[0].id">
+      <ThreadDisclosure
+        v-if="run.collapsible"
+        :id="run.id"
+        class="worked-details"
+        :expanded="expanded"
+        :animate="animate"
       >
-        <ThreadCommandExecution
-          v-if="isCommandMessage(item)"
-          :message="item"
-          :expanded="isCommandExpanded(item)"
-          :compact="isCommandCompact(item)"
-          :condensed-output="isCommandOutputCondensed(item)"
-          :status-label="commandStatusLabel(item)"
-          :status-class="commandStatusClass(item)"
-          @toggle="$emit('toggle-command', item)"
-        />
-        <ThreadFileChangeSummary
-          v-else-if="isFileChangeMessage(item)"
-          :summary="readFileChangeMessageSummary(item)"
-          :message-id="item.id"
-          :cwd="cwd"
-          :expanded="isFileChangeSummaryExpanded(item)"
-          :inline="true"
-          :show-change-delta="false"
-          @toggle="$emit('toggle-file-change-summary', item)"
-          @open-diff="(change) => $emit('open-diff', readFileChangeMessageSummary(item), change)"
-        />
-        <article
-          v-else-if="item.text.trim().length > 0"
-          class="worked-process-text"
-          v-html="renderMarkdownAsHtml(item.text)"
-        />
+        <div class="worked-details-inner">
+          <slot v-for="group in run.groups" :key="group.id" :group="group" />
+        </div>
+      </ThreadDisclosure>
+      <div v-else class="worked-persistent">
+        <slot v-for="group in run.groups" :key="group.id" :group="group" />
       </div>
-    </div>
+    </template>
   </div>
 </template>
 
 <script setup lang="ts">
-import type { UiFileChange, UiMessage } from '../../types/codex'
-import ThreadCommandExecution from './ThreadCommandExecution.vue'
-import ThreadFileChangeSummary from './ThreadFileChangeSummary.vue'
-import {
-  isFileChangeMessage,
-  readFileChangeMessageSummary,
-} from './threadFileChanges'
-import type { TurnFileChangeSummary } from './threadFileChanges'
+import { computed, useId } from 'vue'
+import { useUiLanguage } from '../../composables/useUiLanguage'
+import type { UiMessage } from '../../types/codex'
+import { IconCodexChevronRight } from '../icons/codex'
+import ThreadDisclosure from './ThreadDisclosure.vue'
+import type { WorkedActivityGroup } from './threadWorkedGrouping'
 
-defineProps<{
-  message: UiMessage
-  processMessages: UiMessage[]
-  cwd: string
+const props = defineProps<{
+  message?: UiMessage
+  groups: WorkedActivityGroup[]
   expanded: boolean
-  isCommandExpanded: (message: UiMessage) => boolean
-  isCommandCompact: (message: UiMessage) => boolean
-  isCommandOutputCondensed: (message: UiMessage) => boolean
-  commandStatusLabel: (message: UiMessage) => string
-  commandStatusClass: (message: UiMessage) => string
-  isFileChangeSummaryExpanded: (message: UiMessage) => boolean
-  renderMarkdownAsHtml: (text: string) => string
+  animate: boolean
 }>()
 
-defineEmits<{
-  'toggle-worked': []
-  'toggle-command': [message: UiMessage]
-  'toggle-file-change-summary': [message: UiMessage]
-  'open-diff': [summary: TurnFileChangeSummary | null, change: UiFileChange]
-}>()
+defineEmits<{ 'toggle-worked': [] }>()
 
-function isCommandMessage(message: UiMessage): boolean {
-  return message.messageType === 'commandExecution' && !!message.commandExecution
+const { t, uiLanguage } = useUiLanguage()
+const detailsId = useId()
+// A plan, generated image or subagent can split one segment's process into
+// multiple runs. Never put persistent content inside an inert region.
+const runs = computed(() => {
+  const result: { id: string; collapsible: boolean; groups: WorkedActivityGroup[] }[] = []
+  for (const group of props.groups) {
+    const previous = result.at(-1)
+    if (previous?.collapsible === group.collapsible) previous.groups.push(group)
+    else result.push({ id: detailsId + '-' + group.sourceIndex, collapsible: group.collapsible, groups: [group] })
+  }
+  return result
+})
+const controlledIds = computed(() => runs.value.filter((run) => run.collapsible).map((run) => run.id).join(' '))
+const label = computed(() => {
+  const text = props.message?.text.trim() || 'Worked'
+  if (text === 'Worked') return t('Work details')
+  const prefix = 'Worked for '
+  if (!text.startsWith(prefix)) return t(text)
+  const raw = text.slice(prefix.length)
+  const seconds = parseDurationSeconds(raw)
+  if (raw === '<1s' || seconds <= 0) return t('Work details')
+  return t('Worked for {time}', { time: formatWorkedDuration(seconds, uiLanguage.value) })
+})
+
+function parseDurationSeconds(value: string): number {
+  let seconds = 0
+  const hours = value.match(/(\d+)h/)?.[1]
+  const minutes = value.match(/(\d+)m/)?.[1]
+  const secs = value.match(/(\d+)s/)?.[1]
+  if (hours) seconds += Number(hours) * 3600
+  if (minutes) seconds += Number(minutes) * 60
+  if (secs) seconds += Number(secs)
+  return seconds
+}
+
+function formatWorkedDuration(seconds: number, language: string): string {
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor((seconds % 3600) / 60)
+  const remainder = seconds % 60
+  if (language.startsWith('zh')) {
+    if (hours) return hours + '小时 ' + minutes + '分钟 ' + remainder + '秒'
+    if (minutes) return minutes + '分钟 ' + remainder + '秒'
+    return remainder + '秒'
+  }
+  if (hours) return hours + 'h ' + minutes + 'm ' + remainder + 's'
+  if (minutes) return minutes + 'm ' + remainder + 's'
+  return remainder + 's'
 }
 </script>
 
@@ -83,44 +105,55 @@ function isCommandMessage(message: UiMessage): boolean {
 @reference "tailwindcss";
 
 .worked-separator-wrap {
-  @apply flex w-full flex-col gap-0;
+  @apply flex w-full min-w-0 flex-col;
 }
 
 .worked-separator {
-  @apply flex w-full cursor-pointer items-center gap-3 border-none bg-transparent p-0;
+  @apply -mx-1 inline-flex max-w-full cursor-pointer items-center gap-1 self-start rounded-sm border-0 bg-transparent px-1 py-0 text-left;
+  font-size: var(--codex-chat-font-size, 14px);
+  line-height: calc(var(--codex-chat-font-size, 14px) + 8px);
+  color: var(--codex-activity-text, var(--codex-muted-text));
 }
 
-.worked-chevron {
-  @apply flex-shrink-0 text-[9px] text-zinc-400 transition-transform duration-200;
+.worked-separator:hover,
+.worked-separator:focus-visible {
+  color: var(--codex-text);
 }
 
-.worked-chevron-open {
-  transform: rotate(90deg);
-}
-
-.worked-separator-line {
-  @apply h-px flex-1 bg-zinc-300/80;
+.worked-separator:focus-visible {
+  outline: 2px solid var(--codex-focus-ring);
+  outline-offset: 2px;
 }
 
 .worked-separator-text {
-  @apply m-0 font-normal text-slate-800;
-  font-size: var(--codex-chat-font-size);
-  line-height: var(--codex-chat-line-height);
+  @apply min-w-0 truncate;
+  color: currentColor;
+}
+
+.worked-chevron {
+  @apply size-4 shrink-0 transition-transform duration-150;
+}
+
+.worked-separator[aria-expanded='true'] .worked-chevron {
+  transform: rotate(90deg);
 }
 
 .worked-details {
-  @apply flex flex-col gap-1.5 pt-2;
+  margin-inline-start: -8px;
 }
 
-.worked-cmd-item {
-  @apply flex flex-col;
+/* Keep spacing inside the animated track, so a closed disclosure has zero height. */
+.worked-details-inner {
+  @apply flex min-w-0 flex-col gap-4 ps-2 pt-4;
 }
 
-.worked-process-text {
-  @apply m-0 max-w-full text-sm leading-6 text-zinc-700;
+.worked-persistent {
+  @apply flex min-w-0 flex-col gap-4 pt-4;
 }
 
-.worked-process-text :deep(p) {
-  @apply my-0;
+@media (prefers-reduced-motion: reduce) {
+  .worked-chevron {
+    transition: none;
+  }
 }
 </style>

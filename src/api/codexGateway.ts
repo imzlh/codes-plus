@@ -9,26 +9,44 @@ import {
 } from './codexRpcClient'
 import type {
   CollaborationModeListResponse,
+  ConfigReadParams,
   ConfigReadResponse,
+  ConfigValueWriteParams,
+  ConfigWriteResponse,
   GetAccountRateLimitsResponse,
   ModelListResponse,
   ThreadForkResponse,
+  ThreadItem,
+  ThreadItemsReadResponse,
   ThreadListResponse,
   ThreadReadResponse,
   ThreadResumeResponse,
   ThreadStartResponse,
+  ThreadTurnChangesResponse,
+  ThreadTurnPageResponse,
   Turn,
+  TurnSteerParams,
+  TurnSteerResponse,
+  UserInput,
+  WebSearchMode,
 } from './appServerDtos'
-import { extractErrorMessage, normalizeCodexApiError } from './codexErrors'
+import { CodexApiError, extractErrorMessage, normalizeCodexApiError } from './codexErrors'
+import { readActiveTurnReasoningSummary } from './activeTurnReasoningSummary'
 import {
   readActiveTurnIdFromResponse,
   normalizeThreadGroupsV2,
+  normalizeThreadItemV2,
   normalizeThreadMessagesV2,
   normalizeThreadSummariesV2,
+  normalizeThreadStatus,
   normalizeThreadSummaryV2,
+  readMessageSentAtIso,
+  readParentThreadId,
   readThreadInProgressFromResponse,
+  readThreadRuntimeStatus,
 } from './normalizers/v2'
 import type {
+  ComposerServiceTier,
   SpeedMode,
   UiAccountEntry,
   UiAccountQuotaStatus,
@@ -40,6 +58,7 @@ import type {
   UiMessage,
   UiProjectGroup,
   UiThread,
+  UiThreadRuntimeStatus,
   UiReviewAction,
   UiReviewActionLevel,
   UiReviewFile,
@@ -54,9 +73,14 @@ import type {
   UiRateLimitWindow,
   UiModelOption,
   ReasoningEffort,
+  StoredQueuedMessage,
 } from '../types/codex'
-import { normalizePathForUi } from '../pathUtils.js'
-import { DEFAULT_MODEL_REASONING_EFFORTS, normalizeReasoningEffort } from '../reasoningEffort.js'
+import { isAbsoluteLikePath, normalizePathForUi } from '../pathUtils.js'
+import { inlineGeneratedImageUrl, toRenderableImageUrl } from '../utils/imageUrls'
+import { DEFAULT_MODEL_REASONING_EFFORTS, normalizeReasoningEffort, resolveDefaultReasoningEffort } from '../reasoningEffort.js'
+import type { ThreadPermissionOverrides } from './threadPermissions'
+import { normalizeQueuedPermissionOverrides } from '../queuedPermissions.js'
+import type { ThreadSortMode } from '../utils/threadOrder'
 
 type CurrentModelConfig = {
   model: string
@@ -104,16 +128,9 @@ type ResolvedCollaborationModeSettings = {
   reasoningEffort: ReasoningEffort | null
 }
 
-function normalizePlanModeReasoningEffort(value: ReasoningEffort | '' | null | undefined): ReasoningEffort | null {
-  return value && value.length > 0 ? value : null
-}
-
-function normalizeCollaborationModeReasoningEffort(value: ReasoningEffort | '' | null | undefined): ReasoningEffort | null {
-  return value && value.length > 0 ? value : null
-}
-
 export type WorkspaceRootsState = {
   order: string[]
+  rootRealPaths?: Record<string, string | null>
   labels: Record<string, string>
   active: string[]
   projectOrder: string[]
@@ -126,18 +143,15 @@ export type WorkspaceRootsState = {
 }
 
 let workspaceRootsStatePromise: Promise<WorkspaceRootsState> | null = null
-let cachedWorkspaceRootsState: WorkspaceRootsState | null = null
 
-export type StoredQueuedMessage = {
-  id: string
-  text: string
-  imageUrls: string[]
-  skills: Array<{ name: string; path: string }>
-  fileAttachments: Array<{ label: string; path: string; fsPath: string }>
-  collaborationMode: CollaborationModeKind
-}
+export type { StoredQueuedMessage } from '../types/codex'
 
 export type ThreadQueueState = Record<string, StoredQueuedMessage[]>
+
+export type ThreadQueueRemoval = {
+  message: StoredQueuedMessage
+  index: number
+}
 
 export type ComposerFileSuggestion = {
   path: string
@@ -246,6 +260,17 @@ function readNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
 
+function readTimestampMs(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value > 10_000_000_000 ? value : value * 1000
+  }
+  if (typeof value !== 'string' || !value.trim()) return null
+  const numeric = Number(value)
+  if (Number.isFinite(numeric)) return numeric > 10_000_000_000 ? numeric : numeric * 1000
+  const parsed = Date.parse(value)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
 function readBoolean(value: unknown): boolean | null {
   return typeof value === 'boolean' ? value : null
 }
@@ -271,7 +296,7 @@ function normalizeRateLimitWindow(value: unknown): UiRateLimitWindow | null {
   const usedPercent = readNumber(record.usedPercent ?? record.used_percent)
   if (usedPercent === null) return null
 
-  const windowValue = readNumber(record.windowDurationMins ?? record.window_minutes)
+  const windowValue = readNumber(record.windowDurationMins ?? record.windowMinutes ?? record.window_minutes)
   return {
     usedPercent,
     windowDurationMins: windowValue,
@@ -417,12 +442,6 @@ function buildTurnIndexByTurnId(payload: ThreadReadResponse, baseTurnIndex = 0):
   return lookup
 }
 
-function readThreadTurnStartIndex(payload: ThreadReadResponse): number {
-  const record = asRecord(payload)
-  const raw = record?.threadTurnStartIndex
-  return Math.max(0, Math.floor(typeof raw === 'number' ? raw : 0))
-}
-
 async function fetchThreadFileChangeFallback(threadId: string): Promise<ThreadFileChangeFallbackEntry[]> {
   const response = await fetch(`/codex-api/thread-file-change-fallback?threadId=${encodeURIComponent(threadId)}`)
   if (!response.ok) {
@@ -444,6 +463,7 @@ function mergeRecoveredFileChangeMessages(messages: UiMessage[], fallbackEntries
 
     const hasFileData =
       message.messageType === 'fileChange' ||
+      message.messageType === 'turnDiff' ||
       (Array.isArray(message.fileChanges) && message.fileChanges.length > 0)
     if (hasFileData && tid) coveredTurnIds.add(tid)
   }
@@ -451,11 +471,12 @@ function mergeRecoveredFileChangeMessages(messages: UiMessage[], fallbackEntries
   const extraMessages = fallbackEntries
     .filter((entry) => localTurnIndexByTurnId.has(entry.turnId) && !coveredTurnIds.has(entry.turnId))
     .map<UiMessage>((entry) => ({
-      id: `session-file-change:${entry.turnId}`,
+      // Recovery yields one aggregate per turn, not another tool call
+      // following the final answer. A live aggregate supersedes it by ID.
+      id: `${entry.turnId}:diff`,
       role: 'system',
       text: '',
-      messageType: 'fileChange',
-      fileChangeStatus: 'completed',
+      messageType: 'turnDiff',
       fileChanges: entry.fileChanges,
       turnId: entry.turnId,
       turnIndex: localTurnIndexByTurnId.get(entry.turnId) ?? entry.turnIndex,
@@ -509,6 +530,12 @@ function normalizeSpeedMode(value: unknown): SpeedMode {
     : 'standard'
 }
 
+function threadSpeedSettings(payload: unknown, fallback?: unknown): { speedMode?: SpeedMode } {
+  const tier = asRecord(payload)?.serviceTier
+  const serviceTier = tier === undefined ? asRecord(fallback)?.serviceTier : tier
+  return serviceTier === undefined ? {} : { speedMode: normalizeSpeedMode(serviceTier) }
+}
+
 function normalizeModelSource(value: unknown): UiModelOption['source'] {
   return value === 'provider' || value === 'custom' ? value : 'codex'
 }
@@ -522,7 +549,7 @@ function normalizeReasoningEffortList(value: unknown): ReasoningEffort[] {
       efforts.push(effort)
     }
   }
-  return efforts.length > 0 ? efforts : [...DEFAULT_MODEL_REASONING_EFFORTS]
+  return efforts
 }
 
 function normalizeModelOption(value: unknown): UiModelOption | null {
@@ -531,17 +558,15 @@ function normalizeModelOption(value: unknown): UiModelOption | null {
   if (!id) return null
 
   const reasoningEfforts = normalizeReasoningEffortList(record?.reasoningEfforts)
-  const defaultReasoningEffort = normalizeReasoningEffort(record?.defaultReasoningEffort)
   return {
     id,
     label: readString(record?.label)?.trim() || id,
     source: normalizeModelSource(record?.source),
     isHidden: readBoolean(record?.isHidden) ?? false,
     isSelectable: readBoolean(record?.isSelectable) ?? true,
+    ...(typeof record?.supportsFastMode === 'boolean' ? { supportsFastMode: record.supportsFastMode } : {}),
     reasoningEfforts,
-    defaultReasoningEffort: defaultReasoningEffort && reasoningEfforts.includes(defaultReasoningEffort)
-      ? defaultReasoningEffort
-      : reasoningEfforts.includes('medium') ? 'medium' : reasoningEfforts[0],
+    defaultReasoningEffort: resolveDefaultReasoningEffort(reasoningEfforts, record?.defaultReasoningEffort),
   }
 }
 
@@ -565,7 +590,8 @@ function normalizeModelCatalogResult(payload: unknown): ModelCatalogResult {
 }
 
 const INITIAL_THREAD_LIST_LIMIT = 50
-const BACKGROUND_THREAD_LIST_LIMIT = 100
+const THREAD_HISTORY_PAGE_LIMIT = 100
+const THREAD_TURN_PAGE_LIMIT = 10
 
 export type ThreadGroupsPage = {
   groups: UiProjectGroup[]
@@ -579,30 +605,70 @@ export type ThreadTurnPage = {
   hasMoreOlder: boolean
   startTurnIndex: number
   turnIndexByTurnId: ThreadTurnIndexById
+  turnTimingById?: Record<string, { startedAt: number | null; completedAt: number | null; status: string }>
 }
 
-async function getThreadGroupsPageV2(cursor: string | null, limit: number): Promise<ThreadGroupsPage> {
+async function getThreadGroupsPageV2(cursor: string | null, limit: number, archived = false, sortMode: ThreadSortMode = 'updated'): Promise<ThreadGroupsPage> {
   const payload = await callRpc<ThreadListResponse>('thread/list', {
-    archived: false,
+    archived,
     limit,
-    sortKey: 'updated_at',
+    sortKey: sortMode === 'created' ? 'created_at' : 'recency_at',
     modelProviders: [],
     cursor,
   })
   return {
-    groups: normalizeThreadGroupsV2(payload),
+    groups: normalizeThreadGroupsV2(payload, sortMode),
     nextCursor: typeof payload.nextCursor === 'string' && payload.nextCursor.length > 0
       ? payload.nextCursor
       : null,
   }
 }
 
-async function getThreadMessagesV2(threadId: string): Promise<UiMessage[]> {
-  const payload = await callRpc<ThreadReadResponse>('thread/read', {
+export async function getArchivedThreadGroupsPage(cursor: string | null = null): Promise<ThreadGroupsPage> {
+  return getThreadGroupsPageV2(cursor, INITIAL_THREAD_LIST_LIMIT, true)
+}
+
+async function readThreadTurnPage(
+  threadId: string,
+  options: { beforeTurnId?: string; limit?: number; mode?: 'review' } = {},
+): Promise<ThreadTurnPageResponse> {
+  const payload = await callRpc<ThreadTurnPageResponse>('thread/turn-page', {
     threadId,
-    includeTurns: true,
+    ...options,
+    limit: options.limit ?? THREAD_TURN_PAGE_LIMIT,
+    deferDiff: true,
   })
-  return normalizeThreadMessagesV2(payload, readThreadTurnStartIndex(payload))
+  if (payload?.thread?.id !== threadId || !Array.isArray(payload.thread.turns)
+    || !Number.isSafeInteger(payload.threadTurnStartIndex) || payload.threadTurnStartIndex < 0
+    || typeof payload.hasMoreOlder !== 'boolean') {
+    throw new CodexApiError('Invalid thread/turn-page response', { code: 'invalid_response', method: 'thread/turn-page' })
+  }
+  return payload
+}
+
+function normalizeThreadTurnPage(payload: ThreadTurnPageResponse): ThreadTurnPage {
+  const startTurnIndex = payload.threadTurnStartIndex
+  const turnTimingById: NonNullable<ThreadTurnPage['turnTimingById']> = {}
+  for (const turn of payload.thread.turns) {
+    if (!turn?.id) continue
+    const record = asRecord(turn)
+    const started = readTimestampMs(record?.startedAt ?? record?.startedAtMs ?? record?.started_at)
+    const completed = readTimestampMs(record?.completedAt ?? record?.completedAtMs ?? record?.completed_at)
+    turnTimingById[turn.id] = {
+      startedAt: started === null ? null : Math.floor(started / 1000),
+      completedAt: completed === null ? null : Math.floor(completed / 1000),
+      status: turn.status,
+    }
+  }
+  return {
+    messages: normalizeThreadMessagesV2(payload, startTurnIndex),
+    inProgress: readThreadInProgressFromResponse(payload),
+    activeTurnId: readActiveTurnIdFromResponse(payload),
+    hasMoreOlder: payload.hasMoreOlder,
+    startTurnIndex,
+    turnIndexByTurnId: buildTurnIndexByTurnId(payload, startTurnIndex),
+    turnTimingById,
+  }
 }
 
 async function getThreadSummaryV2(threadId: string): Promise<UiThread> {
@@ -613,55 +679,115 @@ async function getThreadSummaryV2(threadId: string): Promise<UiThread> {
   return normalizeThreadSummaryV2(payload)
 }
 
-async function getThreadDetailV2(threadId: string): Promise<{
-  messages: UiMessage[]
-  inProgress: boolean
-  activeTurnId: string
-  hasMoreOlder: boolean
-  turnIndexByTurnId: ThreadTurnIndexById
-}> {
-  const payload = await callRpc<ThreadReadResponse>('thread/read', {
-    threadId,
-    includeTurns: true,
-  })
-  const startTurnIndex = readThreadTurnStartIndex(payload)
-  const normalized = normalizeThreadMessagesV2(payload, startTurnIndex)
+type ThreadTurnCursor = { turnId: string; lastItemId: string; refreshTextItemId?: string }
+
+type ThreadSnapshot = ThreadTurnPage & {
+  /** The app-server reported an unloaded shell; keep this separate from the normalized outcome. */
+  unloaded?: boolean
+  tokenUsage?: ThreadTurnPageResponse['tokenUsage']
+  interruptedByRestartTurnId?: string
+  lastInterruptedTurnId?: string
+  speedMode?: SpeedMode
+  context?: {
+    parentThreadId: string
+    cwd: string
+    agentNickname: string
+    model: string
+    effort: string
+  }
+  runtimeStatus: UiThreadRuntimeStatus
+  activeTurnLastItemId?: string
+  refreshTextItemId?: string
+  interruptedTurnCursor?: ThreadTurnCursor
+  activeTurnCompactionId?: string
+  activeTurnReasoningEffort: ReasoningEffort | ''
+  activeTurnStartedAtMs: number | null
+  activeTurnReasoningSummary: string
+}
+
+function lastInterruptedTurnId(threadId: string, thread: ThreadReadResponse['thread']): string | undefined {
+  const last = Array.isArray(thread.turns) ? thread.turns.at(-1) : null
+  const record = asRecord(thread)
+  if (thread.id !== threadId || readParentThreadId(thread) || record?.activeTurnId || record?.active_turn_id
+    || readThreadRuntimeStatus(thread) !== 'interrupted' || last?.status !== 'interrupted') return
+  return readString(last.id)?.trim() || undefined
+}
+
+function isTurnItemId(value: unknown, turnId: string): value is string {
+  return typeof value === 'string' && value.length > 0 && value.trim() === value
+    && !value.startsWith('turn-summary:') && value !== turnId + ':diff' && !/:user-content:\d+$/u.test(value)
+}
+
+function needsTextRefresh(item: Record<string, unknown> | null): boolean {
+  if (item?.type !== 'agentMessage' && item?.type !== 'plan') return false
+  if (item.completedAtMs != null || item.completedAt != null) return false
+  if (item.status != null) return item.status === 'inProgress'
+  return item.completedAtMs === null && typeof item.startedAtMs === 'number'
+    && item.startedAtMs > 0 && Number.isFinite(new Date(item.startedAtMs).getTime())
+}
+
+function readTurnCursor(turn: Record<string, unknown> | null | undefined): ThreadTurnCursor | undefined {
+  const turnId = readString(turn?.id)?.trim()
+  if (!turnId) return
+  const lastItem = Array.isArray(turn?.items) ? asRecord(turn.items.at(-1)) : null
+  const lastItemId = [turn?.lastItemId, lastItem?.id].find(id => isTurnItemId(id, turnId))
+  if (!lastItemId) return
   return {
-    messages: normalized,
-    inProgress: readThreadInProgressFromResponse(payload),
-    activeTurnId: readActiveTurnIdFromResponse(payload),
-    hasMoreOlder: startTurnIndex > 0,
-    turnIndexByTurnId: buildTurnIndexByTurnId(payload, startTurnIndex),
+    turnId, lastItemId,
+    ...(lastItem?.id === lastItemId && needsTextRefresh(lastItem) ? { refreshTextItemId: lastItemId } : {}),
   }
 }
 
-async function getOlderThreadMessagesV2(threadId: string, beforeTurnId: string, limit = 10): Promise<ThreadTurnPage> {
-  const params = new URLSearchParams({
-    threadId,
-    beforeTurnId,
-    limit: String(limit),
-  })
-  const response = await fetch(`/codex-api/thread-turn-page?${params.toString()}`)
-  if (!response.ok) {
-    throw new Error(`Older thread page request failed with ${response.status}`)
-  }
-  const payload = await response.json() as {
-    result?: ThreadReadResponse
-    hasMoreOlder?: unknown
-    startTurnIndex?: unknown
-  }
-  if (!payload.result) {
-    throw new Error('Older thread page response did not include a thread result')
-  }
-  const startTurnIndex = Math.max(0, Math.floor(typeof payload.startTurnIndex === 'number' ? payload.startTurnIndex : 0))
-
+async function getThreadDetailV2(threadId: string): Promise<ThreadSnapshot> {
+  const payload = await readThreadTurnPage(threadId)
+  const page = normalizeThreadTurnPage(payload)
+  const threadRecord = asRecord(payload.thread)
+  const { activeTurnId } = page
+  const activeTurnRecord = activeTurnId && Array.isArray(threadRecord?.turns)
+    ? threadRecord.turns
+      .map((turn) => asRecord(turn))
+      .find((turn) => turn?.id === activeTurnId)
+    : null
+  const activeTurnReasoningEffort = activeTurnId ? readRunningTurnEffort(threadRecord, activeTurnRecord) : ''
+  const unloaded = normalizeThreadStatus(threadRecord?.status) === 'notLoaded'
+  const cursor = readTurnCursor(activeTurnRecord)
+  const latest = payload.thread.turns.at(-1)
+  const interruptedTurnCursor = !activeTurnId && latest?.status === 'interrupted'
+    && page.turnTimingById?.[latest.id]?.completedAt === null && latest.id !== threadRecord?.interruptedByRestartTurnId
+    ? readTurnCursor(asRecord(latest)) : undefined
+  const activeCompaction = Array.isArray(activeTurnRecord?.items)
+    ? activeTurnRecord.items.find((item) => item?.type === 'contextCompaction' && item.completedAtMs === null)
+    : null
+  const activeTurnStartedAtMs = activeTurnId
+    ? readTimestampMs(
+      threadRecord?.activeTurnStartedAtMs
+      ?? activeTurnRecord?.startedAtMs
+      ?? activeTurnRecord?.startedAt
+      ?? activeTurnRecord?.started_at,
+    )
+    : null
   return {
-    messages: normalizeThreadMessagesV2(payload.result, startTurnIndex),
-    inProgress: readThreadInProgressFromResponse(payload.result),
-    activeTurnId: readActiveTurnIdFromResponse(payload.result),
-    hasMoreOlder: payload.hasMoreOlder === true,
-    startTurnIndex,
-    turnIndexByTurnId: buildTurnIndexByTurnId(payload.result, startTurnIndex),
+    ...page,
+    ...threadSpeedSettings(threadRecord, payload),
+    tokenUsage: payload.tokenUsage,
+    interruptedByRestartTurnId: readString(threadRecord?.interruptedByRestartTurnId) || undefined,
+    lastInterruptedTurnId: lastInterruptedTurnId(threadId, payload.thread),
+    context: {
+      parentThreadId: readParentThreadId(payload.thread),
+      cwd: readString(threadRecord?.cwd) ?? '',
+      agentNickname: readString(threadRecord?.agentNickname) ?? '',
+      model: normalizeThreadModelFromPayload(threadRecord) || normalizeThreadModelFromPayload(payload),
+      effort: normalizeReasoningEffort(threadRecord?.reasoningEffort) || normalizeReasoningEffort(asRecord(payload)?.reasoningEffort),
+    },
+    runtimeStatus: readThreadRuntimeStatus(payload.thread),
+    ...(unloaded ? { unloaded: true } : {}),
+    ...(cursor ? { activeTurnLastItemId: cursor.lastItemId } : {}),
+    ...(cursor?.refreshTextItemId ? { refreshTextItemId: cursor.refreshTextItemId } : {}),
+    ...(interruptedTurnCursor ? { interruptedTurnCursor } : {}),
+    ...(activeCompaction?.id ? { activeTurnCompactionId: activeCompaction.id } : {}),
+    activeTurnReasoningEffort,
+    activeTurnStartedAtMs,
+    activeTurnReasoningSummary: readActiveTurnReasoningSummary(payload, activeTurnId),
   }
 }
 
@@ -676,23 +802,25 @@ export async function getThreadGroups(): Promise<UiProjectGroup[]> {
 export async function getThreadGroupsPage(
   cursor: string | null = null,
   limit = INITIAL_THREAD_LIST_LIMIT,
+  sortMode: ThreadSortMode = 'updated',
 ): Promise<ThreadGroupsPage> {
   try {
-    return await getThreadGroupsPageV2(cursor, limit)
+    return await getThreadGroupsPageV2(cursor, limit, false, sortMode)
   } catch (error) {
     throw normalizeCodexApiError(error, 'Failed to load thread groups', 'thread/list')
   }
 }
 
-export function getBackgroundThreadListLimit(): number {
-  return BACKGROUND_THREAD_LIST_LIMIT
+export function getThreadHistoryPageLimit(): number {
+  return THREAD_HISTORY_PAGE_LIMIT
 }
 
 export async function getThreadMessages(threadId: string): Promise<UiMessage[]> {
   try {
-    return await getThreadMessagesV2(threadId)
+    const payload = await readThreadTurnPage(threadId)
+    return normalizeThreadMessagesV2(payload, payload.threadTurnStartIndex)
   } catch (error) {
-    throw normalizeCodexApiError(error, `Failed to load thread ${threadId}`, 'thread/read')
+    throw normalizeCodexApiError(error, `Failed to load thread ${threadId}`, 'thread/turn-page')
   }
 }
 
@@ -704,26 +832,201 @@ export async function getThreadSummary(threadId: string): Promise<UiThread> {
   }
 }
 
-export async function getThreadDetail(threadId: string): Promise<{
-  messages: UiMessage[]
-  inProgress: boolean
-  activeTurnId: string
-  hasMoreOlder: boolean
-  turnIndexByTurnId: ThreadTurnIndexById
-}> {
+export async function getThreadDetail(threadId: string): Promise<ThreadSnapshot> {
   try {
     return await getThreadDetailV2(threadId)
   } catch (error) {
-    throw normalizeCodexApiError(error, `Failed to load thread ${threadId}`, 'thread/read')
+    throw normalizeCodexApiError(error, `Failed to load thread ${threadId}`, 'thread/turn-page')
   }
 }
 
 export async function getOlderThreadMessages(threadId: string, beforeTurnId: string, limit?: number): Promise<ThreadTurnPage> {
   try {
-    return await getOlderThreadMessagesV2(threadId, beforeTurnId, limit)
+    return normalizeThreadTurnPage(await readThreadTurnPage(threadId, { beforeTurnId, limit }))
   } catch (error) {
-    throw normalizeCodexApiError(error, `Failed to load earlier messages for thread ${threadId}`, 'thread/read')
+    throw normalizeCodexApiError(error, `Failed to load earlier messages for thread ${threadId}`, 'thread/turn-page')
   }
+}
+
+function normalizeTurnItem(item: ThreadItem, turnId: string): UiMessage[] {
+  // Deferred image references must name the requested turn as well as the item.
+  const source = 'imageRef' in item ? { ...item, turnId } : item
+  return normalizeThreadItemV2(source)
+}
+
+export async function getThreadTurnChanges(
+  threadId: string,
+  turnId: string,
+  afterItemId: string,
+  refreshItemIds: string[],
+  signal?: AbortSignal,
+): Promise<{ messages: UiMessage[]; lastItemId: string; refreshTextItemId?: string }> {
+  const method = 'codes/thread/turnChanges'
+  const result = await rpcCall<ThreadTurnChangesResponse>(method, { threadId, turnId, afterItemId, refreshItemIds }, signal)
+  if (result?.threadId !== threadId || result.turnId !== turnId || !Array.isArray(result.items)
+    || (result.lastItemId === '' ? afterItemId !== '' || result.items.length > 0 : !isTurnItemId(result.lastItemId, turnId))) {
+    throw new CodexApiError('Invalid turn changes response', { code: 'invalid_response', method })
+  }
+  const messages: UiMessage[] = []
+  const seen = new Set<string>()
+  let refreshTextItemId: string | undefined
+  for (const item of result.items) {
+    const raw = asRecord(item)
+    if (!raw || !isTurnItemId(item.id, turnId) || seen.has(item.id) || !readString(item.type)?.trim()
+      || (raw.threadId !== undefined && raw.threadId !== threadId) || (raw.turnId !== undefined && raw.turnId !== turnId)
+      || (item.outputDeferred !== undefined && typeof item.outputDeferred !== 'boolean')
+      || ((item.type === 'agentMessage' || item.type === 'plan') && typeof item.text !== 'string')
+      || (item.type === 'userMessage' && (!Array.isArray(item.content) || item.content.some(block => !readString(block?.type))))) {
+      throw new CodexApiError('Invalid turn changes item', { code: 'invalid_response', method })
+    }
+    seen.add(item.id)
+    if (item.id === result.lastItemId && needsTextRefresh(raw)) refreshTextItemId = item.id
+    const startedAt = typeof raw.startedAtMs === 'number' ? new Date(raw.startedAtMs) : null
+    const sentAtIso = startedAt?.toJSON() ?? readMessageSentAtIso(item, { id: turnId })
+    for (const message of normalizeTurnItem(item, turnId)) {
+      messages.push({ ...message, turnId, ...(sentAtIso ? { sentAtIso } : {}) })
+    }
+  }
+  return { messages, lastItemId: result.lastItemId, ...(refreshTextItemId ? { refreshTextItemId } : {}) }
+}
+
+export async function getThreadItem(threadId: string, turnId: string, itemId: string, signal?: AbortSignal): Promise<UiMessage> {
+  const method = 'thread/items/read'
+  const result = await rpcCall<ThreadItemsReadResponse>(method, {
+    threadId, turnId, itemIds: [itemId], deferImages: true,
+  }, signal)
+  const entry = Array.isArray(result?.data) && result.data.length === 1 ? result.data[0] : null
+  if (entry?.turnId !== turnId || entry.item?.id !== itemId
+    || (result.threadId !== undefined && result.threadId !== threadId)
+    || (entry.threadId !== undefined && entry.threadId !== threadId)
+    || entry.outputDeferred || entry.item.outputDeferred) {
+    throw new CodexApiError('Missing or incomplete thread item', { code: 'invalid_response', method })
+  }
+  const message = normalizeTurnItem(entry.item, turnId).find((candidate) => candidate.id === itemId)
+  if (!message) throw new CodexApiError('Invalid thread item', { code: 'invalid_response', method })
+  return { ...message, turnId }
+}
+
+type PendingGeneratedImageRead = {
+  key: string
+  controller: AbortController
+  consumers: number
+  settled: boolean
+  promise: Promise<string>
+}
+
+const generatedImageReadCache = new Map<string, string>()
+const pendingGeneratedImageReads = new Map<string, PendingGeneratedImageRead>()
+const GENERATED_IMAGE_READ_CACHE_LIMIT = 128
+
+function normalizeGeneratedImageReadValue(value: unknown, allowBareBase64: boolean): string | null {
+  const raw = readString(value)?.trim()
+  if (!raw) return null
+  if (raw.startsWith('/codex-local-image?')) return raw
+  if (/^https:\/\//iu.test(raw)) {
+    try {
+      const url = new URL(raw)
+      return url.protocol === 'https:' && url.hostname ? raw : null
+    } catch {
+      return null
+    }
+  }
+  // A bare JPEG starts with /9j/ and otherwise looks like a Unix path.
+  if (allowBareBase64 || /^data:/iu.test(raw)) {
+    const inline = inlineGeneratedImageUrl(raw)
+    if (inline) return inline
+  }
+  return raw.startsWith('file://') || isAbsoluteLikePath(raw) ? toRenderableImageUrl(raw) : null
+}
+
+function generatedImageReadResult(value: unknown): string {
+  const reply = asRecord(value)
+  const record = asRecord(reply?.data) ?? reply
+  for (const field of ['url', 'result'] as const) {
+    const readable = normalizeGeneratedImageReadValue(record?.[field], field === 'result')
+    if (readable) return readable
+  }
+  throw new CodexApiError('Thread image read returned no readable image', {
+    method: 'thread/images/read',
+    code: 'invalid_response',
+  })
+}
+
+function consumeGeneratedImageRead(pending: PendingGeneratedImageRead, signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted()
+  pending.consumers += 1
+
+  return new Promise<string>((resolve, reject) => {
+    let finished = false
+    const finish = () => {
+      if (finished) return false
+      finished = true
+      signal?.removeEventListener('abort', abort)
+      pending.consumers = Math.max(0, pending.consumers - 1)
+      return true
+    }
+    const abort = () => {
+      if (!finish()) return
+      if (!pending.settled && pending.consumers === 0) {
+        if (pendingGeneratedImageReads.get(pending.key) === pending) pendingGeneratedImageReads.delete(pending.key)
+        pending.controller.abort(signal?.reason)
+      }
+      reject(signal?.reason ?? new DOMException('The operation was aborted', 'AbortError'))
+    }
+
+    signal?.addEventListener('abort', abort, { once: true })
+    pending.promise.then(
+      (imageUrl) => { if (finish()) resolve(imageUrl) },
+      (error) => { if (finish()) reject(error) },
+    )
+  })
+}
+
+export function fetchThreadGeneratedImage(threadId: string, turnId: string, itemId: string, signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted()
+  if (!threadId.trim() || !turnId.trim() || !itemId.trim()) {
+    return Promise.reject(new CodexApiError('Thread image read requires persisted thread, turn, and item IDs', {
+      method: 'thread/images/read',
+      code: 'invalid_response',
+    }))
+  }
+
+  const key = JSON.stringify([threadId, turnId, itemId])
+  const cached = generatedImageReadCache.get(key)
+  if (cached) return Promise.resolve(cached)
+
+  let pending = pendingGeneratedImageReads.get(key)
+  if (!pending) {
+    const controller = new AbortController()
+    const request: PendingGeneratedImageRead = {
+      key,
+      controller,
+      consumers: 0,
+      settled: false,
+      promise: Promise.resolve(''),
+    }
+    request.promise = rpcCall<unknown>('thread/images/read', { threadId, turnId, itemId, index: 0 }, controller.signal)
+      .then(generatedImageReadResult)
+      .then((imageUrl) => {
+        // The bridge normally returns short proxy URLs. Bound the memory cost
+        // of fallback inline data when it could not persist an image.
+        if (controller.signal.aborted || imageUrl.length > 16 * 1024) return imageUrl
+        generatedImageReadCache.set(key, imageUrl)
+        if (generatedImageReadCache.size > GENERATED_IMAGE_READ_CACHE_LIMIT) {
+          const oldestKey = generatedImageReadCache.keys().next().value
+          if (oldestKey !== undefined) generatedImageReadCache.delete(oldestKey)
+        }
+        return imageUrl
+      })
+      .finally(() => {
+        request.settled = true
+        if (pendingGeneratedImageReads.get(key) === request) pendingGeneratedImageReads.delete(key)
+      })
+    pending = request
+    pendingGeneratedImageReads.set(key, pending)
+  }
+
+  return consumeGeneratedImageRead(pending, signal)
 }
 
 function normalizeReviewLine(value: unknown): UiReviewLine | null {
@@ -929,10 +1232,7 @@ export async function getThreadReviewResult(threadId: string): Promise<{
   enteredReviewLabel: string | null
   result: UiReviewResult | null
 }> {
-  const payload = await callRpc<ThreadReadResponse>('thread/read', {
-    threadId,
-    includeTurns: true,
-  })
+  const payload = await readThreadTurnPage(threadId, { mode: 'review' })
 
   const exitedReview = readLatestReviewItem(payload, 'exitedReviewMode')
   return {
@@ -957,7 +1257,7 @@ export type { RpcNotification }
 
 export async function replyToServerRequest(
   id: number,
-  payload: { result?: unknown; error?: { code?: number; message: string } },
+  payload: { runtimeId?: string; result?: unknown; error?: { code?: number; message: string } },
 ): Promise<void> {
   await respondServerRequest({
     id,
@@ -978,7 +1278,7 @@ export async function getAccountRateLimits(): Promise<UiRateLimitSnapshot | null
   }
 }
 
-function normalizeAccountsListResult(payload: unknown): AccountsListResult {
+export function normalizeAccountsListResult(payload: unknown): AccountsListResult {
   const record = asRecord(payload)
   const activeAccountId = readString(record?.activeAccountId)
   const data = Array.isArray(record?.accounts) ? record?.accounts : []
@@ -1077,33 +1377,127 @@ export async function removeAccount(accountId: string): Promise<AccountsListResu
   return normalizeAccountsListResult(envelope?.data)
 }
 
-export type ResumedThread = {
+export type ResumedThread = ThreadSnapshot & {
+  historyExcluded: boolean
   model: string
   reasoningEffort: ReasoningEffort | ''
-  messages: UiMessage[]
-  inProgress: boolean
-  activeTurnId: string
-  hasMoreOlder: boolean
-  turnIndexByTurnId: ThreadTurnIndexById
 }
 
-export async function resumeThread(threadId: string): Promise<ResumedThread> {
-  const payload = await callRpc<ThreadResumeResponse>('thread/resume', { threadId })
-  const startTurnIndex = readThreadTurnStartIndex(payload)
-  const messages = normalizeThreadMessagesV2(payload, startTurnIndex)
+function readRunningTurnEffort(
+  thread: Record<string, unknown> | null,
+  turn: Record<string, unknown> | null | undefined,
+): ReasoningEffort | '' {
+  const settings = asRecord(asRecord(turn?.collaborationMode)?.settings)
+  return normalizeReasoningEffort(thread?.activeTurnReasoningEffort)
+    || normalizeReasoningEffort(turn?.reasoningEffort)
+    || normalizeReasoningEffort(turn?.effort)
+    || normalizeReasoningEffort(settings?.reasoning_effort)
+    || normalizeReasoningEffort(thread?.reasoningEffort)
+}
+
+type GoalResumeSettings = {
+  modelId: string
+  reasoningEffort: ReasoningEffort | ''
+  serviceTier?: ComposerServiceTier
+  permissionOverrides?: ThreadPermissionOverrides
+}
+
+function goalResumeParams(settings: GoalResumeSettings): Record<string, unknown> {
+  const { modelId, reasoningEffort, serviceTier, permissionOverrides } = settings
+  const { approvalPolicy, approvalsReviewer, permissions, sandboxPolicy } = permissionOverrides ?? {}
+  const params: Record<string, unknown> = {
+    model: modelId.trim() || undefined, serviceTier, approvalPolicy, approvalsReviewer, permissions: permissions ?? undefined,
+  }
+  const config: Record<string, unknown> = {}
+  if (reasoningEffort) config.model_reasoning_effort = reasoningEffort
+  if (sandboxPolicy) {
+    const unsupported = 'Cannot resume this goal with the selected permissions.'
+    if (permissions) throw new Error(unsupported)
+    if (sandboxPolicy.type === 'readOnly' && !sandboxPolicy.networkAccess) {
+      params.sandbox = 'read-only'
+    } else if (sandboxPolicy.type === 'dangerFullAccess') {
+      params.sandbox = 'danger-full-access'
+    } else if (sandboxPolicy.type === 'workspaceWrite') {
+      params.sandbox = 'workspace-write'
+      config.sandbox_workspace_write = {
+        writable_roots: sandboxPolicy.writableRoots,
+        network_access: sandboxPolicy.networkAccess,
+        exclude_tmpdir_env_var: sandboxPolicy.excludeTmpdirEnvVar,
+        exclude_slash_tmp: sandboxPolicy.excludeSlashTmp,
+      }
+    } else {
+      throw new Error(unsupported)
+    }
+  }
+  if (Object.keys(config).length) params.config = config
+  return params
+}
+
+export async function resumeThread(threadId: string, settings?: GoalResumeSettings): Promise<ResumedThread> {
+  const payload = await callRpc<ThreadResumeResponse>('thread/resume', {
+    threadId,
+    excludeTurns: true,
+    persistExtendedHistory: true,
+    ...(settings ? goalResumeParams(settings) : {}),
+  })
+  const threadRecord = asRecord(payload.thread)
+  const activeTurnId = readActiveTurnIdFromResponse(payload)
+  const activeTurnRecord = activeTurnId && Array.isArray(threadRecord?.turns)
+    ? threadRecord.turns
+      .map((turn) => asRecord(turn))
+      .find((turn) => turn?.id === activeTurnId)
+    : null
   return {
     model: normalizeThreadModelFromPayload(payload),
     reasoningEffort: normalizeReasoningEffort(asRecord(payload)?.reasoningEffort),
-    messages,
+    ...threadSpeedSettings(payload, threadRecord),
+    lastInterruptedTurnId: lastInterruptedTurnId(threadId, payload.thread),
+    historyExcluded: true,
+    messages: [],
     inProgress: readThreadInProgressFromResponse(payload),
-    activeTurnId: readActiveTurnIdFromResponse(payload),
-    hasMoreOlder: startTurnIndex > 0,
-    turnIndexByTurnId: buildTurnIndexByTurnId(payload, startTurnIndex),
+    runtimeStatus: readThreadRuntimeStatus(payload.thread),
+    activeTurnId,
+    activeTurnReasoningEffort: activeTurnId ? readRunningTurnEffort(threadRecord, activeTurnRecord) : '',
+    activeTurnStartedAtMs: activeTurnId
+      ? readTimestampMs(
+        threadRecord?.activeTurnStartedAtMs
+        ?? activeTurnRecord?.startedAtMs
+        ?? activeTurnRecord?.startedAt
+        ?? activeTurnRecord?.started_at,
+      )
+      : null,
+    activeTurnReasoningSummary: readActiveTurnReasoningSummary(payload, activeTurnId),
+    hasMoreOlder: false,
+    startTurnIndex: 0,
+    turnIndexByTurnId: {},
   }
+}
+
+/** Thread ids currently loaded in the app-server runtime. */
+export async function listLoadedThreads(): Promise<string[]> {
+  const ids: string[] = []
+  const cursors = new Set<string>()
+  let cursor: string | null = null
+  do {
+    const page: { data: string[]; nextCursor: string | null } = await callRpc('thread/loaded/list', cursor ? { cursor } : {})
+    if (!Array.isArray(page?.data) || page.data.some((id) => typeof id !== 'string' || !id.trim())) {
+      throw new Error('Invalid thread/loaded/list response')
+    }
+    ids.push(...page.data)
+    cursor = page.nextCursor
+    if (cursor === null) break
+    if (typeof cursor !== 'string' || !cursor || cursors.has(cursor)) throw new Error('Invalid thread/loaded/list cursor')
+    cursors.add(cursor)
+  } while (cursor)
+  return ids
 }
 
 export async function archiveThread(threadId: string): Promise<void> {
   await callRpc('thread/archive', { threadId })
+}
+
+export async function unarchiveThread(threadId: string): Promise<void> {
+  await callRpc('thread/unarchive', { threadId })
 }
 
 export type DeletedThreadSessionsResult = {
@@ -1126,15 +1520,10 @@ function normalizeDeletedThreadSessionsResult(payload: unknown): DeletedThreadSe
 }
 
 export async function deleteThreadSession(threadId: string): Promise<DeletedThreadSessionsResult> {
-  const params = new URLSearchParams({ threadId })
-  const response = await fetch(`/codex-api/thread-session?${params.toString()}`, {
-    method: 'DELETE',
-  })
-  const payload = await response.json()
-  if (!response.ok) {
-    throw new Error(getErrorMessageFromPayload(payload, 'Failed to delete thread session'))
-  }
-  return normalizeDeletedThreadSessionsResult(payload)
+  const normalizedThreadId = threadId.trim()
+  if (!normalizedThreadId) throw new Error('threadId is required')
+  await callRpc('thread/delete', { threadId: normalizedThreadId })
+  return { deletedThreadIds: [normalizedThreadId] }
 }
 
 export async function deleteProjectSessions(cwd: string): Promise<DeletedThreadSessionsResult> {
@@ -1153,14 +1542,22 @@ export async function renameThread(threadId: string, threadName: string): Promis
   await callRpc('thread/name/set', { threadId, name: threadName })
 }
 
-export async function rollbackThread(threadId: string, numTurns: number): Promise<UiMessage[]> {
-  const payload = await callRpc<ThreadReadResponse>('thread/rollback', { threadId, numTurns })
-  return normalizeThreadMessagesV2(payload, readThreadTurnStartIndex(payload))
+export async function revertThread(threadId: string, beforeTurnId: string): Promise<void> {
+  const normalizedThreadId = threadId.trim()
+  const normalizedTurnId = beforeTurnId.trim()
+  if (!normalizedThreadId || !normalizedTurnId) {
+    throw new Error('thread/revert requires threadId and beforeTurnId')
+  }
+  // Revert excludes this turn and every later turn. Its response contains
+  // metadata with an intentionally empty turns array; callers retain the
+  // known history prefix locally and refresh history separately. It does not
+  // restore local files.
+  await callRpc('thread/revert', { threadId: normalizedThreadId, beforeTurnId: normalizedTurnId })
 }
 
 export async function revertThreadFileChanges(threadId: string, turnId: string, cwd: string): Promise<{ reverted: number; errors: string[] }> {
   try {
-    const response = await fetch('/codex-api/thread/rollback-files', {
+    const response = await fetch('/codex-api/thread/revert-files', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ threadId, turnId, cwd }),
@@ -1170,6 +1567,19 @@ export async function revertThreadFileChanges(threadId: string, turnId: string, 
   } catch {
     return { reverted: 0, errors: ['Network error'] }
   }
+}
+
+export async function undoTurnFiles(threadId: string, turnId: string): Promise<{ revertedPaths: string[] }> {
+  if (!threadId.trim() || !turnId.trim()) throw new Error('缺少会话或回合标识')
+
+  const response = await callRpc<{ revertedPaths?: unknown }>('thread/undo-turn-files', {
+    threadId: threadId.trim(), turnId: turnId.trim(),
+  })
+  const revertedPaths = response?.revertedPaths
+  if (!Array.isArray(revertedPaths) || !revertedPaths.length || revertedPaths.some(path => typeof path !== 'string' || !path.trim())) {
+    throw new Error('没有可撤销的文件改动')
+  }
+  return { revertedPaths }
 }
 
 function normalizeThreadIdFromPayload(payload: unknown): string {
@@ -1209,24 +1619,27 @@ function normalizeThreadModelFromPayload(payload: unknown): string {
 export type StartedThread = {
   threadId: string
   model: string
+  speedMode?: SpeedMode
 }
 
-export type ForkedThread = {
-  threadId: string
+export type ForkedThread = StartedThread & {
+  historyExcluded: boolean
   cwd: string
-  model: string
   messages: UiMessage[]
 }
 
-export async function startThread(cwd?: string, model?: string): Promise<StartedThread> {
+export async function startThread(cwd?: string, model?: string, serviceTier?: ComposerServiceTier): Promise<StartedThread> {
   try {
-    const params: Record<string, unknown> = {}
+    const params: Record<string, unknown> = {
+      persistExtendedHistory: true,
+    }
     if (typeof cwd === 'string' && cwd.trim().length > 0) {
       params.cwd = cwd.trim()
     }
     if (typeof model === 'string' && model.trim().length > 0) {
       params.model = model.trim()
     }
+    if (serviceTier !== undefined) params.serviceTier = serviceTier
     const payload = await callRpc<ThreadStartResponse>('thread/start', params)
     const threadId = normalizeThreadIdFromPayload(payload)
     if (!threadId) {
@@ -1235,40 +1648,20 @@ export async function startThread(cwd?: string, model?: string): Promise<Started
     return {
       threadId,
       model: normalizeThreadModelFromPayload(payload),
+      ...threadSpeedSettings(payload, payload.thread),
     }
   } catch (error) {
     throw normalizeCodexApiError(error, 'Failed to start a new thread', 'thread/start')
   }
 }
 
-export async function forkThread(threadId: string): Promise<ForkedThread>
-export async function forkThread(threadId: string, cwd: string | undefined, model: string | undefined): Promise<StartedThread>
+export async function forkThread(threadId: string, options?: { lastTurnId: string }): Promise<ForkedThread>
+export async function forkThread(threadId: string, cwd: string | undefined, model: string | undefined): Promise<ForkedThread>
 export async function forkThread(
   threadId: string,
-  cwd?: string,
+  cwdOrOptions?: string | { lastTurnId: string },
   model?: string,
-): Promise<StartedThread | ForkedThread> {
-  if (arguments.length <= 1) {
-    try {
-      const payload = await callRpc<ThreadForkResponse & ThreadReadResponse & { thread?: { id?: string; cwd?: string } }>('thread/fork', {
-        threadId,
-        persistExtendedHistory: true,
-      })
-      const forkedThreadId = normalizeThreadIdFromPayload(payload)
-      if (!forkedThreadId) {
-        throw new Error('thread/fork did not return a thread id')
-      }
-      return {
-        threadId: forkedThreadId,
-        cwd: normalizeThreadCwdFromPayload(payload),
-        model: normalizeThreadModelFromPayload(payload),
-        messages: normalizeThreadMessagesV2(payload, readThreadTurnStartIndex(payload)),
-      }
-    } catch (error) {
-      throw normalizeCodexApiError(error, `Failed to fork thread ${threadId}`, 'thread/fork')
-    }
-  }
-
+): Promise<ForkedThread> {
   try {
     const normalizedThreadId = threadId.trim()
     if (!normalizedThreadId) {
@@ -1276,9 +1669,13 @@ export async function forkThread(
     }
     const params: Record<string, unknown> = {
       threadId: normalizedThreadId,
+      excludeTurns: true,
     }
-    if (typeof cwd === 'string' && cwd.trim().length > 0) {
-      params.cwd = cwd.trim()
+    if (typeof cwdOrOptions === 'object' && cwdOrOptions?.lastTurnId.trim()) {
+      params.lastTurnId = cwdOrOptions.lastTurnId.trim()
+    }
+    if (typeof cwdOrOptions === 'string' && cwdOrOptions.trim().length > 0) {
+      params.cwd = cwdOrOptions.trim()
     }
     if (typeof model === 'string' && model.trim().length > 0) {
       params.model = model.trim()
@@ -1290,7 +1687,11 @@ export async function forkThread(
     }
     return {
       threadId: nextThreadId,
+      cwd: normalizeThreadCwdFromPayload(payload),
       model: normalizeThreadModelFromPayload(payload),
+      ...threadSpeedSettings(payload, payload.thread),
+      historyExcluded: true,
+      messages: [],
     }
   } catch (error) {
     throw normalizeCodexApiError(error, `Failed to fork thread ${threadId}`, 'thread/fork')
@@ -1338,9 +1739,7 @@ async function resolveCollaborationModeSettings(
   if (explicitModel) {
     return {
       model: explicitModel,
-      reasoningEffort: mode === 'plan'
-        ? normalizePlanModeReasoningEffort(effort)
-        : normalizeCollaborationModeReasoningEffort(effort),
+      reasoningEffort: normalizeReasoningEffort(effort) || null,
     }
   }
 
@@ -1355,9 +1754,7 @@ async function resolveCollaborationModeSettings(
   if (configuredModel) {
     return {
       model: configuredModel,
-      reasoningEffort: mode === 'plan'
-        ? normalizePlanModeReasoningEffort(effort ?? currentConfig?.reasoningEffort)
-        : normalizeCollaborationModeReasoningEffort(effort ?? currentConfig?.reasoningEffort),
+      reasoningEffort: normalizeReasoningEffort(effort ?? currentConfig?.reasoningEffort) || null,
     }
   }
 
@@ -1372,13 +1769,79 @@ async function resolveCollaborationModeSettings(
   if (fallbackModel) {
     return {
       model: fallbackModel,
-      reasoningEffort: mode === 'plan'
-        ? normalizePlanModeReasoningEffort(effort ?? currentConfig?.reasoningEffort)
-        : normalizeCollaborationModeReasoningEffort(effort ?? currentConfig?.reasoningEffort),
+      reasoningEffort: normalizeReasoningEffort(effort ?? currentConfig?.reasoningEffort) || null,
     }
   }
 
   throw new Error(`${mode === 'plan' ? 'Plan' : 'Default'} mode requires an available model. Wait for models to load and try again.`)
+}
+
+async function threadRunSettings(
+  model?: string,
+  effort?: ReasoningEffort,
+  collaborationMode?: CollaborationModeKind,
+  overrides?: ThreadPermissionOverrides & { serviceTier?: ComposerServiceTier },
+): Promise<Record<string, unknown>> {
+  const params: Record<string, unknown> = { ...overrides }
+  if (params.permissions === null) delete params.permissions
+  const normalizedModel = model?.trim() ?? ''
+  if (normalizedModel) params.model = normalizedModel
+  const normalizedEffort = normalizeReasoningEffort(effort)
+  if (normalizedEffort) params.effort = normalizedEffort
+  if (collaborationMode) {
+    const settings = await resolveCollaborationModeSettings(collaborationMode, normalizedModel, effort)
+    params.collaborationMode = {
+      mode: collaborationMode,
+      settings: {
+        model: settings.model,
+        reasoning_effort: settings.reasoningEffort,
+        developer_instructions: null,
+      },
+    }
+  }
+  return params
+}
+
+export async function updateThreadGoalSettings(
+  threadId: string,
+  model: string,
+  effort: ReasoningEffort | undefined,
+  overrides: ThreadPermissionOverrides & { serviceTier?: ComposerServiceTier },
+): Promise<void> {
+  const settings = await threadRunSettings(model, effort, 'default', overrides)
+  await callRpc('thread/settings/update', { threadId, ...settings })
+}
+
+type ThreadTurnInput = {
+  text: string
+  imageUrls?: string[]
+  skills?: Array<{ name: string; path: string }>
+  fileAttachments?: FileAttachmentParam[]
+}
+
+function buildThreadTurnInput({ text, imageUrls = [], skills = [], fileAttachments = [] }: ThreadTurnInput) {
+  const byPath = new Map<string, FileAttachmentParam>()
+  for (const { label, path, fsPath } of fileAttachments) {
+    if (!byPath.has(fsPath)) byPath.set(fsPath, { label, path, fsPath })
+  }
+  const input: UserInput[] = []
+  for (const value of imageUrls) {
+    const url = value.trim()
+    if (!url) continue
+    const path = extractLocalImagePathFromUrl(url)
+    if (path) {
+      if (!byPath.has(path)) byPath.set(path, { label: fileNameFromPath(path), path, fsPath: path })
+      input.push({ type: 'localImage', path })
+    } else {
+      input.push({ type: 'image', url })
+    }
+  }
+  for (const { name, path } of skills) input.push({ type: 'skill', name, path })
+  const attachments = [...byPath.values()]
+  // turn/steer has no separate attachments field. Keep file references in the
+  // text for both paths so a steered message round-trips through history too.
+  input.unshift({ type: 'text', text: buildTextWithAttachments(text, attachments), text_elements: [] })
+  return { input, attachments }
 }
 
 export async function startThreadTurn(
@@ -1390,74 +1853,44 @@ export async function startThreadTurn(
   skills?: Array<{ name: string; path: string }>,
   fileAttachments: FileAttachmentParam[] = [],
   collaborationMode?: CollaborationModeKind,
+  overrides?: ThreadPermissionOverrides & { serviceTier?: ComposerServiceTier },
 ): Promise<string> {
   try {
-    const normalizedModel = model?.trim() ?? ''
-    const localImageAttachments: FileAttachmentParam[] = []
-    for (const imageUrl of imageUrls) {
-      const localImagePath = extractLocalImagePathFromUrl(imageUrl.trim())
-      if (!localImagePath) continue
-      localImageAttachments.push({
-        label: fileNameFromPath(localImagePath),
-        path: localImagePath,
-        fsPath: localImagePath,
-      })
-    }
-    const allFileAttachments = [...fileAttachments, ...localImageAttachments]
-    const dedupedFileAttachments = allFileAttachments.filter((entry, index) =>
-      allFileAttachments.findIndex((candidate) => candidate.fsPath === entry.fsPath) === index)
-    const finalText = buildTextWithAttachments(text, dedupedFileAttachments)
-    const input: Array<Record<string, unknown>> = [{ type: 'text', text: finalText }]
-    for (const imageUrl of imageUrls) {
-      const normalizedUrl = imageUrl.trim()
-      if (!normalizedUrl) continue
-      const localImagePath = extractLocalImagePathFromUrl(normalizedUrl)
-      if (localImagePath) {
-        input.push({
-          type: 'localImage',
-          path: localImagePath,
-        })
-        continue
-      }
-      input.push({
-        type: 'image',
-        url: normalizedUrl,
-        image_url: normalizedUrl,
-      })
-    }
-    if (skills) {
-      for (const skill of skills) {
-        input.push({ type: 'skill', name: skill.name, path: skill.path })
-      }
-    }
-    const attachments = dedupedFileAttachments.map((f) => ({ label: f.label, path: f.path, fsPath: f.fsPath }))
+    const { input, attachments } = buildThreadTurnInput({ text, imageUrls, skills, fileAttachments })
     const params: Record<string, unknown> = {
       threadId,
       input,
+      ...await threadRunSettings(model, effort, collaborationMode, overrides),
     }
     if (attachments.length > 0) params.attachments = attachments
-    if (normalizedModel) {
-      params.model = normalizedModel
-    }
-    if (typeof effort === 'string' && effort.length > 0) {
-      params.effort = effort
-    }
-    if (collaborationMode) {
-      const collaborationModeSettings = await resolveCollaborationModeSettings(collaborationMode, normalizedModel, effort)
-      params.collaborationMode = {
-        mode: collaborationMode,
-        settings: {
-          model: collaborationModeSettings.model,
-          reasoning_effort: collaborationModeSettings.reasoningEffort,
-          developer_instructions: null,
-        },
-      }
-    }
     const payload = await callRpc<{ turn?: Turn }>('turn/start', params)
     return typeof payload?.turn?.id === 'string' ? payload.turn.id.trim() : ''
   } catch (error) {
     throw normalizeCodexApiError(error, `Failed to start turn for thread ${threadId}`, 'turn/start')
   }
+}
+
+export async function steerThreadTurn(
+  threadId: string,
+  expectedTurnId: string,
+  message: ThreadTurnInput & { clientUserMessageId?: string },
+  queueId?: string,
+): Promise<string> {
+  const method = queueId === undefined ? 'turn/steer' : 'codes/queue/steer'
+  if (!threadId.trim() || !expectedTurnId.trim()) throw new Error(method + ' requires threadId and expectedTurnId')
+  if (queueId !== undefined && !queueId.trim()) throw new Error(method + ' requires queueId')
+  const clientUserMessageId = message.clientUserMessageId?.trim()
+  const params: TurnSteerParams = {
+    threadId: threadId.trim(),
+    expectedTurnId: expectedTurnId.trim(),
+    ...(clientUserMessageId ? { clientUserMessageId } : {}),
+    input: buildThreadTurnInput(message).input,
+  }
+  const result = await callRpc<TurnSteerResponse>(method, queueId === undefined ? params : { ...params, queueId: queueId.trim() })
+  if (result?.turnId !== params.expectedTurnId) {
+    throw new CodexApiError('Invalid ' + method + ' response: unexpected turnId', { code: 'invalid_response', method })
+  }
+  return result.turnId
 }
 
 export async function interruptThreadTurn(threadId: string, turnId?: string): Promise<void> {
@@ -1475,27 +1908,123 @@ export async function interruptThreadTurn(threadId: string, turnId?: string): Pr
   }
 }
 
+/** Ask app-server to compact the selected thread's background context. */
+export async function compactThread(threadId: string): Promise<void> {
+  const normalizedThreadId = threadId.trim()
+  if (!normalizedThreadId) throw new Error('threadId is required')
+  await callRpc('thread/compact/start', { threadId: normalizedThreadId })
+}
+
+export type CodexAutomation = {
+  id: string
+  name: string
+  prompt: string
+  instructions: string
+  schedule: string
+  status: 'active' | 'paused'
+  targetThreadId: string | null
+  cwds: string[]
+  createdAtIso: string
+  updatedAtIso: string
+  lastRunAtIso?: string | null
+  lastRunCwds?: string[]
+  path: string
+}
+
+type AutomationCollectionResponse = { data?: Record<string, CodexAutomation[]>; automations?: Record<string, CodexAutomation[]> }
+
+function readAutomationCollection(payload: unknown): Record<string, CodexAutomation[]> {
+  const record = payload && typeof payload === 'object' ? payload as AutomationCollectionResponse : {}
+  return record.data ?? record.automations ?? {}
+}
+
+export async function listThreadAutomations(): Promise<Record<string, CodexAutomation[]>> {
+  const response = await fetch('/codex-api/thread-automations')
+  const payload = await response.json() as unknown
+  if (!response.ok) throw new Error(getErrorMessageFromPayload(payload, 'Failed to load thread automations'))
+  return readAutomationCollection(payload)
+}
+
+export async function listProjectAutomations(): Promise<Record<string, CodexAutomation[]>> {
+  const response = await fetch('/codex-api/project-automations')
+  const payload = await response.json() as unknown
+  if (!response.ok) throw new Error(getErrorMessageFromPayload(payload, 'Failed to load project automations'))
+  return readAutomationCollection(payload)
+}
+
+export async function saveThreadAutomation(input: Partial<CodexAutomation> & { threadId: string; name: string; instructions?: string; prompt?: string }): Promise<CodexAutomation> {
+  const response = await fetch('/codex-api/thread-automation', {
+    method: input.id ? 'PUT' : 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  })
+  const payload = await response.json() as { data?: CodexAutomation; automation?: CodexAutomation; error?: string }
+  if (!response.ok) throw new Error(payload.error || 'Failed to save thread automation')
+  const value = payload.data ?? payload.automation
+  if (!value) throw new Error('Invalid automation response')
+  return value
+}
+
+export async function saveProjectAutomation(input: Partial<CodexAutomation> & { cwd: string; cwds?: string[]; name: string; instructions?: string; prompt?: string }): Promise<CodexAutomation> {
+  const response = await fetch('/codex-api/project-automation', {
+    method: input.id ? 'PUT' : 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...input, cwds: input.cwds?.length ? input.cwds : [input.cwd] }),
+  })
+  const payload = await response.json() as { data?: CodexAutomation; automation?: CodexAutomation; error?: string }
+  if (!response.ok) throw new Error(payload.error || 'Failed to save project automation')
+  const value = payload.data ?? payload.automation
+  if (!value) throw new Error('Invalid automation response')
+  return value
+}
+
+export async function runThreadAutomation(threadId: string, automationId: string): Promise<void> {
+  const response = await fetch('/codex-api/thread-automation/run', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ threadId, automationId }),
+  })
+  const payload = await response.json() as unknown
+  if (!response.ok) throw new Error(getErrorMessageFromPayload(payload, 'Failed to run automation'))
+}
+
+export async function runProjectAutomation(cwd: string, automationId: string): Promise<{ queuedThreadIds: string[] }> {
+  const response = await fetch('/codex-api/project-automation/run', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cwd, automationId }),
+  })
+  const payload = await response.json() as { queuedThreadIds?: unknown; error?: string }
+  if (!response.ok) throw new Error(getErrorMessageFromPayload(payload, 'Failed to run project automation'))
+  return { queuedThreadIds: Array.isArray(payload.queuedThreadIds) ? payload.queuedThreadIds.filter((value): value is string => typeof value === 'string') : [] }
+}
+
+export async function deleteThreadAutomation(threadId: string, automationId: string): Promise<void> {
+  const response = await fetch('/codex-api/thread-automation', {
+    method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ threadId, automationId }),
+  })
+  const payload = await response.json() as unknown
+  if (!response.ok) throw new Error(getErrorMessageFromPayload(payload, 'Failed to delete automation'))
+}
+
+export async function deleteProjectAutomation(cwd: string, automationId: string): Promise<void> {
+  const response = await fetch('/codex-api/project-automation', {
+    method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cwd, automationId }),
+  })
+  const payload = await response.json() as unknown
+  if (!response.ok) throw new Error(getErrorMessageFromPayload(payload, 'Failed to delete project automation'))
+}
+
 export async function setDefaultModel(model: string): Promise<void> {
   await callRpc('setDefaultModel', { model })
 }
 
 export async function setCodexSpeedMode(mode: SpeedMode): Promise<void> {
-  const normalizedMode: SpeedMode = mode === 'fast' ? 'fast' : 'standard'
   await callRpc('config/batchWrite', {
-    edits: [
-      {
-        keyPath: 'features.fast_mode',
-        value: true,
-        mergeStrategy: 'upsert',
-      },
-      {
-        keyPath: 'service_tier',
-        value: normalizedMode === 'fast' ? 'fast' : null,
-        mergeStrategy: normalizedMode === 'fast' ? 'upsert' : 'replace',
-      },
-    ],
+    edits: [{ keyPath: 'service_tier', value: mode === 'fast' ? 'fast' : 'default', mergeStrategy: 'upsert' }],
     filePath: null,
     expectedVersion: null,
+    reloadUserConfig: true,
   })
 }
 
@@ -1570,13 +2099,7 @@ export async function saveModelCatalogConfig(configText: string): Promise<ModelC
 }
 
 export async function restartCodexCli(): Promise<void> {
-  const response = await fetch('/codex-api/app-server/restart', {
-    method: 'POST',
-  })
-  const payload = await readJsonResponse(response)
-  if (!response.ok) {
-    throw new Error(getErrorMessageFromPayload(payload, 'Failed to restart Codex CLI'))
-  }
+  await rpcCall('codes/appServer/restart')
 }
 
 export async function getAvailableModelIds(options: { includeProviderModels?: boolean; requireProviderModels?: boolean } = {}): Promise<string[]> {
@@ -1599,6 +2122,41 @@ export async function getCurrentModelConfig(): Promise<CurrentModelConfig> {
   const reasoningEffort = normalizeReasoningEffort(payload.config.model_reasoning_effort)
   const speedMode = normalizeSpeedMode(payload.config.service_tier)
   return { model, providerId, reasoningEffort, speedMode }
+}
+
+/**
+ * Web search modes are part of the app-server config schema. A null value
+ * means that the user config does not override Codex's default.
+ */
+export type { WebSearchMode } from './appServerDtos'
+
+function normalizeWebSearchMode(value: unknown): WebSearchMode | null {
+  return value === 'disabled' || value === 'cached' || value === 'live' ? value : null
+}
+
+export async function getWebSearchMode(cwd?: string): Promise<WebSearchMode | null> {
+  const normalizedCwd = cwd?.trim() ?? ''
+  const params: ConfigReadParams = {
+    cwd: normalizedCwd || null,
+    includeLayers: false,
+  }
+  const payload = await callRpc<ConfigReadResponse>('config/read', params)
+  return normalizeWebSearchMode(payload.config?.web_search)
+}
+
+export async function setWebSearchMode(mode: WebSearchMode | null): Promise<ConfigWriteResponse> {
+  const normalizedMode = mode === null ? null : normalizeWebSearchMode(mode)
+  if (mode !== null && normalizedMode === null) {
+    throw new Error('Invalid web search mode')
+  }
+  const params: ConfigValueWriteParams = {
+    keyPath: 'web_search',
+    value: normalizedMode,
+    mergeStrategy: normalizedMode === null ? 'replace' : 'upsert',
+    filePath: null,
+    expectedVersion: null,
+  }
+  return callRpc<ConfigWriteResponse>('config/value/write', params)
 }
 
 function normalizeDirectoryMcpServer(value: unknown): DirectoryMcpServerStatus | null {
@@ -1748,8 +2306,19 @@ function normalizeWorkspaceRootsState(payload: unknown): WorkspaceRootsState {
     }
   }
 
+  const rootRealPaths: Record<string, string | null> = {}
+  if (record.rootRealPaths && typeof record.rootRealPaths === 'object' && !Array.isArray(record.rootRealPaths)) {
+    for (const [key, value] of Object.entries(record.rootRealPaths)) {
+      const root = normalizePathForUi(key)
+      if (!root) continue
+      if (value === null) rootRealPaths[root] = null
+      else if (typeof value === 'string' && value.trim()) rootRealPaths[root] = normalizePathForUi(value)
+    }
+  }
+
   return {
     order: normalizeArray(record.order).map((value) => normalizePathForUi(value)),
+    rootRealPaths,
     labels,
     active: normalizeArray(record.active).map((value) => normalizePathForUi(value)),
     projectOrder: normalizeArray(record.projectOrder).map((value) => normalizePathForUi(value)),
@@ -1775,6 +2344,7 @@ function normalizeStoredQueuedMessage(value: unknown): StoredQueuedMessage | nul
   const record = value as Record<string, unknown>
   const id = typeof record.id === 'string' ? record.id.trim() : ''
   if (!id) return null
+  const permissionOverrides = normalizeQueuedPermissionOverrides(record.permissionOverrides)
 
   const imageUrls = Array.isArray(record.imageUrls)
     ? record.imageUrls.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
@@ -1805,6 +2375,10 @@ function normalizeStoredQueuedMessage(value: unknown): StoredQueuedMessage | nul
     imageUrls,
     skills,
     fileAttachments,
+    ...(typeof record.modelId === 'string' ? { modelId: record.modelId.trim() } : {}),
+    ...(typeof record.reasoningEffort === 'string' ? { reasoningEffort: normalizeReasoningEffort(record.reasoningEffort) } : {}),
+    ...(record.serviceTier === 'fast' || record.serviceTier === null ? { serviceTier: record.serviceTier } : {}),
+    ...(permissionOverrides ? { permissionOverrides } : {}),
     collaborationMode: record.collaborationMode === 'plan' ? 'plan' : 'default',
   }
 }
@@ -1827,20 +2401,14 @@ function normalizeThreadQueueState(value: unknown): ThreadQueueState {
 }
 
 export async function getWorkspaceRootsState(): Promise<WorkspaceRootsState> {
-  if (cachedWorkspaceRootsState) {
-    return cloneWorkspaceRootsState(cachedWorkspaceRootsState)
+  workspaceRootsStatePromise ??= fetchWorkspaceRootsState()
+  const request = workspaceRootsStatePromise
+  try {
+    return cloneWorkspaceRootsState(await request)
+  } catch (error) {
+    if (workspaceRootsStatePromise === request) invalidateWorkspaceRootsStateCache()
+    throw error
   }
-  if (!workspaceRootsStatePromise) {
-    workspaceRootsStatePromise = fetchWorkspaceRootsState()
-      .then((state) => {
-        cachedWorkspaceRootsState = state
-        return state
-      })
-      .finally(() => {
-        workspaceRootsStatePromise = null
-      })
-  }
-  return cloneWorkspaceRootsState(await workspaceRootsStatePromise)
 }
 
 async function fetchWorkspaceRootsState(): Promise<WorkspaceRootsState> {
@@ -1859,6 +2427,7 @@ async function fetchWorkspaceRootsState(): Promise<WorkspaceRootsState> {
 function cloneWorkspaceRootsState(state: WorkspaceRootsState): WorkspaceRootsState {
   return {
     order: [...state.order],
+    rootRealPaths: { ...state.rootRealPaths },
     labels: { ...state.labels },
     active: [...state.active],
     projectOrder: [...state.projectOrder],
@@ -1867,7 +2436,7 @@ function cloneWorkspaceRootsState(state: WorkspaceRootsState): WorkspaceRootsSta
 }
 
 function invalidateWorkspaceRootsStateCache(): void {
-  cachedWorkspaceRootsState = null
+  workspaceRootsStatePromise = null
 }
 
 export async function getThreadQueueState(): Promise<ThreadQueueState> {
@@ -1883,15 +2452,61 @@ export async function getThreadQueueState(): Promise<ThreadQueueState> {
   return normalizeThreadQueueState(envelope.data)
 }
 
-export async function setThreadQueueState(nextState: ThreadQueueState): Promise<void> {
-  const response = await fetch('/codex-api/thread-queue-state', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(normalizeThreadQueueState(nextState)),
-  })
-  if (!response.ok) {
-    throw new Error('Failed to save thread queue state')
+async function updateQueue(method: 'codes/queue/add' | 'codes/queue/reorder', params: object): Promise<void> {
+  const result = await callRpc<{ ok?: boolean }>(method, params)
+  if (result?.ok !== true) {
+    throw new CodexApiError('Invalid ' + method + ' response', { code: 'invalid_response', method })
   }
+}
+
+export async function addQueuedThreadMessage(
+  threadId: string,
+  message: StoredQueuedMessage,
+  index?: number,
+): Promise<void> {
+  const normalizedThreadId = threadId.trim()
+  const normalized = normalizeStoredQueuedMessage(message)
+  if (!normalizedThreadId || !normalized) throw new Error('codes/queue/add requires threadId and message')
+  if (index !== undefined && (!Number.isSafeInteger(index) || index < 0)) throw new Error('Invalid queue index')
+  // Ordinary sends append to the server's current tail, even when this tab is out of date.
+  await updateQueue('codes/queue/add', { threadId: normalizedThreadId, message: normalized, ...(index === undefined ? {} : { index }) })
+}
+
+export async function reorderQueuedThreadMessage(
+  threadId: string,
+  queueId: string,
+  targetId: string,
+): Promise<void> {
+  const normalizedThreadId = threadId.trim()
+  const normalizedQueueId = queueId.trim()
+  const normalizedTargetId = targetId.trim()
+  if (!normalizedThreadId || !normalizedQueueId || !normalizedTargetId) {
+    throw new Error('codes/queue/reorder requires threadId, queueId and targetId')
+  }
+  await updateQueue('codes/queue/reorder', {
+    threadId: normalizedThreadId,
+    queueId: normalizedQueueId,
+    targetId: normalizedTargetId,
+  })
+}
+
+/** Remove one queued message and return the server's authoritative payload/index. */
+export async function removeQueuedThreadMessage(threadId: string, queueId: string): Promise<ThreadQueueRemoval> {
+  const normalizedThreadId = threadId.trim()
+  const normalizedQueueId = queueId.trim()
+  if (!normalizedThreadId || !normalizedQueueId) {
+    throw new Error('codes/queue/remove requires threadId and queueId')
+  }
+  const result = await callRpc<{ message?: unknown; index?: unknown }>('codes/queue/remove', {
+    threadId: normalizedThreadId,
+    queueId: normalizedQueueId,
+  })
+  const message = normalizeStoredQueuedMessage(result?.message)
+  const index = result?.index
+  if (!message || message.id !== normalizedQueueId || typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0) {
+    throw new CodexApiError('Invalid codes/queue/remove response', { code: 'invalid_response', method: 'codes/queue/remove' })
+  }
+  return { message, index }
 }
 
 export async function createWorktree(sourceCwd: string, baseBranch?: string): Promise<WorktreeCreateResult> {
@@ -2242,12 +2857,12 @@ export async function setWorkspaceRootsState(nextState: WorkspaceRootsState): Pr
   const response = await fetch('/codex-api/workspace-roots-state', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(nextState),
+    body: JSON.stringify({ ...nextState, rootRealPaths: undefined }),
   })
   if (!response.ok) {
     throw new Error('Failed to save workspace roots state')
   }
-  cachedWorkspaceRootsState = cloneWorkspaceRootsState(nextState)
+  invalidateWorkspaceRootsStateCache()
 }
 
 export async function openProjectRoot(path: string, options?: { createIfMissing?: boolean; label?: string }): Promise<string> {
@@ -2573,8 +3188,11 @@ export async function persistThreadTitle(id: string, title: string): Promise<voi
   }
 }
 
+let pendingPinUpdate: Promise<void> = Promise.resolve()
+
 export async function getPinnedThreadState(): Promise<ThreadPinnedState> {
   try {
+    await pendingPinUpdate
     const response = await fetch('/codex-api/thread-pins')
     if (!response.ok) return { threadIds: [] }
     const envelope = (await response.json()) as { data?: ThreadPinnedState }
@@ -2584,16 +3202,15 @@ export async function getPinnedThreadState(): Promise<ThreadPinnedState> {
   }
 }
 
-export async function persistPinnedThreadIds(threadIds: string[]): Promise<void> {
-  try {
+export function persistPinnedThreadIds(threadIds: string[]): Promise<void> {
+  pendingPinUpdate = pendingPinUpdate.then(async () => {
     await fetch('/codex-api/thread-pins', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ threadIds }),
     })
-  } catch {
-    // Best-effort persist
-  }
+  }).catch(() => {})
+  return pendingPinUpdate
 }
 
 export async function generateThreadTitle(prompt: string, cwd: string | null): Promise<string> {
@@ -2747,25 +3364,63 @@ export async function removeComposerPrompt(path: string): Promise<boolean> {
   }
 }
 
-const FILE_UPLOAD_TIMEOUT_MS = 60_000
+const FILE_UPLOAD_IDLE_TIMEOUT_MS = 60_000
 
-export async function uploadFile(file: File): Promise<string | null> {
-  const controller = new AbortController()
-  const timeoutId = setTimeout(() => controller.abort(), FILE_UPLOAD_TIMEOUT_MS)
+export type FileUploadOptions = {
+  signal?: AbortSignal
+  onProgress?: (loaded: number, total: number | null) => void
+  onUploaded?: () => void
+}
+
+export async function uploadFile(file: File, options: FileUploadOptions = {}): Promise<string | null> {
+  const { signal, onProgress, onUploaded } = options
+  if (signal?.aborted) return null
+  const request = new XMLHttpRequest()
+  const abort = () => request.abort()
+  // XHR.timeout also counts time spent sending bytes. Only abort stalled transfers.
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+  const resetIdleTimer = () => {
+    clearTimeout(idleTimer)
+    idleTimer = setTimeout(abort, FILE_UPLOAD_IDLE_TIMEOUT_MS)
+  }
   try {
     const form = new FormData()
     form.append('file', file)
-    const resp = await fetch('/codex-api/upload-file', {
-      method: 'POST',
-      body: form,
-      signal: controller.signal,
+    let uploaded = false
+    let sent = 0
+    const markUploaded = () => {
+      if (uploaded || signal?.aborted) return
+      uploaded = true
+      resetIdleTimer() // Bound the wait for the server's JSON response separately.
+      onUploaded?.()
+    }
+    request.upload.onprogress = (event) => {
+      if (uploaded || signal?.aborted) return
+      if (event.loaded > sent) {
+        sent = event.loaded
+        resetIdleTimer()
+      }
+      const total = event.lengthComputable && event.total > 0 ? event.total : null
+      onProgress?.(event.loaded, total)
+      if (total !== null && event.loaded >= total) markUploaded()
+    }
+    request.upload.onload = markUploaded
+    request.open('POST', '/codex-api/upload-file')
+    request.responseType = 'json'
+    signal?.addEventListener('abort', abort, { once: true })
+    const accepted = await new Promise<boolean>((resolve) => {
+      request.onload = () => resolve(request.status >= 200 && request.status < 300)
+      request.onerror = request.onabort = request.ontimeout = () => resolve(false)
+      resetIdleTimer()
+      request.send(form)
     })
-    if (!resp.ok) return null
-    const data = (await resp.json()) as { path?: string }
-    return data.path ?? null
+    if (!accepted || signal?.aborted) return null
+    const path = asRecord(request.response)?.path
+    return typeof path === 'string' && path.trim() ? path : null
   } catch {
     return null
   } finally {
-    clearTimeout(timeoutId)
+    clearTimeout(idleTimer)
+    signal?.removeEventListener('abort', abort)
   }
 }

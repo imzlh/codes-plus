@@ -372,8 +372,9 @@ export function parseInlineSegmentsWithMarkdownIt(
       const close = findInlineClose(tokens, index, 'link_open', 'link_close')
       const label = inlineTokenText(tokens.slice(index + 1, close))
       const target = tokenAttr(token, 'href') ?? ''
+      const title = tokenAttr(token, 'title')?.trim() || undefined
       if (/^(?:https?:|mailto:)/u.test(target)) {
-        segments.push({ kind: 'url', value: label || target, href: target })
+        segments.push({ kind: 'url', value: label || target, href: target, ...(title ? { title } : {}) })
       } else {
         const ref = parseFileReference(target)
         if (ref) {
@@ -383,6 +384,7 @@ export function parseInlineSegmentsWithMarkdownIt(
             path: ref.path,
             displayPath: label || target,
             downloadName: getBasename(ref.path),
+            ...(title ? { title } : {}),
           })
         } else if (label) {
           segments.push(applyInlineFormat({ kind: 'text', value: label }, formats))

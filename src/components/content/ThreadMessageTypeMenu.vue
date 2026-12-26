@@ -1,6 +1,10 @@
 <template>
   <div ref="menuRootRef" class="thread-type-menu-wrap">
-    <button class="thread-type-menu-trigger" type="button" title="thread_display_settings" @click="toggleOpen">
+    <button
+      class="thread-type-menu-trigger" type="button"
+      :aria-label="t('Settings')" :aria-expanded="isOpen"
+      :data-tooltip="isOpen ? undefined : t('Settings')" @click="toggleOpen"
+    >
       <IconCodexSettingsCog class="thread-type-menu-icon" />
     </button>
 
@@ -28,6 +32,7 @@
 
 <script setup lang="ts">
 import { onBeforeUnmount, ref } from 'vue'
+import { useUiLanguage } from '../../composables/useUiLanguage'
 import { IconCodexSettingsCog } from '../icons/codex'
 
 defineProps<{
@@ -42,6 +47,7 @@ const emit = defineEmits<{
   'hide-all': []
 }>()
 
+const { t } = useUiLanguage()
 const isOpen = ref(false)
 const menuRootRef = ref<HTMLElement | null>(null)
 

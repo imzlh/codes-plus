@@ -1,8 +1,11 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   BackendQueueProcessor,
   buildSessionLogRecovery,
+  recoverSessionRuntimeState,
+  recoverSessionActiveTurnMetadata,
+  resolveSessionRuntime,
   mergeSessionSkillInputsIntoTurns,
   sanitizeThreadTurnsInlinePayloads,
 } from './codexAppServerBridge'
@@ -70,12 +73,61 @@ describe('thread inline media sanitization', () => {
     expect(images[0]).toMatch(/^\/codex-local-image\?path=/)
     expect(generatedImage.type).toBe('imageView')
     expect(generatedImage.path).toEqual(expect.any(String))
+    expect(generatedImage).not.toHaveProperty('result')
     expect(toolOutput.result).toMatch(/^\/codex-local-image\?path=/)
 
     expect(existsSync(localImagePathFromProxyUrl(content[0].url as string))).toBe(true)
     expect(existsSync(localImagePathFromProxyUrl(images[0]))).toBe(true)
     expect(existsSync(generatedImage.path as string)).toBe(true)
     expect(existsSync(localImagePathFromProxyUrl(toolOutput.result as string))).toBe(true)
+  })
+
+  it('returns one generated image path without resending any inline aliases or mutating the source', async () => {
+    const source = Object.freeze({
+      type: 'imageGeneration', id: 'generated-mixed', status: 'completed', revisedPrompt: 'a dot',
+      result: pngBase64, b64_json: pngBase64, image: pngDataUrl, image_url: pngDataUrl, url: 'https://example.test/art.png',
+    })
+    const payload = { thread: { turns: [{ id: 'turn-1', items: [source] }] } }
+    const result = await sanitizeThreadTurnsInlinePayloads('thread/read', payload) as {
+      thread: { turns: { items: { path: string; image_url: string }[] }[] }
+    }
+    const [image] = result.thread.turns[0].items
+    expect(image).toEqual({
+      type: 'imageView', id: source.id, status: source.status, revisedPrompt: source.revisedPrompt,
+      generatedImage: true, path: expect.any(String), image_url: expect.any(String), url: source.url,
+    })
+    expect(localImagePathFromProxyUrl(image.image_url)).toBe(image.path)
+    expect(readFileSync(image.path).toString('base64')).toBe(pngBase64)
+    expect(JSON.stringify(result)).not.toContain(pngBase64)
+    expect(source.result).toBe(pngBase64)
+  })
+
+  it('keeps non-image fields and distinct media when a generated image includes an inline URL', async () => {
+    const source = {
+      type: 'image_generation', id: 'generated-url', result: 'completed', image: { width: 1 },
+      b64_json: pngBase64, url: 'data:image/gif;base64,' + gifBase64,
+    }
+    const payload = { thread: { turns: [{ id: 'turn-1', items: [source] }] } }
+    const result = await sanitizeThreadTurnsInlinePayloads('thread/read', payload) as {
+      thread: { turns: { items: { path: string; url: string }[] }[] }
+    }
+    const [image] = result.thread.turns[0].items
+    expect(image).toMatchObject({ type: 'imageView', generatedImage: true, result: source.result, image: source.image })
+    expect(readFileSync(image.path).toString('base64')).toBe(pngBase64)
+    expect(readFileSync(localImagePathFromProxyUrl(image.url)).toString('base64')).toBe(gifBase64)
+    expect(JSON.stringify(result)).not.toContain(pngBase64)
+    expect(JSON.stringify(result)).not.toContain(gifBase64)
+  })
+
+  it('preserves the original generated image if local storage is unavailable', async () => {
+    const source = { id: 'failed-save', type: 'imageGeneration', result: pngBase64 }
+    const payload = { thread: { turns: [{ id: 'turn-1', items: [source] }] } }
+    vi.stubEnv('TMPDIR', import.meta.filename)
+    try {
+      expect(await sanitizeThreadTurnsInlinePayloads('thread/read', payload)).toBe(payload)
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 
   it('leaves non-image result strings untouched', async () => {
@@ -238,13 +290,106 @@ describe('thread inline media sanitization', () => {
 })
 
 describe('thread session skill recovery', () => {
+  it('keeps a restart marker after resume only for the exited owner’s last interrupted turn', () => {
+    const recovery = buildSessionLogRecovery(JSON.stringify({ type: 'event_msg', payload: { type: 'task_started', turn_id: 'lost' } }))
+    const owner = { hasExited: (threadId: string, turnId: string) => threadId === 'chat' && turnId === 'lost' }
+    const thread = { id: 'chat', status: { type: 'idle' }, turns: [{ id: 'lost', status: 'interrupted' }] }
+    const marker = { interruptedByRestartTurnId: 'lost' }
+    expect(resolveSessionRuntime({ ...thread, status: { type: 'notLoaded' } }, recovery, owner).patch).toEqual(marker)
+    expect(resolveSessionRuntime(thread, recovery, owner).patch).toEqual(marker)
+    for (const changes of [
+      { id: 'other' }, { turns: [] }, { activeTurnId: 'next' }, { inProgress: true },
+      { turns: [{ id: 'lost', status: 'completed' }] }, { turns: [...thread.turns, { id: 'next', status: 'interrupted' }] },
+    ]) expect(resolveSessionRuntime({ ...thread, ...changes }, recovery, owner).patch).toBeNull()
+    expect(resolveSessionRuntime(thread, recovery, { hasExited: () => false }).patch).toBeNull()
+  })
+
+  it('recovers an external active turn from task_started until an explicit terminal event', () => {
+    const recovery = buildSessionLogRecovery([
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-12-23T12:00:00.000Z', payload: { type: 'task_started', turn_id: 'turn-live', started_at: 1798027200 } }),
+      JSON.stringify({ type: 'turn_context', payload: { turn_id: 'turn-live' } }),
+    ].join('\n'))
+    expect(recoverSessionRuntimeState({ status: { type: 'notLoaded' }, turns: [{ id: 'turn-live', status: 'interrupted' }] }, recovery, Date.parse('2026-12-23T12:01:00.000Z'))).toEqual({
+      turnId: 'turn-live',
+      startedAtMs: 1798027200000,
+    })
+    expect(recoverSessionRuntimeState({ status: { type: 'systemError' }, turns: [] }, recovery, Date.parse('2026-12-23T12:01:00.000Z'))).toBeNull()
+  })
+
+  it('keeps a TUI turn active while app-server history has not included that turn yet', () => {
+    const recovery = buildSessionLogRecovery([
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-12-23T12:00:00.000Z', payload: { type: 'task_started', turn_id: 'turn-tui', started_at: 1798027200 } }),
+      JSON.stringify({ type: 'turn_context', payload: { turn_id: 'turn-tui', model: 'gpt-5.4', effort: 'persistent' } }),
+    ].join('\n'))
+    expect(recoverSessionRuntimeState({ status: { type: 'notLoaded' }, turns: [{ id: 'turn-previous', status: 'completed' }] }, recovery, Date.parse('2026-12-23T12:01:00.000Z'))).toEqual({
+      turnId: 'turn-tui',
+      startedAtMs: 1798027200000,
+    })
+    expect(recoverSessionActiveTurnMetadata({ status: { type: 'notLoaded' }, turns: [] }, recovery, { turnId: 'turn-tui', startedAtMs: 1798027200000 })).toEqual({
+      turnId: 'turn-tui',
+      reasoningEffort: 'persistent',
+      startedAtMs: 1798027200000,
+    })
+  })
+
+  it('does not reuse a different turn context effort for the active turn', () => {
+    const recovery = buildSessionLogRecovery(
+      JSON.stringify({ type: 'turn_context', payload: { turn_id: 'turn-previous', model: 'gpt-5.4', effort: 'persistent' } }),
+    )
+    expect(recoverSessionActiveTurnMetadata({
+      status: { type: 'active' }, activeTurnId: 'turn-current', reasoningEffort: 'high',
+      turns: [{ id: 'turn-current', status: 'inProgress', startedAt: '2026-12-23T12:00:00.000Z' }],
+    }, recovery)).toEqual({
+      turnId: 'turn-current', reasoningEffort: 'high', startedAtMs: Date.parse('2026-12-23T12:00:00.000Z'),
+    })
+    expect(recoverSessionActiveTurnMetadata({ status: { type: 'idle' }, turns: [] }, recovery)).toBeNull()
+    expect(recoverSessionActiveTurnMetadata({
+      status: { type: 'active' }, activeTurnId: 'turn-current', reasoningEffort: 'persistent',
+      turns: [{ id: 'turn-current', status: 'inProgress', effort: 'low' }],
+    }, recovery)?.reasoningEffort).toBe('low')
+  })
+
+  it('keeps an explicitly different active turn authoritative over an incomplete rollout', () => {
+    const recovery = buildSessionLogRecovery(
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-12-23T12:00:00.000Z', payload: { type: 'task_started', turn_id: 'turn-rollout' } }),
+    )
+    expect(recoverSessionRuntimeState({
+      status: { type: 'active' }, activeTurnId: 'turn-current', turns: [{ id: 'turn-current', status: 'inProgress' }],
+    }, recovery, Date.parse('2026-12-23T12:01:00.000Z'))).toBeNull()
+    expect(recoverSessionRuntimeState({
+      status: { type: 'active' }, activeTurnId: 'turn-current', turns: [],
+    }, recovery, Date.parse('2026-12-23T12:01:00.000Z'))).toBeNull()
+  })
+
+  it('does not revive a task after task_complete or turn_aborted', () => {
+    const recovery = buildSessionLogRecovery([
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-12-23T12:00:00.000Z', payload: { type: 'task_started', turn_id: 'turn-done', started_at: 1798027200 } }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-12-23T12:00:03.000Z', payload: { type: 'task_complete', turn_id: 'turn-done', completed_at: 1798027203 } }),
+    ].join('\n'))
+    expect(recoverSessionRuntimeState({ status: { type: 'notLoaded' }, turns: [{ id: 'turn-done', status: 'interrupted' }] }, recovery, Date.parse('2026-12-23T12:01:00.000Z'))).toBeNull()
+  })
+
+  it('does not infer active state from a stale task or a different turn', () => {
+    const recovery = buildSessionLogRecovery(
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-12-20T12:00:00.000Z', payload: { type: 'task_started', turn_id: 'turn-old', started_at: 1797768000 } }),
+    )
+    expect(recoverSessionRuntimeState({ status: { type: 'notLoaded' }, turns: [{ id: 'turn-new', status: 'interrupted' }] }, recovery, Date.parse('2026-12-23T12:01:00.000Z'))).toBeNull()
+  })
+
+  it('does not override an explicit terminal turn with an incomplete log marker', () => {
+    const recovery = buildSessionLogRecovery(
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-12-23T12:00:00.000Z', payload: { type: 'task_started', turn_id: 'turn-terminal', started_at: 1798027200 } }),
+    )
+    expect(recoverSessionRuntimeState({ status: { type: 'notLoaded' }, turns: [{ id: 'turn-terminal', status: 'interrupted', completedAt: '2026-12-23T12:00:03.000Z' }] }, recovery, Date.parse('2026-12-23T12:01:00.000Z'))).toBeNull()
+  })
+
   it('recovers the last turn context effort in one rollout pass', () => {
     const recovery = buildSessionLogRecovery([
       JSON.stringify({ type: 'turn_context', payload: { turn_id: 'turn-1', model: 'model-a', effort: 'low' } }),
       JSON.stringify({ type: 'turn_context', payload: { turn_id: 'turn-2', model: 'model-b', effort: 'max' } }),
     ].join('\n'))
 
-    expect(recovery.lastTurnContext).toEqual({ model: 'model-b', effort: 'max' })
+    expect(recovery.lastTurnContext).toEqual({ turnId: 'turn-2', model: 'model-b', effort: 'max' })
   })
 
   it('adds selected skill inputs from session JSONL to matching user messages', () => {

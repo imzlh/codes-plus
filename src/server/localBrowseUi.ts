@@ -1,5 +1,6 @@
 import { dirname, extname, join } from 'node:path'
 import { open, readFile, readdir, stat } from 'node:fs/promises'
+import { encodeBrowsePath } from '../pathUtils.js'
 
 type DirectoryItem = {
   name: string
@@ -134,13 +135,13 @@ function normalizeNewProjectName(value: string): string {
 function toBrowseHref(pathValue: string, newProjectName = ''): string {
   const normalizedName = normalizeNewProjectName(newProjectName)
   const query = normalizedName ? `?newProjectName=${encodeURIComponent(normalizedName)}` : ''
-  return `/codex-local-browse${encodeURI(pathValue)}${query}`
+  return `/codex-local-browse${encodeBrowsePath(pathValue)}${query}`
 }
 
 function toEditHref(pathValue: string, newProjectName = ''): string {
   const normalizedName = normalizeNewProjectName(newProjectName)
   const query = normalizedName ? `?newProjectName=${encodeURIComponent(normalizedName)}` : ''
-  return `/codex-local-edit${encodeURI(pathValue)}${query}`
+  return `/codex-local-edit${encodeBrowsePath(pathValue)}${query}`
 }
 
 function escapeForInlineScriptString(value: string): string {

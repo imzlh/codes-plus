@@ -5,6 +5,35 @@ import {
 } from './modelCatalog'
 
 describe('model catalog', () => {
+  it('retains exact advertised stops and fast capabilities through label overrides', () => {
+    const config = parseModelCatalogConfigText(JSON.stringify({
+      models: [
+        { id: 'no-slider', label: 'Fixed' },
+        { id: 'long-run', label: 'Long' },
+        { id: 'custom', reasoningEfforts: ['low', 'persistent'], defaultReasoningEffort: 'persistent' },
+      ],
+    }))
+    const options = buildEffectiveModelCatalog({
+      codexModels: [
+        { id: 'no-slider', supportedReasoningEfforts: [], defaultReasoningEffort: 'medium', serviceTiers: [] },
+        {
+          id: 'long-run', supportedReasoningEfforts: ['high', { reasoningEffort: 'persistent' }, 'high'],
+          defaultReasoningEffort: 'low', serviceTiers: [{ id: 'standard' }, { id: 'fast' }],
+        },
+        { id: 'standard', serviceTiers: [{ id: 'standard' }] },
+      ],
+      providerModelIds: [],
+      config,
+    })
+    expect(options[0]).toMatchObject({ reasoningEfforts: [], defaultReasoningEffort: '', supportsFastMode: false })
+    expect(options[1]).toMatchObject({
+      reasoningEfforts: ['high', 'persistent'], defaultReasoningEffort: 'high', supportsFastMode: true,
+    })
+    expect(options[2]?.supportsFastMode).toBe(false)
+    expect(options[3]).toMatchObject({ id: 'custom', defaultReasoningEffort: 'persistent' })
+    expect(options[3]).not.toHaveProperty('supportsFastMode')
+  })
+
   it('merges discovered and configured models with order, labels, and hidden state', () => {
     const config = parseModelCatalogConfigText(JSON.stringify({
       order: ['custom-model', 'provider-model'],

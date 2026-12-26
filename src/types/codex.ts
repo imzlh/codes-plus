@@ -1,3 +1,5 @@
+import type { ThreadPermissionOverrides } from '../queuedPermissions.js'
+
 export type RpcEnvelope<T> = {
   result: T
 }
@@ -5,9 +7,24 @@ export type RpcEnvelope<T> = {
 // Codex app-server 0.144 起将思考强度定义为开放字符串，具体选项由 model/list 返回。
 export type ReasoningEffort = string
 export type SpeedMode = 'standard' | 'fast'
+/** Omission inherits the thread's tier; null explicitly requests standard speed. */
+export type ComposerServiceTier = 'fast' | null
 export type CollaborationModeKind = 'default' | 'plan'
 
 export type UiModelSource = 'codex' | 'provider' | 'custom'
+
+export type StoredQueuedMessage = {
+  id: string
+  text: string
+  imageUrls: string[]
+  skills: Array<{ name: string; path: string }>
+  fileAttachments: Array<{ label: string; path: string; fsPath: string }>
+  collaborationMode: CollaborationModeKind
+  modelId?: string
+  reasoningEffort?: ReasoningEffort
+  serviceTier?: ComposerServiceTier
+  permissionOverrides?: ThreadPermissionOverrides
+}
 
 export type UiModelOption = {
   id: string
@@ -15,6 +32,7 @@ export type UiModelOption = {
   source: UiModelSource
   isHidden: boolean
   isSelectable: boolean
+  supportsFastMode?: boolean
   reasoningEfforts: ReasoningEffort[]
   defaultReasoningEffort: ReasoningEffort
 }
@@ -73,18 +91,25 @@ export type UserInput = {
   url?: string
 }
 
+export type UiThreadRuntimeStatus = 'notLoaded' | 'idle' | 'working' | 'awaiting-approval' | 'awaiting-response' | 'ready' | 'interrupted' | 'error'
+
 export type UiThread = {
   id: string
   title: string
   projectName: string
   path: string
   cwd: string
+  parentThreadId?: string | null
   hasWorktree: boolean
   createdAtIso: string
   updatedAtIso: string
+  recencyAtIso?: string
   preview: string
   unread: boolean
   inProgress: boolean
+  runtimeStatus?: UiThreadRuntimeStatus
+  /** An explicit thread-level systemError, independent of the last turn's outcome. */
+  systemError?: boolean
   pendingRequestState?: UiPendingRequestState | null
 }
 
@@ -92,10 +117,115 @@ export type UiPendingRequestState = 'approval' | 'response'
 
 export type CommandExecutionData = {
   command: string
+  actions?: UiCommandAction[]
   cwd: string | null
+  processId?: string | null
   status: 'inProgress' | 'completed' | 'failed' | 'declined' | 'interrupted'
   aggregatedOutput: string
   exitCode: number | null
+  durationMs?: number | null
+  terminalInteractions?: UiTerminalInteraction[]
+}
+
+export type UiCommandAction = {
+  type: 'read' | 'listFiles' | 'search' | 'unknown'
+  command: string
+  name?: string
+  path?: string | null
+  query?: string | null
+}
+
+/** Input sent to an in-progress command through the app-server PTY. */
+export type UiTerminalInteraction = {
+  processId: string
+  stdin: string
+}
+
+export type UiSubAgentActivityKind = 'started' | 'interacted' | 'interrupted' | 'completed'
+
+export type UiSubAgentActivity = {
+  kind: UiSubAgentActivityKind
+  agentThreadId: string
+  agentPath: string
+  /** Official renderer projection fields from subagent-activity items. */
+  displayName?: string | null
+  displayStatus?: 'active' | 'updated' | 'interrupted' | 'completed'
+  isMessage?: boolean
+  model: string | null
+  reasoningEffort: string | null
+  startedAtMs: number | null
+  completedAtMs: number | null
+}
+
+/** Per-agent state used by delegation summaries and action details. */
+export type UiSubAgentGroupStatus =
+  | 'waiting'
+  | 'working'
+  | 'done'
+  | 'failed'
+  | 'interrupted'
+  | 'updated'
+  | 'stopped'
+  | 'unavailable'
+
+/** One child agent folded into its parent multi-agent action. */
+export type UiSubAgentGroup = {
+  threadId: string
+  displayName: string
+  agentPath: string | null
+  status: UiSubAgentGroupStatus
+  activityKind?: UiSubAgentActivityKind
+  message?: string | null
+  model?: string | null
+  agentRole?: string | null
+}
+
+/** A first class tool invocation rendered in the conversation timeline. */
+export type UiToolCallData = {
+  kind: 'mcp' | 'collab' | 'webSearch' | 'review' | 'contextCompaction' | 'generic'
+  name: string
+  status: 'inProgress' | 'completed' | 'failed' | 'interrupted'
+  /** Official multi-agent-action fields, kept alongside the legacy shape. */
+  action?: string
+  model?: string | null
+  senderThreadId?: string | null
+  receiverThreadIds?: string[]
+  detail?: string
+  output?: string
+  agentIds?: string[]
+  agents?: UiCollabAgentState[]
+  subagentGroup?: UiSubAgentGroup[]
+  turnSubagentStatuses?: Record<string, UiSubAgentGroupStatus>
+  /**
+   * All multi-agent actions and lifecycle events projected into this turn's
+   * first visible item, including that item. Hidden lifecycle events update
+   * the summary but have no separate row inside the disclosure.
+   */
+  collabEvents?: Array<{ id: string; toolCall: UiToolCallData; hidden?: boolean }>
+  query?: string
+  progress?: string[]
+  subAgentActivity?: UiSubAgentActivity
+}
+
+export type UiCollabAgentStatus =
+  | 'pendingInit'
+  | 'running'
+  | 'completed'
+  | 'errored'
+  | 'shutdown'
+  | 'notFound'
+  | 'interrupted'
+  | 'unknown'
+
+export type UiCollabAgentState = {
+  threadId: string
+  status: UiCollabAgentStatus
+  message: string | null
+}
+
+export type UiAutomationPrompt = {
+  automationId: string
+  instructions: string
 }
 
 export type UiFileAttachment = { label: string; path: string }
@@ -106,6 +236,8 @@ export type UiFileChange = {
   operation: UiFileChangeOperation
   movedToPath?: string | null
   diff: string
+  diffRef?: string
+  diffParts?: { diff: string; diffRef?: string }[]
   addedLineCount: number
   removedLineCount: number
 }
@@ -204,17 +336,34 @@ export type UiPlanData = {
 
 export type UiMessage = {
   id: string
+  /** Correlates a userMessage with the local submission without replacing its server item ID. */
+  clientId?: string
   role: 'user' | 'assistant' | 'system'
   text: string
   images?: string[]
+  /** Generated outputs stay in the answer; inspected images are activity. */
+  generatedImage?: boolean
+  generatedImageRef?: boolean
   skills?: Array<{ name: string; path: string }>
   fileAttachments?: UiFileAttachment[]
   fileChanges?: UiFileChange[]
   fileChangeStatus?: UiFileChangeStatus
   messageType?: string
+  turnError?: UiTurnError
+  /** App-server agent message phase, e.g. commentary or final_answer. */
+  phase?: string
+  /** The app-server omitted a large tool result until the item is opened. */
+  outputDeferred?: boolean
   rawPayload?: string
   isUnhandled?: boolean
   commandExecution?: CommandExecutionData
+  toolCall?: UiToolCallData
+  sleep?: {
+    startedAtMs: number | null
+    completedAtMs: number | null
+    durationMs: number | null
+  }
+  automation?: UiAutomationPrompt
   plan?: UiPlanData
   turnId?: string
   turnIndex?: number
@@ -223,6 +372,7 @@ export type UiMessage = {
 
 export type UiServerRequest = {
   id: number
+  runtimeId?: string
   method: string
   threadId: string
   turnId: string
@@ -233,6 +383,7 @@ export type UiServerRequest = {
 
 export type UiServerRequestReply = {
   id: number
+  runtimeId?: string
   result?: unknown
   followUpMessageText?: string
   error?: {
@@ -242,10 +393,27 @@ export type UiServerRequestReply = {
 }
 
 export type UiLiveOverlay = {
+  turnId?: string
   activityLabel: string
+  activityDetails?: string[]
   activityStartedAtMs?: number | null
-  reasoningText: string
   errorText: string
+  error?: UiTurnError
+}
+
+export type UiTurnError = {
+  message: string
+  turnId?: string
+  itemId?: string
+  willRetry: boolean
+  codexErrorInfo?: string | Record<string, unknown>
+  additionalDetails?: string
+}
+
+export type UiPersistentTurnStatus = {
+  isSleeping: boolean
+  startedAtMs: number | null
+  durationMs: number | null
 }
 
 export type UiCreditsSnapshot = {

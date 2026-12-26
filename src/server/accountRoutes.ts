@@ -5,18 +5,28 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildAppServerArgs } from './appServerRuntimeConfig.js'
+import { CODEX_RESTART_BUSY_MESSAGE } from './codexAppServerKeeper.js'
 import { resolveCodexTuiRuntime } from './codexClientInfo.js'
 import { ENV_KEYS, readTrimmedEnv } from '../config/env.js'
 import { getSpawnInvocation } from '../utils/commandInvocation.js'
 
-type AppServerLike = {
+type AccountReader = {
   rpc(method: string, params: unknown): Promise<unknown>
-  listPendingServerRequests(): unknown[]
-  dispose(): void
+}
+
+export type AccountChange = {
+  validate(runtime: AccountReader): Promise<void>
+  rollback(): Promise<void>
+}
+
+type AppServerLike = AccountReader & {
+  assertCanRestart(): Promise<void>
+  restart(changeAuth?: () => Promise<void>, change?: AccountChange): Promise<void>
 }
 
 type AccountRouteContext = {
   appServer: AppServerLike
+  emitNotification?: (method: 'codes/accounts/updated', params: ReturnType<typeof publicAccounts>) => void
 }
 
 type StoredRateLimitWindow = {
@@ -193,7 +203,7 @@ function normalizeRateLimitWindow(value: unknown): StoredRateLimitWindow | null 
 
   return {
     usedPercent,
-    windowMinutes: readNumber(record.windowDurationMins ?? record.window_minutes),
+    windowMinutes: readNumber(record.windowDurationMins ?? record.windowMinutes ?? record.window_minutes),
     resetsAt: readNumber(record.resetsAt ?? record.resets_at),
   }
 }
@@ -307,10 +317,19 @@ function sortAccounts(accounts: StoredAccountEntry[], activeAccountId: string | 
   })
 }
 
-function toPublicAccountEntry(entry: StoredAccountEntry, activeAccountId: string | null): StoredAccountEntry & { isActive: boolean } {
+function toPublicAccountEntry(entry: StoredAccountEntry, activeAccountId: string | null) {
+  const { storageId, ...account } = entry
   return {
-    ...entry,
+    ...account,
+    quotaError: entry.quotaError ? 'Failed to refresh account quota' : null,
     isActive: entry.accountId === activeAccountId,
+  }
+}
+
+function publicAccounts(state: StoredAccountsState) {
+  return {
+    activeAccountId: state.activeAccountId,
+    accounts: sortAccounts(state.accounts, state.activeAccountId).map((entry) => toPublicAccountEntry(entry, state.activeAccountId)),
   }
 }
 
@@ -376,7 +395,7 @@ async function removeSnapshot(storageId: string): Promise<void> {
   await rm(join(getAccountsSnapshotRoot(), storageId), { recursive: true, force: true })
 }
 
-async function readRuntimeAccountMetadata(appServer: AppServerLike): Promise<TokenMetadata> {
+async function readRuntimeAccountMetadata(appServer: AccountReader): Promise<TokenMetadata> {
   const payload = asRecord(await appServer.rpc('account/read', { refreshToken: false }))
   const account = asRecord(payload?.account)
   return {
@@ -385,7 +404,7 @@ async function readRuntimeAccountMetadata(appServer: AppServerLike): Promise<Tok
   }
 }
 
-async function validateSwitchedAccount(appServer: AppServerLike): Promise<AccountInspection> {
+async function validateSwitchedAccount(appServer: AccountReader): Promise<AccountInspection> {
   const metadata = await readRuntimeAccountMetadata(appServer)
   const quotaPayload = await appServer.rpc('account/rateLimits/read', null)
   return {
@@ -401,6 +420,68 @@ async function restoreActiveAuth(raw: string | null): Promise<void> {
     return
   }
   await writeFile(path, raw, { encoding: 'utf8', mode: 0o600 })
+}
+
+async function readActiveAuth(): Promise<string | null> {
+  try {
+    return await readFile(getActiveAuthPath(), 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+}
+
+async function readSnapshotAuth(entry: StoredAccountEntry): Promise<string> {
+  const snapshot = await readAuthFileFromPath(getSnapshotPath(entry.storageId))
+  if (snapshot.accountId !== entry.accountId) throw new Error('The saved login does not match the requested account.')
+  return snapshot.raw
+}
+
+async function withChangedAuth<T>(appServer: AppServerLike, nextRaw: string | null, commit: (runtime: AccountReader) => Promise<T>): Promise<T> {
+  let previousRaw: string | null = null
+  let result!: T
+  await appServer.restart(async () => {
+    previousRaw = await readActiveAuth()
+    await restoreActiveAuth(nextRaw)
+  }, {
+    validate: async (runtime) => { result = await commit(runtime) },
+    rollback: async () => {
+      if (await readActiveAuth() === nextRaw) await restoreActiveAuth(previousRaw)
+    },
+  })
+  return result
+}
+
+async function activateStoredAccount(appServer: AppServerLike, target: StoredAccountEntry, raw: string, accounts: StoredAccountEntry[]) {
+  return withChangedAuth(appServer, raw, async (runtime) => {
+    let inspection: AccountInspection
+    try {
+      inspection = await validateSwitchedAccount(runtime)
+    } catch (error) {
+      await replaceStoredAccount({
+        ...target,
+        quotaUpdatedAtIso: new Date().toISOString(),
+        quotaStatus: 'error',
+        quotaError: getErrorMessage(error, 'Failed to switch account'),
+        unavailableReason: detectAccountUnavailableReason(error),
+      })
+      throw error
+    }
+    const entry: StoredAccountEntry = {
+      ...target,
+      email: inspection.metadata.email ?? target.email,
+      planType: inspection.metadata.planType ?? target.planType,
+      lastActivatedAtIso: new Date().toISOString(),
+      quotaSnapshot: inspection.quotaSnapshot ?? target.quotaSnapshot,
+      quotaUpdatedAtIso: new Date().toISOString(),
+      quotaStatus: 'ready',
+      quotaError: null,
+      unavailableReason: null,
+    }
+    const state = withUpsertedAccount({ activeAccountId: entry.accountId, accounts }, entry)
+    await writeStoredAccountsState(state)
+    return { entry, accounts: state.accounts }
+  })
 }
 
 async function fileExists(path: string): Promise<boolean> {
@@ -602,16 +683,13 @@ function shouldRefreshAccountQuota(entry: StoredAccountEntry): boolean {
   return Date.now() - updatedAtMs >= ACCOUNT_QUOTA_REFRESH_TTL_MS
 }
 
-async function replaceStoredAccount(nextEntry: StoredAccountEntry, activeAccountId: string | null): Promise<void> {
+async function replaceStoredAccount(nextEntry: StoredAccountEntry): Promise<StoredAccountsState> {
   const state = await readStoredAccountsState()
-  const nextState = withUpsertedAccount({
-    activeAccountId,
-    accounts: state.accounts,
-  }, nextEntry)
-  await writeStoredAccountsState({
-    activeAccountId,
-    accounts: nextState.accounts,
-  })
+  const current = state.accounts.find((entry) => entry.accountId === nextEntry.accountId)
+  if (!current || current.lastActivatedAtIso !== nextEntry.lastActivatedAtIso || current.lastRefreshedAtIso !== nextEntry.lastRefreshedAtIso) return state
+  const updated = withUpsertedAccount(state, nextEntry)
+  await writeStoredAccountsState(updated)
+  return updated
 }
 
 async function pickReplacementActiveAccount(accounts: StoredAccountEntry[]): Promise<StoredAccountEntry | null> {
@@ -625,15 +703,16 @@ async function pickReplacementActiveAccount(accounts: StoredAccountEntry[]): Pro
   return null
 }
 
-async function refreshAccountsInBackground(accountIds: string[], activeAccountId: string | null): Promise<void> {
+async function refreshAccountsInBackground(accountIds: string[], emitNotification: AccountRouteContext['emitNotification']): Promise<void> {
   for (const accountId of accountIds) {
     const state = await readStoredAccountsState()
     const entry = state.accounts.find((item) => item.accountId === accountId)
     if (!entry) continue
 
+    let updated: StoredAccountsState
     try {
       const inspected = await inspectStoredAccountWithTimeout(entry)
-      await replaceStoredAccount({
+      updated = await replaceStoredAccount({
         ...entry,
         email: inspected.metadata.email ?? entry.email,
         planType: inspected.metadata.planType ?? entry.planType,
@@ -642,20 +721,22 @@ async function refreshAccountsInBackground(accountIds: string[], activeAccountId
         quotaStatus: 'ready',
         quotaError: null,
         unavailableReason: null,
-      }, activeAccountId)
+      })
     } catch (error) {
-      await replaceStoredAccount({
+      updated = await replaceStoredAccount({
         ...entry,
         quotaUpdatedAtIso: new Date().toISOString(),
         quotaStatus: 'error',
-        quotaError: getErrorMessage(error, 'Failed to refresh account quota'),
+        quotaError: 'Failed to refresh account quota',
         unavailableReason: detectAccountUnavailableReason(error),
-      }, activeAccountId)
+      })
     }
+    emitNotification?.('codes/accounts/updated', publicAccounts(updated))
   }
 }
 
 async function scheduleAccountsBackgroundRefresh(
+  emitNotification: AccountRouteContext['emitNotification'],
   options: { force?: boolean; prioritizeAccountId?: string; accountIds?: string[] } = {},
 ): Promise<StoredAccountsState> {
   const state = await readStoredAccountsState()
@@ -692,10 +773,7 @@ async function scheduleAccountsBackgroundRefresh(
 
   await writeStoredAccountsState(markedState)
 
-  backgroundRefreshPromise = refreshAccountsInBackground(
-    candidates.map((entry) => entry.accountId),
-    markedState.activeAccountId,
-  ).finally(() => {
+  backgroundRefreshPromise = refreshAccountsInBackground(candidates.map((entry) => entry.accountId), emitNotification).finally(() => {
     backgroundRefreshPromise = null
   })
 
@@ -705,7 +783,7 @@ async function scheduleAccountsBackgroundRefresh(
 async function importAccountFromAuthPath(path: string): Promise<{
   activeAccountId: string | null
   importedAccountId: string
-  accounts: Array<StoredAccountEntry & { isActive: boolean }>
+  accounts: Array<ReturnType<typeof toPublicAccountEntry>>
 }> {
   const imported = await readAuthFileFromPath(path)
   const storageId = toStorageId(imported.accountId)
@@ -869,6 +947,7 @@ async function waitForAuthFileUpdate(previousMtimeMs: number | null): Promise<vo
     }
     await new Promise((resolve) => setTimeout(resolve, 250))
   }
+  throw new Error('Timed out waiting for Codex login to update auth.json.')
 }
 
 function stopActiveLogin(): void {
@@ -879,22 +958,26 @@ function stopActiveLogin(): void {
   activeLogin = null
 }
 
+function rejectBusyAccountChange(res: ServerResponse, error: unknown, operation: 'switch' | 'remove' | 'refresh' | 'login'): boolean {
+  if (!(error instanceof Error) || error.message !== CODEX_RESTART_BUSY_MESSAGE) return false
+  setJson(res, 409, {
+    error: 'account_' + operation + '_blocked',
+    message: 'Finish running turns and pending requests before changing the active account.',
+  })
+  return true
+}
+
 export async function handleAccountRoutes(
   req: IncomingMessage,
   res: ServerResponse,
   url: URL,
   context: AccountRouteContext,
 ): Promise<boolean> {
-  const { appServer } = context
+  const { appServer, emitNotification } = context
 
   if (req.method === 'GET' && url.pathname === '/codex-api/accounts') {
-    const state = await scheduleAccountsBackgroundRefresh()
-    setJson(res, 200, {
-      data: {
-        activeAccountId: state.activeAccountId,
-        accounts: sortAccounts(state.accounts, state.activeAccountId).map((entry) => toPublicAccountEntry(entry, state.activeAccountId)),
-      },
-    })
+    const state = await scheduleAccountsBackgroundRefresh(emitNotification)
+    setJson(res, 200, { data: publicAccounts(state) })
     return true
   }
 
@@ -911,10 +994,12 @@ export async function handleAccountRoutes(
 
   if (req.method === 'POST' && url.pathname === '/codex-api/accounts/refresh') {
     try {
-      const imported = await importAccountFromAuthPath(getActiveAuthPath())
+      await appServer.assertCanRestart()
+      await readAuthFileFromPath(getActiveAuthPath())
 
       try {
-        appServer.dispose()
+        await appServer.restart()
+        const imported = await importAccountFromAuthPath(getActiveAuthPath())
         const inspection = await validateSwitchedAccount(appServer)
         const state = await readStoredAccountsState()
         const importedAccountId = imported.importedAccountId
@@ -943,7 +1028,7 @@ export async function handleAccountRoutes(
           accounts: nextState.accounts,
         })
 
-        const backgroundState = await scheduleAccountsBackgroundRefresh({
+        const backgroundState = await scheduleAccountsBackgroundRefresh(emitNotification, {
           force: true,
           prioritizeAccountId: importedAccountId,
           accountIds: nextState.accounts.filter((entry) => entry.accountId !== importedAccountId).map((entry) => entry.accountId),
@@ -957,12 +1042,14 @@ export async function handleAccountRoutes(
           },
         })
       } catch (error) {
+        if (rejectBusyAccountChange(res, error, 'refresh')) return true
         setJson(res, 502, {
           error: 'account_refresh_failed',
           message: getErrorMessage(error, 'Failed to refresh account'),
         })
       }
     } catch (error) {
+      if (rejectBusyAccountChange(res, error, 'refresh')) return true
       const message = getErrorMessage(error, 'Failed to refresh account')
       if (message === 'missing_account_id') {
         setJson(res, 400, { error: 'missing_account_id', message: 'Current auth.json is missing tokens.account_id.' })
@@ -975,6 +1062,7 @@ export async function handleAccountRoutes(
 
   if (req.method === 'POST' && url.pathname === '/codex-api/accounts/login/start') {
     try {
+      await appServer.assertCanRestart()
       const loginUrl = await startCodexLogin()
       setJson(res, 200, {
         ok: true,
@@ -983,6 +1071,7 @@ export async function handleAccountRoutes(
         },
       })
     } catch (error) {
+      if (rejectBusyAccountChange(res, error, 'login')) return true
       setJson(res, 500, {
         error: 'account_login_start_failed',
         message: getErrorMessage(error, 'Failed to start codex login'),
@@ -1008,13 +1097,14 @@ export async function handleAccountRoutes(
         return true
       }
 
-      const previousAuthMtimeMs = await getActiveAuthMtimeMs()
-      await curlLoginCallback(callbackUrl)
-      await waitForAuthFileUpdate(previousAuthMtimeMs)
+      await appServer.restart(async () => {
+        const previousAuthMtimeMs = await getActiveAuthMtimeMs()
+        await curlLoginCallback(callbackUrl)
+        await waitForAuthFileUpdate(previousAuthMtimeMs)
+      })
 
       const imported = await importAccountFromAuthPath(getActiveAuthPath())
       stopActiveLogin()
-      appServer.dispose()
       const inspection = await validateSwitchedAccount(appServer)
       const state = await readStoredAccountsState()
       const importedAccountId = imported.importedAccountId
@@ -1043,7 +1133,7 @@ export async function handleAccountRoutes(
         accounts: nextState.accounts,
       })
 
-      const backgroundState = await scheduleAccountsBackgroundRefresh({
+      const backgroundState = await scheduleAccountsBackgroundRefresh(emitNotification, {
         force: true,
         prioritizeAccountId: importedAccountId,
         accountIds: nextState.accounts.filter((entry) => entry.accountId !== importedAccountId).map((entry) => entry.accountId),
@@ -1058,6 +1148,7 @@ export async function handleAccountRoutes(
         },
       })
     } catch (error) {
+      if (rejectBusyAccountChange(res, error, 'login')) return true
       setJson(res, 500, {
         error: 'account_login_complete_failed',
         message: getErrorMessage(error, 'Failed to complete Codex login'),
@@ -1068,13 +1159,7 @@ export async function handleAccountRoutes(
 
   if (req.method === 'POST' && url.pathname === '/codex-api/accounts/switch') {
     try {
-      if (appServer.listPendingServerRequests().length > 0) {
-        setJson(res, 409, {
-          error: 'account_switch_blocked',
-          message: 'Finish pending approval requests before switching accounts.',
-        })
-        return true
-      }
+      await appServer.assertCanRestart()
 
       const payload = await readJsonBody(req)
       const accountId = typeof payload?.accountId === 'string' ? payload.accountId.trim() : ''
@@ -1096,39 +1181,11 @@ export async function handleAccountRoutes(
         return true
       }
 
-      let previousRaw: string | null = null
-      try {
-        previousRaw = await readFile(getActiveAuthPath(), 'utf8')
-      } catch {
-        previousRaw = null
-      }
-
-      const targetRaw = await readFile(snapshotPath, 'utf8')
-      await writeFile(getActiveAuthPath(), targetRaw, { encoding: 'utf8', mode: 0o600 })
+      const targetRaw = await readSnapshotAuth(target)
 
       try {
-        appServer.dispose()
-        const inspection = await validateSwitchedAccount(appServer)
-        const nextEntry: StoredAccountEntry = {
-          ...target,
-          email: inspection.metadata.email ?? target.email,
-          planType: inspection.metadata.planType ?? target.planType,
-          lastActivatedAtIso: new Date().toISOString(),
-          quotaSnapshot: inspection.quotaSnapshot ?? target.quotaSnapshot,
-          quotaUpdatedAtIso: new Date().toISOString(),
-          quotaStatus: 'ready',
-          quotaError: null,
-          unavailableReason: null,
-        }
-        const nextState = withUpsertedAccount({
-          activeAccountId: accountId,
-          accounts: state.accounts,
-        }, nextEntry)
-        await writeStoredAccountsState({
-          activeAccountId: accountId,
-          accounts: nextState.accounts,
-        })
-        void scheduleAccountsBackgroundRefresh({
+        const nextState = await activateStoredAccount(appServer, target, targetRaw, state.accounts)
+        void scheduleAccountsBackgroundRefresh(emitNotification, {
           force: true,
           prioritizeAccountId: accountId,
           accountIds: nextState.accounts.filter((entry) => entry.accountId !== accountId).map((entry) => entry.accountId),
@@ -1137,25 +1194,18 @@ export async function handleAccountRoutes(
           ok: true,
           data: {
             activeAccountId: accountId,
-            account: toPublicAccountEntry(nextEntry, accountId),
+            account: toPublicAccountEntry(nextState.entry, accountId),
           },
         })
       } catch (error) {
-        await restoreActiveAuth(previousRaw)
-        appServer.dispose()
-        await replaceStoredAccount({
-          ...target,
-          quotaUpdatedAtIso: new Date().toISOString(),
-          quotaStatus: 'error',
-          quotaError: getErrorMessage(error, 'Failed to switch account'),
-          unavailableReason: detectAccountUnavailableReason(error),
-        }, state.activeAccountId)
+        if (rejectBusyAccountChange(res, error, 'switch')) return true
         setJson(res, 502, {
           error: 'account_switch_failed',
           message: getErrorMessage(error, 'Failed to switch account'),
         })
       }
     } catch (error) {
+      if (rejectBusyAccountChange(res, error, 'switch')) return true
       setJson(res, 400, {
         error: 'invalid_auth_json',
         message: getErrorMessage(error, 'Failed to switch account'),
@@ -1197,31 +1247,15 @@ export async function handleAccountRoutes(
         return true
       }
 
-      if (appServer.listPendingServerRequests().length > 0) {
-        setJson(res, 409, {
-          error: 'account_remove_blocked',
-          message: 'Finish pending approval requests before removing the active account.',
-        })
-        return true
-      }
-
-      let previousRaw: string | null = null
-      try {
-        previousRaw = await readFile(getActiveAuthPath(), 'utf8')
-      } catch {
-        previousRaw = null
-      }
+      await appServer.assertCanRestart()
 
       const replacement = await pickReplacementActiveAccount(remainingAccounts)
       if (!replacement) {
-        await restoreActiveAuth(null)
-        appServer.dispose()
-        await removeSnapshot(target.storageId)
-        await writeStoredAccountsState({
-          activeAccountId: null,
-          accounts: remainingAccounts,
+        await withChangedAuth(appServer, null, async () => {
+          await writeStoredAccountsState({ activeAccountId: null, accounts: remainingAccounts })
         })
-        void scheduleAccountsBackgroundRefresh({
+        await removeSnapshot(target.storageId)
+        void scheduleAccountsBackgroundRefresh(emitNotification, {
           force: true,
           accountIds: remainingAccounts.map((entry) => entry.accountId),
         })
@@ -1244,32 +1278,12 @@ export async function handleAccountRoutes(
         return true
       }
 
-      const replacementRaw = await readFile(replacementSnapshotPath, 'utf8')
-      await writeFile(getActiveAuthPath(), replacementRaw, { encoding: 'utf8', mode: 0o600 })
+      const replacementRaw = await readSnapshotAuth(replacement)
 
       try {
-        appServer.dispose()
-        const inspection = await validateSwitchedAccount(appServer)
-        const activatedReplacement: StoredAccountEntry = {
-          ...replacement,
-          email: inspection.metadata.email ?? replacement.email,
-          planType: inspection.metadata.planType ?? replacement.planType,
-          lastActivatedAtIso: new Date().toISOString(),
-          quotaSnapshot: inspection.quotaSnapshot ?? replacement.quotaSnapshot,
-          quotaUpdatedAtIso: new Date().toISOString(),
-          quotaStatus: 'ready',
-          quotaError: null,
-          unavailableReason: null,
-        }
-        const nextAccounts = remainingAccounts.map((entry) => (
-          entry.accountId === activatedReplacement.accountId ? activatedReplacement : entry
-        ))
+        const { entry: activatedReplacement, accounts: nextAccounts } = await activateStoredAccount(appServer, replacement, replacementRaw, remainingAccounts)
         await removeSnapshot(target.storageId)
-        await writeStoredAccountsState({
-          activeAccountId: activatedReplacement.accountId,
-          accounts: nextAccounts,
-        })
-        void scheduleAccountsBackgroundRefresh({
+        void scheduleAccountsBackgroundRefresh(emitNotification, {
           force: true,
           prioritizeAccountId: activatedReplacement.accountId,
           accountIds: nextAccounts
@@ -1285,21 +1299,14 @@ export async function handleAccountRoutes(
           },
         })
       } catch (error) {
-        await restoreActiveAuth(previousRaw)
-        appServer.dispose()
-        await replaceStoredAccount({
-          ...replacement,
-          quotaUpdatedAtIso: new Date().toISOString(),
-          quotaStatus: 'error',
-          quotaError: getErrorMessage(error, 'Failed to switch account'),
-          unavailableReason: detectAccountUnavailableReason(error),
-        }, state.activeAccountId)
+        if (rejectBusyAccountChange(res, error, 'remove')) return true
         setJson(res, 502, {
           error: 'account_remove_failed',
           message: getErrorMessage(error, 'Failed to remove account'),
         })
       }
     } catch (error) {
+      if (rejectBusyAccountChange(res, error, 'remove')) return true
       setJson(res, 400, {
         error: 'invalid_auth_json',
         message: getErrorMessage(error, 'Failed to remove account'),

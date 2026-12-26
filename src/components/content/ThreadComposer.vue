@@ -1,54 +1,64 @@
 <template>
   <form class="thread-composer" @submit.prevent="onSubmit(isTurnInProgress ? activeInProgressMode : 'steer')">
-    <p v-if="dictationErrorText" class="thread-composer-dictation-error">
-      {{ dictationErrorText }}
-    </p>
+    <ComposerStatusDialog
+      v-if="isStatusOpen"
+      :thread-id="activeThreadId"
+      :quota="codexQuota"
+      :usage="threadTokenUsage"
+      @close="isStatusOpen = false"
+    />
 
     <div
+      ref="composerShellRef"
       class="thread-composer-shell"
       :class="{
-        'thread-composer-shell--no-top-radius': hasQueueAbove,
+        'thread-composer-shell--no-top-radius': isStatusOpen,
         'thread-composer-shell--drag-active': isDragActive,
+        'thread-composer-shell--goal-mode': isGoalMode,
       }"
+      @dragenter="onInputDragEnter"
+      @dragover="onInputDragOver"
+      @dragleave="onInputDragLeave"
+      @drop="onInputDrop"
     >
-      <div v-if="selectedImages.length > 0" class="thread-composer-attachments">
-        <div v-for="image in selectedImages" :key="image.id" class="thread-composer-attachment">
-          <button
-            class="thread-composer-attachment-preview-trigger"
-            type="button"
-            :aria-label="`${t('Preview')} ${image.name || t('Selected image')}`"
-            @click="openImagePreview(image)"
-          >
-            <img class="thread-composer-attachment-image" :src="image.url" :alt="image.name || t('Selected image')" />
-          </button>
-          <button
-            class="thread-composer-attachment-remove"
-            type="button"
-            :aria-label="`Remove ${image.name || 'image'}`"
-            :disabled="isInteractionDisabled"
-            @click="removeImage(image.id)"
-          >
-            x
-          </button>
-        </div>
+      <p v-if="dictationErrorText" class="thread-composer-dictation-error">
+        {{ dictationErrorText }}
+      </p>
+      <p v-if="attachmentFeedbackText" class="thread-composer-attachment-feedback" role="status">
+        {{ attachmentFeedbackText }}
+      </p>
+      <div v-if="selectedImages.length > 0" ref="imageRow" class="thread-composer-attachments">
+        <ComposerImageAttachment
+          v-for="image in selectedImages"
+          :key="image.id"
+          :image="image"
+          :disabled="isInteractionDisabled"
+          @preview="previewIndex = previewImages.indexOf(image)"
+          @retry="retryImage(image)"
+          @replace="attachImage($event, image.id)"
+          @remove="removeImage(image.id)"
+        />
       </div>
 
       <div v-if="folderUploadGroups.length > 0" class="thread-composer-folder-chips">
         <span v-for="group in folderUploadGroups" :key="group.id" class="thread-composer-folder-chip">
           <IconCodexFolder class="thread-composer-folder-chip-icon" />
-          <span class="thread-composer-folder-chip-name" :title="group.name">{{ group.name }}</span>
+          <span class="thread-composer-folder-chip-name" :data-tooltip="group.name">{{ group.name }}</span>
           <span class="thread-composer-folder-chip-meta">
             <template v-if="group.isUploading">
-              {{ getFolderUploadPercent(group) }}% uploading ({{ group.processed }}/{{ group.total }})
+              {{ t('Uploading {percent}% ({done}/{total})', { percent: getFolderUploadPercent(group), done: group.processed, total: group.total }) }}
+            </template>
+            <template v-else-if="group.filePaths.length !== group.total">
+              {{ t('{done} of {total} files attached', { done: group.filePaths.length, total: group.total }) }}
             </template>
             <template v-else>
-              {{ group.filePaths.length }} file{{ group.filePaths.length === 1 ? '' : 's' }}
+              {{ formatAttachmentFileCount(group.filePaths.length) }}
             </template>
           </span>
           <button
             class="thread-composer-folder-chip-remove"
             type="button"
-            :aria-label="`Remove folder ${group.name}`"
+            :aria-label="t('Remove folder {name}', { name: group.name })"
             :disabled="isInteractionDisabled"
             @click="removeFolderAttachment(group.id)"
           >×</button>
@@ -58,11 +68,11 @@
       <div v-if="standaloneFileAttachments.length > 0" class="thread-composer-file-chips">
         <span v-for="att in standaloneFileAttachments" :key="att.fsPath" class="thread-composer-file-chip">
           <IconCodexEdit class="thread-composer-file-chip-icon" />
-          <span class="thread-composer-file-chip-name" :title="att.fsPath">{{ att.label }}</span>
+          <span class="thread-composer-file-chip-name" :data-tooltip="att.fsPath">{{ att.label }}</span>
           <button
             class="thread-composer-file-chip-remove"
             type="button"
-            :aria-label="`Remove ${att.label}`"
+            :aria-label="t('Remove {name}', { name: att.label })"
             :disabled="isInteractionDisabled"
             @click="removeFileAttachment(att.fsPath)"
           >×</button>
@@ -74,8 +84,8 @@
           <button
             class="thread-composer-skill-chip-name"
             type="button"
-            :title="skillMarkdownPath(skill.path)"
-            :aria-label="`Open ${skill.displayName || skill.name} SKILL.md`"
+            :data-tooltip="skillMarkdownPath(skill.path)"
+            :aria-label="t('Open {name} SKILL.md', { name: skill.displayName || skill.name })"
             @click="openSkillMarkdown(skill)"
           >
             {{ skill.displayName || skill.name }}
@@ -83,7 +93,7 @@
           <button
             class="thread-composer-skill-chip-remove"
             type="button"
-            :aria-label="`Remove skill ${skill.displayName || skill.name}`"
+            :aria-label="t('Remove skill {name}', { name: skill.displayName || skill.name })"
             @click="removeSkill(skill.path)"
           >×</button>
         </span>
@@ -95,41 +105,23 @@
           'thread-composer-input-wrap--drag-active': isDragActive,
           'thread-composer-input-wrap--expanded': isComposerExpanded,
         }"
-        @dragenter="onInputDragEnter"
-        @dragover="onInputDragOver"
-        @dragleave="onInputDragLeave"
-        @drop="onInputDrop"
       >
         <div v-if="isDragActive" class="thread-composer-drop-overlay" aria-hidden="true">
-          <span class="thread-composer-drop-overlay-copy">Drop images or files</span>
+          <span class="thread-composer-drop-overlay-copy">{{ t('Drop images or files') }}</span>
         </div>
-        <div v-if="isFileMentionOpen" class="thread-composer-file-mentions">
-          <template v-if="fileMentionSuggestions.length > 0">
-            <button
-              v-for="(item, index) in fileMentionSuggestions"
-              :key="item.path"
-              class="thread-composer-file-mention-row"
-              :class="{ 'is-active': index === fileMentionHighlightedIndex }"
-              type="button"
-              @mousedown.prevent="applyFileMention(item)"
-            >
-              <span
-                v-if="getMentionBadgeText(item.path)"
-                class="thread-composer-file-mention-icon-badge"
-                :class="`is-${getMentionBadgeClass(item.path)}`"
-              >
-                {{ getMentionBadgeText(item.path) }}
-              </span>
-              <span v-else-if="isMarkdownFile(item.path)" class="thread-composer-file-mention-icon-markdown">↓</span>
-              <IconCodexEdit v-else class="thread-composer-file-mention-icon-file" />
-              <span class="thread-composer-file-mention-text">
-                <span class="thread-composer-file-mention-name">{{ getMentionFileName(item.path) }}</span>
-                <span v-if="getMentionDirName(item.path)" class="thread-composer-file-mention-dir">{{ getMentionDirName(item.path) }}</span>
-              </span>
-            </button>
-          </template>
-          <div v-else class="thread-composer-file-mention-empty">{{ t('No matching files') }}</div>
-        </div>
+        <OverlayTransition kind="menu">
+          <ComposerSlashMenu
+            v-if="isSlashCommandOpen"
+            :anchor="composerShellRef"
+            :commands="visibleSlashCommands"
+            :query="slashToken?.token.slice(1) ?? ''"
+            :context-used-percent="contextUsageView?.percentUsed"
+            :highlighted="slashCommandHighlightedIndex"
+            :show-persistent-models="!currentSupportsPersistent"
+            @highlight="slashCommandHighlightedIndex = $event"
+            @select="executeSlashCommand"
+          />
+        </OverlayTransition>
         <textarea
           ref="inputRef"
           v-model="draft"
@@ -137,7 +129,14 @@
           rows="1"
           :placeholder="placeholderText"
           :disabled="isInteractionDisabled"
+          :aria-controls="isSlashCommandOpen ? 'thread-composer-slash-commands' : isAttachMenuOpen ? addMenuId : undefined"
+          :aria-expanded="isSlashCommandOpen || isAttachMenuOpen"
+          :aria-activedescendant="isSlashCommandOpen && slashCommandHighlightedIndex >= 0
+            ? 'thread-composer-slash-command-' + slashCommandHighlightedIndex : addMenuRef?.activeId"
+          @selectionchange="onMentionSelectionChange"
+          @blur="dismissSlashCommands"
           @input="onInputChange"
+          @compositionstart="onDraftEdit"
           @keydown="onInputKeydown"
           @paste="onInputPaste"
         />
@@ -146,7 +145,7 @@
           class="thread-composer-expand"
           type="button"
           :aria-label="isComposerExpanded ? t('Exit full screen composer') : t('Expand composer')"
-          :title="isComposerExpanded ? t('Exit full screen composer') : t('Expand composer')"
+          :data-tooltip="isComposerExpanded ? t('Exit full screen composer') : t('Expand composer')"
           :disabled="isInteractionDisabled"
           @click="toggleComposerExpanded"
         >
@@ -159,123 +158,94 @@
         class="thread-composer-controls"
         :class="{ 'thread-composer-controls--recording': isDictationRecording }"
       >
-        <div ref="attachMenuRootRef" class="thread-composer-attach">
-          <button
-            class="thread-composer-attach-trigger"
-            type="button"
-            :aria-label="t('Add photos & files')"
-            :disabled="isInteractionDisabled"
-            @click="toggleAttachMenu"
-          >
-            +
-          </button>
+        <button
+          ref="addTriggerRef"
+          class="thread-composer-attach-trigger"
+          type="button"
+          :aria-label="t('Add files and more')"
+          :data-tooltip="isAttachMenuOpen ? undefined : t('Add files and more')"
+          data-tooltip-shortcut="@"
+          aria-haspopup="listbox"
+          :aria-expanded="mention?.trigger === '+'"
+          :aria-controls="isAttachMenuOpen ? addMenuId : undefined"
+          :disabled="isInteractionDisabled"
+          @mousedown.prevent
+          @click="toggleAttachMenu"
+        >
+          <IconCodexPlus class="size-5" />
+        </button>
+        <OverlayTransition kind="menu">
+          <ComposerAddMenu
+            v-if="mention"
+            :id="addMenuId"
+            ref="addMenuRef"
+            :anchor="composerShellRef"
+            :trigger="addTriggerRef"
+            :editor="inputRef"
+            :query="mention.query"
+            :cwd="props.cwd"
+            :mobile="isMobile"
+            :allow-goal="isGoalAttachAvailable"
+            :plan-mode="isPlanModeSelected"
+            :send-mode="isTurnInProgress ? activeInProgressMode : undefined"
+            @close="closeFileMention"
+            @select="onAddAction"
+          />
+        </OverlayTransition>
 
-          <div v-if="isAttachMenuOpen" class="thread-composer-attach-menu">
-            <button
-              class="thread-composer-attach-item"
-              type="button"
-              :disabled="isInteractionDisabled"
-              @click="triggerPhotoLibrary"
-            >
-              {{ t('Add photos & files') }}
-            </button>
-            <button
-              class="thread-composer-attach-item"
-              type="button"
-              :disabled="isInteractionDisabled"
-              @click="triggerFolderPicker"
-            >
-              {{ t('Add folder') }}
-            </button>
-            <button
-              class="thread-composer-attach-item"
-              type="button"
-              :disabled="isInteractionDisabled"
-              @click="triggerCameraCapture"
-            >
-              {{ t('Take photo') }}
-            </button>
-            <div class="thread-composer-attach-separator" />
-            <div class="thread-composer-attach-mode">
-              <span class="thread-composer-attach-mode-label">{{ t('In-progress send') }}</span>
-              <div class="thread-composer-attach-mode-buttons">
-                <button
-                  class="thread-composer-attach-mode-button"
-                  :class="{ 'is-active': activeInProgressMode === 'steer' }"
-                  type="button"
-                  :disabled="isInteractionDisabled"
-                  @click="setActiveInProgressMode('steer')"
-                >
-                  {{ t('Steer') }}
-                </button>
-                <button
-                  class="thread-composer-attach-mode-button"
-                  :class="{ 'is-active': activeInProgressMode === 'queue' }"
-                  type="button"
-                  :disabled="isInteractionDisabled"
-                  @click="setActiveInProgressMode('queue')"
-                >
-                  {{ t('Queue') }}
-                </button>
-              </div>
-            </div>
-            <div class="thread-composer-attach-separator" />
-            <button
-              v-if="isFastModeSupported"
-              class="thread-composer-attach-setting"
-              type="button"
-              role="switch"
-              :aria-checked="selectedSpeedMode === 'fast'"
-              :aria-label="`${t('Fast mode')} ${selectedSpeedMode === 'fast' ? t('enabled') : t('disabled')}`"
-              :disabled="isSpeedToggleDisabled"
-              @click="onToggleSpeedMode"
-            >
-              <span class="thread-composer-attach-setting-copy">
-                <span class="thread-composer-attach-setting-label">{{ t('Fast mode') }}</span>
-                <span class="thread-composer-attach-setting-description">{{ speedModeDescription }}</span>
-              </span>
-              <span
-                class="thread-composer-attach-switch"
-                :class="{
-                  'is-on': selectedSpeedMode === 'fast',
-                  'is-busy': isUpdatingSpeedMode,
-                  'is-disabled': isSpeedToggleDisabled,
-                }"
-              />
-            </button>
-            <button
-              class="thread-composer-attach-setting"
-              type="button"
-              role="switch"
-              :aria-checked="isPlanModeSelected"
-              :aria-label="isPlanModeSelected ? t('Disable plan mode') : t('Enable plan mode')"
-              :disabled="isComposerConfigDisabled"
-              @click="toggleCollaborationMode"
-            >
-              <span class="thread-composer-attach-setting-copy">
-                <span class="thread-composer-attach-setting-label">{{ t('Plan mode') }}</span>
-                <span class="thread-composer-attach-setting-description">{{ t('Agent proposes a plan before acting') }}</span>
-              </span>
-              <span
-                class="thread-composer-attach-switch"
-                :class="{ 'is-on': isPlanModeSelected }"
-              />
-            </button>
-          </div>
-        </div>
+        <ComposerPermissionDropdown
+          v-show="!isDictationRecording"
+          :active-thread-id="props.activeThreadId"
+          :cwd="props.cwd"
+          :permission-context-ready="props.permissionContextReady"
+          :model-id="props.selectedModel"
+          :disabled="isComposerConfigDisabled"
+          @update:permission-mode="emit('update:permission-mode', $event)"
+          @updating="isUpdatingPermissions = $event"
+          @permission-error="(threadId, error) => emit('permission-error', threadId, error)"
+        />
+        <span v-if="!isDictationRecording && isGoalMode && isGoalAttachAvailable" class="thread-composer-mode-divider" aria-hidden="true" />
+        <button
+          v-if="!isDictationRecording && isGoalMode && isGoalAttachAvailable"
+          class="thread-composer-goal-toggle"
+          type="button"
+          :aria-label="t('Exit goal mode')"
+          :data-tooltip="t('Exit goal mode')"
+          :disabled="isComposerConfigDisabled"
+          @mousedown.prevent
+          @click="clearGoalMode"
+        >
+          <ComposerActionIcon name="goal" class="thread-composer-goal-icon" />
+          <IconCodexXCircleFilled class="thread-composer-goal-exit-icon" aria-hidden="true" />
+          <span class="thread-composer-goal-label">{{ t('Goal') }}</span>
+        </button>
 
         <template v-if="!isDictationRecording">
+          <button
+            v-if="isPlanModeSelected"
+            class="thread-composer-plan-chip"
+            type="button"
+            :aria-label="t('Turn plan mode off')"
+            :data-tooltip="t('Turn plan mode off')"
+            :disabled="isComposerConfigDisabled"
+            @click="toggleCollaborationMode"
+          >
+            <ComposerActionIcon name="plan" />
+            <span>{{ t('Plan mode') }}</span>
+            <IconCodexX class="size-3.5" />
+          </button>
           <ComposerSearchDropdown
-            class="thread-composer-control"
+            :key="draftId"
+            ref="skillDropdownRef"
+            :anchor="composerShellRef"
             :options="skillDropdownOptions"
             :selected-values="selectedSkillPaths"
-            :placeholder="t('Skills')"
             :search-placeholder="t('Search skills and prompts...')"
             :create-label="t('Add new prompt')"
             :allow-remove="true"
             :remove-label="t('Remove prompt')"
-            open-direction="up"
             :disabled="isComposerConfigDisabled"
+            @close="inputRef?.focus()"
             @toggle="onSkillDropdownToggle"
             @create="onCreatePrompt"
             @remove="onRemovePrompt"
@@ -294,146 +264,34 @@
             {{ dictationDurationLabel }}
           </span>
 
-          <span
-            v-if="!isDictationRecording && contextUsageView"
-            class="thread-composer-context-usage"
-            role="group"
-            :aria-label="contextUsageTooltipText"
+          <button
+            v-if="!isDictationRecording && showContextWindowUsage && contextUsageView && !isCompactSuggestionVisible"
+            class="thread-composer-context-ring"
+            type="button"
+            :aria-label="contextUsageView.label"
+            data-tooltip-kind="context"
+            :data-tooltip="contextUsageView.tooltipText"
+            :style="{ '--context-usage-used': contextUsageView.percentUsed + '%' }"
           >
-            <button
-              class="thread-composer-context-ring"
-              type="button"
-              :aria-label="contextUsageTooltipText"
-              :title="contextUsageTooltipText"
-              :style="contextUsageRingStyle"
-            >
-              <span class="thread-composer-context-ring-gauge" aria-hidden="true">
-                <span class="thread-composer-context-ring-core" />
-              </span>
-            </button>
-            <span class="thread-composer-context-popover" role="tooltip">
-              <span class="thread-composer-context-popover-title">{{ t('Background context') }}</span>
-              <span class="thread-composer-context-popover-percent">
-                {{ t('{percent}% used', { percent: contextUsageUsedPercent }) }}
-              </span>
-              <span class="thread-composer-context-popover-line">{{ contextUsageDetailText }}</span>
-              <span class="thread-composer-context-popover-strong">{{ t('Codex automatically compresses background context') }}</span>
+            <span class="thread-composer-context-ring-gauge" aria-hidden="true">
+              <span class="thread-composer-context-ring-core" />
             </span>
-          </span>
+          </button>
 
-          <div
+          <ComposerModelPicker
             v-if="!isDictationRecording"
-            ref="modelReasoningMenuRootRef"
-            class="thread-composer-model-menu-root"
-          >
-            <button
-              class="thread-composer-model-summary-trigger"
-              type="button"
-              :aria-label="composerModelSummaryLabel"
-              :title="composerModelSummaryLabel"
-              :disabled="isComposerConfigDisabled"
-              @click="toggleModelReasoningMenu"
-            >
-              <span class="thread-composer-model-summary-label">{{ composerModelSummaryLabel }}</span>
-              <IconCodexChevron class="thread-composer-model-summary-chevron" />
-            </button>
-
-            <div
-              v-if="isModelReasoningMenuOpen"
-              class="thread-composer-model-menu"
-              @keydown.esc.prevent.stop="closeModelReasoningMenu"
-            >
-              <div
-                ref="modelMenuAnchorRef"
-                class="thread-composer-model-submenu-anchor"
-                @mouseenter="openModelMenuSection('model')"
-              >
-                <button
-                  class="thread-composer-model-menu-option thread-composer-model-row"
-                  type="button"
-                  :disabled="selectableModelOptions.length === 0"
-                  @click="openModelMenuSection('model')"
-                >
-                  <span class="thread-composer-model-row-copy">
-                    <span class="thread-composer-model-row-label">{{ t('Model') }}</span>
-                    <span class="thread-composer-model-row-value">{{ selectedFullModelLabel }}</span>
-                  </span>
-                  <IconCodexChevronRight class="thread-composer-model-row-chevron" />
-                </button>
-
-                <Teleport to="body" :disabled="isMobile">
-                  <div
-                    v-if="activeModelMenuSection === 'model'"
-                    ref="modelSubmenuRef"
-                    class="thread-composer-model-submenu thread-composer-model-submenu--right"
-                    :style="modelSubmenuStyle"
-                  >
-                    <div class="thread-composer-model-menu-title thread-composer-model-submenu-title">{{ t('Model') }}</div>
-                    <button
-                      v-for="option in modelOptions"
-                      :key="option.value"
-                      class="thread-composer-model-menu-option"
-                      :class="{ 'is-selected': option.value === selectedModel }"
-                      type="button"
-                      @click="onModelSelect(option.value)"
-                    >
-                      <span class="thread-composer-model-menu-option-label">{{ option.label }}</span>
-                      <IconCodexCheckMd
-                        v-if="option.value === selectedModel"
-                        class="thread-composer-model-menu-check"
-                      />
-                    </button>
-                    <div v-if="modelOptions.length === 0" class="thread-composer-model-menu-empty">
-                      {{ t('No models available') }}
-                    </div>
-                  </div>
-                </Teleport>
-              </div>
-
-              <div
-                ref="reasoningMenuAnchorRef"
-                class="thread-composer-model-submenu-anchor"
-                @mouseenter="openModelMenuSection('reasoning')"
-              >
-                <button
-                  class="thread-composer-model-menu-option thread-composer-model-row"
-                  type="button"
-                  @click="openModelMenuSection('reasoning')"
-                >
-                  <span class="thread-composer-model-row-copy">
-                    <span class="thread-composer-model-row-label">{{ t('Reasoning effort') }}</span>
-                    <span class="thread-composer-model-row-value">{{ selectedReasoningLabel }}</span>
-                  </span>
-                  <IconCodexChevronRight class="thread-composer-model-row-chevron" />
-                </button>
-
-                <Teleport to="body" :disabled="isMobile">
-                  <div
-                    v-if="activeModelMenuSection === 'reasoning'"
-                    ref="modelSubmenuRef"
-                    class="thread-composer-model-submenu thread-composer-model-submenu--right"
-                    :style="modelSubmenuStyle"
-                  >
-                    <div class="thread-composer-model-menu-title thread-composer-model-submenu-title">{{ t('Reasoning effort') }}</div>
-                    <button
-                      v-for="option in reasoningMenuOptions"
-                      :key="option.value"
-                      class="thread-composer-model-menu-option"
-                      :class="{ 'is-selected': option.value === selectedReasoningEffort }"
-                      type="button"
-                      @click="onReasoningEffortSelect(option.value)"
-                    >
-                      <span class="thread-composer-model-menu-option-label">{{ t(option.label) }}</span>
-                      <IconCodexCheckMd
-                        v-if="option.value === selectedReasoningEffort"
-                        class="thread-composer-model-menu-check"
-                      />
-                    </button>
-                  </div>
-                </Teleport>
-              </div>
-            </div>
-          </div>
+            :key="activeThreadId"
+            ref="modelPickerRef"
+            :models="models"
+            :selected-model="selectedModel"
+            :selected-reasoning-effort="selectedReasoningEffort"
+            :selected-speed-mode="selectedSpeedMode"
+            :is-updating-speed-mode="isUpdatingSpeedMode"
+            :disabled="isComposerConfigDisabled"
+            @model="emit('update:selected-model', $event)"
+            @effort="emit('update:selected-reasoning-effort', $event)"
+            @speed="emit('update:selected-speed-mode', $event)"
+          />
 
           <button
             v-if="isDictationAvailable"
@@ -443,7 +301,7 @@
             }"
             type="button"
             :aria-label="dictationButtonLabel"
-            :title="dictationButtonLabel"
+            :data-tooltip="dictationButtonLabel"
             :disabled="isInteractionDisabled"
             @click="onDictationToggle"
             @pointerdown="onDictationPressStart"
@@ -461,22 +319,35 @@
             v-if="shouldShowStopButton"
             class="thread-composer-stop"
             type="button"
-            :aria-label="isStopPending ? t('Saving thread before stop is available') : t('Stop')"
-            :title="isStopPending ? t('Saving thread before stop is available') : t('Stop')"
-            :disabled="disabled || !activeThreadId || isInterruptingTurn || isStopPending"
+            :aria-label="stopPendingLabel || t('Stop')"
+            :data-tooltip="stopPendingLabel || t('Stop')"
+            :disabled="!canInterruptTurn"
             @click="onInterrupt"
           >
-            <span v-if="isStopPending" class="thread-composer-stop-spinner" aria-hidden="true" />
+            <span v-if="stopPendingLabel" class="thread-composer-stop-spinner" aria-hidden="true" />
             <IconCodexStop v-else class="thread-composer-stop-icon" />
+          </button>
+          <button
+            v-else-if="shouldShowResumeButton"
+            class="thread-composer-resume"
+            type="button"
+            :aria-label="t('Continue conversation')"
+            :data-tooltip="t('Continue conversation')"
+            :disabled="isSubmitting"
+            @mousedown.prevent
+            @click="onResume"
+          >
+            <IconCodexPause class="thread-composer-resume-icon" />
           </button>
           <button
             v-else
             class="thread-composer-submit"
-            :class="{ 'thread-composer-submit--queue': isTurnInProgress && activeInProgressMode === 'queue' }"
+            :class="{ 'thread-composer-submit--queue': !isGoalSubmission && isTurnInProgress && activeInProgressMode === 'queue' }"
             type="button"
-            :aria-label="isTurnInProgress && activeInProgressMode === 'queue' ? t('Queue message') : t('Send message')"
-            :title="isTurnInProgress ? `${t('Send')} ${activeInProgressMode === 'queue' ? t('Queue') : t('Steer')}` : t('Send')"
+            :aria-label="submitLabel"
+            :data-tooltip="imageSubmitHint || submitTitle"
             :disabled="!canSubmit"
+            @mousedown.prevent
             @click="onSubmit(isTurnInProgress ? activeInProgressMode : 'steer')"
           >
             <IconCodexArrowUp class="thread-composer-submit-icon" />
@@ -486,23 +357,26 @@
 
     </div>
     <input
+      :key="'files:' + draftGeneration"
       ref="photoLibraryInputRef"
       class="thread-composer-hidden-input"
       type="file"
       multiple
       :disabled="isInteractionDisabled"
-      @change="onPhotoLibraryChange"
+      @change="onAttachmentPickerChange"
     />
     <input
+      :key="'camera:' + draftGeneration"
       ref="cameraCaptureInputRef"
       class="thread-composer-hidden-input"
       type="file"
       accept="image/*"
       capture="environment"
       :disabled="isInteractionDisabled"
-      @change="onCameraCaptureChange"
+      @change="onAttachmentPickerChange"
     />
     <input
+      :key="'folder:' + draftGeneration"
       ref="folderPickerInputRef"
       class="thread-composer-hidden-input"
       type="file"
@@ -510,76 +384,105 @@
       webkitdirectory
       directory
       :disabled="isInteractionDisabled"
-      @change="onFolderPickerChange"
+      @change="onAttachmentPickerChange"
     />
 
-    <Teleport to="body">
-      <div
-        v-if="previewedImage"
-        class="thread-composer-image-preview"
-        role="dialog"
-        aria-modal="true"
-        :aria-label="t('Selected image')"
-        @click.self="closeImagePreview"
-      >
-        <img
-          class="thread-composer-image-preview-content"
-          :src="previewedImage.url"
-          :alt="previewedImage.name || t('Selected image')"
-        />
-        <button
-          class="thread-composer-image-preview-close"
-          type="button"
-          :aria-label="t('Close image preview')"
-          @click="closeImagePreview"
-        >
-          <IconCodexX class="thread-composer-image-preview-close-icon" />
-        </button>
-      </div>
-    </Teleport>
+    <SketchComposerModal
+      v-if="isSketchComposerOpen"
+      @close="isSketchComposerOpen = false"
+      @attach="onSketchAttached"
+    />
+
+    <OverlayTransition kind="preview">
+      <ThreadImagePreview
+        v-if="previewIndex !== null"
+        :images="previewImages.map(image => image.previewUrl)"
+        :initial-index="previewIndex"
+        :allow-replace="!isInteractionDisabled"
+        @replace="replacePreviewImage"
+        @close="previewIndex = null"
+      />
+    </OverlayTransition>
   </form>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import type {
   CollaborationModeKind,
   CollaborationModeOption,
   ReasoningEffort,
   SpeedMode,
   UiModelOption,
+  UiPersistentTurnStatus,
   UiRateLimitSnapshot,
   UiRateLimitWindow,
   UiThreadTokenUsage,
 } from '../../types/codex'
 import { useDictation } from '../../composables/useDictation'
+import {
+  assignProjectlessDraft, getDraftStorageKey, hasComposerDraftContent, newThreadDraftId,
+  persistDraftForThread, type ComposerDraftSnapshot,
+} from './threadComposerDraft'
+import { isImageFile, useComposerImages } from './useComposerImages'
+import ComposerImageAttachment from './ComposerImageAttachment.vue'
+import ThreadImagePreview from './ThreadImagePreview.vue'
 import { useMobile } from '../../composables/useMobile'
 import { useUiLanguage } from '../../composables/useUiLanguage'
-import { DEFAULT_MODEL_REASONING_EFFORTS } from '../../reasoningEffort.js'
+import OverlayTransition from '../ui/OverlayTransition.vue'
 import {
   createComposerPrompt,
   getComposerPrompts,
   removeComposerPrompt,
-  searchComposerFiles,
   uploadFile,
-  type ComposerFileSuggestion,
   type ComposerPromptInfo,
 } from '../../api/codexGateway'
 import IconTablerMicrophone from '../icons/IconTablerMicrophone.vue'
 import {
   IconCodexArrowUp,
-  IconCodexCheckMd,
-  IconCodexChevron,
-  IconCodexChevronRight,
   IconCodexEdit,
   IconCodexExpand,
   IconCodexExpand2,
   IconCodexFolder,
+  IconCodexPause,
+  IconCodexPlus,
   IconCodexStop,
   IconCodexX,
+  IconCodexXCircleFilled,
 } from '../icons/codex'
 import ComposerSearchDropdown from './ComposerSearchDropdown.vue'
+import ComposerSlashMenu from './ComposerSlashMenu.vue'
+import ComposerStatusDialog from './ComposerStatusDialog.vue'
+import { modelSupportsFastMode, reasoningEffortLabel } from './modelMenuOptions'
+import { moveMenuIndex } from './modelMenuKeyboard'
+import ComposerActionIcon from './ComposerActionIcon.vue'
+import ComposerAddMenu, { type AddAction } from './ComposerAddMenu.vue'
+import { clearComposerMention, readComposerMention, type ComposerMention } from './composerMention'
+import {
+  COMPOSER_SLASH_COMMANDS,
+  findSlashCommands,
+  isSlashCommandAvailable,
+  normalizeSlashRegistry,
+  removeSlashCommandToken,
+  parseGoalCommand,
+  resolveSlashCommand,
+  slashTokenAtCaret,
+  type ComposerSlashCommand,
+} from './slashCommands'
 import { isImeComposingKeydown } from '../../utils/keyboard'
+import ComposerModelPicker from './ComposerModelPicker.vue'
+import {
+  EMPTY_COMPOSER_INPUT_HISTORY_CURSOR,
+  isComposerHistoryCaretEdge,
+  isComposerHistoryCaretBoundary,
+  moveComposerInputHistory,
+  readComposerHistoryPage,
+  type ComposerHistoryMessage,
+  type ComposerHistoryPage,
+  type ComposerInputHistoryCursor,
+} from './composerInputHistory'
+import SketchComposerModal from './SketchComposerModal.vue'
+import ComposerPermissionDropdown from './ComposerPermissionDropdown.vue'
 
 type SkillSourceBadge = {
   badge: string
@@ -589,15 +492,16 @@ type SkillSourceBadge = {
 
 type SkillItem = { name: string; displayName?: string; description: string; path: string; scope?: string; enabled?: boolean }
 type ContextUsageView = {
-  detailText: string
+  label: string
   tooltipText: string
-  percentRemaining: number
   percentUsed: number
 }
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   activeThreadId: string
+  draftId?: string
   cwd?: string
+  permissionContextReady?: boolean
   collaborationModes?: CollaborationModeOption[]
   selectedCollaborationMode: CollaborationModeKind
   models: UiModelOption[]
@@ -607,29 +511,35 @@ const props = defineProps<{
   selectedSpeedMode: SpeedMode
   skills?: SkillItem[]
   threadTokenUsage?: UiThreadTokenUsage | null
+  showContextWindowUsage?: boolean
   codexQuota?: UiRateLimitSnapshot | null
   isTurnInProgress?: boolean
+  isCompactionPending?: boolean
   isStopPending?: boolean
   isInterruptingTurn?: boolean
+  canResumeInterruptedTurn?: boolean
   isUpdatingSpeedMode?: boolean
   disabled?: boolean
-  hasQueueAbove?: boolean
+  persistentTurnStatus?: UiPersistentTurnStatus | null
+  /** Chronological user prompts used by ArrowUp/ArrowDown input history. */
+  sentMessageHistory?: ComposerHistoryMessage[]
+  hasMoreSentMessageHistory?: boolean
+  isLoadingSentMessageHistory?: boolean
+  isSubmitting?: boolean
+  loadOlderSentMessageHistory?: () => Promise<void>
   sendWithEnter?: boolean
   inProgressSubmitMode?: 'steer' | 'queue'
   dictationEnabled?: boolean
   dictationClickToToggle?: boolean
   dictationAutoSend?: boolean
   dictationLanguage?: string
-}>()
+  /** Additional commands contributed by feature modules or integrations. */
+  slashCommands?: ComposerSlashCommand[]
+}>(), { permissionContextReady: true })
 
 export type FileAttachment = { label: string; path: string; fsPath: string }
 
-export type ComposerDraftPayload = {
-  text: string
-  imageUrls: string[]
-  fileAttachments: FileAttachment[]
-  skills: Array<{ name: string; path: string }>
-}
+export type ComposerDraftPayload = ComposerDraftSnapshot
 
 export type SubmitPayload = {
   text: string
@@ -637,32 +547,35 @@ export type SubmitPayload = {
   fileAttachments: FileAttachment[]
   skills: Array<{ name: string; path: string }>
   mode: 'steer' | 'queue'
+  goalMode: boolean
 }
 
 export type ThreadComposerExposed = {
+  assignDraftToProject: (cwd: string) => void
   hydrateDraft: (payload: ComposerDraftPayload) => void
+  clearDraft: (textOnly?: boolean) => void
   appendTextToDraft: (text: string) => void
+  openPromptPicker: () => void
+  openModelPicker: () => void
   getDraftPayload: () => ComposerDraftPayload
   hasUnsavedDraft: () => boolean
 }
 
 const emit = defineEmits<{
   submit: [payload: SubmitPayload]
+  'draft-edited': [draftId: string]
+  command: [command: ComposerSlashCommand]
   interrupt: []
+  resume: []
   'update:selected-collaboration-mode': [mode: CollaborationModeKind]
   'update:selected-model': [modelId: string]
   'update:selected-reasoning-effort': [effort: ReasoningEffort | '']
   'update:selected-speed-mode': [mode: SpeedMode]
+  'update:permission-mode': [overrides: import('../../api/threadPermissions').ThreadPermissionOverrides | undefined]
+  'permission-error': [threadId: string, error: unknown]
 }>()
 const { t } = useUiLanguage()
-
-type SelectedImage = {
-  id: string
-  name: string
-  url: string
-}
-
-type ModelMenuSection = 'model' | 'reasoning'
+type SearchDropdownExposed = { open: () => void }
 
 type FolderUploadGroup = {
   id: string
@@ -679,13 +592,24 @@ type AttachmentBatchStats = {
   failed: number
 }
 
-const CONTEXT_WINDOW_BASELINE_TOKENS = 12000
 const PASTED_TEXT_FILE_THRESHOLD = 2000
 const PROMPT_OPTION_PREFIX = 'prompt:'
 
 const draft = ref('')
-const selectedImages = ref<SelectedImage[]>([])
-const previewedImage = ref<SelectedImage | null>(null)
+const composerInputHistoryCursor = ref<ComposerInputHistoryCursor>({ ...EMPTY_COMPOSER_INPUT_HISTORY_CURSOR })
+let composerInputHistorySnapshot: ComposerHistoryPage | null = null
+let historyPageRequest: symbol | null = null
+let restoringThreadDraft = false
+const {
+  selectedImages, hasIncompleteImages, imageDraft, attachImage, retryImage, removeImage, replaceImages,
+  previewImages, previewIndex, replacePreviewImage,
+} = useComposerImages()
+const imageRow = ref<HTMLElement | null>(null)
+const imageSubmitHint = computed(() => {
+  if (!hasIncompleteImages.value) return ''
+  return selectedImages.value.some(image => image.status === 'failed' || image.status === 'missing')
+    ? t('Retry or remove failed images before sending') : t('Wait for images to upload')
+})
 const selectedSkills = ref<SkillItem[]>([])
 const savedPrompts = ref<ComposerPromptInfo[]>([])
 const fileAttachments = ref<FileAttachment[]>([])
@@ -718,105 +642,54 @@ const {
   },
   onEmpty: () => {
     dictationFeedback.value = props.dictationClickToToggle
-      ? 'No speech detected. Click again after speaking.'
-      : 'No speech detected. Hold the mic and speak.'
+      ? t('No speech detected. Click again after speaking.')
+      : t('No speech detected. Hold the mic and speak.')
   },
   onError: (error) => {
     if (error instanceof DOMException && error.name === 'NotAllowedError') {
-      dictationFeedback.value = 'Microphone access was denied.'
+      dictationFeedback.value = t('Microphone access was denied.')
       return
     }
-    dictationFeedback.value = error instanceof Error ? error.message : 'Dictation failed.'
+    dictationFeedback.value = error instanceof Error ? error.message : t('Dictation failed.')
   },
 })
-const attachMenuRootRef = ref<HTMLElement | null>(null)
+const composerShellRef = ref<HTMLElement | null>(null)
+const addTriggerRef = ref<HTMLButtonElement | null>(null)
 const photoLibraryInputRef = ref<HTMLInputElement | null>(null)
 const cameraCaptureInputRef = ref<HTMLInputElement | null>(null)
 const folderPickerInputRef = ref<HTMLInputElement | null>(null)
 const inputRef = ref<HTMLTextAreaElement | null>(null)
+const skillDropdownRef = ref<SearchDropdownExposed | null>(null)
 const { isMobile } = useMobile()
-const isAttachMenuOpen = ref(false)
-const mentionStartIndex = ref<number | null>(null)
-const mentionQuery = ref('')
-const fileMentionSuggestions = ref<ComposerFileSuggestion[]>([])
-const isFileMentionOpen = ref(false)
-const fileMentionHighlightedIndex = ref(0)
+const isSketchComposerOpen = ref(false)
+const addMenuId = useId()
+const addMenuRef = ref<InstanceType<typeof ComposerAddMenu> | null>(null)
+const mention = ref<ComposerMention | null>(null)
+const isAttachMenuOpen = computed(() => mention.value !== null)
+const slashCommandHighlightedIndex = ref(0)
+const isSlashCommandDismissed = ref(true)
+const slashToken = ref<ReturnType<typeof slashTokenAtCaret>>(null)
+const showPersistentModels = ref(false)
+const isStatusOpen = ref(false)
+const isGoalMode = ref(false)
 const isComposerExpanded = ref(false)
 const isDraftOverflowing = ref(false)
-const modelReasoningMenuRootRef = ref<HTMLElement | null>(null)
-const modelMenuAnchorRef = ref<HTMLElement | null>(null)
-const reasoningMenuAnchorRef = ref<HTMLElement | null>(null)
-const modelSubmenuRef = ref<HTMLElement | null>(null)
-const modelSubmenuStyle = ref<Record<string, string>>({})
-const isModelReasoningMenuOpen = ref(false)
-const activeModelMenuSection = ref<ModelMenuSection | null>(null)
+const modelPickerRef = ref<InstanceType<typeof ComposerModelPicker> | null>(null)
 let composerOverflowMeasurementQueued = false
 const draftGeneration = ref(0)
-let fileMentionSearchToken = 0
-let fileMentionDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let isHoldPressActive = false
 let dragDepth = 0
 let attachmentSessionToken = 0
-const DRAFT_STORAGE_PREFIX = 'codex-web-local.thread-draft.v1.'
-let lastActiveThreadId = ''
+const draftId = computed(() => props.draftId ?? props.activeThreadId)
+let loadedDraftId = ''
+let restoredProjectlessDraft = false
 
-const reasoningEffortLabels: Record<string, string> = {
-  none: 'None',
-  minimal: 'Minimal',
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-  xhigh: 'Extra High',
-  max: 'Max',
-  ultra: 'Ultra',
-}
-
-function formatModelLabel(modelId: string): string {
-  return modelId
-    .trim()
-    .replace(/^gpt/i, 'GPT')
-    .replace(/-mini\b/gi, '-Mini')
-    .replace(/-codex\b/gi, '-Codex')
-}
-
-function readReasoningEffortLabel(effort: ReasoningEffort | ''): string {
-  if (!effort) return reasoningEffortLabels.medium ?? 'Medium'
-  return reasoningEffortLabels[effort]
-    ?? effort.replace(/[-_]+/g, ' ').replace(/\b\w/g, (letter) => letter.toUpperCase())
-}
-
-const selectedModelOption = computed(() =>
-  props.models.find((option) => option.id === props.selectedModel.trim()) ?? null,
-)
-const selectableModelOptions = computed(() => props.models.filter((option) => option.isSelectable))
-function formatModelOptionLabel(option: UiModelOption): string {
-  const label = option.label.trim()
-  return label && label !== option.id ? label : formatModelLabel(option.id)
-}
-
-const reasoningMenuOptions = computed(() => {
-  const efforts = selectedModelOption.value?.reasoningEfforts ?? DEFAULT_MODEL_REASONING_EFFORTS
-  return efforts.map((value) => ({ value, label: readReasoningEffortLabel(value) }))
-})
-const modelOptions = computed(() =>
-  selectableModelOptions.value.map((option) => ({ value: option.id, label: formatModelOptionLabel(option) })),
-)
-const selectedFullModelLabel = computed(() => {
-  const selected = props.selectedModel.trim()
-  if (!selected) return t('Model')
-  return selectedModelOption.value ? formatModelOptionLabel(selectedModelOption.value) : formatModelLabel(selected)
-})
-const selectedCompactModelLabel = computed(() => {
-  const selected = props.selectedModel.trim()
-  if (!selected) return t('Model')
-  const label = selectedModelOption.value ? formatModelOptionLabel(selectedModelOption.value) : formatModelLabel(selected)
-  return label.replace(/^GPT-/i, '')
-})
-const selectedReasoningLabel = computed(() => t(readReasoningEffortLabel(props.selectedReasoningEffort)))
-const composerModelSummaryLabel = computed(() =>
-  `${selectedCompactModelLabel.value} ${selectedReasoningLabel.value}`,
-)
 const isPlanModeSelected = computed(() => props.selectedCollaborationMode === 'plan')
+const goalAttachCommand = computed(() => slashRegistry.value.find((command) => command.id === 'goal') ?? null)
+const isGoalAttachAvailable = computed(() => Boolean(
+  goalAttachCommand.value
+  && isSlashCommandAvailable(goalAttachCommand.value, slashCommandContext.value),
+))
 
 const isPlanModeWaitingForModel = computed(() =>
   props.selectedCollaborationMode === 'plan' && props.selectedModel.trim().length === 0,
@@ -824,6 +697,71 @@ const isPlanModeWaitingForModel = computed(() =>
 const isSelectedModelUnavailable = computed(() => props.isSelectedModelSelectable === false)
 
 const selectedSkillPaths = computed(() => selectedSkills.value.map((s) => s.path))
+const slashCurrentModel = computed(() => props.models.find(model => model.id === props.selectedModel && model.isSelectable))
+const currentSupportsPersistent = computed(() => slashCurrentModel.value?.reasoningEfforts.includes('persistent') === true)
+const persistentModels = computed(() => props.models.filter(model => model.isSelectable && model.reasoningEfforts.includes('persistent')))
+const slashCommandContext = computed(() => ({
+  hasActiveThread: Boolean(props.activeThreadId.trim()) && props.activeThreadId !== '__new-thread__',
+  // The command token itself is not a draft. Restrict chat actions in a longer message.
+  hasDraft: draft.value.trim().length > 0 && !/^\s*\/[^/\s]*\s*$/u.test(draft.value),
+  hasModels: props.models.some(model => model.isSelectable),
+  hasReasoningChoice: (slashCurrentModel.value?.reasoningEfforts.length ?? 0) > 1,
+  supportsPersistent: persistentModels.value.length > 0,
+  supportsFast: modelSupportsFastMode(slashCurrentModel.value),
+  isTurnInProgress: props.isTurnInProgress,
+}))
+const slashRegistry = computed(() => normalizeSlashRegistry(
+  props.slashCommands ?? [],
+  COMPOSER_SLASH_COMMANDS.map(command => {
+    let description = t(command.description)
+    if (command.id === 'plan' && isPlanModeSelected.value) description = t('Turn plan mode off')
+    if (command.id === 'fast' && props.selectedSpeedMode === 'fast') description = t('Return to standard speed')
+    if (command.id === 'reasoning') description = reasoningEffortLabel(props.selectedReasoningEffort)
+    if (command.id === 'compact' && contextUsageView.value) {
+      description = t("Compact this chat's context ({usage}% full)", { usage: contextUsageView.value.percentUsed })
+    }
+    const title = command.id === 'persistent' ? 'Persistent' : t(command.label)
+    return { ...command, title, description }
+  }),
+  savedPrompts.value.map(prompt => ({
+    id: 'custom-prompt:' + prompt.path, name: '/prompts:' + prompt.name,
+    label: 'prompts:' + prompt.name, description: prompt.description,
+    group: 'Prompts', promptPath: prompt.path, searchAliases: [prompt.name],
+  })),
+))
+const visibleSlashCommands = computed<ComposerSlashCommand[]>(() => {
+  if (!slashToken.value || isSlashCommandDismissed.value || isAttachMenuOpen.value) return []
+  if (showPersistentModels.value) {
+    return persistentModels.value.map(model => ({
+      id: 'persistent:' + model.id, modelId: model.id, name: '/persistent',
+      label: model.label || model.id, group: 'Persistent', description: '',
+    }))
+  }
+  return findSlashCommands(slashToken.value.token, slashCommandContext.value, slashRegistry.value)
+})
+const isSlashCommandOpen = computed(() => visibleSlashCommands.value.length > 0)
+const isCompactSuggestionVisible = computed(() => visibleSlashCommands.value.some(command => command.id === 'compact'))
+const selectedComposerCommand = computed(() => {
+  const selected = visibleSlashCommands.value[slashCommandHighlightedIndex.value]
+  if (!selected || slashToken.value?.token !== draft.value.trim()) return null
+  return selected.id === 'goal' || selected.id === 'compact' ? selected : null
+})
+const isGoalSubmission = computed(() => selectedComposerCommand.value
+  ? selectedComposerCommand.value.id === 'goal'
+  : isGoalMode.value || Boolean(parseGoalCommand(draft.value)))
+watch(visibleSlashCommands, (commands, previous) => {
+  const previousId = previous?.[slashCommandHighlightedIndex.value]?.id
+  const retained = previousId ? commands.findIndex(command => command.id === previousId) : -1
+  const startsWithArchive = slashToken.value?.token === '/' && commands[0]?.id === 'archive'
+  slashCommandHighlightedIndex.value = retained >= 0 ? retained : startsWithArchive ? -1 : 0
+})
+watch(draftId, () => {
+  dismissSlashCommands()
+  isStatusOpen.value = false
+})
+watch(isPlanModeSelected, (enabled) => {
+  if (enabled) isGoalMode.value = false
+})
 const skillDropdownOptions = computed(() =>
   [
     ...(props.skills ?? []).map((s) => {
@@ -843,27 +781,34 @@ const skillDropdownOptions = computed(() =>
       label: prompt.name,
       description: prompt.description,
       badge: 'T',
-      badgeLabel: 'Prompt',
+      badgeLabel: t('Prompt'),
       badgeTone: 'prompt' as const,
       removable: true,
     })),
   ],
 )
 
-const canSubmit = computed(() => {
+const isUpdatingPermissions = ref(false)
+const isComposerReadyToSubmit = computed(() => {
+  if (props.isCompactionPending) return false
+  if (hasIncompleteImages.value) return false
+  if (isUpdatingPermissions.value) return false
   if (props.disabled) return false
   if (props.isUpdatingSpeedMode) return false
   if (!props.activeThreadId) return false
   if (isPlanModeWaitingForModel.value) return false
   if (isSelectedModelUnavailable.value) return false
   if (pendingAttachmentCount.value > 0) return false
-  return draft.value.trim().length > 0 || selectedImages.value.length > 0 || fileAttachments.value.length > 0
+  return !folderUploadGroups.value.some((group) => group.isUploading)
 })
+const hasSubmitContent = computed(() =>
+  draft.value.trim().length > 0 || selectedImages.value.length > 0 || fileAttachments.value.length > 0,
+)
+const canSubmit = computed(() => !props.isSubmitting && isComposerReadyToSubmit.value && hasSubmitContent.value)
 const hasUnsavedDraft = computed(() =>
-  draft.value.trim().length > 0
-  || selectedImages.value.length > 0
+  hasSubmitContent.value
+  || isGoalMode.value
   || selectedSkills.value.length > 0
-  || fileAttachments.value.length > 0
   || folderUploadGroups.value.length > 0,
 )
 const standaloneFileAttachments = computed(() => {
@@ -875,24 +820,21 @@ const standaloneFileAttachments = computed(() => {
 })
 const isInteractionDisabled = computed(() => props.disabled || !props.activeThreadId)
 const isComposerConfigDisabled = computed(() => props.disabled || !props.activeThreadId)
-const isFastModeSupported = computed(() => /^gpt-5\.(?:4|5)(?:$|-)/.test(props.selectedModel.trim()))
-const isSpeedToggleDisabled = computed(() =>
-  isInteractionDisabled.value || props.isUpdatingSpeedMode === true,
-)
-const speedModeDescription = computed(() => {
-  if (props.isUpdatingSpeedMode) {
-    return t('Saving speed setting...')
-  }
-  return props.selectedSpeedMode === 'fast'
-    ? t('About 1.5x faster, with credits used at 2x')
-    : t('Default speed with normal credit usage')
-})
 const inProgressMode = computed<'steer' | 'queue'>(() =>
   props.inProgressSubmitMode === 'steer' ? 'steer' : 'queue',
 )
 const activeInProgressMode = ref<'steer' | 'queue'>(inProgressMode.value)
+const submitLabel = computed(() => {
+  if (selectedComposerCommand.value?.id === 'compact') return t('Compact')
+  if (isGoalSubmission.value) return t('Set goal')
+  return props.isTurnInProgress && activeInProgressMode.value === 'queue' ? t('Queue message') : t('Send message')
+})
+const submitTitle = computed(() => {
+  if (isGoalSubmission.value || selectedComposerCommand.value) return submitLabel.value
+  return props.isTurnInProgress ? t('Send') + ' ' + (activeInProgressMode.value === 'queue' ? t('Queue') : t('Steer')) : t('Send')
+})
 const isDictationRecording = computed(() => dictationState.value === 'recording')
-const isDictationAvailable = computed(() => props.dictationEnabled !== false && isDictationSupported.value)
+const isDictationAvailable = computed(() => props.dictationEnabled === true && isDictationSupported.value)
 const dictationButtonLabel = computed(() => {
   if (dictationState.value === 'recording') return t('Stop dictation')
   return props.dictationClickToToggle ? t('Click to dictate') : t('Hold to dictate')
@@ -930,25 +872,32 @@ const dictationDurationLabel = computed(() => {
   return `${minutes}:${String(seconds).padStart(2, '0')}`
 })
 
-const placeholderText = computed(() =>
-  !props.activeThreadId
-    ? t('Select a thread to send a message')
-    : isPlanModeWaitingForModel.value
-      ? t('Loading models for plan mode...')
-      : isSelectedModelUnavailable.value
-        ? t('Choose an available model before sending')
-      : t('Type a message... (@ for files)'),
-)
-const hasSubmitContent = computed(() =>
-  draft.value.trim().length > 0 || selectedImages.value.length > 0 || fileAttachments.value.length > 0,
-)
+const placeholderText = computed(() => {
+  if (!props.activeThreadId) return t('Select a thread to send a message')
+  if (isGoalMode.value) return t('Describe your goal, define measurable outcomes for best results')
+  if (props.isTurnInProgress && props.persistentTurnStatus?.isSleeping) return t('Send a message to wake Codex')
+  if (isPlanModeWaitingForModel.value) return t('Loading models for plan mode...')
+  if (isSelectedModelUnavailable.value) return t('Choose an available model before sending')
+  if (isPlanModeSelected.value) return t('Describe your task to generate a plan...')
+  return props.activeThreadId === '__new-thread__'
+    ? t('Do anything')
+    : t('Work with Codex')
+})
 const shouldShowStopButton = computed(() => props.isTurnInProgress === true && !hasSubmitContent.value)
+const stopPendingLabel = computed(() => {
+  if (props.isCompactionPending) return t('Compacting context')
+  return props.isStopPending ? t('Saving thread before stop is available') : ''
+})
 const canInterruptTurn = computed(() =>
   shouldShowStopButton.value &&
   !props.disabled &&
   Boolean(props.activeThreadId) &&
   props.isInterruptingTurn !== true &&
-  props.isStopPending !== true,
+  !stopPendingLabel.value,
+)
+const shouldShowResumeButton = computed(() =>
+  props.canResumeInterruptedTurn === true && !props.isTurnInProgress && !props.isInterruptingTurn && !props.isStopPending
+  && isComposerReadyToSubmit.value && !hasUnsavedDraft.value && dictationState.value === 'idle' && !isSketchComposerOpen.value,
 )
 const draftLineCount = computed(() => draft.value.split('\n').length)
 const hasExpandedComposerToggle = computed(() =>
@@ -958,12 +907,6 @@ const quotaSummaryText = computed(() => buildQuotaSummaryText(props.codexQuota ?
 const quotaWeeklyRefreshText = computed(() => '')
 const quotaTooltipText = computed(() => buildQuotaTooltipText(props.codexQuota ?? null))
 const contextUsageView = computed(() => buildContextUsageView(props.threadTokenUsage ?? null))
-const contextUsageTooltipText = computed(() => contextUsageView.value?.tooltipText ?? '')
-const contextUsageUsedPercent = computed(() => contextUsageView.value?.percentUsed ?? 0)
-const contextUsageDetailText = computed(() => contextUsageView.value?.detailText ?? '')
-const contextUsageRingStyle = computed(() => ({
-  '--context-usage-used': `${contextUsageUsedPercent.value}%`,
-}))
 
 function formatPlanType(planType: string | null | undefined): string {
   if (!planType || planType === 'unknown') return ''
@@ -1112,69 +1055,50 @@ function formatCompactTokenCount(value: number): string {
   return String(Math.round(value))
 }
 
-function calculateContextPercentRemaining(tokensInContext: number, contextWindow: number): number {
-  // 对齐 Codex 的上下文归一化，避免首轮提示看起来被异常计入大量占用。
-  if (!Number.isFinite(tokensInContext) || !Number.isFinite(contextWindow) || contextWindow <= 0) {
-    return 0
-  }
-  if (contextWindow <= CONTEXT_WINDOW_BASELINE_TOKENS) {
-    const remaining = Math.max(0, contextWindow - Math.max(0, tokensInContext))
-    return Math.max(0, Math.min(100, Math.round((remaining / contextWindow) * 100)))
-  }
-  const effectiveWindow = contextWindow - CONTEXT_WINDOW_BASELINE_TOKENS
-  const used = Math.max(0, tokensInContext - CONTEXT_WINDOW_BASELINE_TOKENS)
-  const remaining = Math.max(0, effectiveWindow - used)
-  return Math.max(0, Math.min(100, Math.round((remaining / effectiveWindow) * 100)))
-}
-
 function buildContextUsageView(
   usage: UiThreadTokenUsage | null,
 ): ContextUsageView | null {
-  if (!usage) return null
+  if (!usage || !Number.isFinite(usage.last.totalTokens)) return null
 
   const contextWindow = usage.modelContextWindow ?? null
   if (typeof contextWindow !== 'number' || !Number.isFinite(contextWindow) || contextWindow <= 0) return null
 
   const tokensInContext = Math.max(0, usage.last.totalTokens)
-  const percentRemaining = calculateContextPercentRemaining(tokensInContext, contextWindow)
-  const percentUsed = Math.max(0, Math.min(100, 100 - percentRemaining))
+  const percentUsed = Math.round(100 * Math.min(tokensInContext, contextWindow) / contextWindow)
   const compactUsed = formatCompactTokenCount(tokensInContext)
   const compactWindow = formatCompactTokenCount(contextWindow)
-  const detailText = t('Used {used} tokens, {total} total', {
+  const label = t('Context window')
+  const detailText = t('{used} / {total} tokens', {
     used: compactUsed,
     total: compactWindow,
   })
   const percentText = t('{percent}% used', { percent: percentUsed })
-  const compressionText = t('Codex automatically compresses background context')
+  const compressionText = t('Codex automatically compacts context')
 
   return {
-    tooltipText: [
-      `${t('Background context')}:`,
-      percentText,
-      detailText,
-      compressionText,
-    ].join('\n'),
-    detailText,
-    percentRemaining,
+    label,
+    tooltipText: [label, percentText, detailText, compressionText].join('\n'),
     percentUsed,
   }
 }
 
 function onSubmit(mode: 'steer' | 'queue' = 'steer'): void {
+  if (hasIncompleteImages.value) return
+  if (isUpdatingPermissions.value) return
   const text = draft.value.trim()
+  const slashCommand = resolveSlashCommand(text, slashRegistry.value) ?? selectedComposerCommand.value
+  if (slashCommand) {
+    executeSlashCommand(slashCommand)
+    return
+  }
   if (!canSubmit.value) return
+  historyPageRequest = null
   emit('submit', {
+    ...getCurrentDraftPayload(),
     text,
-    imageUrls: selectedImages.value.map((image) => image.url),
-    fileAttachments: [...fileAttachments.value],
-    skills: selectedSkills.value.map((s) => ({ name: s.name, path: s.path })),
     mode,
+    goalMode: isGoalMode.value,
   })
-  clearPersistedDraftForThread(props.activeThreadId)
-  clearDraftState()
-  isComposerExpanded.value = false
-  folderUploadGroups.value = []
-  isAttachMenuOpen.value = false
   closeFileMention()
   if (isMobile.value) {
     inputRef.value?.blur()
@@ -1183,19 +1107,99 @@ function onSubmit(mode: 'steer' | 'queue' = 'steer'): void {
   nextTick(() => inputRef.value?.focus())
 }
 
+function dismissSlashCommands(): void {
+  isSlashCommandDismissed.value = true
+  slashToken.value = null
+  showPersistentModels.value = false
+}
+
+function executeSlashCommand(command: ComposerSlashCommand): void {
+  if (isInteractionDisabled.value || isUpdatingPermissions.value) return
+
+  if (!isSlashCommandAvailable(command, slashCommandContext.value)) {
+    dictationFeedback.value = command.requiresThread && !slashCommandContext.value.hasActiveThread
+      ? t('This command requires an open conversation.')
+      : t('This command is unavailable here.')
+    return
+  }
+
+  if (command.id === 'persistent' && !currentSupportsPersistent.value) {
+    inputRef.value?.focus()
+    slashToken.value ??= slashTokenAtCaret(draft.value, draft.value.trimEnd().length)
+    isSlashCommandDismissed.value = false
+    showPersistentModels.value = true
+    return
+  }
+
+  const range = slashToken.value
+  if (range && draft.value.slice(range.from, range.to) !== range.token) return dismissSlashCommands()
+  if (command.id === 'goal') {
+    const hasObjective = command.goalObjective !== undefined
+    if (hasObjective && !canSubmit.value) return
+    isGoalMode.value = !hasObjective
+    if (isPlanModeSelected.value) emit('update:selected-collaboration-mode', 'default')
+    if (hasObjective) {
+      resetComposerHistory()
+      dismissSlashCommands()
+      closeFileMention()
+      emit('command', command)
+      return
+    } else if (range) {
+      draft.value = draft.value.slice(0, range.from) + draft.value.slice(range.to)
+    } else {
+      draft.value = draft.value.replace(/^\s*\/goal(?:\s+|$)/iu, '')
+    }
+    resetComposerHistory()
+    dismissSlashCommands()
+    closeFileMention()
+    persistDraftForThread(draftId.value, getCurrentDraftPayload())
+    void nextTick(() => inputRef.value?.focus())
+    return
+  }
+  // Only remove the chosen token. Commands such as /model work mid-message.
+  const prompt = command.promptPath ? savedPrompts.value.find(row => row.path === command.promptPath) : null
+  const insert = prompt?.content ?? ''
+  draft.value = range ? draft.value.slice(0, range.from) + insert + draft.value.slice(range.to)
+    : insert + removeSlashCommandToken(draft.value)
+  dismissSlashCommands()
+  closeFileMention()
+  persistDraftForThread(draftId.value, getCurrentDraftPayload())
+  if (range) {
+    const caret = range.from + insert.length
+    void nextTick(() => inputRef.value?.setSelectionRange(caret, caret))
+  }
+  if (prompt) return
+  if (command.modelId) {
+    emit('update:selected-model', command.modelId)
+    emit('update:selected-reasoning-effort', 'persistent')
+    return
+  }
+  switch (command.id) {
+    case 'status': isStatusOpen.value = true; break
+    case 'prompt': void nextTick(openPromptPicker); break
+    case 'sketch': openSketchComposer(); break
+    case 'model': modelPickerRef.value?.open('models'); break
+    case 'reasoning': modelPickerRef.value?.open('reasoning'); break
+    default: emit('command', command)
+  }
+}
+
+function openPromptPicker(): void {
+  skillDropdownRef.value?.open()
+}
+
 function setActiveInProgressMode(mode: 'steer' | 'queue'): void {
   activeInProgressMode.value = mode
 }
 
 function replaceDraftState(payload: ComposerDraftPayload): void {
   draftGeneration.value += 1
-  previewedImage.value = null
+  resetComposerHistory()
+  isSketchComposerOpen.value = false
+  resetDragState()
   draft.value = payload.text
-  selectedImages.value = payload.imageUrls.map((url, index) => ({
-    id: `queued-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 8)}`,
-    name: `Image ${index + 1}`,
-    url,
-  }))
+  isGoalMode.value = payload.goalMode === true
+  replaceImages(payload)
   selectedSkills.value = payload.skills.map((skill) => (
     (props.skills ?? []).find((item) => item.path === skill.path)
     ?? { name: skill.name, displayName: undefined, description: '', path: skill.path }
@@ -1205,7 +1209,6 @@ function replaceDraftState(payload: ComposerDraftPayload): void {
   dictationFeedback.value = ''
   attachmentBatchStats.value = null
   pendingAttachmentCount.value = 0
-  isAttachMenuOpen.value = false
   closeFileMention()
   attachmentSessionToken += 1
 }
@@ -1216,12 +1219,20 @@ function clearDraftState(): void {
     imageUrls: [],
     fileAttachments: [],
     skills: [],
+    goalMode: false,
   })
   isComposerExpanded.value = false
 }
 
-function getDraftStorageKey(threadId: string): string {
-  return `${DRAFT_STORAGE_PREFIX}${threadId}`
+function clearDraft(textOnly = false): void {
+  if (textOnly) {
+    draft.value = ''
+    isGoalMode.value = false
+    persistDraftForThread(draftId.value, getCurrentDraftPayload())
+    return
+  }
+  clearPersistedDraftForThread(draftId.value)
+  clearDraftState()
 }
 
 function loadPersistedDraftForThread(threadId: string): ComposerDraftPayload | null {
@@ -1238,13 +1249,16 @@ function loadPersistedDraftForThread(threadId: string): ComposerDraftPayload | n
         imageUrls: [],
         fileAttachments: [],
         skills: [],
+        goalMode: false,
       }
     }
     return {
       text: typeof parsed.text === 'string' ? parsed.text : '',
+      goalMode: parsed.goalMode === true,
       imageUrls: Array.isArray(parsed.imageUrls)
         ? parsed.imageUrls.filter((url): url is string => typeof url === 'string')
         : [],
+      incompleteImages: parsed.incompleteImages,
       fileAttachments: Array.isArray(parsed.fileAttachments)
         ? parsed.fileAttachments.filter((attachment): attachment is FileAttachment => (
           Boolean(attachment)
@@ -1266,25 +1280,6 @@ function loadPersistedDraftForThread(threadId: string): ComposerDraftPayload | n
   }
 }
 
-function persistDraftForThread(threadId: string, payload: ComposerDraftPayload): void {
-  if (typeof window === 'undefined') return
-  const normalizedThreadId = threadId.trim()
-  if (!normalizedThreadId) return
-  try {
-    const hasContent = payload.text.trim().length > 0
-      || payload.imageUrls.length > 0
-      || payload.fileAttachments.length > 0
-      || payload.skills.length > 0
-    if (hasContent) {
-      window.localStorage.setItem(getDraftStorageKey(normalizedThreadId), JSON.stringify(payload))
-      return
-    }
-    window.localStorage.removeItem(getDraftStorageKey(normalizedThreadId))
-  } catch {
-    // Ignore localStorage failures (quota/private mode).
-  }
-}
-
 function clearPersistedDraftForThread(threadId: string): void {
   persistDraftForThread(threadId, {
     text: '',
@@ -1297,7 +1292,8 @@ function clearPersistedDraftForThread(threadId: string): void {
 function getCurrentDraftPayload(): ComposerDraftPayload {
   return {
     text: draft.value,
-    imageUrls: selectedImages.value.map((image) => image.url),
+    goalMode: isGoalMode.value,
+    ...imageDraft.value,
     fileAttachments: fileAttachments.value.map((attachment) => ({ ...attachment })),
     skills: selectedSkills.value.map((skill) => ({ name: skill.name, path: skill.path })),
   }
@@ -1308,22 +1304,9 @@ function onInterrupt(): void {
   emit('interrupt')
 }
 
-function syncComposerInputHeight(): void {
-  const input = inputRef.value
-  if (!input) return
-
-  if (isComposerExpanded.value) {
-    input.style.height = ''
-    input.style.overflowY = 'auto'
-    return
-  }
-
-  input.style.height = 'auto'
-  const viewportHeight = typeof window === 'undefined' ? 800 : window.innerHeight
-  const maxHeight = Math.max(120, Math.floor(viewportHeight * 0.25))
-  const nextHeight = Math.min(input.scrollHeight, maxHeight)
-  input.style.height = `${nextHeight}px`
-  input.style.overflowY = input.scrollHeight > maxHeight + 2 ? 'auto' : 'hidden'
+function onResume(): void {
+  if (!shouldShowResumeButton.value || props.isSubmitting) return
+  emit('resume')
 }
 
 function updateComposerOverflowState(): void {
@@ -1332,8 +1315,25 @@ function updateComposerOverflowState(): void {
     isDraftOverflowing.value = false
     return
   }
-  syncComposerInputHeight()
-  isDraftOverflowing.value = input.scrollHeight > input.clientHeight + 2
+
+  if (isComposerExpanded.value) {
+    input.style.height = ''
+    input.style.overflowY = 'auto'
+    isDraftOverflowing.value = false
+    return
+  }
+
+  // Measure once at the natural height. Reading again after writing the
+  // new height forces a second layout for each keystroke.
+  input.style.height = 'auto'
+  const viewportHeight = typeof window === 'undefined' ? 800 : window.innerHeight
+  const maxHeight = Math.max(52, Math.floor(viewportHeight * 0.25)) // Match min-h-[52px] and max-h-[25vh].
+  const scrollHeight = input.scrollHeight
+  const overflowing = scrollHeight > maxHeight + 2
+  const nextHeight = Math.min(scrollHeight, maxHeight)
+  input.style.height = `${nextHeight}px`
+  input.style.overflowY = overflowing ? 'auto' : 'hidden'
+  isDraftOverflowing.value = overflowing
 }
 
 function queueComposerOverflowMeasurement(): void {
@@ -1348,64 +1348,20 @@ function queueComposerOverflowMeasurement(): void {
 function toggleComposerExpanded(): void {
   if (isInteractionDisabled.value) return
   isComposerExpanded.value = !isComposerExpanded.value
-  queueComposerOverflowMeasurement()
   void nextTick(() => inputRef.value?.focus())
 }
 
-function onModelSelect(value: string): void {
-  emit('update:selected-model', value)
-  closeModelReasoningMenu()
-}
-
 function toggleCollaborationMode(): void {
+  if (isPlanModeSelected.value) isGoalMode.value = false
   emit('update:selected-collaboration-mode', isPlanModeSelected.value ? 'default' : 'plan')
+  void nextTick(() => inputRef.value?.focus())
 }
 
-function onReasoningEffortSelect(value: string): void {
-  emit('update:selected-reasoning-effort', value as ReasoningEffort)
-  closeModelReasoningMenu()
-}
-
-function toggleModelReasoningMenu(): void {
-  if (isComposerConfigDisabled.value) return
-  isModelReasoningMenuOpen.value = !isModelReasoningMenuOpen.value
-  if (!isModelReasoningMenuOpen.value) {
-    activeModelMenuSection.value = null
-  }
-}
-
-function closeModelReasoningMenu(): void {
-  isModelReasoningMenuOpen.value = false
-  activeModelMenuSection.value = null
-}
-
-function openModelMenuSection(section: ModelMenuSection): void {
-  if (section === 'model' && selectableModelOptions.value.length === 0) return
-  activeModelMenuSection.value = section
-  void nextTick(updateModelSubmenuPosition)
-}
-
-function updateModelSubmenuPosition(): void {
-  if (isMobile.value || !activeModelMenuSection.value) {
-    modelSubmenuStyle.value = {}
-    return
-  }
-  const anchor = activeModelMenuSection.value === 'model'
-    ? modelMenuAnchorRef.value
-    : reasoningMenuAnchorRef.value
-  if (!anchor) return
-  const anchorRect = anchor.getBoundingClientRect()
-  const submenuHeight = modelSubmenuRef.value?.getBoundingClientRect().height ?? 0
-  const top = Math.max(8, Math.min(anchorRect.bottom - submenuHeight, window.innerHeight - submenuHeight - 8))
-  modelSubmenuStyle.value = {
-    left: `${anchorRect.right + 8}px`,
-    top: `${top}px`,
-  }
-}
-
-function onToggleSpeedMode(): void {
-  if (isSpeedToggleDisabled.value) return
-  emit('update:selected-speed-mode', props.selectedSpeedMode === 'fast' ? 'standard' : 'fast')
+function clearGoalMode(): void {
+  if (isInteractionDisabled.value) return
+  isGoalMode.value = false
+  persistDraftForThread(draftId.value, getCurrentDraftPayload())
+  void nextTick(() => inputRef.value?.focus())
 }
 
 function onDictationToggle(): void {
@@ -1459,8 +1415,62 @@ function onDictationPressEnd(): void {
 }
 
 function toggleAttachMenu(): void {
+  const input = inputRef.value
+  if (!input || isInteractionDisabled.value) return
+  if (mention.value?.trigger === '+') {
+    closeFileMention()
+    return
+  }
+  resetComposerHistory()
+  isSlashCommandDismissed.value = true
+  const from = input.selectionStart
+  input.setSelectionRange(from, from)
+  mention.value = { trigger: '+', from, to: from, query: '' }
+  if (isMobile.value && window.matchMedia('(pointer: coarse)').matches) input.blur()
+  else input.focus()
+}
+
+function onAddAction(action: AddAction, path?: string): void {
   if (isInteractionDisabled.value) return
-  isAttachMenuOpen.value = !isAttachMenuOpen.value
+  const range = mention.value
+  closeFileMention()
+  if (range) {
+    draft.value = clearComposerMention(draft.value, range)
+    void nextTick(() => inputRef.value?.setSelectionRange(range.from, range.from))
+  }
+  switch (action) {
+    case 'files': return triggerPhotoLibrary()
+    case 'folder': return triggerFolderPicker()
+    case 'camera': return triggerCameraCapture()
+    case 'goal':
+      if (isGoalAttachAvailable.value && goalAttachCommand.value) {
+        isGoalMode.value = true
+        if (isPlanModeSelected.value) emit('update:selected-collaboration-mode', 'default')
+        persistDraftForThread(draftId.value, getCurrentDraftPayload())
+      }
+      break
+    case 'plan': return toggleCollaborationMode()
+    case 'sketch': return openSketchComposer()
+    case 'skills': return openPromptPicker()
+    case 'mode':
+      setActiveInProgressMode(activeInProgressMode.value === 'queue' ? 'steer' : 'queue')
+      break
+    case 'mention':
+      if (path) addFileAttachment(path)
+      break
+  }
+  void nextTick(() => inputRef.value?.focus())
+}
+
+function openSketchComposer(): void {
+  closeFileMention()
+  isSketchComposerOpen.value = true
+}
+
+function onSketchAttached(file: File): void {
+  if (!isSketchComposerOpen.value) return
+  attachIncomingFiles([file])
+  isSketchComposerOpen.value = false
 }
 
 function triggerPhotoLibrary(): void {
@@ -1473,21 +1483,6 @@ function triggerCameraCapture(): void {
 
 function triggerFolderPicker(): void {
   folderPickerInputRef.value?.click()
-}
-
-function removeImage(id: string): void {
-  if (previewedImage.value?.id === id) {
-    closeImagePreview()
-  }
-  selectedImages.value = selectedImages.value.filter((image) => image.id !== id)
-}
-
-function openImagePreview(image: SelectedImage): void {
-  previewedImage.value = image
-}
-
-function closeImagePreview(): void {
-  previewedImage.value = null
 }
 
 function removeSkill(path: string): void {
@@ -1531,18 +1526,13 @@ function addFileAttachment(filePath: string, customLabel?: string): void {
   fileAttachments.value = [...fileAttachments.value, { label, path: normalized, fsPath: normalized }]
 }
 
-function isImageFile(file: File): boolean {
-  if (file.type.startsWith('image/')) return true
-  return /\.(png|jpe?g|gif|webp)$/i.test(file.name)
-}
-
 function normalizeSelectedFiles(files: FileList | File[] | null | undefined): File[] {
   if (!files) return []
   return Array.from(files)
 }
 
 function formatAttachmentFileCount(count: number): string {
-  return count === 1 ? '1 file' : `${count} files`
+  return count === 1 ? t('1 file') : t('{count} files', { count })
 }
 
 function beginAttachmentWork(sessionToken: number): boolean {
@@ -1580,26 +1570,6 @@ function recordAttachmentBatchResult(result: 'success' | 'failure'): void {
   }
 }
 
-function createAttachmentId(): string {
-  return `${Date.now()}-${Math.random().toString(36).slice(2)}`
-}
-
-function createPastedImageName(file: File): string {
-  const now = new Date()
-  const timestamp = [
-    now.getFullYear(),
-    String(now.getMonth() + 1).padStart(2, '0'),
-    String(now.getDate()).padStart(2, '0'),
-    String(now.getHours()).padStart(2, '0'),
-    String(now.getMinutes()).padStart(2, '0'),
-    String(now.getSeconds()).padStart(2, '0'),
-  ].join('-')
-  const ext = file.type.startsWith('image/')
-    ? file.type.slice('image/'.length).replace(/[^a-z0-9]+/gi, '') || 'png'
-    : 'png'
-  return `pasted-image-${timestamp}.${ext}`
-}
-
 function createPastedTextFileName(): string {
   const now = new Date()
   const timestamp = [
@@ -1611,42 +1581,6 @@ function createPastedTextFileName(): string {
     String(now.getSeconds()).padStart(2, '0'),
   ].join('-')
   return `pasted-text-${timestamp}.txt`
-}
-
-function ensureFileName(file: File): File {
-  if (file.name.trim()) return file
-  return new File([file], createPastedImageName(file), {
-    type: file.type || 'image/png',
-    lastModified: Date.now(),
-  })
-}
-
-async function attachImageFile(file: File, sessionToken: number): Promise<void> {
-  if (!beginAttachmentWork(sessionToken)) return
-  try {
-    const normalizedFile = ensureFileName(file)
-    const serverPath = await uploadFile(normalizedFile)
-    if (sessionToken !== attachmentSessionToken) return
-    if (!serverPath) {
-      recordAttachmentBatchResult('failure')
-      return
-    }
-    selectedImages.value = [
-      ...selectedImages.value,
-      {
-        id: createAttachmentId(),
-        name: normalizedFile.name,
-        url: `/codex-local-image?path=${encodeURIComponent(serverPath)}`,
-      },
-    ]
-    recordAttachmentBatchResult('success')
-  } catch {
-    if (sessionToken === attachmentSessionToken) {
-      recordAttachmentBatchResult('failure')
-    }
-  } finally {
-    finishAttachmentWork(sessionToken)
-  }
 }
 
 async function attachUploadedFile(file: File, sessionToken: number): Promise<void> {
@@ -1671,18 +1605,15 @@ async function attachUploadedFile(file: File, sessionToken: number): Promise<voi
 
 function attachIncomingFiles(files: FileList | File[] | null | undefined): void {
   const normalizedFiles = normalizeSelectedFiles(files)
-  if (normalizedFiles.length === 0) return
-  beginAttachmentBatch(normalizedFiles.length)
-  isAttachMenuOpen.value = false
+  if (isInteractionDisabled.value || normalizedFiles.length === 0) return
   closeFileMention()
-  const sessionToken = attachmentSessionToken
-  for (const file of normalizedFiles) {
-    if (isImageFile(file)) {
-      void attachImageFile(file, sessionToken)
-    } else {
-      void attachUploadedFile(file, sessionToken)
-    }
-  }
+  const documents = normalizedFiles.filter(file => !isImageFile(file))
+  beginAttachmentBatch(documents.length)
+  for (const file of documents) void attachUploadedFile(file, attachmentSessionToken)
+  for (const file of normalizedFiles.filter(isImageFile)) attachImage(file)
+  void nextTick(() => {
+    if (imageRow.value) imageRow.value.scrollLeft = imageRow.value.scrollWidth
+  })
 }
 
 function resetDragState(): void {
@@ -1722,9 +1653,11 @@ async function addFolderFiles(files: FileList | null): Promise<void> {
   }
 
   for (const file of rows) {
+    if (!folderUploadGroups.value.some((group) => group.id === groupId)) return
     try {
       const serverPath = await uploadFile(file)
       if (generation !== draftGeneration.value) return
+      if (!folderUploadGroups.value.some((group) => group.id === groupId)) return
       if (serverPath) {
         const relativePath = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name
         addFileAttachment(serverPath, relativePath)
@@ -1744,29 +1677,14 @@ async function addFolderFiles(files: FileList | null): Promise<void> {
   updateGroup((group) => ({ ...group, isUploading: false }))
 }
 
-function clearInputValue(inputRefEl: HTMLInputElement | null): void {
-  if (inputRefEl) inputRefEl.value = ''
-}
-
-function onPhotoLibraryChange(event: Event): void {
+function onAttachmentPickerChange(event: Event): void {
   const input = event.target as HTMLInputElement | null
-  attachIncomingFiles(input?.files ?? null)
-  clearInputValue(input)
-  isAttachMenuOpen.value = false
-}
-
-function onCameraCaptureChange(event: Event): void {
-  const input = event.target as HTMLInputElement | null
-  attachIncomingFiles(input?.files ?? null)
-  clearInputValue(input)
-  isAttachMenuOpen.value = false
-}
-
-function onFolderPickerChange(event: Event): void {
-  const input = event.target as HTMLInputElement | null
-  void addFolderFiles(input?.files ?? null)
-  clearInputValue(input)
-  isAttachMenuOpen.value = false
+  if (!input) return
+  if (!isInteractionDisabled.value) {
+    if (input === folderPickerInputRef.value) void addFolderFiles(input.files)
+    else if (input === photoLibraryInputRef.value || input === cameraCaptureInputRef.value) attachIncomingFiles(input.files)
+  }
+  input.value = ''
 }
 
 function onInputDragEnter(event: DragEvent): void {
@@ -1809,34 +1727,58 @@ function onWindowDragCleanup(): void {
 function onInputPaste(event: ClipboardEvent): void {
   if (isInteractionDisabled.value) return
   const plainText = event.clipboardData?.getData('text/plain') ?? ''
-  if (plainText.length >= PASTED_TEXT_FILE_THRESHOLD) {
+  const imageFiles = Array.from(event.clipboardData?.files ?? []).filter(isImageFile)
+  if (imageFiles.length === 0) {
+    for (const item of Array.from(event.clipboardData?.items ?? [])) {
+      const file = item.kind === 'file' ? item.getAsFile() : null
+      if (file && isImageFile(file)) imageFiles.push(file)
+    }
+  }
+  const input = inputRef.value
+  const isLongGoalPaste = isGoalMode.value || (plainText.length >= PASTED_TEXT_FILE_THRESHOLD && input
+    && parseGoalCommand(input.value.slice(0, input.selectionStart) + plainText + input.value.slice(input.selectionEnd)))
+  if (plainText.length >= PASTED_TEXT_FILE_THRESHOLD && !isLongGoalPaste) {
     event.preventDefault()
     const textFile = new File([plainText], createPastedTextFileName(), {
       type: 'text/plain',
       lastModified: Date.now(),
     })
-    attachIncomingFiles([textFile])
+    attachIncomingFiles([textFile, ...imageFiles])
     return
   }
-  const items = Array.from(event.clipboardData?.items ?? [])
-  if (items.length === 0) return
-  const hasPlainText = plainText.length > 0
-  const imageFiles = items
-    .filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
-    .map((item) => item.getAsFile())
-    .filter((file): file is File => file instanceof File)
   if (imageFiles.length === 0) return
-  if (!hasPlainText) {
+  if (!plainText) {
     event.preventDefault()
   }
   attachIncomingFiles(imageFiles)
 }
 
-function onInputChange(): void {
+function resetComposerHistory(): void {
+  historyPageRequest = null
+  composerInputHistoryCursor.value = { ...EMPTY_COMPOSER_INPUT_HISTORY_CURSOR }
+  composerInputHistorySnapshot = null
+}
+
+function onDraftEdit(): void {
+  historyPageRequest = null
+  if (!restoringThreadDraft) emit('draft-edited', draftId.value)
+}
+
+function onInputChange(event?: Event): void {
+  resetComposerHistory()
+  const input = inputRef.value
+  slashToken.value = input && !restoringThreadDraft && !parseGoalCommand(input.value)?.objective
+    ? slashTokenAtCaret(input.value, input.selectionStart, input.selectionEnd)
+    : null
+  isSlashCommandDismissed.value = !slashToken.value
+  showPersistentModels.value = false
+  slashCommandHighlightedIndex.value = -1
   if (dictationFeedback.value) {
     dictationFeedback.value = ''
   }
-  queueComposerOverflowMeasurement()
+  // v-model defers draft changes during IME composition. All other changes
+  // are already measured by the draft watcher, including programmatic edits.
+  if (event && 'isComposing' in event && event.isComposing) queueComposerOverflowMeasurement()
   updateFileMentionState()
 }
 
@@ -1846,44 +1788,43 @@ function onInputKeydown(event: KeyboardEvent): void {
     return
   }
 
-  if (isFileMentionOpen.value) {
+  if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'u') {
+    event.preventDefault()
+    onAddAction('files')
+    return
+  }
+  if (addMenuRef.value?.handleKey(event)) return
+
+  if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && handleComposerInputHistory(event)) {
+    return
+  }
+
+  if (isSlashCommandOpen.value) {
     if (event.key === 'Escape') {
       event.preventDefault()
-      closeFileMention()
+      event.stopPropagation()
+      if (showPersistentModels.value) showPersistentModels.value = false
+      else dismissSlashCommands()
       return
     }
-    if (event.key === 'ArrowDown') {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
-      if (fileMentionSuggestions.value.length > 0) {
-        fileMentionHighlightedIndex.value =
-          (fileMentionHighlightedIndex.value + 1) % fileMentionSuggestions.value.length
-      }
+      slashCommandHighlightedIndex.value = moveMenuIndex(slashCommandHighlightedIndex.value,
+        event.key === 'ArrowDown' ? 1 : -1, visibleSlashCommands.value.length)
       return
     }
-    if (event.key === 'ArrowUp') {
+    if (!event.shiftKey && (event.key === 'Enter' || event.key === 'Tab')) {
       event.preventDefault()
-      if (fileMentionSuggestions.value.length > 0) {
-        const size = fileMentionSuggestions.value.length
-        fileMentionHighlightedIndex.value = (fileMentionHighlightedIndex.value + size - 1) % size
-      }
-      return
-    }
-    if (event.key === 'Enter' || event.key === 'Tab') {
-      event.preventDefault()
-      const selected = fileMentionSuggestions.value[fileMentionHighlightedIndex.value]
-      if (selected) {
-        applyFileMention(selected)
-      } else {
-        closeFileMention()
-      }
+      const command = visibleSlashCommands.value[slashCommandHighlightedIndex.value]
+      if (command) executeSlashCommand(command)
       return
     }
   }
 
-  if (event.key === 'Escape' && canInterruptTurn.value) {
+  if (event.key === 'Escape' && isStatusOpen.value) {
     event.preventDefault()
     event.stopPropagation()
-    onInterrupt()
+    isStatusOpen.value = false
     return
   }
 
@@ -1897,85 +1838,145 @@ function onInputKeydown(event: KeyboardEvent): void {
   }
 }
 
+function isCaretAtHistoryBoundary(event: KeyboardEvent): boolean {
+  const input = event.currentTarget instanceof HTMLTextAreaElement
+    ? event.currentTarget
+    : inputRef.value
+  if (!input) return false
+  return isComposerHistoryCaretBoundary(
+    draft.value,
+    input.selectionStart,
+    input.selectionEnd,
+    event.key as 'ArrowUp' | 'ArrowDown',
+  )
+}
+
+function isCaretAtHistoryEdge(event: KeyboardEvent): boolean {
+  const input = event.currentTarget instanceof HTMLTextAreaElement
+    ? event.currentTarget
+    : inputRef.value
+  return Boolean(input && isComposerHistoryCaretEdge(
+    draft.value,
+    input.selectionStart,
+    input.selectionEnd,
+  ))
+}
+
+function handleComposerInputHistory(event: KeyboardEvent): boolean {
+  if (modelPickerRef.value?.isOpen || isAttachMenuOpen.value || isSketchComposerOpen.value) return false
+  if (isSlashCommandOpen.value) return false
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false
+  if (composerInputHistoryCursor.value.index < 0) {
+    if (!isCaretAtHistoryBoundary(event)) return false
+  } else if (!isCaretAtHistoryEdge(event)) {
+    return false
+  }
+  const isStartingHistory = composerInputHistoryCursor.value.index < 0
+  const direction = event.key === 'ArrowUp' ? -1 : 1
+  if (isStartingHistory && direction > 0) return false
+  const cursor = composerInputHistoryCursor.value
+  const page = isStartingHistory || (cursor.index === 0 && direction < 0)
+    ? readComposerHistoryPage(props.sentMessageHistory, composerInputHistorySnapshot)
+    : composerInputHistorySnapshot
+  if (!page) return false
+  const offset = isStartingHistory ? 0 : page.texts.length - (composerInputHistorySnapshot?.texts.length ?? 0)
+  if (direction < 0 && (page.texts.length === 0 || cursor.index + offset === 0)
+      && props.hasMoreSentMessageHistory && props.loadOlderSentMessageHistory) {
+    event.preventDefault()
+    if (!historyPageRequest && props.isLoadingSentMessageHistory !== true) {
+      void loadOlderComposerInputHistory()
+    }
+    return true
+  }
+  const result = moveComposerInputHistory(
+    page.texts,
+    draft.value,
+    { ...cursor, index: cursor.index + offset },
+    direction,
+  )
+  if (!result.handled) return false
+  event.preventDefault()
+  applyComposerHistory(page, result.draft, result.cursor)
+  return true
+}
+
+function applyComposerHistory(page: ComposerHistoryPage, text: string, cursor: ComposerInputHistoryCursor): void {
+  historyPageRequest = null
+  composerInputHistorySnapshot = cursor.index < 0 ? null : page
+  draft.value = text
+  composerInputHistoryCursor.value = cursor
+  void nextTick(() => {
+    const input = inputRef.value
+    if (!input || document.activeElement !== input) return
+    const caret = input.value.length
+    input.setSelectionRange(caret, caret)
+  })
+}
+
+async function loadOlderComposerInputHistory(): Promise<void> {
+  const loadOlder = props.loadOlderSentMessageHistory
+  const input = inputRef.value
+  if (!loadOlder || historyPageRequest || !input) return
+  const request = Symbol()
+  historyPageRequest = request
+  const caret = input.selectionStart
+  try {
+    await loadOlder()
+    await nextTick()
+    if (historyPageRequest !== request || document.activeElement !== input
+      || input.selectionStart !== caret || input.selectionEnd !== caret) return
+    const page = readComposerHistoryPage(props.sentMessageHistory, composerInputHistorySnapshot)
+    const nextIndex = page.texts.length - (composerInputHistorySnapshot?.texts.length ?? 0) - 1
+    const nextMessage = page.texts[nextIndex]
+    if (nextMessage === undefined) return
+    const draftBeforeHistory = composerInputHistorySnapshot ? composerInputHistoryCursor.value.draftBeforeHistory : draft.value
+    applyComposerHistory(page, nextMessage, { index: nextIndex, draftBeforeHistory })
+  } catch {
+    // Keep the current composer text and cursor when older history fails to load.
+  } finally {
+    if (historyPageRequest === request) historyPageRequest = null
+  }
+}
+
 function closeFileMention(): void {
-  isFileMentionOpen.value = false
-  mentionStartIndex.value = null
-  mentionQuery.value = ''
-  fileMentionSuggestions.value = []
-  fileMentionHighlightedIndex.value = 0
+  mention.value = null
 }
 
 function updateFileMentionState(): void {
   const input = inputRef.value
-  if (!input) {
+  if (!input || restoringThreadDraft || input.selectionStart !== input.selectionEnd || parseGoalCommand(input.value)?.objective) {
     closeFileMention()
     return
   }
-  const cursor = input.selectionStart ?? draft.value.length
-  const beforeCursor = draft.value.slice(0, cursor)
-  const match = beforeCursor.match(/(^|\s)(@[^\s@]*)$/)
-  if (!match) {
-    closeFileMention()
-    return
-  }
-
-  const mentionToken = match[2] ?? ''
-  const mentionOffset = mentionToken.length
-  const startIndex = cursor - mentionOffset
-  mentionStartIndex.value = startIndex
-  mentionQuery.value = mentionToken.slice(1)
-  isFileMentionOpen.value = true
-  void queueFileMentionSearch()
+  mention.value = readComposerMention(input.value, input.selectionStart, mention.value)
+  if (mention.value) isSlashCommandDismissed.value = true
 }
 
-async function queueFileMentionSearch(): Promise<void> {
-  if (!isFileMentionOpen.value) return
-  const cwd = (props.cwd ?? '').trim()
-  if (!cwd) {
-    fileMentionSuggestions.value = []
-    return
-  }
-  if (fileMentionDebounceTimer) {
-    clearTimeout(fileMentionDebounceTimer)
-  }
-  const token = ++fileMentionSearchToken
-  fileMentionDebounceTimer = setTimeout(async () => {
-    try {
-      const rows = await searchComposerFiles(cwd, mentionQuery.value, 20)
-      if (!isFileMentionOpen.value || token !== fileMentionSearchToken) return
-      fileMentionSuggestions.value = rows
-      fileMentionHighlightedIndex.value = 0
-    } catch {
-      if (!isFileMentionOpen.value || token !== fileMentionSearchToken) return
-      fileMentionSuggestions.value = []
-    }
-  }, 120)
-}
-
-function applyFileMention(suggestion: ComposerFileSuggestion): void {
+function onMentionSelectionChange(): void {
   const input = inputRef.value
-  const start = mentionStartIndex.value
-  if (start !== null && input) {
-    const cursor = input.selectionStart ?? draft.value.length
-    draft.value = `${draft.value.slice(0, start)}${draft.value.slice(cursor)}`.trimEnd()
+  if (slashToken.value && (input?.selectionStart !== slashToken.value.to || input.selectionStart !== input.selectionEnd)) {
+    dismissSlashCommands()
   }
-  addFileAttachment(suggestion.path)
-  closeFileMention()
-  nextTick(() => input?.focus())
+  const range = mention.value
+  if (!input || !range) return
+  // Moving outside the query must never consume the surrounding draft.
+  if (input.selectionStart !== input.selectionEnd || input.selectionStart < range.from || input.selectionEnd > range.to) {
+    closeFileMention()
+  } else if (input.selectionStart !== range.to) {
+    updateFileMentionState()
+  }
 }
 
 function hydrateDraft(payload: ComposerDraftPayload): void {
   cancelDictation()
   replaceDraftState(payload)
-  void nextTick(() => {
-    inputRef.value?.focus()
-    updateComposerOverflowState()
-  })
+  void nextTick(() => inputRef.value?.focus())
 }
 
 function appendTextToDraft(text: string): void {
   const nextText = text.trim()
   if (!nextText) return
+  resetComposerHistory()
   cancelDictation()
   if (draft.value.trim().length > 0) {
     draft.value = `${draft.value.trimEnd()}\n${nextText}`
@@ -2002,10 +2003,11 @@ async function onCreatePrompt(): Promise<void> {
   if (!name) return
   const content = window.prompt(t('Prompt content')) ?? ''
   if (!content.trim()) return
+  const generation = draftGeneration.value
   const created = await createComposerPrompt(name, content)
   if (!created) return
   await reloadPrompts()
-  appendTextToDraft(created.content)
+  if (generation === draftGeneration.value) appendTextToDraft(created.content)
 }
 
 async function onRemovePrompt(path: string): Promise<void> {
@@ -2024,56 +2026,14 @@ function onPromptDropdownToggle(path: string): void {
   appendTextToDraft(prompt.content)
 }
 
-function getMentionFileName(path: string): string {
-  const idx = path.lastIndexOf('/')
-  if (idx < 0) return path
-  return path.slice(idx + 1)
-}
-
-function getMentionDirName(path: string): string {
-  const idx = path.lastIndexOf('/')
-  if (idx <= 0) return ''
-  return path.slice(0, idx)
-}
-
-function getFileExtension(path: string): string {
-  const base = getMentionFileName(path)
-  const idx = base.lastIndexOf('.')
-  if (idx <= 0) return ''
-  return base.slice(idx + 1).toLowerCase()
-}
-
-function getMentionBadgeText(path: string): string {
-  const ext = getFileExtension(path)
-  if (ext === 'ts') return 'TS'
-  if (ext === 'tsx') return 'TSX'
-  if (ext === 'js') return 'JS'
-  if (ext === 'jsx') return 'JSX'
-  if (ext === 'json') return '{}'
-  return ''
-}
-
-function getMentionBadgeClass(path: string): string {
-  const ext = getFileExtension(path)
-  if (ext.startsWith('ts')) return 'ts'
-  if (ext.startsWith('js')) return 'js'
-  if (ext === 'json') return 'json'
-  return 'default'
-}
-
-function isMarkdownFile(path: string): boolean {
-  const ext = getFileExtension(path)
-  return ext === 'md' || ext === 'mdx'
-}
-
 function skillSourceBadge(skill: SkillItem): SkillSourceBadge {
   if (skill.scope === 'repo') {
-    return { badge: 'R', badgeLabel: 'Repo', badgeTone: 'repo' }
+    return { badge: 'R', badgeLabel: t('Repository skill'), badgeTone: 'repo' }
   }
   if (skill.scope === 'system') {
-    return { badge: 'S', badgeLabel: 'System', badgeTone: 'system' }
+    return { badge: 'S', badgeLabel: t('System skill'), badgeTone: 'system' }
   }
-  return { badge: 'U', badgeLabel: 'User', badgeTone: 'user' }
+  return { badge: 'U', badgeLabel: t('User skill'), badgeTone: 'user' }
 }
 
 function onSkillDropdownToggle(path: string, checked: boolean): void {
@@ -2093,102 +2053,91 @@ function onSkillDropdownToggle(path: string, checked: boolean): void {
   }
 }
 
-function onDocumentClick(event: MouseEvent): void {
-  const target = event.target as Node | null
-  if (!target) return
-
-  const attachRoot = attachMenuRootRef.value
-  if (isAttachMenuOpen.value && attachRoot && !attachRoot.contains(target)) {
-    isAttachMenuOpen.value = false
-  }
-
-  const modelRoot = modelReasoningMenuRootRef.value
-  const modelSubmenu = modelSubmenuRef.value
-  if (isModelReasoningMenuOpen.value && modelRoot && !modelRoot.contains(target) && !modelSubmenu?.contains(target)) {
-    closeModelReasoningMenu()
-  }
-}
-
 function onDocumentKeydown(event: KeyboardEvent): void {
-  if (isImeComposingKeydown(event)) return
-  if (event.key !== 'Escape') return
-  if (previewedImage.value) {
-    closeImagePreview()
-    return
-  }
-  if (isModelReasoningMenuOpen.value) {
-    closeModelReasoningMenu()
-  }
+  if (event.defaultPrevented || isImeComposingKeydown(event) || event.key !== 'Escape') return
+  // Touch devices may close the software keyboard when the + menu opens.
+  addMenuRef.value?.handleKey(event)
 }
 
 onMounted(() => {
-  document.addEventListener('click', onDocumentClick)
   document.addEventListener('keydown', onDocumentKeydown)
   window.addEventListener('drop', onWindowDragCleanup)
   window.addEventListener('dragend', onWindowDragCleanup)
   window.addEventListener('blur', onWindowDragCleanup)
-  window.addEventListener('resize', updateModelSubmenuPosition)
-  window.addEventListener('scroll', updateModelSubmenuPosition, true)
   void reloadPrompts()
   queueComposerOverflowMeasurement()
 })
 
+// Only the explicit folder picker may bind a newly typed, projectless draft.
+// A restored draft might predate project scoping; don't infer its owner.
+function assignDraftToProject(cwd: string): void {
+  if (loadedDraftId !== newThreadDraftId('') || restoredProjectlessDraft || props.isSubmitting) return
+  if (assignProjectlessDraft(cwd, getCurrentDraftPayload())) {
+    // Retain the live composer, including any uploads still in progress.
+    loadedDraftId = newThreadDraftId(cwd)
+  }
+}
+
 defineExpose<ThreadComposerExposed>({
+  assignDraftToProject,
   hydrateDraft,
+  clearDraft,
   appendTextToDraft,
+  openPromptPicker,
+  openModelPicker: () => modelPickerRef.value?.open('models'),
   getDraftPayload: getCurrentDraftPayload,
   hasUnsavedDraft: () => hasUnsavedDraft.value,
 })
 
 onBeforeUnmount(() => {
-  document.removeEventListener('click', onDocumentClick)
+  restoringThreadDraft = true
+  replaceImages({ imageUrls: [] })
   document.removeEventListener('keydown', onDocumentKeydown)
   window.removeEventListener('drop', onWindowDragCleanup)
   window.removeEventListener('dragend', onWindowDragCleanup)
   window.removeEventListener('blur', onWindowDragCleanup)
-  window.removeEventListener('resize', updateModelSubmenuPosition)
-  window.removeEventListener('scroll', updateModelSubmenuPosition, true)
   removeHoldDictationListeners()
-  if (fileMentionDebounceTimer) {
-    clearTimeout(fileMentionDebounceTimer)
-  }
 })
 
 watch(
-  () => props.activeThreadId,
-  (nextThreadId) => {
+  draftId,
+  (nextDraftId) => {
+    if (nextDraftId && loadedDraftId === nextDraftId) return
+    restoringThreadDraft = true
     cancelDictation()
-    if (lastActiveThreadId) {
-      persistDraftForThread(lastActiveThreadId, getCurrentDraftPayload())
-    }
-    clearDraftState()
-    const restored = loadPersistedDraftForThread(nextThreadId)
+    const restored = loadPersistedDraftForThread(nextDraftId)
+    restoredProjectlessDraft = nextDraftId === newThreadDraftId('') && !!restored && hasComposerDraftContent(restored)
     if (restored) {
+      isComposerExpanded.value = false
       replaceDraftState(restored)
       onInputChange()
-    }
-    lastActiveThreadId = nextThreadId.trim()
+    } else clearDraftState()
+    loadedDraftId = nextDraftId.trim()
+    restoringThreadDraft = false
   },
   { immediate: true },
 )
 
-watch([draft, selectedImages, fileAttachments, selectedSkills], () => {
-  if (!lastActiveThreadId) return
-  persistDraftForThread(lastActiveThreadId, getCurrentDraftPayload())
-}, { deep: true })
+// A user can edit, attach a file, or leave and come back before the server replies.
+// Detect the edit immediately even if the final text happens to match the old text.
+watch([draft, isGoalMode, selectedImages, fileAttachments, selectedSkills, folderUploadGroups, pendingAttachmentCount],
+  onDraftEdit, { flush: 'sync' })
 
-watch(draft, () => {
+// Restore several fields together; never write an intermediate draft into either conversation.
+watch([draft, isGoalMode, imageDraft, fileAttachments, selectedSkills], () => {
+  if (restoringThreadDraft || !loadedDraftId) return
+  const payload = getCurrentDraftPayload()
+  if (!hasComposerDraftContent(payload)) restoredProjectlessDraft = false
+  persistDraftForThread(loadedDraftId, payload)
+}, { deep: true, flush: 'sync' })
+
+watch([draft, isComposerExpanded], () => {
   queueComposerOverflowMeasurement()
 })
 
-watch(
-  () => props.cwd,
-  () => {
-    if (isFileMentionOpen.value) {
-      void queueFileMentionSearch()
-    }
-  },
-)
+watch(isInteractionDisabled, disabled => {
+  if (disabled) closeFileMention()
+})
 
 watch(
   inProgressMode,
@@ -2215,25 +2164,27 @@ watch(
 @reference "tailwindcss";
 
 .thread-composer {
-  @apply w-full max-w-[min(var(--chat-column-max,72rem),100%)] mx-auto;
+  @apply w-full mx-auto;
+  max-width: 768px;
 }
 
 .thread-composer:has(.thread-composer-input-wrap--expanded) {
   @apply fixed inset-0 z-50 max-w-none p-3 sm:p-6;
-  background-color: color-mix(in srgb, var(--codex-bg) 95%, transparent);
+  background-color: var(--codex-bg);
 }
 
 .thread-composer-shell {
-  @apply relative p-2 transition-colors;
-  background-color: color-mix(in srgb, var(--codex-popover-surface) 90%, var(--codex-text) 4%);
-  border: 1px solid color-mix(in srgb, var(--codex-border-heavy) 76%, transparent);
-  border-radius: 24px;
-  box-shadow: 0 10px 34px -28px rgba(0, 0, 0, 0.46);
-  backdrop-filter: blur(16px);
+  @apply relative transition-colors;
+  padding: 9px;
+  background-color: var(--codex-surface);
+  border: 0;
+  border-radius: 22px;
+  box-shadow: var(--codex-elevation-composer);
 }
 
 .thread-composer:has(.thread-composer-input-wrap--expanded) .thread-composer-shell {
-  @apply mx-auto flex h-full w-full max-w-[min(var(--chat-column-max,72rem),100%)] flex-col shadow-2xl;
+  @apply mx-auto flex h-full w-full flex-col;
+  max-width: 768px;
 }
 
 .thread-composer-shell--drag-active {
@@ -2245,97 +2196,25 @@ watch(
 }
 
 .thread-composer-attachments {
-  @apply mb-2 flex flex-wrap gap-2;
+  @apply flex min-w-0 shrink-0 items-end gap-2 overflow-x-auto overscroll-x-contain p-1;
+  scrollbar-width: none;
 }
 
-.thread-composer-attachment {
-  @apply relative h-14 w-14 overflow-hidden rounded-lg border border-zinc-200 bg-zinc-50;
+.thread-composer-attachments::-webkit-scrollbar { display: none; }
+
+.thread-composer-attachment-feedback {
+  @apply m-0 px-1 py-1 text-xs;
+  color: var(--codex-muted-text);
 }
 
-.thread-composer-attachment-preview-trigger {
-  @apply block h-full w-full cursor-zoom-in border-0 bg-transparent p-0;
-}
-
-.thread-composer-attachment-image {
-  @apply h-full w-full object-cover;
-}
-
-.thread-composer-attachment-remove {
-  @apply absolute right-0.5 top-0.5 inline-flex h-4 w-4 items-center justify-center rounded-full border-0 bg-black/70 text-xs leading-none text-white;
-}
-
-.thread-composer-image-preview {
-  @apply fixed inset-0 z-[100] flex items-center justify-center p-6;
-  background-color: rgba(0, 0, 0, 0.78);
-}
-
-.thread-composer-image-preview-content {
-  @apply max-h-full max-w-full rounded-xl object-contain shadow-2xl;
-}
-
-.thread-composer-image-preview-close {
-  @apply absolute right-4 top-4 inline-flex h-10 w-10 items-center justify-center rounded-full border transition;
-  border-color: color-mix(in srgb, white 24%, transparent);
-  background-color: color-mix(in srgb, black 70%, transparent);
-  color: white;
-}
-
-.thread-composer-image-preview-close:hover {
-  background-color: color-mix(in srgb, black 86%, transparent);
-}
-
-.thread-composer-image-preview-close-icon {
-  @apply h-5 w-5;
-}
-
-.thread-composer-file-chips {
-  @apply mb-2 flex flex-wrap gap-1.5;
-}
-
-.thread-composer-folder-chips {
-  @apply mb-2 flex flex-wrap gap-1.5;
-}
-
-.thread-composer-folder-chip {
-  @apply inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-xs text-amber-800;
-}
-
-.thread-composer-folder-chip-icon {
-  @apply h-3.5 w-3.5 text-amber-600 shrink-0;
-}
-
-.thread-composer-folder-chip-name {
-  @apply truncate max-w-40 font-medium;
-}
-
-.thread-composer-folder-chip-meta {
-  @apply text-amber-700/90;
-}
-
-.thread-composer-folder-chip-remove {
-  @apply ml-0.5 inline-flex h-3.5 w-3.5 items-center justify-center rounded-full border-0 bg-transparent text-amber-600 transition hover:bg-amber-200 hover:text-amber-800 text-xs leading-none p-0;
-}
-
-.thread-composer-file-chip {
-  @apply inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-zinc-50 px-2 py-0.5 text-xs text-zinc-700;
-}
-
-.thread-composer-file-chip-icon {
-  @apply h-3.5 w-3.5 text-zinc-400 shrink-0;
-}
-
-.thread-composer-file-chip-name {
-  @apply truncate max-w-40 font-mono;
-}
-
-.thread-composer-file-chip-remove {
-  @apply ml-0.5 inline-flex h-3.5 w-3.5 items-center justify-center rounded-full border-0 bg-transparent text-zinc-400 transition hover:bg-zinc-200 hover:text-zinc-700 text-xs leading-none p-0;
-}
-
+.thread-composer-folder-chips,
+.thread-composer-file-chips,
 .thread-composer-skill-chips {
   @apply mb-2 flex flex-wrap gap-1.5;
 }
 
+.thread-composer-folder-chip,
+.thread-composer-file-chip,
 .thread-composer-skill-chip {
   @apply inline-flex max-w-full items-center gap-1 rounded-md border px-2.5 py-0.5 text-xs font-medium leading-5 transition-colors;
   border-color: var(--codex-border-heavy);
@@ -2343,16 +2222,36 @@ watch(
   color: var(--codex-text);
 }
 
+.thread-composer-folder-chip-icon,
+.thread-composer-file-chip-icon {
+  @apply size-3.5 shrink-0;
+  color: var(--codex-muted-text);
+}
+
+.thread-composer-folder-chip-meta {
+  @apply shrink-0 font-normal;
+  color: var(--codex-muted-text);
+}
+
+.thread-composer-folder-chip-name,
+.thread-composer-file-chip-name {
+  @apply min-w-0 max-w-48 truncate;
+}
+
 .thread-composer-skill-chip-name {
   @apply min-w-0 max-w-[12rem] truncate border-0 bg-transparent p-0 text-left text-inherit underline-offset-2 transition hover:underline focus-visible:outline-none focus-visible:ring-1;
   --tw-ring-color: var(--codex-focus-ring);
 }
 
+.thread-composer-folder-chip-remove,
+.thread-composer-file-chip-remove,
 .thread-composer-skill-chip-remove {
   @apply ml-0.5 inline-flex h-3.5 w-3.5 items-center justify-center rounded-full border-0 bg-transparent p-0 text-xs leading-none transition-colors;
   color: var(--codex-muted-text);
 }
 
+.thread-composer-folder-chip-remove:hover,
+.thread-composer-file-chip-remove:hover,
 .thread-composer-skill-chip-remove:hover {
   background-color: var(--codex-control-hover);
   color: var(--codex-text);
@@ -2370,14 +2269,10 @@ watch(
   @apply min-w-0 flex-1 truncate;
 }
 
-.thread-composer-context-usage {
-  --context-usage-track: color-mix(in srgb, currentColor 16%, transparent);
-  @apply relative inline-flex h-8 w-8 shrink-0 items-center justify-center;
-  color: var(--codex-muted-text);
-}
-
 .thread-composer-context-ring {
-  @apply inline-flex h-8 w-8 items-center justify-center rounded-full border-0 bg-transparent p-0 transition focus-visible:outline-none focus-visible:ring-2;
+  --context-usage-track: color-mix(in srgb, currentColor 16%, transparent);
+  @apply inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 transition focus-visible:outline-none focus-visible:ring-2;
+  color: var(--codex-muted-text);
   --tw-ring-color: color-mix(in srgb, var(--codex-muted-text) 28%, transparent);
 }
 
@@ -2395,38 +2290,8 @@ watch(
   background-color: color-mix(in srgb, var(--codex-popover-surface) 92%, var(--codex-text) 5%);
 }
 
-.thread-composer-context-popover {
-  @apply pointer-events-none absolute bottom-[calc(100%+6px)] left-1/2 z-50 flex w-[10.5rem] -translate-x-1/2 translate-y-1 flex-col items-center gap-0.5 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-center text-xs leading-4 text-zinc-600 opacity-0 shadow-lg shadow-zinc-200/60 transition;
-}
-
-.thread-composer-context-popover::after {
-  content: '';
-  @apply absolute -bottom-1 left-1/2 h-2 w-2 -translate-x-1/2 rotate-45 border-b border-r border-zinc-200 bg-white;
-}
-
-.thread-composer-context-usage:hover .thread-composer-context-popover,
-.thread-composer-context-usage:focus-within .thread-composer-context-popover {
-  @apply -translate-x-1/2 translate-y-0 opacity-100;
-}
-
-.thread-composer-context-popover-title {
-  @apply text-[12px] font-normal text-zinc-500;
-}
-
-.thread-composer-context-popover-percent {
-  @apply text-[12px] font-normal text-zinc-500;
-}
-
-.thread-composer-context-popover-strong {
-  @apply mt-1 text-[12px] font-semibold text-zinc-900;
-}
-
-.thread-composer-context-popover-line {
-  @apply min-w-0 max-w-full whitespace-normal text-[12px] font-medium text-zinc-800;
-}
-
 .thread-composer-input-wrap {
-  @apply relative min-h-12;
+  @apply relative min-h-[52px];
 }
 
 .thread-composer-input-wrap--expanded {
@@ -2438,75 +2303,27 @@ watch(
 }
 
 .thread-composer-drop-overlay {
-  @apply pointer-events-none absolute inset-0 z-30 flex items-center justify-center rounded-xl border border-dashed border-zinc-900 bg-white/90;
+  @apply pointer-events-none absolute inset-0 z-30 flex items-center justify-center rounded-xl border border-dashed;
+  border-color: var(--codex-text);
+  background: var(--codex-surface);
 }
 
 .thread-composer-drop-overlay-copy {
   @apply rounded-full bg-zinc-900 px-3 py-1 text-xs font-medium text-white shadow-sm;
 }
 
-.thread-composer-file-mentions {
-  @apply absolute left-0 right-0 bottom-[calc(100%+8px)] z-40 max-h-52 overflow-y-auto rounded-xl border border-zinc-200 bg-white p-1 shadow-lg;
-}
-
-.thread-composer-file-mention-row {
-  @apply flex w-full items-center gap-2 rounded-md border-0 bg-transparent px-2 py-1.5 text-left text-xs text-zinc-700 transition hover:bg-zinc-100;
-}
-
-.thread-composer-file-mention-row.is-active {
-  @apply bg-zinc-100;
-}
-
-.thread-composer-file-mention-icon-badge {
-  @apply inline-flex h-5 min-w-5 items-center justify-center rounded px-1 text-[9px] font-semibold leading-none;
-}
-
-.thread-composer-file-mention-icon-badge.is-ts {
-  @apply bg-zinc-700 text-white;
-}
-
-.thread-composer-file-mention-icon-badge.is-js {
-  @apply bg-zinc-600 text-white;
-}
-
-.thread-composer-file-mention-icon-badge.is-json {
-  @apply bg-zinc-600 text-white;
-}
-
-.thread-composer-file-mention-icon-markdown {
-  @apply inline-flex h-5 min-w-5 items-center justify-center text-sm leading-none text-zinc-700;
-}
-
-.thread-composer-file-mention-icon-file {
-  @apply h-4 w-4 text-zinc-600;
-}
-
-.thread-composer-file-mention-text {
-  @apply min-w-0 flex items-baseline gap-2;
-}
-
-.thread-composer-file-mention-name {
-  @apply truncate text-zinc-900;
-}
-
-.thread-composer-file-mention-dir {
-  @apply truncate text-zinc-400;
-}
-
-.thread-composer-file-mention-empty {
-  @apply px-2 py-1.5 text-xs text-zinc-500;
-}
-
 .thread-composer-input {
-  @apply w-full min-w-0 min-h-11 max-h-[25vh] rounded-[18px] border-0 bg-transparent px-3 py-2 pr-11 outline-none transition resize-none overflow-y-hidden;
+  @apply block w-full min-w-0 min-h-[52px] max-h-[25vh] border-0 bg-transparent p-1 pr-11 outline-none resize-none overflow-y-hidden;
   color: var(--codex-text);
   font-family: var(--codex-ui-font-family);
   font-size: 14px;
   line-height: 1.43;
+  padding-top: 6px;
 }
 .thread-composer-input::placeholder {
   color: var(--codex-muted-text);
 }
+.thread-composer-shell--goal-mode .thread-composer-input:lang(zh)::placeholder { letter-spacing: .05em; }
 
 .thread-composer-input-wrap--expanded .thread-composer-input {
   @apply h-full max-h-none pr-12;
@@ -2535,255 +2352,73 @@ watch(
 }
 
 .thread-composer-controls {
-  @apply relative mt-1 flex min-h-8 items-center gap-1 overflow-visible pb-px;
+  container-type: inline-size;
+  @apply relative mt-1 flex min-h-7 items-center gap-0.5 overflow-visible;
 }
 
 .thread-composer-controls--recording {
   @apply gap-1 sm:gap-2;
 }
 
-.thread-composer-attach {
-  @apply relative shrink-0;
-}
-
-.thread-composer-attach-trigger {
-  @apply inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border-0 bg-transparent pb-px text-xl leading-tight transition disabled:cursor-not-allowed disabled:opacity-50;
-  color: var(--codex-muted-text);
-}
-.thread-composer-attach-trigger:hover:not(:disabled) {
-  background-color: var(--codex-control-hover);
+.thread-composer-attach-trigger,
+.thread-composer-plan-chip {
+  @apply inline-flex size-7 shrink-0 items-center justify-center rounded-full border-0 bg-transparent transition disabled:cursor-not-allowed disabled:opacity-50;
   color: var(--codex-text);
 }
-
-.thread-composer-attach-menu {
-  @apply absolute bottom-11 left-0 z-20 w-72 max-w-[calc(100vw-1rem)] rounded-xl border p-1 shadow-lg;
-  border-color: var(--codex-border-heavy);
-  background-color: var(--codex-popover-surface);
-}
-
-.thread-composer-attach-item {
-  @apply block w-full rounded-lg border-0 bg-transparent px-3 py-2 text-left text-sm transition disabled:cursor-not-allowed;
-  color: var(--codex-text);
-}
-
-.thread-composer-attach-item:hover {
+.thread-composer-attach-trigger:hover:not(:disabled),
+.thread-composer-attach-trigger[aria-expanded="true"],
+.thread-composer-plan-chip:hover:not(:disabled) {
   background-color: var(--codex-control-hover);
 }
-
-.thread-composer-attach-item:disabled {
-  color: var(--codex-muted-text);
+.thread-composer-plan-chip {
+  @apply w-auto gap-1 px-1.5 text-[13px];
+  color: var(--codex-accent, var(--codex-text));
+  background: var(--codex-control-bg);
 }
 
-.thread-composer-attach-separator {
-  @apply my-1 h-px;
-  background-color: var(--codex-border);
+.thread-composer-mode-divider {
+  @apply h-4 w-px shrink-0;
+  background: var(--codex-border);
 }
 
-.thread-composer-attach-mode {
-  @apply px-3 py-2 flex items-center justify-between gap-2;
+.thread-composer-goal-toggle {
+  @apply inline-flex h-7 min-w-0 shrink-0 items-center justify-center gap-1 rounded-full border-0 bg-transparent px-1.5 text-[13px] leading-5 transition-colors disabled:cursor-default disabled:opacity-60;
+  color: color-mix(in srgb, var(--codex-text) 60%, transparent);
+  white-space: nowrap;
 }
-
-.thread-composer-attach-mode-label {
-  @apply text-sm;
+.thread-composer-goal-toggle:hover:not(:disabled),
+.thread-composer-goal-toggle:focus-visible {
+  background: var(--codex-control-hover);
   color: var(--codex-text);
 }
-
-.thread-composer-attach-mode-buttons {
-  @apply inline-flex items-center rounded-full border p-0.5;
-  border-color: var(--codex-border-heavy);
-  background-color: var(--codex-surface);
+.thread-composer-goal-toggle:focus-visible {
+  outline: 2px solid var(--codex-focus-ring);
+  outline-offset: 1px;
 }
-
-.thread-composer-attach-mode-button {
-  @apply rounded-full border-0 bg-transparent px-2 py-1 text-xs transition disabled:cursor-not-allowed;
-  color: var(--codex-muted-text);
+.thread-composer-goal-icon,
+.thread-composer-goal-exit-icon {
+  @apply size-4 shrink-0;
 }
-
-.thread-composer-attach-mode-button:hover {
-  color: var(--codex-text);
-}
-
-.thread-composer-attach-mode-button:disabled {
-  color: var(--codex-muted-text);
-}
-
-.thread-composer-attach-mode-button.is-active {
-  background-color: var(--codex-primary);
-  color: var(--codex-primary-fg);
-}
-
-.thread-composer-attach-mode-button.is-active:hover {
-  color: var(--codex-primary-fg);
-}
-
-.thread-composer-attach-setting {
-  @apply flex w-full items-center justify-between gap-3 rounded-lg border-0 bg-transparent px-3 py-2 text-left transition disabled:cursor-not-allowed;
-  color: var(--codex-text);
-}
-
-.thread-composer-attach-setting:hover {
-  background-color: var(--codex-control-hover);
-}
-
-.thread-composer-attach-setting:disabled {
-  color: var(--codex-muted-text);
-}
-
-.thread-composer-attach-setting-copy {
-  @apply min-w-0 flex flex-col;
-}
-
-.thread-composer-attach-setting-label {
-  @apply text-sm;
-  color: var(--codex-text);
-}
-
-.thread-composer-attach-setting-description {
-  @apply mt-0.5 text-xs;
-  color: var(--codex-muted-text);
-}
-
-.thread-composer-attach-switch {
-  @apply relative h-5 w-9 shrink-0 rounded-full transition-colors;
-  background-color: var(--codex-switch-track-bg);
-}
-
-.thread-composer-attach-switch::after {
-  content: '';
-  @apply absolute left-0.5 top-0.5 h-4 w-4 rounded-full transition-transform shadow-sm;
-  background-color: var(--codex-switch-thumb-bg);
-}
-
-.thread-composer-attach-switch.is-on {
-  background-color: var(--codex-switch-checked-bg);
-}
-
-.thread-composer-attach-switch.is-on::after {
-  background-color: var(--codex-switch-checked-thumb-bg);
-}
-
-.thread-composer-attach-switch.is-on::after {
-  transform: translateX(16px);
-}
-
-.thread-composer-attach-switch.is-busy {
-  @apply opacity-70;
-}
-
-.thread-composer-attach-switch.is-disabled {
-  @apply opacity-50;
-}
-
-.thread-composer-control {
-  @apply shrink-1 min-w-0;
-}
-
-.thread-composer-control :deep(.composer-dropdown-value) {
-  @apply truncate;
-}
-
-.thread-composer-model-menu-root {
-  @apply relative min-w-0 shrink;
-}
-
-.thread-composer-model-summary-trigger {
-  @apply inline-flex h-8 max-w-[14rem] min-w-0 items-center gap-1 rounded-full border-0 bg-transparent px-2 text-sm transition disabled:cursor-not-allowed disabled:opacity-50;
-  color: var(--codex-muted-text);
-}
-
-.thread-composer-model-summary-trigger:hover:not(:disabled) {
-  background-color: var(--codex-control-hover);
-  color: var(--codex-text);
-}
-
-.thread-composer-model-summary-label {
-  @apply min-w-0 truncate whitespace-nowrap pb-px;
-}
-
-.thread-composer-model-summary-chevron {
-  @apply mt-px h-3.5 w-3.5 shrink-0;
-}
-
-.thread-composer-model-menu,
-.thread-composer-model-submenu {
-  @apply absolute z-40 w-56 rounded-2xl border p-1.5 text-left shadow-xl;
-  border-color: var(--codex-border-heavy);
-  background-color: var(--codex-popover-surface);
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.22);
-}
-
-.thread-composer-model-menu {
-  @apply bottom-11 right-0;
-}
-
-.thread-composer-model-submenu-anchor {
-  @apply relative;
-}
-
-.thread-composer-model-submenu {
-  @apply bottom-0 max-h-72 overflow-y-auto;
-  right: calc(100% + 0.5rem);
-}
-
-.thread-composer-model-submenu--right {
-  position: fixed;
-  z-index: 60;
-  right: auto;
-  bottom: auto;
-}
-
-.thread-composer-model-menu-title {
-  @apply px-2.5 py-1.5 text-[13px] font-medium leading-5;
-  color: var(--codex-muted-text);
-}
-
-.thread-composer-model-menu-option {
-  @apply flex min-h-9 w-full items-center justify-between gap-3 rounded-xl border-0 bg-transparent px-2.5 py-1.5 text-left text-[15px] leading-5 transition disabled:cursor-not-allowed disabled:opacity-50;
-  color: var(--codex-text);
-}
-
-.thread-composer-model-menu-option:hover:not(:disabled),
-.thread-composer-model-menu-option.is-selected {
-  background-color: var(--codex-control-hover);
-}
-
-.thread-composer-model-menu-option-label {
+.thread-composer-goal-exit-icon,
+.thread-composer-goal-toggle:is(:hover:enabled, :focus-visible) .thread-composer-goal-icon { display: none; }
+.thread-composer-goal-toggle:is(:hover:enabled, :focus-visible) .thread-composer-goal-exit-icon { display: block; }
+.thread-composer-goal-label {
   @apply min-w-0 truncate;
 }
 
-.thread-composer-model-menu-check,
-.thread-composer-model-row-chevron {
-  @apply h-4 w-4 shrink-0;
-  color: var(--codex-muted-text);
-}
-
-.thread-composer-model-menu-separator {
-  @apply my-1 h-px;
-  background-color: var(--codex-border-heavy);
-}
-
-.thread-composer-model-row-copy {
-  @apply flex min-w-0 flex-1 items-center justify-between gap-3;
-}
-
-.thread-composer-model-row-label {
-  @apply shrink-0 font-medium;
-  color: var(--codex-text);
-}
-
-.thread-composer-model-row-value {
-  @apply min-w-0 truncate text-[15px] leading-5;
-  color: var(--codex-muted-text);
-}
-
-.thread-composer-model-menu-empty {
-  @apply px-2 py-1.5 text-xs;
-  color: var(--codex-muted-text);
-}
-
-
 .thread-composer-actions {
-  @apply ml-auto flex min-w-0 items-center gap-1.5;
+  @apply ml-auto flex min-w-0 items-center gap-2.5;
+}
+
+@container (max-width: 32rem) {
+  .thread-composer-plan-chip { width: 28px; padding: 0; }
+  .thread-composer-plan-chip > :not(:first-child) { display: none; }
+  .thread-composer-actions { gap: 2px; }
+}
+
+@container (max-width: 27.5rem) {
+  .thread-composer-goal-toggle { width: 28px; padding: 0; }
+  .thread-composer-goal-label { display: none; }
 }
 
 .thread-composer-actions--recording {
@@ -2791,7 +2426,7 @@ watch(
 }
 
 .thread-composer-mic {
-  @apply inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border-0 transition disabled:cursor-not-allowed disabled:opacity-50;
+  @apply inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border-0 transition disabled:cursor-not-allowed disabled:opacity-50;
   background-color: transparent;
   color: var(--codex-muted-text);
   touch-action: none;
@@ -2830,29 +2465,31 @@ watch(
   @apply mb-2 px-1 text-xs text-amber-700;
 }
 
+.thread-composer-submit,
+.thread-composer-resume {
+  @apply inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border-0 transition disabled:cursor-not-allowed disabled:opacity-50;
+}
+
 .thread-composer-submit {
-  @apply inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border-0 transition disabled:cursor-not-allowed disabled:opacity-50;
+  background-color: var(--accent-blue-icon, #0084ff);
+  color: white;
+}
+
+.thread-composer-resume {
   background-color: var(--codex-text);
   color: var(--codex-surface);
 }
-.thread-composer-submit:hover:not(:disabled) {
+.thread-composer-submit:hover:not(:disabled),
+.thread-composer-resume:hover:not(:disabled) {
   opacity: 0.9;
 }
 
-.thread-composer-submit.thread-composer-submit--queue {
-  background-color: var(--color-amber-600);
-  color: white;
-}
-.thread-composer-submit.thread-composer-submit--queue:hover:not(:disabled) {
-  background-color: var(--color-amber-700);
-}
-
 .thread-composer-submit-icon {
-  @apply h-4.5 w-4.5;
+  @apply size-4;
 }
 
 .thread-composer-stop {
-  @apply inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border-0 transition disabled:cursor-not-allowed disabled:opacity-50;
+  @apply inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border-0 transition disabled:cursor-not-allowed disabled:opacity-50;
   background-color: var(--codex-text);
   color: var(--codex-surface);
 }
@@ -2860,45 +2497,17 @@ watch(
   opacity: 0.9;
 }
 
-.thread-composer-stop-icon {
+.thread-composer-stop-icon,
+.thread-composer-resume-icon {
   @apply h-4.5 w-4.5;
 }
 
 .thread-composer-stop-spinner {
-  @apply h-4.5 w-4.5 rounded-full border-2 border-current border-t-transparent animate-spin;
+  @apply h-4.5 w-4.5 rounded-full border-2 border-current border-t-transparent motion-safe:animate-spin;
 }
 
 .thread-composer-hidden-input {
   @apply hidden;
 }
 
-@media (max-width: 640px) {
-  .thread-composer-controls {
-    @apply flex-wrap;
-  }
-
-  .thread-composer-actions {
-    @apply order-last w-full justify-end;
-  }
-
-  .thread-composer-model-summary-trigger {
-    max-width: min(12rem, 52vw);
-  }
-
-  .thread-composer-model-menu {
-    width: min(15rem, calc(100vw - 1rem));
-  }
-
-  .thread-composer-model-submenu {
-    position: absolute;
-    right: 0;
-    left: auto;
-    bottom: calc(100% + 0.5rem);
-    width: min(15rem, calc(100vw - 1rem));
-  }
-
-  .thread-composer-context-popover {
-    width: min(16rem, 88vw);
-  }
-}
 </style>

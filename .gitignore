@@ -1,6 +1,8 @@
 node_modules/
 dist/
-dist-cli/
+
+# Some existing checkouts still have a symlink to the root build directory.
+src/dist
 output/
 .playwright-cli/
 test-results/

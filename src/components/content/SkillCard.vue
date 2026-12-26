@@ -29,7 +29,8 @@
         v-if="showBrowseAction && skill.installed && skillDirPath"
         class="skill-card-browse"
         type="button"
-        :title="t('Browse files')"
+        :aria-label="t('Browse files')"
+        :data-tooltip="t('Browse files')"
         @click.stop="onBrowse"
       >
         <IconCodexFolder class="skill-card-browse-icon" />

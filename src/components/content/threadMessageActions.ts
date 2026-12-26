@@ -1,12 +1,11 @@
 import type { UiMessage } from '../../types/codex'
+import { activityTurnKey, transcriptItemKey } from '../../utils/turnActivity'
 import { buildPlanCopyText, isPlanMessage } from './threadPlanUtils'
 
 export type CopyableAssistantMessagePredicate = (message: UiMessage) => boolean
 
 function responseGroupKey(message: UiMessage): string {
-  return typeof message.turnIndex === 'number'
-    ? `turn:${message.turnIndex}`
-    : `message:${message.id}`
+  return activityTurnKey(message) || `message:${transcriptItemKey(message)}`
 }
 
 export function buildCopyableMessageContent(message: UiMessage): string {
@@ -41,7 +40,7 @@ export function buildCopyableResponseContentByAnchorId(
   isCopyableAssistantMessage: CopyableAssistantMessagePredicate,
   fileChangeCopyByAnchorId: Record<string, string> = {},
 ): Record<string, string> {
-  const groupedResponses = new Map<string, { anchorMessageId: string; parts: string[] }>()
+  const groupedResponses = new Map<string, { anchorMessageKey: string; parts: string[] }>()
 
   for (const message of messages) {
     if (!isCopyableAssistantMessage(message)) continue
@@ -52,13 +51,13 @@ export function buildCopyableResponseContentByAnchorId(
     const responseKey = responseGroupKey(message)
     const existing = groupedResponses.get(responseKey)
     if (existing) {
-      existing.anchorMessageId = message.id
+      existing.anchorMessageKey = transcriptItemKey(message)
       existing.parts.push(content)
       continue
     }
 
     groupedResponses.set(responseKey, {
-      anchorMessageId: message.id,
+      anchorMessageKey: transcriptItemKey(message),
       parts: [content],
     })
   }
@@ -67,14 +66,14 @@ export function buildCopyableResponseContentByAnchorId(
   for (const response of groupedResponses.values()) {
     const content = response.parts.join('\n\n').trim()
     if (!content) continue
-    next[response.anchorMessageId] = content
+    next[response.anchorMessageKey] = content
   }
 
-  for (const [anchorMessageId, fileChangeCopyRaw] of Object.entries(fileChangeCopyByAnchorId)) {
+  for (const [anchorMessageKey, fileChangeCopyRaw] of Object.entries(fileChangeCopyByAnchorId)) {
     const fileChangeCopy = fileChangeCopyRaw.trim()
     if (!fileChangeCopy) continue
-    const existing = next[anchorMessageId]?.trim()
-    next[anchorMessageId] = existing ? `${existing}\n\n${fileChangeCopy}` : fileChangeCopy
+    const existing = next[anchorMessageKey]?.trim()
+    next[anchorMessageKey] = existing ? `${existing}\n\n${fileChangeCopy}` : fileChangeCopy
   }
 
   return next
@@ -93,7 +92,7 @@ export function buildCopyableMessageContentByAnchorId(
   for (const message of messages) {
     if (message.role !== 'user') continue
     const content = buildCopyableUserMessageText(message)
-    if (content) next[message.id] = content
+    if (content) next[transcriptItemKey(message)] = content
   }
   return next
 }
@@ -102,28 +101,28 @@ export function buildForkableTurnIndexByAnchorId(
   messages: UiMessage[],
   isCopyableAssistantMessage: CopyableAssistantMessagePredicate,
 ): Record<string, number> {
-  const groupedTurns = new Map<string, { anchorMessageId: string; turnIndex: number }>()
+  const groupedTurns = new Map<string, { anchorMessageKey: string; turnIndex: number }>()
 
   for (const message of messages) {
     if (!isCopyableAssistantMessage(message) || typeof message.turnIndex !== 'number') continue
 
-    const responseKey = `turn:${message.turnIndex}`
+    const responseKey = activityTurnKey(message) || `index:${message.turnIndex}`
     const existing = groupedTurns.get(responseKey)
     if (existing) {
-      existing.anchorMessageId = message.id
+      existing.anchorMessageKey = transcriptItemKey(message)
       existing.turnIndex = message.turnIndex
       continue
     }
 
     groupedTurns.set(responseKey, {
-      anchorMessageId: message.id,
+      anchorMessageKey: transcriptItemKey(message),
       turnIndex: message.turnIndex,
     })
   }
 
   const next: Record<string, number> = {}
   for (const groupedTurn of groupedTurns.values()) {
-    next[groupedTurn.anchorMessageId] = groupedTurn.turnIndex
+    next[groupedTurn.anchorMessageKey] = groupedTurn.turnIndex
   }
   return next
 }

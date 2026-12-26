@@ -1,7 +1,7 @@
 {
-  "name": "CodeS",
-  "short_name": "CodeS",
-  "description": "CodeS is a lightweight web interface for Codex that can be installed like an app in Chrome.",
+  "name": "CodeS Plus",
+  "short_name": "CodeS Plus",
+  "description": "CodeS Plus is a web interface for Codex CLI on desktop and mobile.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

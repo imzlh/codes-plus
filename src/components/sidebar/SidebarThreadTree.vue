@@ -1,500 +1,326 @@
 <template>
-  <section class="thread-tree-root" :class="{ 'chats-first': showChatsFirst }">
-    <section v-if="pinnedThreads.length > 0" class="pinned-section">
-      <SidebarMenuRow
-        as="button"
-        class="section-toggle-row"
+  <section class="thread-tree-root" :class="{ 'chats-first': showChatsFirst, 'activity-view': isActivityView }">
+    <template v-if="isActivityView">
+      <section
+        v-for="(section, index) in activityGroups"
+        :key="index === 0 ? 'first' : section.label"
+        class="activity-section"
+        :data-group="section.label"
+        :aria-label="t(section.label)"
+      >
+        <div class="sidebar-section-heading">
+          <h2 class="activity-section-title">{{ t(section.label) }}</h2>
+          <div
+            v-if="index === 0"
+            :ref="element => organizeMenuWrapRef = element as HTMLElement | null"
+            class="organize-menu-wrap"
+            @keydown.esc="onOrganizeMenuEscape"
+          >
+            <button
+              :ref="element => organizeTriggerRef = element as HTMLButtonElement | null"
+              type="button"
+              class="sidebar-section-action activity-view-options"
+              aria-haspopup="menu"
+              :aria-expanded="isOrganizeMenuOpen"
+              :aria-label="t('Activity view options')"
+              @click="toggleOrganizeMenu"
+              @keydown.down.prevent="toggleOrganizeMenu"
+            >
+              <SidebarNavIcon name="organize" class="thread-icon" />
+            </button>
+            <OverlayTransition kind="menu" inline>
+              <div
+                v-if="isOrganizeMenuOpen"
+                :ref="element => organizePanelRef = element as HTMLElement | null"
+                class="organize-menu-panel activity-options-menu"
+                :style="organizeMenuStyle"
+                role="menu"
+                :aria-label="t('Activity view options')"
+                @keydown="onActivityOptionsKeydown"
+              >
+                <button class="organize-menu-item" type="button" role="menuitemcheckbox" :aria-checked="showActivityPriority" @click="showActivityPriority = !showActivityPriority">
+                  {{ t('Priority section') }}
+                  <IconCodexCheckMd v-if="showActivityPriority" />
+                </button>
+                <button class="organize-menu-item" type="button" role="menuitemcheckbox" :aria-checked="showActivityPinned" @click="showActivityPinned = !showActivityPinned">
+                  {{ t('Pinned section') }}
+                  <IconCodexCheckMd v-if="showActivityPinned" />
+                </button>
+              </div>
+            </OverlayTransition>
+          </div>
+        </div>
+        <p v-if="!section.threads.length" class="activity-empty">
+          {{ activityEmptyText }}
+        </p>
+        <ul v-else class="thread-list">
+          <SidebarThreadRow
+            v-for="thread in section.threads"
+            :key="thread.id"
+            :thread="thread"
+            :active="thread.id === selectedThreadId"
+            :pinned="isPinned(thread.id)"
+            :menu-open="isThreadMenuOpen(thread.id)"
+            :project-name="projectDisplayNameById[thread.projectName]"
+            :get-thread-reply="getThreadReply"
+            :read-preview="readPreview"
+            @select="emit('select', $event)"
+            @pin="onTogglePinFromMenu"
+            @archive="openArchiveThreadDialog"
+            @menu="onThreadRowContextMenu"
+          />
+        </ul>
+      </section>
+    </template>
+
+    <section v-if="!isActivityView && visiblePinnedThreads.length > 0" class="pinned-section">
+      <button
         type="button"
+        class="sidebar-section-title"
         :aria-expanded="isPinnedSectionExpanded"
         @click="togglePinnedSection"
       >
-        <template #left>
-          <IconCodexChevronRight v-if="!isPinnedSectionExpanded" class="thread-icon" />
-          <IconCodexChevron v-else class="thread-icon" />
-        </template>
-        <span class="thread-tree-header">{{ t('Pinned') }}</span>
-      </SidebarMenuRow>
+        {{ t('Pinned') }}
+        <SidebarNavIcon name="chevron" class="thread-icon" />
+      </button>
 
       <ul v-if="isPinnedSectionExpanded" class="thread-list">
-        <li
-          v-for="thread in pinnedThreads"
+        <SidebarThreadRow
+          v-for="thread in visiblePinnedThreads"
           :key="thread.id"
-          class="thread-row-item"
-          :data-menu-open="isThreadMenuOpen(thread.id) ? 'true' : 'false'"
-        >
-          <SidebarMenuRow
-            class="thread-row"
-            :data-active="thread.id === selectedThreadId"
-            :data-pinned="isPinned(thread.id)"
-            :data-menu-open="isThreadMenuOpen(thread.id) ? 'true' : 'false'"
-            :force-right-hover="isThreadMenuOpen(thread.id)"
-            @click="onSelect(thread.id)"
-            @contextmenu="onThreadRowContextMenu($event, thread.id)"
-          >
-            <template #left>
-              <span class="thread-left-stack">
-                <span v-if="shouldShowThreadIndicator(thread)" class="thread-status-indicator" :data-state="getThreadState(thread)" />
-                <button
-                  class="thread-delete-button"
-                  type="button"
-                  :data-confirming="isInlineDeleteConfirming(thread.id)"
-                  :data-inline-delete-confirming-id="isInlineDeleteConfirming(thread.id) ? thread.id : undefined"
-                  :title="isInlineDeleteConfirming(thread.id) ? t('Confirm delete') : t('Delete thread')"
-                  @click.stop="onInlineDeleteClick(thread.id)"
-                >
-                  <span v-if="isInlineDeleteConfirming(thread.id)" class="thread-delete-confirm-label">{{ t('Confirm') }}</span>
-                  <IconCodexTrash v-else class="thread-icon" />
-                </button>
-              </span>
-            </template>
-            <button class="thread-main-button" type="button" @click.stop="onSelect(thread.id)">
-              <span class="thread-row-title-wrap">
-                <span class="thread-row-title-line">
-                  <span class="thread-row-title">{{ thread.title }}</span>
-                  <IconCodexWorktree v-if="thread.hasWorktree" class="thread-row-worktree-icon" :title="t('Worktree thread')" />
-                  <span
-                    v-if="thread.pendingRequestState"
-                    class="thread-row-request-chip"
-                    :data-state="thread.pendingRequestState"
-                  >
-                    {{ threadRequestLabel(thread) }}
-                  </span>
-                </span>
-              </span>
-            </button>
-            <template #right>
-              <span class="thread-row-time">{{ formatRelativeThread(thread) }}</span>
-            </template>
-            <template #right-hover>
-              <div class="thread-row-actions">
-                <button
-                  class="thread-row-edit-button"
-                  type="button"
-                  :aria-label="t('Rename thread')"
-                  :title="t('Rename thread')"
-                  @click.stop="openRenameThreadDialog(thread.id, thread.title)"
-                >
-                  <IconCodexEdit class="thread-icon" />
-                </button>
-              </div>
-            </template>
-          </SidebarMenuRow>
-        </li>
+          :thread="thread"
+          :active="thread.id === selectedThreadId"
+          :pinned="isPinned(thread.id)"
+          :menu-open="isThreadMenuOpen(thread.id)"
+          :project-name="projectDisplayNameById[thread.projectName]"
+          :get-thread-reply="getThreadReply"
+          :read-preview="readPreview"
+          @select="emit('select', $event)"
+          @pin="onTogglePinFromMenu"
+          @archive="openArchiveThreadDialog"
+          @menu="onThreadRowContextMenu"
+        />
       </ul>
     </section>
 
-    <section class="projects-section">
-      <SidebarMenuRow
-        as="button"
-        class="thread-tree-header-row section-toggle-row"
-        type="button"
-        :aria-expanded="isProjectsSectionExpanded"
-        @click="toggleProjectsSection"
-      >
-        <template #left>
-          <IconCodexChevronRight v-if="!isProjectsSectionExpanded" class="thread-icon" />
-          <IconCodexChevron v-else class="thread-icon" />
-        </template>
-        <span class="thread-tree-header">{{ t('Projects') }}</span>
-        <template #right>
-          <div ref="organizeMenuWrapRef" class="organize-menu-wrap">
-            <button
-              class="organize-menu-trigger"
-              type="button"
-              :aria-expanded="isOrganizeMenuOpen"
-              :aria-label="t('Organize threads')"
-              :title="t('Organize threads')"
-              @click.stop="toggleOrganizeMenu"
-            >
-              <IconCodexThreeDots class="thread-icon" />
-            </button>
-
-            <div v-if="isOrganizeMenuOpen" class="organize-menu-panel" @click.stop>
-              <p class="organize-menu-title">{{ t('Organize') }}</p>
-              <button
-                class="organize-menu-item"
-                :data-active="threadViewMode === 'project'"
-                type="button"
-                @click="setThreadViewMode('project')"
-              >
-                <span>{{ t('By project') }}</span>
-                <span v-if="threadViewMode === 'project'">✓</span>
-              </button>
-              <button
-                class="organize-menu-item"
-                :data-active="threadViewMode === 'chronological'"
-                type="button"
-                @click="setThreadViewMode('chronological')"
-              >
-                <span>{{ t('Chronological list') }}</span>
-                <span v-if="threadViewMode === 'chronological'">✓</span>
-              </button>
-              <button
-                class="organize-menu-item"
-                :data-active="showChatsFirst"
-                type="button"
-                @click="toggleShowChatsFirst"
-              >
-                <span>{{ t('Chats first') }}</span>
-                <span v-if="showChatsFirst">✓</span>
-              </button>
-              <div class="organize-menu-separator" />
-              <p class="organize-menu-title">{{ t('Sort by') }}</p>
-              <button
-                class="organize-menu-item"
-                :data-active="chatSortMode === 'created'"
-                type="button"
-                @click="setChatSortMode('created')"
-              >
-                <span>{{ t('Created') }}</span>
-                <span v-if="chatSortMode === 'created'">✓</span>
-              </button>
-              <button
-                class="organize-menu-item"
-                :data-active="chatSortMode === 'updated'"
-                type="button"
-                @click="setChatSortMode('updated')"
-              >
-                <span>{{ t('Updated') }}</span>
-                <span v-if="chatSortMode === 'updated'">✓</span>
-              </button>
-            </div>
-          </div>
-        </template>
-      </SidebarMenuRow>
-
-      <template v-if="isProjectsSectionExpanded">
-      <p v-if="isSearchActive && filteredGroups.length === 0" class="thread-tree-no-results">{{ t('No matching threads') }}</p>
-
-      <p v-else-if="isLoading && groups.length === 0" class="thread-tree-loading">{{ t('Loading threads...') }}</p>
-
-      <ul v-else-if="isChronologicalView" class="thread-list thread-list-global">
-      <li
-        v-for="thread in globalThreads"
-        :key="thread.id"
-        class="thread-row-item"
-        :data-menu-open="isThreadMenuOpen(thread.id) ? 'true' : 'false'"
-      >
-        <SidebarMenuRow
-          class="thread-row"
-          :data-active="thread.id === selectedThreadId"
-          :data-pinned="isPinned(thread.id)"
-          :data-menu-open="isThreadMenuOpen(thread.id) ? 'true' : 'false'"
-          :force-right-hover="isThreadMenuOpen(thread.id)"
-          @click="onSelect(thread.id)"
-          @contextmenu="onThreadRowContextMenu($event, thread.id)"
+    <section v-if="!isActivityView && !isChronologicalView" class="projects-section">
+      <div class="sidebar-section-heading">
+        <button
+          class="sidebar-section-title"
+          type="button"
+          :aria-expanded="isProjectsSectionExpanded"
+          @click="toggleProjectsSection"
         >
-          <template #left>
-            <span class="thread-left-stack">
-              <span
-                v-if="shouldShowThreadIndicator(thread)"
-                class="thread-status-indicator"
-                :data-state="getThreadState(thread)"
-              />
-              <button
-                class="thread-delete-button"
-                type="button"
-                :data-confirming="isInlineDeleteConfirming(thread.id)"
-                :data-inline-delete-confirming-id="isInlineDeleteConfirming(thread.id) ? thread.id : undefined"
-                :title="isInlineDeleteConfirming(thread.id) ? t('Confirm delete') : t('Delete thread')"
-                @click.stop="onInlineDeleteClick(thread.id)"
-              >
-                <span v-if="isInlineDeleteConfirming(thread.id)" class="thread-delete-confirm-label">{{ t('Confirm') }}</span>
-                <IconCodexTrash v-else class="thread-icon" />
-              </button>
-            </span>
-          </template>
-          <button class="thread-main-button" type="button" @click.stop="onSelect(thread.id)">
-            <span class="thread-row-title-wrap">
-              <span class="thread-row-title-line">
-                <span class="thread-row-title">{{ thread.title }}</span>
-                <IconCodexWorktree v-if="thread.hasWorktree" class="thread-row-worktree-icon" :title="t('Worktree thread')" />
-                <span
-                  v-if="thread.pendingRequestState"
-                  class="thread-row-request-chip"
-                  :data-state="thread.pendingRequestState"
-                >
-                  {{ threadRequestLabel(thread) }}
-                </span>
-              </span>
-            </span>
-          </button>
-          <template #right>
-            <span class="thread-row-time">{{ formatRelativeThread(thread) }}</span>
-          </template>
-          <template #right-hover>
-            <div class="thread-row-actions">
-              <button
-                class="thread-row-edit-button"
-                type="button"
-                :aria-label="t('Rename thread')"
-                :title="t('Rename thread')"
-                @click.stop="openRenameThreadDialog(thread.id, thread.title)"
-              >
-                <IconCodexEdit class="thread-icon" />
-              </button>
-            </div>
-          </template>
-        </SidebarMenuRow>
-      </li>
-    </ul>
+          {{ t('Projects') }}
+          <SidebarNavIcon name="chevron" class="thread-icon" />
+        </button>
+        <button
+          class="sidebar-section-action"
+          type="button"
+          :aria-label="t('Add project')"
+          :data-tooltip="t('Add project')"
+          @click="$emit('add-project')"
+        >
+          <IconCodexPlus class="thread-icon" />
+        </button>
+      </div>
+      <template v-if="isProjectsSectionExpanded">
+        <p v-if="isLoading && !groups.length" class="thread-tree-loading">{{ t('Loading threads...') }}</p>
+        <p v-else-if="!filteredGroups.length" class="thread-tree-no-results">
+          {{ isSearchActive ? t('No matching projects') : t('No projects') }}
+        </p>
 
-    <div v-else ref="groupsContainerRef" class="thread-tree-groups" :style="groupsContainerStyle">
-      <article
-        v-for="group in filteredGroups"
-        :key="group.projectName"
-        :ref="(el) => setProjectGroupRef(group.projectName, el)"
-        class="project-group"
-        :data-project-name="group.projectName"
-        :data-expanded="!isCollapsed(group.projectName)"
-        :data-dragging="isDraggingProject(group.projectName)"
-        :style="projectGroupStyle(group.projectName)"
-      >
-          <SidebarMenuRow
-            as="div"
-            class="project-header-row"
-            role="button"
-            tabindex="0"
-            @click="toggleProjectCollapse(group.projectName)"
-            @contextmenu.prevent="openProjectContextMenu($event, group.projectName)"
-            @keydown.enter.prevent="toggleProjectCollapse(group.projectName)"
-            @keydown.space.prevent="toggleProjectCollapse(group.projectName)"
-            :force-right-hover="isProjectMenuOpen(group.projectName)"
+        <div v-else ref="groupsContainerRef" class="thread-tree-groups" :style="groupsContainerStyle">
+          <article
+            v-for="group in filteredGroups"
+            :key="group.projectName"
+            :ref="(el) => setProjectGroupRef(group.projectName, el)"
+            class="project-group"
+            :data-project-name="group.projectName"
+            :data-expanded="!isCollapsed(group.projectName)"
+            :data-dragging="isDraggingProject(group.projectName)"
+            :style="projectGroupStyle(group.projectName)"
           >
-            <template #left>
-              <span class="project-icon-stack">
-                <span class="project-icon-folder">
-                  <IconCodexFolder v-if="isCollapsed(group.projectName)" class="thread-icon" />
-                  <IconCodexFolders v-else class="thread-icon" />
-                </span>
-                <span class="project-icon-chevron">
-                  <IconCodexChevronRight v-if="isCollapsed(group.projectName)" class="thread-icon" />
-                  <IconCodexChevron v-else class="thread-icon" />
-                </span>
-              </span>
-            </template>
-            <span
-              class="project-main-button"
+            <div
+              class="project-row"
+              :data-menu-open="isProjectMenuOpen(group.projectName)"
+              @contextmenu.prevent="openProjectContextMenu($event, group.projectName)"
             >
-              <span class="project-title" :title="getProjectTooltipTitle(group.projectName)">
-                {{ getProjectVisibleName(group) }}
-              </span>
-            </span>
-            <template #right-hover>
+              <button
+                type="button"
+                class="project-header-row project-main-button"
+                :aria-expanded="!isCollapsed(group.projectName)"
+                :data-tooltip="isProjectMenuOpen(group.projectName) ? undefined : getProjectTooltipTitle(group.projectName)"
+                :data-dragging-handle="isDraggingProject(group.projectName)"
+                @mousedown="onProjectHandleMouseDown($event, group.projectName)"
+                @click="onProjectHeaderClick(group.projectName)"
+              >
+                <span class="project-icon-stack" aria-hidden="true">
+                  <IconFolder v-if="isCollapsed(group.projectName)" stroke="1.6" />
+                  <IconFolderOpen v-else stroke="1.6" />
+                </span>
+                <span class="project-title">
+                  {{ getProjectDisplayName(group.projectName) }}
+                </span>
+                <IconPinFilled v-if="projectPinRanks.has(group.projectName)" class="project-pin-icon" aria-hidden="true" />
+              </button>
               <div class="project-hover-controls">
+                <button
+                  class="project-menu-trigger"
+                  type="button"
+                  aria-haspopup="menu"
+                  :aria-expanded="isProjectMenuOpen(group.projectName)"
+                  :aria-label="t('Project actions for {name}', { name: getProjectDisplayName(group.projectName) })"
+                  :data-tooltip="isProjectMenuOpen(group.projectName) ? undefined : t('Project actions')"
+                  @click="openProjectContextMenu($event, group.projectName)"
+                >
+                  <IconCodexThreeDots class="thread-icon" />
+                </button>
                 <button
                   class="thread-start-button"
                   type="button"
                   :aria-label="getNewThreadButtonAriaLabel(group.projectName)"
-                  :title="getNewThreadButtonAriaLabel(group.projectName)"
-                  @click.stop="onStartNewThread(group.projectName)"
+                  :data-tooltip="getNewThreadButtonAriaLabel(group.projectName)"
+                  @click="onStartNewThread(group.projectName)"
                 >
-                  <IconCodexCompose class="thread-icon" />
+                  <SidebarNavIcon name="compose" class="thread-icon" />
                 </button>
               </div>
-            </template>
-          </SidebarMenuRow>
+            </div>
 
-          <ul v-if="hasThreads(group)" class="thread-list">
-            <li
-              v-for="thread in visibleThreads(group)"
-              :key="thread.id"
-              class="thread-row-item"
-              :data-menu-open="isThreadMenuOpen(thread.id) ? 'true' : 'false'"
-            >
-              <SidebarMenuRow
-                class="thread-row"
-                :data-active="thread.id === selectedThreadId"
-                :data-pinned="isPinned(thread.id)"
-                :data-menu-open="isThreadMenuOpen(thread.id) ? 'true' : 'false'"
-                :force-right-hover="isThreadMenuOpen(thread.id)"
-                @click="onSelect(thread.id)"
-                @contextmenu="onThreadRowContextMenu($event, thread.id)"
-              >
-                <template #left>
-                  <span class="thread-left-stack">
-                    <span
-                      v-if="shouldShowThreadIndicator(thread)"
-                      class="thread-status-indicator"
-                      :data-state="getThreadState(thread)"
-                    />
-                    <button
-                      class="thread-delete-button"
-                      type="button"
-                      :data-confirming="isInlineDeleteConfirming(thread.id)"
-                      :data-inline-delete-confirming-id="isInlineDeleteConfirming(thread.id) ? thread.id : undefined"
-                      :title="isInlineDeleteConfirming(thread.id) ? t('Confirm delete') : t('Delete thread')"
-                      @click.stop="onInlineDeleteClick(thread.id)"
-                    >
-                      <span v-if="isInlineDeleteConfirming(thread.id)" class="thread-delete-confirm-label">{{ t('Confirm') }}</span>
-                      <IconCodexTrash v-else class="thread-icon" />
-                    </button>
-                  </span>
-                </template>
-                <button class="thread-main-button" type="button" @click.stop="onSelect(thread.id)">
-                  <span class="thread-row-title-wrap">
-                    <span class="thread-row-title-line">
-                      <span class="thread-row-title">{{ thread.title }}</span>
-                      <IconCodexWorktree v-if="thread.hasWorktree" class="thread-row-worktree-icon" :title="t('Worktree thread')" />
-                      <span
-                        v-if="thread.pendingRequestState"
-                        class="thread-row-request-chip"
-                        :data-state="thread.pendingRequestState"
-                      >
-                        {{ threadRequestLabel(thread) }}
-                      </span>
-                    </span>
-                  </span>
-                </button>
-                <template #right>
-                  <span class="thread-row-time">{{ formatRelativeThread(thread) }}</span>
-                </template>
-                <template #right-hover>
-                  <div class="thread-row-actions">
-                    <button
-                      class="thread-row-edit-button"
-                      type="button"
-                      :aria-label="t('Rename thread')"
-                      :title="t('Rename thread')"
-                      @click.stop="openRenameThreadDialog(thread.id, thread.title)"
-                    >
-                      <IconCodexEdit class="thread-icon" />
-                    </button>
-                  </div>
-                </template>
-              </SidebarMenuRow>
-            </li>
-          </ul>
+            <ul v-if="hasThreads(group)" class="thread-list">
+              <SidebarThreadRow
+                v-for="thread in visibleThreads(group)"
+                :key="thread.id"
+                :thread="thread"
+                :active="thread.id === selectedThreadId"
+                :pinned="isPinned(thread.id)"
+                :menu-open="isThreadMenuOpen(thread.id)"
+                project
+                :project-name="projectDisplayNameById[thread.projectName]"
+                :get-thread-reply="getThreadReply"
+                :read-preview="readPreview"
+                @select="emit('select', $event)"
+                @pin="onTogglePinFromMenu"
+                @archive="openArchiveThreadDialog"
+                @menu="onThreadRowContextMenu"
+              />
+            </ul>
 
-          <SidebarMenuRow v-else as="p" class="project-empty-row">
-            <template #left>
-              <span class="project-empty-spacer" />
-            </template>
-            <span class="project-empty">{{ t('No threads') }}</span>
-          </SidebarMenuRow>
-
-          <SidebarMenuRow v-if="hasHiddenThreads(group)" class="thread-show-more-row">
-            <template #left>
-              <span class="thread-show-more-spacer" />
-            </template>
-            <button class="thread-show-more-button" type="button" @click="toggleProjectExpansion(group.projectName)">
-              {{ isExpanded(group.projectName) ? t('Show less') : t('Show more') }}
-            </button>
-          </SidebarMenuRow>
-      </article>
-    </div>
-      <div v-if="hasMoreThreadHistory" class="thread-history-more">
-        <span class="thread-history-more-text">{{ t('More history is available.') }}</span>
-        <button
-          class="thread-history-more-button"
-          type="button"
-          :disabled="isLoadingMoreThreadHistory"
-          @click="$emit('load-more-thread-history')"
-        >
-          {{ isLoadingMoreThreadHistory ? t('Loading...') : t('Load more') }}
-        </button>
-      </div>
+            <SidebarMenuRow v-if="hasHiddenThreads(group)" class="thread-show-more-row">
+              <template #left>
+                <span class="thread-show-more-spacer" />
+              </template>
+              <button class="thread-show-more-button" type="button" @click="toggleProjectExpansion(group.projectName)">
+                {{ isExpanded(group.projectName) ? t('Show less') : t('Show more') }}
+              </button>
+            </SidebarMenuRow>
+          </article>
+        </div>
       </template>
     </section>
 
-    <section class="chats-section">
-      <SidebarMenuRow
-        as="button"
-        class="section-toggle-row"
-        type="button"
-        :aria-expanded="isChatsSectionExpanded"
-        @click="toggleChatsSection"
-      >
-        <template #left>
-          <IconCodexChevronRight v-if="!isChatsSectionExpanded" class="thread-icon" />
-          <IconCodexChevron v-else class="thread-icon" />
-        </template>
-        <span class="thread-tree-header">{{ t('Chats') }}</span>
-        <template #right-hover>
-          <div class="chats-section-actions">
-            <button
-              class="chats-section-action"
-              type="button"
-              :aria-label="t('New chat')"
-              :title="t('New chat')"
-              @click.stop="$emit('start-new-chat')"
+    <section v-if="!isActivityView" class="chats-section">
+      <div class="sidebar-section-heading">
+        <button
+          class="sidebar-section-title"
+          type="button"
+          :aria-expanded="isChatsSectionExpanded"
+          :data-tooltip="isChatsSectionExpanded ? t('Collapse recents') : t('Expand recents')"
+          @click="toggleChatsSection"
+        >
+          {{ t('Recents') }}
+          <SidebarNavIcon name="chevron" class="thread-icon" />
+        </button>
+        <div ref="organizeMenuWrapRef" class="organize-menu-wrap" @keydown.esc="onOrganizeMenuEscape">
+          <button
+            ref="organizeTriggerRef"
+            class="sidebar-section-action organize-menu-trigger"
+            type="button"
+            :aria-expanded="isOrganizeMenuOpen"
+            :aria-label="t('Organize threads')"
+            :data-tooltip="isOrganizeMenuOpen ? undefined : t('Organize threads')"
+            @click="toggleOrganizeMenu"
+          >
+            <SidebarNavIcon name="organize" class="thread-icon" />
+          </button>
+          <OverlayTransition kind="menu" inline>
+            <div
+              v-if="isOrganizeMenuOpen"
+              ref="organizePanelRef"
+              class="organize-menu-panel"
+              :style="organizeMenuStyle"
+              @click="closeOrganizeMenu"
             >
-              <IconCodexCompose class="thread-icon" />
-            </button>
-          </div>
-        </template>
-      </SidebarMenuRow>
-
-      <p v-if="isChatsSectionExpanded && chatThreads.length === 0" class="thread-tree-no-results">{{ t('No chats') }}</p>
+              <p class="organize-menu-title">{{ t('Sort by') }}</p>
+              <button
+                v-for="mode in sortOptions"
+                :key="mode.value"
+                class="organize-menu-item"
+                type="button"
+                :aria-pressed="chatSortMode === mode.value"
+                @click="setChatSortMode(mode.value)"
+              >
+                {{ t(mode.label) }}
+                <IconCodexCheckMd v-if="chatSortMode === mode.value" />
+              </button>
+              <div class="organize-menu-separator" />
+              <p class="organize-menu-title">{{ t('Organize') }}</p>
+              <button
+                v-for="mode in viewOptions"
+                :key="mode.value"
+                class="organize-menu-item"
+                type="button"
+                :aria-pressed="threadViewMode === mode.value"
+                @click="setThreadViewMode(mode.value)"
+              >
+                {{ t(mode.label) }}
+                <IconCodexCheckMd v-if="threadViewMode === mode.value" />
+              </button>
+              <template v-if="!isChronologicalView">
+                <button class="organize-menu-item" type="button" :aria-pressed="showProjectsInRecents" @click="showProjectsInRecents = !showProjectsInRecents">
+                  {{ t('Show project chats') }}
+                  <IconCodexCheckMd v-if="showProjectsInRecents" />
+                </button>
+                <button class="organize-menu-item" type="button" :aria-pressed="showChatsFirst" @click="toggleShowChatsFirst">
+                  {{ t('Chats first') }}
+                  <IconCodexCheckMd v-if="showChatsFirst" />
+                </button>
+              </template>
+              <div class="organize-menu-separator" />
+              <button class="organize-menu-item" type="button" @click="openArchivedThreadsDialog">{{ t('Archived') }}</button>
+            </div>
+          </OverlayTransition>
+        </div>
+        <button
+          class="sidebar-section-action"
+          type="button"
+          :aria-label="t('New chat')"
+          :data-tooltip="t('New chat')"
+          @click="$emit('start-new-chat')"
+        >
+          <SidebarNavIcon name="compose" class="thread-icon" />
+        </button>
+      </div>
+      <p v-if="isChatsSectionExpanded && !chatThreads.length" class="thread-tree-no-results">
+        {{ isLoading ? t('Loading threads...') : isSearchActive ? t('No matching threads') : t('No chats') }}
+      </p>
       <ul v-else-if="isChatsSectionExpanded" class="thread-list thread-list-global">
-        <li
+        <SidebarThreadRow
           v-for="thread in visibleChatThreads"
           :key="thread.id"
-          class="thread-row-item"
-          :data-menu-open="isThreadMenuOpen(thread.id) ? 'true' : 'false'"
-        >
-          <SidebarMenuRow
-            class="thread-row"
-            :data-active="thread.id === selectedThreadId"
-            :data-pinned="isPinned(thread.id)"
-            :data-menu-open="isThreadMenuOpen(thread.id) ? 'true' : 'false'"
-            :force-right-hover="isThreadMenuOpen(thread.id)"
-            @click="onSelect(thread.id)"
-            @contextmenu="onThreadRowContextMenu($event, thread.id)"
-          >
-            <template #left>
-              <span class="thread-left-stack">
-                <span
-                  v-if="shouldShowThreadIndicator(thread)"
-                  class="thread-status-indicator"
-                  :data-state="getThreadState(thread)"
-                />
-                <button
-                  class="thread-delete-button"
-                  type="button"
-                  :data-confirming="isInlineDeleteConfirming(thread.id)"
-                  :data-inline-delete-confirming-id="isInlineDeleteConfirming(thread.id) ? thread.id : undefined"
-                  :title="isInlineDeleteConfirming(thread.id) ? t('Confirm delete') : t('Delete thread')"
-                  @click.stop="onInlineDeleteClick(thread.id)"
-                >
-                  <span v-if="isInlineDeleteConfirming(thread.id)" class="thread-delete-confirm-label">{{ t('Confirm') }}</span>
-                  <IconCodexTrash v-else class="thread-icon" />
-                </button>
-              </span>
-            </template>
-            <button class="thread-main-button" type="button" @click.stop="onSelect(thread.id)">
-              <span class="thread-row-title-wrap">
-                <span class="thread-row-title-line">
-                  <span class="thread-row-title">{{ thread.title }}</span>
-                  <IconCodexWorktree v-if="thread.hasWorktree" class="thread-row-worktree-icon" :title="t('Worktree thread')" />
-                  <span
-                    v-if="thread.pendingRequestState"
-                    class="thread-row-request-chip"
-                    :data-state="thread.pendingRequestState"
-                  >
-                    {{ threadRequestLabel(thread) }}
-                  </span>
-                </span>
-              </span>
-            </button>
-            <template #right>
-              <span class="thread-row-time">{{ formatRelativeThread(thread) }}</span>
-            </template>
-            <template #right-hover>
-              <div class="thread-row-actions">
-                <button
-                  class="thread-row-edit-button"
-                  type="button"
-                  :aria-label="t('Rename thread')"
-                  :title="t('Rename thread')"
-                  @click.stop="openRenameThreadDialog(thread.id, thread.title)"
-                >
-                  <IconCodexEdit class="thread-icon" />
-                </button>
-          </div>
-        </template>
-          </SidebarMenuRow>
-        </li>
+          :thread="thread"
+          :active="thread.id === selectedThreadId"
+          :pinned="isPinned(thread.id)"
+          :menu-open="isThreadMenuOpen(thread.id)"
+          :project-name="projectDisplayNameById[thread.projectName]"
+          :get-thread-reply="getThreadReply"
+          :read-preview="readPreview"
+          @select="emit('select', $event)"
+          @pin="onTogglePinFromMenu"
+          @archive="openArchiveThreadDialog"
+          @menu="onThreadRowContextMenu"
+        />
       </ul>
 
       <SidebarMenuRow v-if="isChatsSectionExpanded && hasHiddenChatThreads" class="thread-show-more-row">
@@ -507,65 +333,55 @@
       </SidebarMenuRow>
     </section>
 
-    <Teleport to="body">
-      <div
-        v-if="openProjectMenuGroup"
-        ref="openProjectMenuPanelRef"
-        class="project-menu-panel project-menu-panel-fixed"
-        :style="openProjectMenuStyle"
-        @click.stop
+    <div v-if="hasMoreThreadHistory && !isSearchActive" class="thread-history-more">
+      <span class="thread-history-more-text">{{ t('More history is available.') }}</span>
+      <button
+        class="thread-history-more-button"
+        type="button"
+        :disabled="isLoadingMoreThreadHistory"
+        @click="loadMoreHistory"
       >
-        <template v-if="projectMenuMode === 'actions'">
-          <button class="project-menu-item" type="button" @click="onCopyProjectPath(openProjectMenuGroup.projectName)">
-            {{ t('Copy project path') }}
-          </button>
-          <button class="project-menu-item" type="button" @click="onBrowseProjectFiles(openProjectMenuGroup.projectName)">
-            {{ t('Browse files') }}
-          </button>
-          <button
-            v-if="projectGitRepoByName[openProjectMenuGroup.projectName]"
-            class="project-menu-item"
-            type="button"
-            @click="onCreateProjectWorktree(openProjectMenuGroup.projectName)"
-          >
-            {{ t('New worktree') }}
-          </button>
-          <button class="project-menu-item" type="button" @click="openRenameProjectMenu(openProjectMenuGroup)">
-            {{ t('Rename project') }}
-          </button>
-          <button
-            class="project-menu-item"
-            type="button"
-            @click="onHideProject(openProjectMenuGroup.projectName)"
-          >
-            {{ t('Hide') }}
-          </button>
-          <button
-            class="project-menu-item project-menu-item-danger"
-            type="button"
-            @click="openDeleteProjectDialog(openProjectMenuGroup.projectName)"
-          >
-            {{ t('Delete') }}
-          </button>
-        </template>
-        <template v-else>
-          <label class="project-menu-label">{{ t('Project name') }}</label>
-          <input
-            v-model="projectRenameDraft"
-            class="project-menu-input"
-            type="text"
-            @input="onProjectNameInput(openProjectMenuGroup.projectName)"
-          />
-        </template>
-      </div>
-    </Teleport>
+        {{ isLoadingMoreThreadHistory ? t('Loading...') : t('Load more') }}
+      </button>
+    </div>
 
-    <Teleport to="body">
+    <OverlayTransition kind="menu">
+      <SidebarProjectMenu
+        v-if="projectMenu"
+        :key="projectMenu.projectName"
+        :trigger="projectMenu.trigger"
+        :point="projectMenu.point"
+        :pinned="projectPinRanks.has(projectMenu.projectName)"
+        @select="onProjectMenuSelect"
+        @close="closeProjectMenu"
+      />
+    </OverlayTransition>
+    <SidebarProjectActions
+      ref="projectActions"
+      :groups="sidebarGroups.actionGroups"
+      :project-display-name-by-id="projectDisplayNameById"
+      :project-git-repo-by-name="projectGitRepoByName"
+      :project-cwd-by-name="projectCwdByName"
+      :archive-thread="archiveThread"
+      :is-thread-list-fully-loaded="isThreadListFullyLoaded"
+      :has-more-thread-history="hasMoreThreadHistory"
+      :is-loading-more-thread-history="isLoadingMoreThreadHistory"
+      @load-more-thread-history="emit('load-more-thread-history')"
+      @request-project-git-status="emit('request-project-git-status', $event)"
+      @rename-project="emit('rename-project', $event)"
+      @browse-project-files="emit('browse-project-files', $event)"
+      @create-project-worktree="emit('create-project-worktree', $event)"
+      @manage-project-automations="emit('manage-project-automations', $event)"
+      @delete-project="emit('delete-project', $event)"
+    />
+
+    <OverlayTransition kind="menu">
       <div
         v-if="openThreadMenuThread"
         ref="openThreadMenuPanelRef"
         class="thread-menu-panel thread-menu-panel-fixed"
         :style="openThreadMenuStyle"
+        @keydown.esc.stop.prevent="dismissThreadMenu"
         @click.stop
       >
         <button class="thread-menu-item" type="button" @click="onCopyThreadPath(openThreadMenuThread.id)">
@@ -583,124 +399,140 @@
         <button class="thread-menu-item" type="button" @click="onTogglePinFromMenu(openThreadMenuThread.id)">
           {{ isPinned(openThreadMenuThread.id) ? t('Unpin thread') : t('Pin thread') }}
         </button>
-        <button class="thread-menu-item" type="button" @click="openRenameThreadDialog(openThreadMenuThread.id, openThreadMenuThread.title)">
+        <button class="thread-menu-item" type="button" @click="openThreadActionDialog('rename', openThreadMenuThread.id, openThreadMenuThread.title)">
           {{ t('Rename thread') }}
+        </button>
+        <button class="thread-menu-item" type="button" @click="onManageThreadAutomations(openThreadMenuThread.id)">
+          {{ t('Manage automations') }}
         </button>
         <button class="thread-menu-item" type="button" @click="openArchiveThreadDialog(openThreadMenuThread.id, openThreadMenuThread.title)">
           {{ t('Archive thread') }}
         </button>
-        <button class="thread-menu-item thread-menu-item-danger" type="button" @click="openDeleteThreadDialog(openThreadMenuThread.id, openThreadMenuThread.title)">
+        <button class="thread-menu-item thread-menu-item-danger" type="button" @click="openThreadActionDialog('delete', openThreadMenuThread.id, openThreadMenuThread.title)">
           {{ t('Delete thread') }}
         </button>
       </div>
-    </Teleport>
+    </OverlayTransition>
 
-    <Teleport to="body">
-      <div v-if="renameThreadDialogVisible" class="rename-thread-overlay" @click.self="closeRenameThreadDialog">
-        <div class="rename-thread-panel" role="dialog" aria-modal="true" :aria-label="t('Thread title')">
-          <h3 class="rename-thread-title">{{ t('Rename thread') }}</h3>
-          <p class="rename-thread-subtitle">{{ t('Make it short and recognizable.') }}</p>
+    <OverlayTransition kind="dialog">
+      <dialog
+        v-if="threadDialog"
+        ref="dialogRef"
+        class="rename-thread-panel"
+        :class="{ 'archived-thread-panel': threadDialog.action === 'archived' }"
+        aria-modal="true"
+        aria-labelledby="thread-dialog-title"
+        :aria-busy="threadDialog.busy || (threadDialog.action === 'archived' && threadDialog.loading)"
+        @keydown.esc.stop.prevent="onThreadDialogEscape"
+        @cancel.prevent="closeThreadDialog"
+        @click.self="onThreadDialogBackdrop"
+      >
+        <template v-if="threadDialog.action === 'archived'">
+          <div class="archived-thread-header">
+            <h3 id="thread-dialog-title" class="rename-thread-title">{{ t('Archived threads') }}</h3>
+            <button class="rename-thread-button" type="button" :disabled="threadDialog.busy" @click="closeThreadDialog">{{ t('Close') }}</button>
+          </div>
+          <ul v-if="threadDialog.threads.length" class="archived-thread-list">
+            <li v-for="(thread, index) in threadDialog.threads" :key="thread.id" class="archived-thread-row">
+              <span class="archived-thread-name" :data-tooltip="thread.title">{{ thread.title }}</span>
+              <button
+                class="rename-thread-button rename-thread-button-primary"
+                type="button"
+                :disabled="threadDialog.busy || threadDialog.loading"
+                @click="restoreArchivedThread(thread, index)"
+              >{{ t('Restore') }}</button>
+            </li>
+          </ul>
+          <p v-else-if="!threadDialog.loading && !threadDialog.loadError" class="rename-thread-subtitle">{{ t('No archived threads') }}</p>
+          <p v-if="threadDialog.loading" class="rename-thread-subtitle" role="status">{{ t('Loading threads...') }}</p>
+          <template v-else>
+            <p v-if="threadDialog.loadError" class="thread-dialog-error" role="alert">{{ t(threadDialog.loadError) }}</p>
+            <button
+              v-if="threadDialog.loadError || threadDialog.cursor"
+              class="rename-thread-button archived-thread-more"
+              type="button"
+              :disabled="threadDialog.busy"
+              @click="loadArchivedThreads"
+            >
+              {{ t(threadDialog.loadError ? 'Retry' : 'Load more') }}
+            </button>
+          </template>
+        </template>
+        <template v-else>
+          <h3 id="thread-dialog-title" class="rename-thread-title">{{ t(threadActionLabels[threadDialog.action].heading) }}</h3>
+          <p class="rename-thread-subtitle">{{ t(threadActionLabels[threadDialog.action].description, { title: threadDialog.title }) }}</p>
           <input
+            v-if="threadDialog.action === 'rename'"
             ref="renameThreadInputRef"
-            v-model="renameThreadDraft"
+            v-model="threadDialog.title"
             class="rename-thread-input"
             type="text"
+            :aria-label="t('Thread title')"
             :placeholder="t('Add title...')"
+            :readonly="threadDialog.busy"
             @keydown="onRenameThreadInputKeydown"
           />
-          <div class="rename-thread-actions">
-            <button class="rename-thread-button" type="button" @click="closeRenameThreadDialog">{{ t('Cancel') }}</button>
-            <button class="rename-thread-button rename-thread-button-primary" type="button" @click="submitRenameThread">{{ t('Save') }}</button>
-          </div>
+        </template>
+        <p v-if="threadDialog.error" class="thread-dialog-error" role="alert">{{ t(threadDialog.error) }}</p>
+        <div v-if="threadDialog.action !== 'archived'" class="rename-thread-actions">
+          <button class="rename-thread-button" type="button" :disabled="threadDialog.busy" @click="closeThreadDialog">{{ t('Cancel') }}</button>
+          <button
+            class="rename-thread-button"
+            :class="threadDialog.action === 'rename' ? 'rename-thread-button-primary' : 'rename-thread-button-danger'"
+            type="button"
+            :disabled="threadDialog.busy || (threadDialog.action === 'rename' && !threadDialog.title.trim())"
+            @click="submitThreadAction"
+          >{{ t(threadActionLabels[threadDialog.action].confirm) }}</button>
         </div>
-      </div>
-    </Teleport>
-
-    <Teleport to="body">
-      <div v-if="archiveThreadDialogVisible" class="rename-thread-overlay" @click.self="closeArchiveThreadDialog">
-        <div class="rename-thread-panel" role="dialog" aria-modal="true" :aria-label="t('Archive thread')">
-          <h3 class="rename-thread-title">{{ t('Archive thread?') }}</h3>
-          <p class="rename-thread-subtitle">
-            {{ t('This will archive the thread "{title}". You can find it later in archived threads.', { title: archiveThreadTitle }) }}
-          </p>
-          <div class="rename-thread-actions">
-            <button class="rename-thread-button" type="button" @click="closeArchiveThreadDialog">{{ t('Cancel') }}</button>
-            <button class="rename-thread-button rename-thread-button-danger" type="button" @click="submitArchiveThread">
-              {{ t('Archive') }}
-            </button>
-          </div>
-        </div>
-      </div>
-    </Teleport>
-
-    <Teleport to="body">
-      <div v-if="deleteThreadDialogVisible" class="rename-thread-overlay" @click.self="closeDeleteThreadDialog">
-        <div class="rename-thread-panel" role="dialog" aria-modal="true" :aria-label="t('Delete thread')">
-          <h3 class="rename-thread-title">{{ t('Delete thread?') }}</h3>
-          <p class="rename-thread-subtitle">
-            {{ t('This will permanently delete the thread "{title}" from disk. It cannot be restored in Codex CLI.', { title: deleteThreadTitle }) }}
-          </p>
-          <div class="rename-thread-actions">
-            <button class="rename-thread-button" type="button" @click="closeDeleteThreadDialog">{{ t('Cancel') }}</button>
-            <button class="rename-thread-button rename-thread-button-danger" type="button" @click="submitDeleteThread">
-              {{ t('Delete') }}
-            </button>
-          </div>
-        </div>
-      </div>
-    </Teleport>
-
-    <Teleport to="body">
-      <div v-if="deleteProjectDialogVisible" class="rename-thread-overlay" @click.self="closeDeleteProjectDialog">
-        <div class="rename-thread-panel" role="dialog" aria-modal="true" :aria-label="t('Delete project sessions')">
-          <h3 class="rename-thread-title">{{ t('Delete project sessions?') }}</h3>
-          <p class="rename-thread-subtitle">
-            {{ t('This will permanently delete all sessions for project "{name}" from disk. Project files will not be deleted.', { name: deleteProjectTitle }) }}
-          </p>
-          <div class="rename-thread-actions">
-            <button class="rename-thread-button" type="button" @click="closeDeleteProjectDialog">{{ t('Cancel') }}</button>
-            <button class="rename-thread-button rename-thread-button-danger" type="button" @click="submitDeleteProject">
-              {{ t('Delete') }}
-            </button>
-          </div>
-        </div>
-      </div>
-    </Teleport>
+      </dialog>
+    </OverlayTransition>
   </section>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import type { ComponentPublicInstance } from 'vue'
-import {
-  getPinnedThreadState,
-  getThreadSummary,
-  persistPinnedThreadIds,
-} from '../../api/codexGateway'
+import { autoUpdate, flip, offset, shift, size, useFloating } from '@floating-ui/vue'
+import { loadBoolPref, saveBoolPref } from '../../app/preferences'
+import { IconFolder, IconFolderOpen, IconPinFilled } from '@tabler/icons-vue'
+import SidebarNavIcon from './SidebarNavIcon.vue'
+import { getArchivedThreadGroupsPage, unarchiveThread } from '../../api/codexGateway'
 import type { UiProjectGroup, UiThread } from '../../types/codex'
+import { createThreadPreviewReader } from '../../api/threadPreview'
 import {
-  IconCodexChevron,
-  IconCodexChevronRight,
-  IconCodexCompose,
-  IconCodexEdit,
-  IconCodexFolder,
-  IconCodexFolders,
+  IconCodexCheckMd,
+  IconCodexPlus,
   IconCodexThreeDots,
-  IconCodexTrash,
-  IconCodexWorktree,
 } from '../icons/codex'
 import { useUiLanguage } from '../../composables/useUiLanguage'
-import { getPathLeafName, isProjectlessChatPath } from '../../pathUtils.js'
+import OverlayTransition from '../ui/OverlayTransition.vue'
+import { projectTitle, sidebarProjectGroups, sortThreads, type ProjectRootPaths, type ThreadSortMode } from '../../utils/threadOrder'
 import { isImeComposingKeydown, shouldHandleEnterKeydown } from '../../utils/keyboard'
 import SidebarMenuRow from './SidebarMenuRow.vue'
-import { reconcilePinnedThreadIds } from './pinnedThreadUtils'
+import SidebarProjectActions from './SidebarProjectActions.vue'
+import SidebarProjectMenu, { type ProjectMenuAction } from './SidebarProjectMenu.vue'
+import SidebarThreadRow from './SidebarThreadRow.vue'
+import type { usePinnedThreads } from './pinnedThreadUtils'
+import { activitySections } from './sidebarActivity'
+
+export type ThreadAction = 'rename' | 'archive' | 'delete'
+export type ThreadActionHandler = (action: ThreadAction, threadId: string, title: string) => Promise<void>
 
 const props = defineProps<{
+  isActivityView: boolean
   groups: UiProjectGroup[]
+  configuredProjectRoots: string[]
+  projectRootRealPaths: ProjectRootPaths
+  threadSortMode: ThreadSortMode
   projectDisplayNameById: Record<string, string>
   projectGitRepoByName: Record<string, boolean>
   projectCwdByName: Record<string, string>
   selectedThreadId: string
+  pinnedThreads: ReturnType<typeof usePinnedThreads>
+  ensureThreadSummaryLoaded: (id: string) => Promise<boolean>
+  archiveThread: (threadId: string) => Promise<boolean>
+  performThreadAction: ThreadActionHandler
+  getThreadReply: (threadId: string) => string
   isLoading: boolean
   isThreadListFullyLoaded: boolean
   hasMoreThreadHistory: boolean
@@ -710,23 +542,27 @@ const props = defineProps<{
 }>()
 
 const { t } = useUiLanguage()
+const readPreview = createThreadPreviewReader()
 
 const emit = defineEmits<{
+  'set-thread-sort-mode': [mode: ThreadSortMode]
+  'reorder-projects': [names: string[]]
   select: [threadId: string]
-  archive: [threadId: string]
   'start-new-thread': [projectName: string]
   'browse-project-files': [projectName: string]
   'request-project-git-status': [projectName: string]
   'create-project-worktree': [projectName: string]
   'rename-project': [payload: { projectName: string; displayName: string }]
-  'rename-thread': [payload: { threadId: string; title: string }]
-  'delete-thread': [threadId: string]
   'hide-project': [projectName: string]
   'delete-project': [projectName: string]
   'load-more-thread-history': []
   'export-thread': [threadId: string]
   'fork-thread': [threadId: string]
+  'manage-thread-automations': [payload: { threadId: string; cwd: string }]
+  'manage-project-automations': [payload: { projectName: string; cwd: string }]
   'start-new-chat': []
+  'add-project': []
+  'refresh-thread-list': []
 }>()
 
 type PendingProjectDrag = {
@@ -762,47 +598,52 @@ type ContextMenuPoint = {
   x: number
   y: number
 }
-type ChatSortMode = 'created' | 'updated'
 
 const DRAG_START_THRESHOLD_PX = 4
 const PROJECT_GROUP_EXPANDED_GAP_PX = 6
 const SECTION_EXPANSION_STORAGE_KEY = 'codex-web-local.sidebar-section-expansion.v1'
 const CHATS_FIRST_STORAGE_KEY = 'codex-web-local.sidebar-chats-first.v1'
-const CHAT_SORT_MODE_STORAGE_KEY = 'codex-web-local.sidebar-chat-sort-mode.v1'
+const INCLUDE_PROJECTS_STORAGE_KEY = 'sidebar-keep-projects-in-recent-v1'
+const PINNED_PROJECTS_STORAGE_KEY = 'codes.sidebar.pinned-projects.v1'
 const expandedProjects = ref<Record<string, boolean>>({})
 const collapsedProjects = ref<Record<string, boolean>>({})
+const collapsedSearchProjects = ref<Record<string, boolean>>({})
 const isPinnedSectionExpanded = ref(true)
 const isProjectsSectionExpanded = ref(true)
 const isChatsSectionExpanded = ref(true)
 const isChatsListExpanded = ref(false)
 const showChatsFirst = ref(loadBooleanStorage(CHATS_FIRST_STORAGE_KEY, false))
-const chatSortMode = ref<ChatSortMode>(loadChatSortMode())
-let hasLoadedPinnedThreadState = false
-const pinnedThreadIds = ref<string[]>([])
-const hydratedPinnedThreadById = ref<Record<string, UiThread>>({})
-const inlineDeleteConfirmThreadId = ref('')
-const optimisticallyArchivedThreadIds = ref<string[]>([])
-const openProjectMenuId = ref('')
+const chatSortMode = computed(() => props.threadSortMode)
+const showProjectsInRecents = ref(loadBooleanStorage(INCLUDE_PROJECTS_STORAGE_KEY, false))
+const pinnedThreadIds = computed(() => props.pinnedThreads.ids.value)
+const pinnedProjects = ref(loadPinnedProjects())
+const projectPinRanks = computed(() => new Map(pinnedProjects.value.map((name, index) => [name, index])))
+const projectMenu = shallowRef<{ projectName: string; trigger: HTMLElement; point?: ContextMenuPoint } | null>(null)
+const projectActions = ref<InstanceType<typeof SidebarProjectActions> | null>(null)
 const openThreadMenuId = ref('')
-const openProjectMenuStyle = ref<Record<string, string>>({})
 const openThreadMenuStyle = ref<Record<string, string>>({})
-const openProjectMenuPoint = ref<ContextMenuPoint | null>(null)
 const openThreadMenuPoint = ref<ContextMenuPoint | null>(null)
-const projectMenuMode = ref<'actions' | 'rename'>('actions')
-const projectRenameDraft = ref('')
-const renameThreadDialogVisible = ref(false)
-const renameThreadDialogThreadId = ref('')
-const renameThreadDraft = ref('')
+const threadActionLabels = {
+  rename: { heading: 'Rename thread', description: 'Make it short and recognizable.', confirm: 'Save' },
+  archive: {
+    heading: 'Archive thread?',
+    description: 'This will archive the thread "{title}". You can find it later in archived threads.',
+    confirm: 'Archive',
+  },
+  delete: {
+    heading: 'Delete thread?',
+    description: 'This will permanently delete the thread "{title}" from disk. It cannot be restored in Codex CLI.',
+    confirm: 'Delete',
+  },
+}
+type ThreadDialog = { busy: boolean; error: string } & (
+  | { action: ThreadAction; threadId: string; title: string }
+  | { action: 'archived'; threads: UiThread[]; seen: Set<string>; cursor: string | null; loading: boolean; loadError: string }
+)
+const threadDialog = ref<ThreadDialog | null>(null)
+const dialogRef = ref<HTMLDialogElement | null>(null)
 const renameThreadInputRef = ref<HTMLInputElement | null>(null)
-const archiveThreadDialogVisible = ref(false)
-const archiveThreadDialogThreadId = ref('')
-const archiveThreadTitle = ref('')
-const deleteThreadDialogVisible = ref(false)
-const deleteThreadDialogThreadId = ref('')
-const deleteThreadTitle = ref('')
-const deleteProjectDialogVisible = ref(false)
-const deleteProjectName = ref('')
-const deleteProjectTitle = ref('')
+let dialogTrigger: HTMLElement | null = null
 const groupsContainerRef = ref<HTMLElement | null>(null)
 const pendingProjectDrag = ref<PendingProjectDrag | null>(null)
 const activeProjectDrag = ref<ActiveProjectDrag | null>(null)
@@ -813,8 +654,25 @@ const measuredHeightByProject = ref<Record<string, number>>({})
 const projectGroupElementByName = new Map<string, HTMLElement>()
 const projectNameByElement = new WeakMap<HTMLElement, string>()
 const organizeMenuWrapRef = ref<HTMLElement | null>(null)
-const openProjectMenuPanelRef = ref<HTMLElement | null>(null)
+const organizeTriggerRef = ref<HTMLButtonElement | null>(null)
+const organizePanelRef = ref<HTMLElement | null>(null)
+const { floatingStyles: organizeMenuStyle } = useFloating(organizeTriggerRef, organizePanelRef, {
+  strategy: 'fixed',
+  placement: 'bottom-end',
+  whileElementsMounted: autoUpdate,
+  middleware: [
+    offset(4),
+    flip({ padding: 6 }),
+    shift({ padding: 6 }),
+    size({ padding: 6, apply({ availableHeight, elements }) {
+      elements.floating.style.maxHeight = Math.max(0, availableHeight) + 'px'
+    } }),
+  ],
+})
+const sortOptions = [{ value: 'updated', label: 'Updated' }, { value: 'created', label: 'Created date' }] as const
+const viewOptions = [{ value: 'project', label: 'By project' }, { value: 'chronological', label: 'Chronological list' }] as const
 const openThreadMenuPanelRef = ref<HTMLElement | null>(null)
+let threadMenuTrigger: HTMLElement | null = null
 const isOrganizeMenuOpen = ref(false)
 const THREAD_VIEW_MODE_STORAGE_KEY = 'codex-web-local.thread-view-mode.v1'
 const threadViewMode = ref<'project' | 'chronological'>(loadThreadViewMode())
@@ -830,6 +688,17 @@ const projectGroupResizeObserver =
       })
     : null
 const COLLAPSED_STORAGE_KEY = 'codex-web-local.collapsed-projects.v1'
+
+function loadPinnedProjects(): string[] {
+  if (typeof window === 'undefined') return []
+  try {
+    const saved: unknown = JSON.parse(window.localStorage.getItem(PINNED_PROJECTS_STORAGE_KEY) || '[]')
+    if (!Array.isArray(saved)) return []
+    return [...new Set(saved.filter((name): name is string => typeof name === 'string' && name !== ''))]
+  } catch {
+    return []
+  }
+}
 
 function loadCollapsedState(): Record<string, boolean> {
   if (typeof window === 'undefined') return {}
@@ -858,11 +727,6 @@ function loadBooleanStorage(key: string, fallback: boolean): boolean {
   if (raw === 'true') return true
   if (raw === 'false') return false
   return fallback
-}
-
-function loadChatSortMode(): ChatSortMode {
-  if (typeof window === 'undefined') return 'updated'
-  return window.localStorage.getItem(CHAT_SORT_MODE_STORAGE_KEY) === 'created' ? 'created' : 'updated'
 }
 
 collapsedProjects.value = loadCollapsedState()
@@ -898,6 +762,10 @@ function persistSectionExpansionState(): void {
 
 loadSectionExpansionState()
 
+watch(pinnedProjects, (value) => {
+  window.localStorage.setItem(PINNED_PROJECTS_STORAGE_KEY, JSON.stringify(value))
+})
+
 watch(
   collapsedProjects,
   (value) => {
@@ -917,25 +785,25 @@ watch(showChatsFirst, (value) => {
   window.localStorage.setItem(CHATS_FIRST_STORAGE_KEY, String(value))
 })
 
-watch(chatSortMode, (value) => {
+watch(showProjectsInRecents, (value) => {
   if (typeof window === 'undefined') return
-  window.localStorage.setItem(CHAT_SORT_MODE_STORAGE_KEY, value)
+  window.localStorage.setItem(INCLUDE_PROJECTS_STORAGE_KEY, String(value))
 })
 
 watch([isPinnedSectionExpanded, isProjectsSectionExpanded, isChatsSectionExpanded], persistSectionExpansionState)
 
 const normalizedSearchQuery = computed(() => props.searchQuery.trim().toLowerCase())
+watch(normalizedSearchQuery, () => { collapsedSearchProjects.value = {} })
 
 const isSearchActive = computed(() => normalizedSearchQuery.value.length > 0)
+const projectCollapseState = computed(() => isSearchActive.value ? collapsedSearchProjects.value : collapsedProjects.value)
 const matchedThreadIdSet = computed(() => {
   if (!props.searchMatchedThreadIds) return null
   return new Set(props.searchMatchedThreadIds)
 })
 const pinnedThreadIdSet = computed(() => new Set(pinnedThreadIds.value))
-const optimisticallyArchivedThreadIdSet = computed(() => new Set(optimisticallyArchivedThreadIds.value))
 
 function threadMatchesSearch(thread: UiThread): boolean {
-  if (optimisticallyArchivedThreadIdSet.value.has(thread.id)) return false
   if (!isSearchActive.value) return true
   if (matchedThreadIdSet.value) {
     return matchedThreadIdSet.value.has(thread.id)
@@ -944,52 +812,43 @@ function threadMatchesSearch(thread: UiThread): boolean {
   return thread.title.toLowerCase().includes(q) || thread.preview.toLowerCase().includes(q)
 }
 
+function isVisibleConversation(thread: UiThread): boolean {
+  return !pinnedThreadIdSet.value.has(thread.id) && (isSearchActive.value ? threadMatchesSearch(thread) : !thread.parentThreadId)
+}
+
+const sidebarGroups = computed<ReturnType<typeof sidebarProjectGroups>>((previous) =>
+  sidebarProjectGroups(props.groups, props.configuredProjectRoots, props.projectRootRealPaths, chatSortMode.value, previous?.projects),
+)
+const configuredGroups = computed(() => sidebarGroups.value.projects)
 const filteredGroups = computed<UiProjectGroup[]>(() => {
-  return props.groups.flatMap((group) => {
-    const threads = group.threads.filter((thread) => !isProjectlessChatPath(thread.cwd) && threadMatchesSearch(thread))
-    if (threads.length > 0) return [{ ...group, threads }]
-    return !isSearchActive.value && group.threads.length === 0 ? [{ ...group, threads }] : []
+  const groups = configuredGroups.value.flatMap((group) => {
+    const threads = group.threads.filter(isVisibleConversation)
+    return threads.length || !isSearchActive.value ? [{ ...group, threads }] : []
   })
+  const ranks = projectPinRanks.value
+  return groups.sort((first, second) => (ranks.get(first.projectName) ?? ranks.size) - (ranks.get(second.projectName) ?? ranks.size))
 })
 
 const isChronologicalView = computed(() => threadViewMode.value === 'chronological')
 
-const globalThreads = computed<UiThread[]>(() => {
-  const rows: UiThread[] = []
-
-  for (const group of props.groups) {
-    for (const thread of group.threads) {
-      if (pinnedThreadIdSet.value.has(thread.id)) continue
-      if (!threadMatchesSearch(thread)) continue
-      rows.push(thread)
-    }
-  }
-
-  return rows.sort((first, second) => {
-    const firstTimestamp = new Date(first.updatedAtIso || first.createdAtIso).getTime()
-    const secondTimestamp = new Date(second.updatedAtIso || second.createdAtIso).getTime()
-    return secondTimestamp - firstTimestamp
-  })
-})
+const orderedThreads = computed<UiThread[]>((previous) =>
+  sortThreads(props.groups.flatMap((group) => group.threads), chatSortMode.value, previous),
+)
+const globalThreads = computed(() => orderedThreads.value.filter(isVisibleConversation))
 
 const chatThreads = computed(() => {
-  const rows = globalThreads.value.filter((thread) => isProjectlessChatPath(thread.cwd))
-  const timestampKey = chatSortMode.value === 'created' ? 'createdAtIso' : 'updatedAtIso'
-  return rows
-    .sort((first, second) => {
-      const firstTimestamp = new Date(first[timestampKey] || first.updatedAtIso || first.createdAtIso).getTime()
-      const secondTimestamp = new Date(second[timestampKey] || second.updatedAtIso || second.createdAtIso).getTime()
-      return secondTimestamp - firstTimestamp
-    })
+  if (isChronologicalView.value || showProjectsInRecents.value || isSearchActive.value) return globalThreads.value
+  const registered = new Set(configuredGroups.value.flatMap((group) => group.threads.map((thread) => thread.id)))
+  return globalThreads.value.filter((thread) => !registered.has(thread.id))
 })
 
 const visibleChatThreads = computed(() => {
-  if (isSearchActive.value) return chatThreads.value
+  if (isChronologicalView.value || isSearchActive.value) return chatThreads.value
   return isChatsListExpanded.value ? chatThreads.value : chatThreads.value.slice(0, 10)
 })
 
 const hasHiddenChatThreads = computed(() => {
-  if (isSearchActive.value) return false
+  if (isChronologicalView.value || isSearchActive.value) return false
   return chatThreads.value.length > 10
 })
 
@@ -998,7 +857,6 @@ const threadById = computed(() => {
 
   for (const group of props.groups) {
     for (const thread of group.threads) {
-      if (optimisticallyArchivedThreadIdSet.value.has(thread.id)) continue
       map.set(thread.id, thread)
     }
   }
@@ -1006,73 +864,12 @@ const threadById = computed(() => {
   return map
 })
 
-watch(
-  pinnedThreadIds,
-  (threadIds) => {
-    if (!hasLoadedPinnedThreadState) return
-    void persistPinnedThreadIds(threadIds)
-  },
-)
-
-watch([threadById, () => props.isThreadListFullyLoaded], ([threadsById]) => {
-  const filtered = reconcilePinnedThreadIds(pinnedThreadIds.value, new Set(threadsById.keys()), {
-    canPruneMissing: props.isThreadListFullyLoaded,
-  })
-  if (filtered.length === pinnedThreadIds.value.length) return
-  const filteredIdSet = new Set(filtered)
-  const nextHydratedPinnedThreads = Object.fromEntries(
-    Object.entries(hydratedPinnedThreadById.value).filter(([threadId]) => filteredIdSet.has(threadId)),
-  )
-  hydratedPinnedThreadById.value = nextHydratedPinnedThreads
-  pinnedThreadIds.value = filtered
-})
-
-let pinnedThreadHydrationVersion = 0
-
-async function hydrateMissingPinnedThreads(): Promise<void> {
-  if (props.isLoading) return
-  const missingThreadIds = pinnedThreadIds.value.filter((threadId) => !threadById.value.has(threadId) && !hydratedPinnedThreadById.value[threadId])
-  if (missingThreadIds.length === 0) return
-
-  const version = (pinnedThreadHydrationVersion += 1)
-  const loadedThreads = await Promise.all(
-    missingThreadIds.map(async (threadId) => {
-      try {
-        return await getThreadSummary(threadId)
-      } catch {
-        return null
-      }
-    }),
-  )
-  if (version !== pinnedThreadHydrationVersion) return
-
-  const next = { ...hydratedPinnedThreadById.value }
-  for (const thread of loadedThreads) {
-    if (thread) next[thread.id] = thread
+watch([pinnedThreadIds, () => props.isLoading], ([ids, loading]) => {
+  if (loading) return
+  for (const id of ids) {
+    if (!threadById.value.has(id)) void props.ensureThreadSummaryLoaded(id)
   }
-  hydratedPinnedThreadById.value = next
-}
-
-watch([pinnedThreadIds, threadById, () => props.isLoading], () => {
-  if (!hasLoadedPinnedThreadState) return
-  void hydrateMissingPinnedThreads()
-})
-
-onMounted(async () => {
-  const { threadIds } = await getPinnedThreadState()
-  const normalized = Array.isArray(threadIds)
-    ? threadIds
-      .filter((item): item is string => typeof item === 'string')
-      .map((item) => item.trim())
-      .filter((item, index, rows) => item.length > 0 && rows.indexOf(item) === index)
-    : []
-
-  if (normalized.length > 0) {
-    pinnedThreadIds.value = normalized
-  }
-  hasLoadedPinnedThreadState = true
-  void hydrateMissingPinnedThreads()
-})
+}, { immediate: true })
 
 const threadProjectNameById = computed(() => {
   const map = new Map<string, string>()
@@ -1083,41 +880,55 @@ const threadProjectNameById = computed(() => {
   }
   return map
 })
-const unpinnedThreadsByProjectName = computed(() => {
-  const map = new Map<string, UiThread[]>()
-  for (const group of props.groups) {
-    const rows = group.threads.filter((thread) => !pinnedThreadIdSet.value.has(thread.id) && !optimisticallyArchivedThreadIdSet.value.has(thread.id))
-    map.set(group.projectName, rows)
-  }
-  return map
-})
-const threadTimestampById = computed(() => {
-  const map = new Map<string, number>()
-  for (const group of props.groups) {
-    for (const thread of group.threads) {
-      const timestamp = new Date(thread.updatedAtIso || thread.createdAtIso).getTime()
-      map.set(thread.id, timestamp)
-    }
-  }
-  return map
-})
 
 const openThreadMenuThread = computed(() => {
   const threadId = openThreadMenuId.value
-  return threadId ? (threadById.value.get(threadId) ?? null) : null
+  return threadId ? threadById.value.get(threadId) ?? null : null
 })
 
-const openProjectMenuGroup = computed(() => {
-  const projectName = openProjectMenuId.value
-  return projectName ? (props.groups.find((group) => group.projectName === projectName) ?? null) : null
-})
-
-const pinnedThreads = computed(() =>
+const visiblePinnedThreads = computed(() =>
   pinnedThreadIds.value
-    .map((threadId) => threadById.value.get(threadId) ?? hydratedPinnedThreadById.value[threadId] ?? null)
-    .filter((thread): thread is UiThread => thread !== null)
+    .map((threadId) => threadById.value.get(threadId))
+    .filter((thread): thread is UiThread => thread !== undefined)
     .filter(threadMatchesSearch),
 )
+
+const activityPriorityKey = 'codes.sidebar.activity.priority.v1'
+const activityPinnedKey = 'codes.sidebar.activity.pinned.v1'
+const showActivityPriority = ref(loadBoolPref(activityPriorityKey, true))
+const showActivityPinned = ref(loadBoolPref(activityPinnedKey, false))
+watch(showActivityPriority, value => saveBoolPref(activityPriorityKey, value))
+watch(showActivityPinned, value => saveBoolPref(activityPinnedKey, value))
+const activityDate = ref(new Date())
+const activityGroups = computed(() => activitySections(globalThreads.value, visiblePinnedThreads.value, {
+  showPriority: showActivityPriority.value,
+  showPinned: showActivityPinned.value,
+  now: activityDate.value,
+}))
+const activityEmptyText = computed(() => {
+  if (props.isLoading) return t('Loading threads...')
+  if (isSearchActive.value && !activityGroups.value.some(group => group.threads.length)) return t('No matching threads')
+  return showActivityPriority.value ? t('Nothing needs attention') : t('No chats')
+})
+
+watch(() => props.isActivityView, (active, previous, onCleanup) => {
+  if (previous !== undefined) {
+    closeThreadMenu()
+    closeProjectMenu()
+    isOrganizeMenuOpen.value = false
+    resetProjectDragState()
+  }
+  if (!active) return
+  let timer: number
+  function updateActivityDate(): void {
+    const now = new Date()
+    activityDate.value = now
+    const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1)
+    timer = window.setTimeout(updateActivityDate, midnight.getTime() - now.getTime())
+  }
+  updateActivityDate()
+  onCleanup(() => window.clearTimeout(timer))
+}, { immediate: true })
 
 function togglePinnedSection(): void {
   isPinnedSectionExpanded.value = !isPinnedSectionExpanded.value
@@ -1138,11 +949,15 @@ const projectedDropProjectIndex = computed<number | null>(() => {
 
   const boundedDropIndex = Math.max(0, Math.min(drag.dropTargetIndex, projectCount))
   const projectedIndex = boundedDropIndex > drag.fromIndex ? boundedDropIndex - 1 : boundedDropIndex
-  const boundedProjectedIndex = Math.max(0, Math.min(projectedIndex, projectCount - 1))
+  const boundary = visiblePinCount.value
+  const boundedProjectedIndex = drag.fromIndex < boundary
+    ? clamp(projectedIndex, 0, boundary - 1)
+    : clamp(projectedIndex, boundary, projectCount - 1)
   return boundedProjectedIndex === drag.fromIndex ? null : boundedProjectedIndex
 })
 
 const visibleProjectNames = computed<string[]>(() => filteredGroups.value.map((group) => group.projectName))
+const visiblePinCount = computed(() => visibleProjectNames.value.filter((name) => projectPinRanks.value.has(name)).length)
 
 const layoutProjectOrder = computed<string[]>(() => {
   const names = visibleProjectNames.value
@@ -1185,51 +1000,13 @@ const groupsContainerStyle = computed<Record<string, string>>(() => {
   }
 })
 
-function formatRelative(timestamp: number): string {
-  if (Number.isNaN(timestamp)) return 'n/a'
-
-  const diffMs = Math.abs(Date.now() - timestamp)
-  if (diffMs < 60000) return 'now'
-
-  const minutes = Math.floor(diffMs / 60000)
-  if (minutes < 60) return `${minutes}m`
-
-  const hours = Math.floor(minutes / 60)
-  if (hours < 24) return `${hours}h`
-
-  const days = Math.floor(hours / 24)
-  return `${days}d`
-}
-
-function formatRelativeThread(thread: UiThread): string {
-  const timestamp = threadTimestampById.value.get(thread.id)
-  if (typeof timestamp === 'number') {
-    return formatRelative(timestamp)
-  }
-  return formatRelative(new Date(thread.updatedAtIso || thread.createdAtIso).getTime())
-}
-
 function isPinned(threadId: string): boolean {
   return pinnedThreadIdSet.value.has(threadId)
 }
 
-function togglePin(threadId: string): void {
-  if (isPinned(threadId)) {
-    pinnedThreadIds.value = pinnedThreadIds.value.filter((id) => id !== threadId)
-    return
-  }
-
-  pinnedThreadIds.value = [threadId, ...pinnedThreadIds.value]
-}
-
 function onTogglePinFromMenu(threadId: string): void {
-  togglePin(threadId)
+  props.pinnedThreads.toggleThreadPin(threadId)
   closeThreadMenu()
-}
-
-function onSelect(threadId: string): void {
-  inlineDeleteConfirmThreadId.value = ''
-  emit('select', threadId)
 }
 
 function onExportThread(threadId: string): void {
@@ -1242,11 +1019,20 @@ function onForkThread(threadId: string): void {
   closeThreadMenu()
 }
 
+function onManageThreadAutomations(threadId: string): void {
+  const thread = threadById.value.get(threadId)
+  emit('manage-thread-automations', { threadId, cwd: thread?.cwd?.trim() ?? '' })
+  closeThreadMenu()
+}
+
 function getNewThreadButtonAriaLabel(projectName: string): string {
-  return `start new thread ${getProjectDisplayName(projectName)}`
+  return `${t('Start new thread')} ${getProjectDisplayName(projectName)}`
 }
 
 function onStartNewThread(projectName: string): void {
+  closeProjectMenu()
+  collapsedProjects.value[projectName] = false
+  if (isSearchActive.value) collapsedSearchProjects.value[projectName] = false
   emit('start-new-thread', projectName)
 }
 
@@ -1266,12 +1052,6 @@ async function onCopyThreadPath(threadId: string): Promise<void> {
   await copyTextToClipboard(path)
 }
 
-async function onCopyProjectPath(projectName: string): Promise<void> {
-  const path = props.projectCwdByName[projectName]?.trim() ?? ''
-  closeProjectMenu()
-  await copyTextToClipboard(path)
-}
-
 async function onCopyThreadId(threadId: string): Promise<void> {
   closeThreadMenu()
   await copyTextToClipboard(threadId)
@@ -1282,138 +1062,110 @@ function isThreadMenuOpen(threadId: string): boolean {
 }
 
 function closeThreadMenu(): void {
+  threadMenuTrigger = null
   openThreadMenuId.value = ''
   openThreadMenuStyle.value = {}
   openThreadMenuPoint.value = null
 }
 
+function dismissThreadMenu(): void {
+  threadMenuTrigger?.focus({ preventScroll: true })
+  closeThreadMenu()
+}
+
 function onThreadRowContextMenu(event: MouseEvent, threadId: string): void {
   event.preventDefault()
-  inlineDeleteConfirmThreadId.value = ''
   closeProjectMenu()
   isOrganizeMenuOpen.value = false
   openThreadMenuId.value = threadId
-  openThreadMenuPoint.value = { x: event.clientX, y: event.clientY }
-  nextTick(updateOpenThreadMenuPlacement)
+  threadMenuTrigger = event.target instanceof Element ? event.target.closest('button') : null
+  const anchor = threadMenuTrigger?.getBoundingClientRect()
+  openThreadMenuPoint.value = anchor && event.clientX === 0 && event.clientY === 0
+    ? { x: anchor.left, y: anchor.bottom }
+    : { x: event.clientX, y: event.clientY }
+  nextTick(() => {
+    updateOpenThreadMenuPlacement()
+    openThreadMenuPanelRef.value?.querySelector('button')?.focus({ preventScroll: true })
+  })
 }
 
-function openRenameThreadDialog(threadId: string, currentTitle: string): void {
-  renameThreadDialogThreadId.value = threadId
-  renameThreadDraft.value = currentTitle
-  renameThreadDialogVisible.value = true
+defineExpose({ openThreadActionDialog, openArchivedThreadsDialog })
+
+function showThreadDialog(dialog: ThreadDialog): void {
+  const active = document.activeElement
+  const navTrigger = active?.closest('.sidebar-primary-nav')?.querySelector<HTMLElement>('[aria-expanded="true"]')
+  dialogTrigger = threadMenuTrigger ?? (isOrganizeMenuOpen.value ? organizeTriggerRef.value : navTrigger)
+    ?? (active instanceof HTMLElement ? active : null)
+  closeProjectMenu()
   closeThreadMenu()
-  nextTick(() => {
-    renameThreadInputRef.value?.focus()
+  isOrganizeMenuOpen.value = false
+  threadDialog.value = dialog
+  void nextTick(() => {
+    dialogRef.value?.showModal()
     renameThreadInputRef.value?.select()
   })
 }
 
-function closeRenameThreadDialog(): void {
-  renameThreadDialogVisible.value = false
-  renameThreadDialogThreadId.value = ''
-  renameThreadDraft.value = ''
+function openThreadActionDialog(action: ThreadAction, threadId: string, title: string): void {
+  if (!threadId || threadDialog.value) return
+  showThreadDialog({ action, threadId, title, busy: false, error: '' })
 }
 
-function submitRenameThread(): void {
-  const threadId = renameThreadDialogThreadId.value
-  const title = renameThreadDraft.value.trim()
-  if (!threadId || !title) return
-  emit('rename-thread', { threadId, title })
-  closeRenameThreadDialog()
+function openArchiveThreadDialog(threadId: string, title: string): void {
+  openThreadActionDialog('archive', threadId, title)
+}
+
+function closeThreadDialog(): void {
+  if (threadDialog.value?.busy) return
+  const trigger = dialogTrigger
+  dialogTrigger = null
+  dialogRef.value?.close()
+  threadDialog.value = null
+  void nextTick(() => {
+    const target = trigger?.isConnected ? trigger
+      : document.querySelector<HTMLElement>('.thread-main-button[aria-current="page"]') ?? organizeTriggerRef.value
+    target?.focus({ preventScroll: true })
+  })
+}
+
+function onThreadDialogBackdrop(event: MouseEvent): void {
+  const bounds = dialogRef.value?.getBoundingClientRect()
+  if (bounds && (event.clientX < bounds.left || event.clientX >= bounds.right
+    || event.clientY < bounds.top || event.clientY >= bounds.bottom)) closeThreadDialog()
+}
+
+function onThreadDialogEscape(event: KeyboardEvent): void {
+  if (!event.repeat && !isImeComposingKeydown(event)) closeThreadDialog()
 }
 
 function onRenameThreadInputKeydown(event: KeyboardEvent): void {
-  if (isImeComposingKeydown(event)) {
-    event.stopPropagation()
+  if (!shouldHandleEnterKeydown(event)) return
+  event.preventDefault()
+  if (!event.repeat) void submitThreadAction()
+}
+
+async function submitThreadAction(): Promise<void> {
+  const dialog = threadDialog.value
+  if (!dialog || dialog.action === 'archived' || dialog.busy) return
+  const { action, threadId } = dialog
+  const title = dialog.title.trim()
+  if (action === 'rename' && !title) return
+  dialog.busy = true
+  dialog.error = ''
+  try {
+    await props.performThreadAction(action, threadId, title)
+  } catch (error) {
+    dialog.error = error instanceof Error && error.message ? error.message : 'Error'
+    void nextTick(() => (renameThreadInputRef.value ?? dialogRef.value?.querySelector('button'))?.focus())
     return
+  } finally {
+    dialog.busy = false
   }
-  if (shouldHandleEnterKeydown(event)) {
-    event.preventDefault()
-    submitRenameThread()
-    return
-  }
-  if (event.key === 'Escape') {
-    event.preventDefault()
-    closeRenameThreadDialog()
-  }
-}
-
-function openArchiveThreadDialog(threadId: string, currentTitle: string): void {
-  inlineDeleteConfirmThreadId.value = ''
-  archiveThreadDialogThreadId.value = threadId
-  archiveThreadTitle.value = currentTitle
-  archiveThreadDialogVisible.value = true
-  closeThreadMenu()
-}
-
-function closeArchiveThreadDialog(): void {
-  archiveThreadDialogVisible.value = false
-  archiveThreadDialogThreadId.value = ''
-  archiveThreadTitle.value = ''
-}
-
-async function submitArchiveThread(): Promise<void> {
-  const threadId = archiveThreadDialogThreadId.value
-  if (!threadId) return
-  archiveThreadById(threadId)
-  closeArchiveThreadDialog()
-}
-
-function openDeleteThreadDialog(threadId: string, currentTitle: string): void {
-  inlineDeleteConfirmThreadId.value = ''
-  deleteThreadDialogThreadId.value = threadId
-  deleteThreadTitle.value = currentTitle
-  deleteThreadDialogVisible.value = true
-  closeThreadMenu()
-}
-
-function closeDeleteThreadDialog(): void {
-  deleteThreadDialogVisible.value = false
-  deleteThreadDialogThreadId.value = ''
-  deleteThreadTitle.value = ''
-}
-
-async function submitDeleteThread(): Promise<void> {
-  const threadId = deleteThreadDialogThreadId.value
-  if (!threadId) return
-  deleteThreadById(threadId)
-  closeDeleteThreadDialog()
-}
-
-function isInlineDeleteConfirming(threadId: string): boolean {
-  return inlineDeleteConfirmThreadId.value === threadId
-}
-
-function onInlineDeleteClick(threadId: string): void {
-  if (inlineDeleteConfirmThreadId.value !== threadId) {
-    inlineDeleteConfirmThreadId.value = threadId
-    closeThreadMenu()
-    return
-  }
-
-  deleteThreadById(threadId)
-  inlineDeleteConfirmThreadId.value = ''
-}
-
-function deleteThreadById(threadId: string): void {
-  inlineDeleteConfirmThreadId.value = ''
-  closeThreadMenu()
-  pinnedThreadIds.value = pinnedThreadIds.value.filter((id) => id !== threadId)
-  emit('delete-thread', threadId)
-}
-
-function archiveThreadById(threadId: string): void {
-  if (!optimisticallyArchivedThreadIdSet.value.has(threadId)) {
-    optimisticallyArchivedThreadIds.value = [threadId, ...optimisticallyArchivedThreadIds.value]
-  }
-  inlineDeleteConfirmThreadId.value = ''
-  closeThreadMenu()
-  pinnedThreadIds.value = pinnedThreadIds.value.filter((id) => id !== threadId)
-  emit('archive', threadId)
+  closeThreadDialog()
 }
 
 function getProjectDisplayName(projectName: string): string {
-  return props.projectDisplayNameById[projectName] ?? projectName
+  return projectTitle(projectName, props.configuredProjectRoots, props.projectDisplayNameById)
 }
 
 function isPathLikeProjectName(value: string): boolean {
@@ -1424,58 +1176,12 @@ function getProjectTooltipTitle(projectName: string): string {
   return isPathLikeProjectName(projectName) ? projectName : getProjectDisplayName(projectName)
 }
 
-function getComparablePathParts(value: string): string[] {
-  return value
-    .replace(/[\\/]+/gu, '/')
-    .replace(/\/+$/u, '')
-    .split('/')
-    .filter((part) => part.length > 0)
-}
-
-function getPathSuffix(value: string, depth: number): string {
-  const parts = getComparablePathParts(value)
-  if (parts.length === 0) return value
-  return parts.slice(Math.max(0, parts.length - depth)).join('/')
-}
-
-function getShortestDistinctProjectPath(projectName: string): string {
-  if (!isPathLikeProjectName(projectName)) return projectName
-  const parts = getComparablePathParts(projectName)
-  if (parts.length === 0) return projectName
-
-  const pathLikeProjectNames = props.groups
-    .map((group) => group.projectName)
-    .filter((candidate) => isPathLikeProjectName(candidate))
-
-  for (let depth = 1; depth <= parts.length; depth += 1) {
-    const suffix = getPathSuffix(projectName, depth)
-    const isDistinct = pathLikeProjectNames.every((candidate) => {
-      return candidate === projectName || getPathSuffix(candidate, depth) !== suffix
-    })
-    if (isDistinct) return suffix
-  }
-
-  return parts.join('/')
-}
-
-function getProjectVisibleName(group: UiProjectGroup): string {
-  const customDisplayName = props.projectDisplayNameById[group.projectName]
-  const displayName = getProjectDisplayName(group.projectName)
-  if (customDisplayName) return displayName
-  if (!displayName.includes('/') && !displayName.includes('\\')) return displayName
-  return getShortestDistinctProjectPath(displayName)
-}
-
 function isProjectMenuOpen(projectName: string): boolean {
-  return openProjectMenuId.value === projectName
+  return projectMenu.value?.projectName === projectName
 }
 
 function closeProjectMenu(): void {
-  openProjectMenuId.value = ''
-  openProjectMenuStyle.value = {}
-  openProjectMenuPoint.value = null
-  projectMenuMode.value = 'actions'
-  projectRenameDraft.value = ''
+  projectMenu.value = null
 }
 
 function toggleOrganizeMenu(): void {
@@ -1485,6 +1191,87 @@ function toggleOrganizeMenu(): void {
     closeThreadMenu()
   }
   isOrganizeMenuOpen.value = nextValue
+  if (nextValue) void nextTick(() => organizePanelRef.value?.querySelector('button')?.focus({ preventScroll: true }))
+}
+
+function closeOrganizeMenu(): void {
+  isOrganizeMenuOpen.value = false
+  organizeTriggerRef.value?.focus({ preventScroll: true })
+}
+
+function onOrganizeMenuEscape(event: KeyboardEvent): void {
+  if (!isOrganizeMenuOpen.value) return
+  event.stopPropagation()
+  event.preventDefault()
+  if (!event.repeat && !isImeComposingKeydown(event)) closeOrganizeMenu()
+}
+
+function onActivityOptionsKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+  const buttons = Array.from(organizePanelRef.value?.querySelectorAll('button') ?? [])
+  event.preventDefault()
+  const current = buttons.indexOf(document.activeElement as HTMLButtonElement)
+  const offset = event.key === 'ArrowDown' ? 1 : -1
+  buttons[(current + offset + buttons.length) % buttons.length]?.focus()
+}
+
+function openArchivedThreadsDialog(): void {
+  if (threadDialog.value) return
+  showThreadDialog({ action: 'archived', threads: [], seen: new Set(), cursor: null, loading: false, loadError: '', busy: false, error: '' })
+  void loadArchivedThreads()
+}
+
+function focusArchivedAction(index: number): void {
+  const panel = dialogRef.value
+  if (!panel || panel.contains(document.activeElement)) return
+  const buttons = panel.querySelectorAll<HTMLButtonElement>('.archived-thread-row button')
+  const target = buttons[index] ?? panel.querySelector<HTMLButtonElement>('.archived-thread-more')
+    ?? buttons[buttons.length - 1] ?? panel.querySelector('button')
+  target?.focus()
+}
+
+async function loadArchivedThreads(): Promise<void> {
+  const dialog = threadDialog.value
+  if (dialog?.action !== 'archived' || dialog.loading || dialog.busy) return
+  const firstNewIndex = dialog.threads.length
+  dialog.loading = true
+  dialog.loadError = ''
+  try {
+    const page = await getArchivedThreadGroupsPage(dialog.cursor)
+    if (threadDialog.value !== dialog) return
+    for (const group of page.groups) {
+      for (const thread of group.threads) {
+        if (dialog.seen.has(thread.id)) continue
+        dialog.seen.add(thread.id)
+        dialog.threads.push(thread)
+      }
+    }
+    dialog.cursor = page.nextCursor === dialog.cursor ? null : page.nextCursor
+  } catch (error) {
+    dialog.loadError = error instanceof Error && error.message ? error.message : 'Failed to load archived threads'
+  } finally {
+    dialog.loading = false
+    await nextTick()
+    if (threadDialog.value === dialog) focusArchivedAction(firstNewIndex)
+  }
+}
+
+async function restoreArchivedThread(thread: UiThread, index: number): Promise<void> {
+  const dialog = threadDialog.value
+  if (dialog?.action !== 'archived' || dialog.busy || dialog.loading) return
+  dialog.busy = true
+  dialog.error = ''
+  try {
+    await unarchiveThread(thread.id)
+    dialog.threads = dialog.threads.filter(row => row.id !== thread.id)
+    emit('refresh-thread-list')
+  } catch (error) {
+    dialog.error = error instanceof Error && error.message ? error.message : 'Failed to restore thread'
+  } finally {
+    dialog.busy = false
+    await nextTick()
+    if (threadDialog.value === dialog) focusArchivedAction(index)
+  }
 }
 
 function setThreadViewMode(mode: 'project' | 'chronological'): void {
@@ -1496,79 +1283,55 @@ function toggleShowChatsFirst(): void {
   showChatsFirst.value = !showChatsFirst.value
 }
 
-function setChatSortMode(mode: ChatSortMode): void {
-  chatSortMode.value = mode
-}
-
-function requestProjectGitStatusAndUpdateMenuPlacement(projectName: string): void {
-  emit('request-project-git-status', projectName)
-  nextTick(updateOpenProjectMenuPlacement)
+function setChatSortMode(mode: ThreadSortMode): void {
+  emit('set-thread-sort-mode', mode)
 }
 
 function openProjectContextMenu(event: MouseEvent, projectName: string): void {
-  event.preventDefault()
+  if (event.type === 'click' && isProjectMenuOpen(projectName)) {
+    closeProjectMenu()
+    return
+  }
+  const trigger = (event.target instanceof Element && event.target.closest('button'))
+    || (event.currentTarget instanceof HTMLElement && event.currentTarget.querySelector('button'))
+  if (!trigger) return
   closeThreadMenu()
   isOrganizeMenuOpen.value = false
-  openProjectMenuId.value = projectName
-  openProjectMenuPoint.value = { x: event.clientX, y: event.clientY }
-  projectMenuMode.value = 'actions'
-  projectRenameDraft.value = getProjectDisplayName(projectName)
-  requestProjectGitStatusAndUpdateMenuPlacement(projectName)
+  const point = event.type === 'contextmenu' && (event.clientX || event.clientY)
+    ? { x: event.clientX, y: event.clientY }
+    : undefined
+  projectMenu.value = { projectName, trigger, point }
 }
 
-function getProjectRenameDraftName(group: UiProjectGroup): string {
-  return props.projectDisplayNameById[group.projectName] ?? getProjectVisibleName(group)
-}
-
-function openRenameProjectMenu(group: UiProjectGroup): void {
-  closeThreadMenu()
-  const projectName = group.projectName
-  openProjectMenuId.value = projectName
-  projectMenuMode.value = 'rename'
-  projectRenameDraft.value = getProjectRenameDraftName(group)
-  nextTick(updateOpenProjectMenuPlacement)
-}
-
-function onBrowseProjectFiles(projectName: string): void {
-  emit('browse-project-files', projectName)
-  closeProjectMenu()
-}
-
-function onCreateProjectWorktree(projectName: string): void {
-  emit('create-project-worktree', projectName)
-  closeProjectMenu()
-}
-
-function onProjectNameInput(projectName: string): void {
-  emit('rename-project', {
-    projectName,
-    displayName: projectRenameDraft.value,
-  })
-}
-
-function onHideProject(projectName: string): void {
-  emit('hide-project', projectName)
-  closeProjectMenu()
-}
-
-function openDeleteProjectDialog(projectName: string): void {
-  deleteProjectName.value = projectName
-  deleteProjectTitle.value = getProjectDisplayName(projectName)
-  deleteProjectDialogVisible.value = true
-  closeProjectMenu()
-}
-
-function closeDeleteProjectDialog(): void {
-  deleteProjectDialogVisible.value = false
-  deleteProjectName.value = ''
-  deleteProjectTitle.value = ''
-}
-
-function submitDeleteProject(): void {
-  const projectName = deleteProjectName.value
+function onProjectMenuSelect(action: ProjectMenuAction): void {
+  const menu = projectMenu.value
+  const projectName = menu?.projectName
   if (!projectName) return
-  emit('delete-project', projectName)
-  closeDeleteProjectDialog()
+  // The three-dot control is hover-only on pointer devices and is hidden as
+  // soon as the menu closes. Restore focus to the always-visible project row
+  // instead, so closing a dialog never leaves focus on document.body.
+  const trigger = menu.trigger.closest('.project-row')?.querySelector<HTMLElement>('.project-main-button') ?? menu.trigger
+  closeProjectMenu()
+  switch (action) {
+    case 'pin':
+      pinnedProjects.value = projectPinRanks.value.has(projectName)
+        ? pinnedProjects.value.filter((name) => name !== projectName)
+        : [projectName, ...pinnedProjects.value]
+      break
+    case 'settings':
+      projectActions.value?.openSettings(projectName, trigger)
+      break
+    case 'open':
+      emit('browse-project-files', projectName)
+      break
+    case 'archive':
+      projectActions.value?.openArchive(projectName, trigger)
+      break
+    case 'remove':
+      if (projectPinRanks.value.has(projectName)) pinnedProjects.value = pinnedProjects.value.filter((name) => name !== projectName)
+      emit('hide-project', projectName)
+      break
+  }
 }
 
 function isExpanded(projectName: string): boolean {
@@ -1576,7 +1339,7 @@ function isExpanded(projectName: string): boolean {
 }
 
 function isCollapsed(projectName: string): boolean {
-  return collapsedProjects.value[projectName] === true
+  return projectCollapseState.value[projectName] === true
 }
 
 function toggleProjectExpansion(projectName: string): void {
@@ -1590,16 +1353,25 @@ function toggleChatsListExpansion(): void {
   isChatsListExpanded.value = !isChatsListExpanded.value
 }
 
-function toggleProjectCollapse(projectName: string): void {
+function loadMoreHistory(): void {
+  isChatsSectionExpanded.value = true
+  isChatsListExpanded.value = true
+  emit('load-more-thread-history')
+}
+
+function onProjectHeaderClick(projectName: string): void {
+  closeProjectMenu()
   if (suppressNextProjectToggleId.value === projectName) {
     suppressNextProjectToggleId.value = ''
     return
   }
+  projectCollapseState.value[projectName] = !isCollapsed(projectName)
+}
 
-  collapsedProjects.value = {
-    ...collapsedProjects.value,
-    [projectName]: !isCollapsed(projectName),
-  }
+const nonemptyProjects = computed(() => new Set(filteredGroups.value.filter(hasThreads).map((group) => group.projectName)))
+
+function projectGroupGap(projectName: string): number {
+  return nonemptyProjects.value.has(projectName) && !isCollapsed(projectName) ? PROJECT_GROUP_EXPANDED_GAP_PX : 0
 }
 
 function getProjectOuterHeight(projectName: string): number {
@@ -1607,8 +1379,7 @@ function getProjectOuterHeight(projectName: string): number {
   const drag = activeProjectDrag.value
   const dragHeight = drag?.projectName === projectName ? drag.groupHeight : null
   const baseHeight = dragHeight ?? measuredHeight
-  const gap = isCollapsed(projectName) ? 0 : PROJECT_GROUP_EXPANDED_GAP_PX
-  return Math.max(0, baseHeight + gap)
+  return Math.max(0, baseHeight + projectGroupGap(projectName))
 }
 
 function clamp(value: number, minValue: number, maxValue: number): number {
@@ -1636,13 +1407,6 @@ function buildMenuPointStyle(
   }
 }
 
-function updateOpenProjectMenuPlacement(): void {
-  openProjectMenuStyle.value = buildMenuPointStyle(openProjectMenuPoint.value, openProjectMenuPanelRef.value, {
-    width: 160,
-    height: 160,
-  })
-}
-
 function updateOpenThreadMenuPlacement(): void {
   openThreadMenuStyle.value = buildMenuPointStyle(openThreadMenuPoint.value, openThreadMenuPanelRef.value, {
     width: 160,
@@ -1651,7 +1415,6 @@ function updateOpenThreadMenuPlacement(): void {
 }
 
 function onThreadMenuViewportChange(): void {
-  if (openProjectMenuId.value) updateOpenProjectMenuPlacement()
   if (openThreadMenuId.value) updateOpenThreadMenuPlacement()
 }
 
@@ -1665,17 +1428,6 @@ function unbindThreadMenuPositionListeners(): void {
   document.removeEventListener('scroll', onThreadMenuViewportChange, true)
 }
 
-function isEventInsideOpenProjectMenu(event: Event): boolean {
-  if (!openProjectMenuId.value) return false
-  const panelElement = openProjectMenuPanelRef.value
-  if (!panelElement) return false
-  const eventPath = typeof event.composedPath === 'function' ? event.composedPath() : []
-  if (eventPath.includes(panelElement)) return true
-
-  const target = event.target
-  return target instanceof Node ? panelElement.contains(target) : false
-}
-
 function isEventInsideOpenThreadMenu(event: Event): boolean {
   if (!openThreadMenuId.value) return false
   const panelElement = openThreadMenuPanelRef.value
@@ -1685,16 +1437,6 @@ function isEventInsideOpenThreadMenu(event: Event): boolean {
 
   const target = event.target
   return target instanceof Node ? panelElement.contains(target) : false
-}
-
-function isEventInsideInlineDeleteConfirm(event: Event): boolean {
-  const confirmingThreadId = inlineDeleteConfirmThreadId.value
-  if (!confirmingThreadId) return false
-  const eventPath = typeof event.composedPath === 'function' ? event.composedPath() : []
-  return eventPath.some((item) => {
-    if (!(item instanceof HTMLElement)) return false
-    return item.dataset.inlineDeleteConfirmingId === confirmingThreadId
-  })
 }
 
 function onProjectMenuPointerDown(event: PointerEvent): void {
@@ -1710,22 +1452,14 @@ function onProjectMenuPointerDown(event: PointerEvent): void {
     }
   }
 
-  if (openProjectMenuId.value && !isEventInsideOpenProjectMenu(event)) {
-    closeProjectMenu()
-  }
-
   if (openThreadMenuId.value && !isEventInsideOpenThreadMenu(event)) {
     closeThreadMenu()
-  }
-
-  if (inlineDeleteConfirmThreadId.value && !isEventInsideInlineDeleteConfirm(event)) {
-    inlineDeleteConfirmThreadId.value = ''
   }
 }
 
 function onProjectMenuFocusIn(event: FocusEvent): void {
-  if (openProjectMenuId.value && !isEventInsideOpenProjectMenu(event)) {
-    closeProjectMenu()
+  if (isOrganizeMenuOpen.value && event.target instanceof Node && !organizeMenuWrapRef.value?.contains(event.target)) {
+    isOrganizeMenuOpen.value = false
   }
   if (openThreadMenuId.value && !isEventInsideOpenThreadMenu(event)) {
     closeThreadMenu()
@@ -1736,13 +1470,9 @@ function onWindowBlurForProjectMenu(): void {
   if (isOrganizeMenuOpen.value) {
     isOrganizeMenuOpen.value = false
   }
-  if (openProjectMenuId.value) {
-    closeProjectMenu()
-  }
   if (openThreadMenuId.value) {
     closeThreadMenu()
   }
-  inlineDeleteConfirmThreadId.value = ''
 }
 
 function bindProjectMenuDismissListeners(): void {
@@ -1810,7 +1540,6 @@ function onProjectHandleMouseDown(event: MouseEvent, projectName: string): void 
   if (fromIndex < 0 || !projectGroupElement) return
 
   const groupRect = projectGroupElement.getBoundingClientRect()
-  const groupGap = isCollapsed(projectName) ? 0 : PROJECT_GROUP_EXPANDED_GAP_PX
   pendingProjectDrag.value = {
     projectName,
     fromIndex,
@@ -1820,7 +1549,7 @@ function onProjectHandleMouseDown(event: MouseEvent, projectName: string): void 
     groupLeft: groupRect.left,
     groupWidth: groupRect.width,
     groupHeight: groupRect.height,
-    groupOuterHeight: groupRect.height + groupGap,
+    groupOuterHeight: groupRect.height + projectGroupGap(projectName),
   }
 
   event.preventDefault()
@@ -1859,6 +1588,12 @@ function onProjectDragMouseUp(event: MouseEvent): void {
     if (currentProjectIndex >= 0) {
       const toIndex = projectedDropProjectIndex.value
       if (toIndex !== currentProjectIndex) {
+        if (projectPinRanks.value.has(drag.projectName)) {
+          const reordered = layoutProjectOrder.value.slice(0, visiblePinCount.value)
+          pinnedProjects.value = [...reordered, ...pinnedProjects.value.filter((name) => !reordered.includes(name))]
+        } else {
+          emit('reorder-projects', layoutProjectOrder.value.slice(visiblePinCount.value))
+        }
         resetProjectDragState({ preserveToggleSuppression: true })
         return
       }
@@ -1991,7 +1726,7 @@ function projectGroupStyle(projectName: string): Record<string, string> | undefi
     ? (threadProjectNameById.value.get(openThreadMenuId.value) ?? '')
     : ''
   const shouldElevateForMenu =
-    openProjectMenuId.value === projectName || openThreadMenuProjectName === projectName
+    isProjectMenuOpen(projectName) || openThreadMenuProjectName === projectName
 
   if (!drag || drag.projectName !== projectName) {
     return {
@@ -2001,8 +1736,6 @@ function projectGroupStyle(projectName: string): Record<string, string> | undefi
       right: '0',
       zIndex: shouldElevateForMenu ? '40' : '1',
       transform: `translate3d(0, ${targetTop}px, 0)`,
-      willChange: 'transform',
-      transition: 'transform 180ms ease',
     }
   }
 
@@ -2016,17 +1749,16 @@ function projectGroupStyle(projectName: string): Record<string, string> | undefi
     pointerEvents: 'none',
     transform: `translate3d(0, ${drag.ghostTop}px, 0)`,
     willChange: 'transform',
-    transition: 'transform 0ms linear',
   }
 }
 
 function projectThreads(group: UiProjectGroup): UiThread[] {
-  return unpinnedThreadsByProjectName.value.get(group.projectName) ?? []
+  return group.threads
 }
 
 function visibleThreads(group: UiProjectGroup): UiThread[] {
-  if (isSearchActive.value) return projectThreads(group)
   if (isCollapsed(group.projectName)) return []
+  if (isSearchActive.value) return projectThreads(group)
 
   const rows = projectThreads(group)
   return isExpanded(group.projectName) ? rows : rows.slice(0, 10)
@@ -2041,27 +1773,12 @@ function hasThreads(group: UiProjectGroup): boolean {
   return projectThreads(group).length > 0
 }
 
-function shouldShowThreadIndicator(thread: UiThread): boolean {
-  return Boolean(thread.pendingRequestState) || thread.inProgress || thread.unread
-}
-
-function threadRequestLabel(thread: UiThread): string {
-  return thread.pendingRequestState === 'approval' ? 'Awaiting approval' : 'Awaiting response'
-}
-
-function getThreadState(thread: UiThread): 'awaiting-approval' | 'awaiting-response' | 'working' | 'unread' | 'idle' {
-  if (thread.pendingRequestState === 'approval') return 'awaiting-approval'
-  if (thread.pendingRequestState === 'response') return 'awaiting-response'
-  if (thread.inProgress) return 'working'
-  if (thread.unread) return 'unread'
-  return 'idle'
-}
-
 watch(
-  () => props.groups.map((group) => group.projectName),
+  visibleProjectNames,
   (projectNames) => {
+    if (projectMenu.value && !projectNames.includes(projectMenu.value.projectName)) closeProjectMenu()
     const dragProjectName = activeProjectDrag.value?.projectName ?? pendingProjectDrag.value?.projectName ?? ''
-    if (dragProjectName && !props.groups.some((group) => group.projectName === dragProjectName)) {
+    if (dragProjectName && !projectNames.includes(dragProjectName)) {
       resetProjectDragState()
     }
 
@@ -2076,28 +1793,8 @@ watch(
   },
 )
 
-watch(
-  () => {
-    const projectName = openProjectMenuId.value
-    return projectName ? props.projectGitRepoByName[projectName] : undefined
-  },
-  () => {
-    const projectName = openProjectMenuId.value
-    if (!projectName) return
-    nextTick(() => {
-      if (openProjectMenuId.value === projectName) {
-        updateOpenProjectMenuPlacement()
-      }
-    })
-  },
-)
-
-const hasOpenDismissableMenu = computed(
-  () => isOrganizeMenuOpen.value || openProjectMenuId.value !== '' || openThreadMenuId.value !== '' || inlineDeleteConfirmThreadId.value !== '',
-)
-const hasOpenPositionedMenu = computed(
-  () => openProjectMenuId.value !== '' || openThreadMenuId.value !== '',
-)
+const hasOpenDismissableMenu = computed(() => isOrganizeMenuOpen.value || openThreadMenuId.value !== '')
+const hasOpenPositionedMenu = computed(() => openThreadMenuId.value !== '')
 
 watch(hasOpenDismissableMenu, (isOpen) => {
   if (isOpen) {
@@ -2117,18 +1814,6 @@ watch(hasOpenPositionedMenu, (isOpen) => {
   bindThreadMenuPositionListeners()
 })
 
-watch(openProjectMenuId, (projectName) => {
-  if (!projectName) return
-  nextTick(updateOpenProjectMenuPlacement)
-})
-
-watch(openThreadMenuId, (threadId) => {
-  if (!threadId) return
-  nextTick(() => {
-    updateOpenThreadMenuPlacement()
-  })
-})
-
 onBeforeUnmount(() => {
   for (const element of projectGroupElementByName.values()) {
     projectGroupResizeObserver?.unobserve(element)
@@ -2144,95 +1829,173 @@ onBeforeUnmount(() => {
 @reference "tailwindcss";
 
 .thread-tree-root {
-  @apply flex flex-col;
+  @apply flex flex-col gap-[15px];
+}
+
+.thread-tree-root.activity-view {
+  @apply gap-4;
+}
+
+.activity-section .sidebar-section-heading {
+  @apply sticky top-0 z-10 h-[30px];
+  background: var(--codex-sidebar-bg);
+}
+
+.activity-section-title {
+  @apply m-0 min-w-0 truncate px-2 text-sm font-medium;
+  color: var(--codex-activity-text);
+}
+
+.activity-section .thread-list {
+  @apply gap-px;
+}
+
+.activity-section :deep(.thread-row) {
+  block-size: 30px;
+}
+
+.activity-section :deep(.thread-row-status) {
+  @apply order-last;
+}
+
+.activity-section :deep(.thread-row-status:not(:has(.thread-status-indicator))),
+.activity-section :deep(.thread-row-time) {
+  @apply hidden;
+}
+
+.activity-section :deep(.thread-row:hover) {
+  background-color: var(--codex-control-hover);
+}
+
+.activity-empty {
+  @apply m-0 select-none p-2 text-start opacity-50;
+  color: var(--codex-activity-text);
+}
+
+.activity-view-options[aria-expanded='true'] {
+  background-color: var(--codex-control-hover);
+}
+
+.activity-section .sidebar-section-heading:has(.activity-view-options[aria-expanded='true']) {
+  z-index: 11;
+}
+
+.organize-menu-panel.activity-options-menu {
+  @apply w-auto min-w-[172px] max-w-[240px];
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .project-group:not([data-dragging='true']) { transition: transform 180ms ease; }
+  .sidebar-section-title .thread-icon { transition: rotate 145ms ease-out; }
+  .thread-tree-root > section {
+    transition: opacity 130ms ease-out;
+    @starting-style { opacity: 0; }
+  }
 }
 
 .pinned-section {
-  @apply order-1 mb-1;
+  @apply order-1;
 }
 
-.projects-section {
-  @apply order-2;
-}
-
-.chats-section {
-  @apply order-3 mt-1;
-}
-
+.projects-section,
 .thread-tree-root.chats-first .chats-section {
   @apply order-2;
 }
 
+.chats-section,
 .thread-tree-root.chats-first .projects-section {
   @apply order-3;
 }
 
-.thread-tree-header-row {
-  @apply cursor-pointer;
+.sidebar-section-heading {
+  @apply flex h-[34px] items-center justify-between pr-1;
 }
 
-.section-toggle-row {
-  @apply hover:bg-zinc-200 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-zinc-400;
-}
-
-.thread-tree-header {
-  @apply text-sm font-normal text-zinc-500 select-none;
-}
-
-.chats-section-actions {
-  @apply flex items-center gap-1;
-}
-
-.chats-section-action {
-  @apply h-6 w-6 rounded-md text-zinc-500 flex items-center justify-center transition hover:bg-zinc-200 hover:text-zinc-700;
-}
-
-.chats-section-action[aria-pressed='true'] {
-  @apply bg-zinc-200 text-zinc-800;
+.sidebar-section-title[aria-expanded='false'] .thread-icon {
+  @apply -rotate-90;
 }
 
 .organize-menu-wrap {
-  @apply relative;
+  @apply ms-auto;
 }
 
-.organize-menu-trigger {
-  @apply h-5 w-5 rounded text-zinc-500 flex items-center justify-center transition hover:bg-zinc-200 hover:text-zinc-700;
+.sidebar-section-title,
+.sidebar-section-action,
+.project-hover-controls button {
+  @apply flex h-7 items-center gap-1 rounded-lg border-0 bg-transparent px-2 text-sm font-normal transition-colors;
+  color: var(--codex-activity-text);
+}
+
+.sidebar-section-title {
+  @apply ms-6;
+}
+
+.sidebar-section-action,
+.project-hover-controls button {
+  @apply w-7 justify-center p-0;
+}
+
+.sidebar-section-title:hover,
+.organize-menu-trigger[aria-expanded='true'],
+.sidebar-section-action:hover,
+.project-hover-controls button:hover,
+.project-menu-trigger[aria-expanded='true'] {
+  background-color: var(--codex-control-hover);
+  color: var(--codex-text);
+}
+
+.sidebar-section-title:focus-visible,
+.sidebar-section-action:focus-visible,
+.project-row button:focus-visible {
+  outline: 1px solid var(--codex-focus-ring);
+  outline-offset: -1px;
+  color: var(--codex-text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .projects-section .sidebar-section-heading:not(:hover, :focus-within) .sidebar-section-action {
+    opacity: 0;
+  }
 }
 
 .organize-menu-panel {
-  @apply absolute right-0 top-full mt-1 z-30 min-w-44 rounded-xl border border-zinc-200 bg-white/95 p-1.5 shadow-lg backdrop-blur-sm;
+  @apply z-50 w-52 overflow-y-auto rounded-xl p-1 shadow-lg;
+  border: 1px solid var(--codex-border);
+  background: var(--codex-popover-surface);
 }
 
 .organize-menu-title {
-  @apply px-2 py-1 text-xs text-zinc-500;
+  @apply m-0 px-2 py-1 text-xs;
+  color: var(--codex-muted-text);
 }
 
 .organize-menu-separator {
-  @apply my-1 h-px bg-zinc-200;
+  @apply my-1 h-px;
+  background-color: var(--codex-border);
 }
 
 .organize-menu-item {
-  @apply w-full rounded-lg px-2 py-1.5 text-sm text-zinc-700 flex items-center justify-between hover:bg-zinc-100;
+  @apply flex min-h-8 w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-sm;
+  color: var(--codex-text);
 }
 
-.organize-menu-item[data-active='true'] {
-  @apply bg-zinc-100 text-zinc-900;
+.organize-menu-item:hover,
+.organize-menu-item:focus-visible {
+  background-color: var(--codex-control-hover);
 }
 
-.thread-start-button {
-  @apply h-6 w-6 rounded-md text-zinc-500 flex items-center justify-center transition hover:bg-zinc-200 hover:text-zinc-700;
+.organize-menu-item svg {
+  @apply size-4 shrink-0;
 }
 
-.thread-tree-loading {
-  @apply px-3 py-2 text-sm text-zinc-500;
-}
-
+.thread-tree-loading,
 .thread-tree-no-results {
-  @apply px-3 py-2 text-sm text-zinc-400;
+  @apply m-0 flex h-[42px] items-center ps-8 pe-2 text-sm;
+  color: color-mix(in srgb, var(--codex-text) 28%, transparent);
 }
 
 .thread-history-more {
-  @apply mx-2 my-2 flex items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-xs;
+  @apply order-4 mx-2 my-2 flex items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-xs;
   border-color: var(--codex-border-heavy);
   background-color: color-mix(in srgb, var(--codex-control-bg) 78%, transparent);
   color: var(--codex-muted-text);
@@ -2265,7 +2028,7 @@ onBeforeUnmount(() => {
 }
 
 .thread-tree-groups {
-  @apply pr-0.5 relative;
+  @apply relative;
 }
 
 .project-group {
@@ -2276,15 +2039,16 @@ onBeforeUnmount(() => {
   @apply shadow-lg;
 }
 
-.project-header-row {
-  @apply cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-zinc-400;
+.project-row {
+  @apply flex h-[34px] min-w-0 items-center rounded-[10px] transition-colors;
 }
-.project-header-row:hover {
-  background-color: var(--codex-control-hover);
+
+.project-row:is(:hover, :focus-within, [data-menu-open='true']) {
+  background: var(--codex-control-hover);
 }
 
 .project-main-button {
-  @apply min-w-0 w-full text-left rounded px-0 py-0 flex items-center gap-1.5 min-h-5 cursor-grab;
+  @apply flex h-full min-w-0 flex-1 items-center gap-2 rounded-[inherit] px-2 text-left;
 }
 
 .project-main-button[data-dragging-handle='true'] {
@@ -2292,159 +2056,54 @@ onBeforeUnmount(() => {
 }
 
 .project-icon-stack {
-  @apply relative w-4 h-4 flex items-center justify-center text-zinc-500;
-}
-
-.project-icon-folder {
-  @apply absolute inset-0 flex items-center justify-center opacity-100;
-}
-
-.project-icon-chevron {
-  @apply absolute inset-0 items-center justify-center opacity-0 hidden;
-}
-
-.project-title {
-  @apply min-w-0 flex-1 text-sm font-normal truncate select-none;
-  color: var(--codex-text);
-}
-
-.project-hover-controls {
-  @apply flex items-center gap-0.5;
-}
-
-.project-menu-panel {
-  @apply absolute right-0 top-full mt-1 z-20 min-w-36 rounded-md border border-zinc-200 bg-white p-1 shadow-md flex flex-col gap-0.5;
-}
-
-.project-menu-panel-fixed {
-  @apply fixed top-0 right-auto bottom-auto left-0 mt-0 z-50;
-}
-
-.project-menu-item {
-  @apply rounded px-2 py-1 text-left text-sm text-zinc-700 hover:bg-zinc-100;
-}
-
-.project-menu-item-danger {
-  @apply text-zinc-700 hover:bg-rose-50;
-}
-
-.project-menu-label {
-  @apply px-2 pt-1 text-xs text-zinc-500;
-}
-
-.project-menu-input {
-  @apply px-2 py-1 text-sm text-zinc-800 bg-transparent border-none outline-none;
-}
-
-.project-empty-row {
-  @apply cursor-default;
-}
-
-.project-empty-spacer {
-  @apply block w-4 h-4;
-}
-
-.project-empty {
-  @apply text-sm text-zinc-400;
-}
-
-.thread-list {
-  @apply list-none m-0 p-0 flex flex-col gap-0.5;
-}
-
-.thread-list-global {
-  @apply pr-0.5;
-}
-
-.project-group > .thread-list {
-  @apply mt-0.5;
-}
-
-.thread-row-item {
-  @apply m-0;
-}
-
-.thread-row-item[data-menu-open='true'] {
-  @apply relative z-40;
-}
-
-.thread-row {
-  @apply transition-colors;
-}
-.thread-row:hover, .thread-row:focus-visible {
-  background-color: var(--codex-control-hover);
-}
-
-.thread-row[data-menu-open='true'] {
-  @apply relative z-30;
-}
-
-.thread-left-stack {
-  @apply relative w-4 h-4 flex items-center justify-center;
-}
-
-.thread-delete-button {
-  @apply absolute left-0 top-1/2 -translate-y-1/2 h-4 min-w-4 rounded text-zinc-500 opacity-0 pointer-events-none transition flex items-center justify-center;
-}
-
-.thread-delete-button[data-confirming='true'] {
-  @apply z-10 h-5 min-w-16 px-1.5 bg-rose-600 text-white opacity-100 pointer-events-auto shadow-sm;
-}
-
-.thread-delete-confirm-label {
-  @apply text-[11px] font-medium leading-none;
-}
-
-.thread-main-button {
-  @apply min-w-0 w-full text-left rounded px-0 py-0 flex items-center min-h-5;
-}
-
-.thread-row-title-wrap {
-  @apply min-w-0 inline-flex w-full items-center;
-}
-
-.thread-row-title-line {
-  @apply min-w-0 inline-flex w-full items-center gap-1.5;
-}
-
-.thread-row-title {
-  @apply min-w-0 block flex-1 text-sm leading-5 font-normal truncate whitespace-nowrap;
-  color: var(--codex-text);
-}
-
-.thread-row-worktree-icon {
-  @apply w-3 h-3 text-zinc-500 shrink-0;
-}
-
-.thread-row-request-chip {
-  @apply inline-flex shrink-0 items-center rounded-full border px-2.5 py-1 text-[11px] font-medium leading-none;
-}
-
-.thread-row-request-chip[data-state='approval'] {
-  border-color: var(--codex-selected-border);
-  background-color: var(--codex-primary-subtle-bg);
-  color: var(--codex-primary-subtle-fg);
-}
-
-.thread-row-request-chip[data-state='response'] {
-  @apply border-sky-200 bg-sky-50 text-sky-700;
-}
-
-.thread-status-indicator {
-  @apply w-2.5 h-2.5 rounded-full;
-}
-
-.thread-row-time {
-  @apply block text-sm font-normal;
+  @apply flex size-4 shrink-0 items-center justify-center;
   color: var(--codex-muted-text);
 }
 
-.thread-row-actions {
-  @apply flex items-center gap-0.5;
+.project-icon-stack svg {
+  @apply size-[17px] shrink-0;
 }
 
-.thread-row-edit-button {
-  @apply h-6 w-6 rounded-md p-0 text-zinc-600 flex items-center justify-center transition hover:bg-zinc-200 hover:text-zinc-800;
+.project-title {
+  @apply min-w-0 flex-1 truncate select-none;
+  color: var(--codex-text);
+}
+
+.project-pin-icon {
+  @apply size-3.5 shrink-0;
+  color: var(--codex-activity-text);
+}
+
+.project-hover-controls {
+  @apply me-1 flex shrink-0 items-center gap-1;
+}
+
+.project-hover-controls button {
+  @apply size-6 rounded-full;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .project-row:not(:hover, :focus-within, [data-menu-open='true']) .project-hover-controls {
+    display: none;
+  }
+
+  .project-row:is(:hover, :focus-within, [data-menu-open='true']) .project-pin-icon {
+    display: none;
+  }
+}
+
+@media (hover: none), (pointer: coarse) {
+  .project-hover-controls {
+    @apply me-0 gap-0;
+  }
+
+  .project-hover-controls button {
+    @apply size-[34px];
+  }
+}
+
+.thread-list {
+  @apply list-none m-0 p-0 flex flex-col;
 }
 
 .thread-menu-panel {
@@ -2476,63 +2135,52 @@ onBeforeUnmount(() => {
 }
 
 .thread-show-more-button {
-  @apply block mx-auto rounded-lg px-2 py-0.5 text-sm font-normal text-zinc-600 transition hover:text-zinc-800 hover:bg-zinc-200;
+  @apply block mx-auto rounded-lg px-2 py-0.5 text-sm font-normal transition;
+  color: var(--codex-muted-text);
 }
 
-.project-header-row:hover .project-icon-folder {
-  @apply opacity-0;
-}
-
-.project-header-row:hover .project-icon-chevron {
-  @apply flex opacity-100;
-}
-
-.thread-row[data-active='true'] {
-  background-color: var(--codex-control-hover);
-}
-
-.thread-row:hover .thread-delete-button,
-.thread-row:focus-within .thread-delete-button,
-.thread-delete-button[data-confirming='true'] {
-  @apply opacity-100 pointer-events-auto;
-}
-
-.thread-status-indicator[data-state='unread'] {
-  width: 6.6667px;
-  height: 6.6667px;
-  background-color: var(--codex-primary);
-}
-
-.thread-status-indicator[data-state='working'] {
-  @apply border-2 border-zinc-500 border-t-transparent bg-transparent animate-spin;
-}
-
-.thread-status-indicator[data-state='awaiting-approval'] {
-  background-color: var(--codex-primary);
-}
-
-.thread-status-indicator[data-state='awaiting-response'] {
-  @apply bg-sky-500;
-}
-
-.thread-row:hover .thread-status-indicator[data-state='unread'],
-.thread-row:hover .thread-status-indicator[data-state='working'],
-.thread-row:hover .thread-status-indicator[data-state='awaiting-approval'],
-.thread-row:hover .thread-status-indicator[data-state='awaiting-response'],
-.thread-row:focus-within .thread-status-indicator[data-state='unread'],
-.thread-row:focus-within .thread-status-indicator[data-state='working'],
-.thread-row:focus-within .thread-status-indicator[data-state='awaiting-approval'],
-.thread-row:focus-within .thread-status-indicator[data-state='awaiting-response'] {
-  @apply opacity-0;
-}
-
-.rename-thread-overlay {
-  @apply fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4;
+.thread-show-more-button:hover {
+  background: var(--codex-control-hover);
+  color: var(--codex-text);
 }
 
 .rename-thread-panel {
-  @apply w-full max-w-sm rounded-xl bg-white p-4 shadow-xl
-         max-h-[90vh] flex flex-col overflow-hidden;
+  @apply fixed m-auto max-w-sm rounded-xl bg-white p-4 shadow-xl max-h-[90dvh] flex-col overflow-hidden border-0;
+  width: calc(100vw - 2rem);
+}
+
+.rename-thread-panel[open] { display: flex; }
+.rename-thread-panel::backdrop { background: rgb(0 0 0 / 40%); }
+
+.archived-thread-panel {
+  @apply max-w-lg;
+}
+
+.archived-thread-header {
+  @apply mb-2 flex shrink-0 items-center justify-between gap-3;
+}
+
+.archived-thread-list {
+  @apply m-0 min-h-0 flex max-h-[60vh] flex-col gap-1 overflow-y-auto p-0 list-none;
+}
+
+.archived-thread-row {
+  @apply flex min-w-0 items-center gap-3 rounded-lg px-2 py-1.5;
+  background: var(--codex-muted-surface);
+}
+
+.archived-thread-name {
+  @apply min-w-0 flex-1 truncate text-sm;
+  color: var(--codex-text);
+}
+
+.archived-thread-more {
+  @apply mt-2 shrink-0;
+}
+
+.thread-dialog-error {
+  @apply mt-2 max-h-28 overflow-y-auto text-sm break-words;
+  color: light-dark(#b42318, #ff8585);
 }
 
 .rename-thread-title {
@@ -2552,7 +2200,7 @@ onBeforeUnmount(() => {
 }
 
 .rename-thread-button {
-  @apply rounded-md px-3 py-1.5 text-sm text-zinc-700 hover:bg-zinc-100;
+  @apply rounded-md px-3 py-1.5 text-sm text-zinc-700 hover:bg-zinc-100 disabled:opacity-50;
 }
 
 .rename-thread-button-primary {

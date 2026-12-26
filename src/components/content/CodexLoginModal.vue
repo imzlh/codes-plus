@@ -1,14 +1,14 @@
 <template>
-  <div
+  <dialog
+    ref="modalRef"
     class="codex-login-modal-backdrop"
-    role="presentation"
-    @click="$emit('cancel')"
+    :aria-label="t('Complete Codex login')"
+    @cancel.prevent="!isCompleting && $emit('cancel')"
+    @click.self="!isCompleting && $emit('cancel')"
+    @keydown.esc.stop
   >
     <form
       class="codex-login-modal"
-      role="dialog"
-      aria-modal="true"
-      :aria-label="t('Complete Codex login')"
       @submit.prevent="$emit('submit')"
       @click.stop
     >
@@ -42,6 +42,7 @@
         type="url"
         inputmode="url"
         :value="callbackUrl"
+        :aria-label="t('Paste localhost callback URL')"
         :placeholder="t('Paste localhost callback URL')"
         :disabled="isCompleting"
         @input="$emit('update:callbackUrl', ($event.target as HTMLInputElement).value)"
@@ -67,11 +68,11 @@
         </button>
       </div>
     </form>
-  </div>
+  </dialog>
 </template>
 
 <script setup lang="ts">
-import { nextTick, onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 
 defineProps<{
@@ -88,19 +89,24 @@ defineEmits<{
 }>()
 
 const { t } = useUiLanguage()
+const modalRef = ref<HTMLDialogElement | null>(null)
 const callbackInputRef = ref<HTMLInputElement | null>(null)
 
 onMounted(() => {
-  void nextTick(() => callbackInputRef.value?.focus())
+  modalRef.value?.showModal()
+  callbackInputRef.value?.focus()
 })
+onBeforeUnmount(() => modalRef.value?.close())
 </script>
 
 <style scoped>
 @reference "tailwindcss";
 
 .codex-login-modal-backdrop {
-  @apply fixed inset-0 z-[100] flex items-center justify-center bg-black/35 px-4;
+  @apply m-auto w-full max-w-md border-0 bg-transparent p-4;
+  color: var(--codex-text);
 }
+.codex-login-modal-backdrop::backdrop { background: rgb(0 0 0 / 35%); }
 
 .codex-login-modal {
   @apply flex w-full max-w-md flex-col gap-3 rounded-xl border p-4 shadow-2xl;

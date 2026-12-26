@@ -9,6 +9,7 @@ export const KNOWN_REASONING_EFFORTS = [
   'xhigh',
   'max',
   'ultra',
+  'persistent',
 ] as const
 export type KnownReasoningEffort = (typeof KNOWN_REASONING_EFFORTS)[number]
 
@@ -23,6 +24,15 @@ const KNOWN_REASONING_EFFORT_SET = new Set<string>(KNOWN_REASONING_EFFORTS)
 
 export function normalizeReasoningEffort(value: unknown): ReasoningEffort | '' {
   return typeof value === 'string' ? value.trim() : ''
+}
+
+export function resolveDefaultReasoningEffort(
+  efforts: readonly ReasoningEffort[],
+  preferred: unknown,
+): ReasoningEffort | '' {
+  const effort = normalizeReasoningEffort(preferred)
+  if (effort && efforts.includes(effort)) return effort
+  return efforts.includes('medium') ? 'medium' : efforts[0] ?? ''
 }
 
 export function isKnownReasoningEffort(value: unknown): value is KnownReasoningEffort {

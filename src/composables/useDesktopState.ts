@@ -2,6 +2,8 @@ import { computed, ref } from 'vue'
 import {
 
   archiveThread,
+  compactThread,
+  unarchiveThread,
   deleteProjectSessions,
   deleteThreadSession,
   forkThread,
@@ -14,18 +16,22 @@ import {
   getPendingServerRequests,
   getSkillsList,
   getThreadDetail,
+  getThreadTurnChanges,
+  getThreadSummary,
   getOlderThreadMessages,
-  getBackgroundThreadListLimit,
+  getThreadHistoryPageLimit,
   interruptThreadTurn,
   pickCodexRateLimitSnapshot,
   replyToServerRequest,
   revertThreadFileChanges,
-  rollbackThread,
+  revertThread,
   getThreadGroupsPage,
   getThreadQueueState,
+  addQueuedThreadMessage,
+  reorderQueuedThreadMessage,
+  removeQueuedThreadMessage,
   getWorkspaceRootsState,
   setCodexSpeedMode,
-  setThreadQueueState,
   setWorkspaceRootsState,
   saveModelCatalogConfig,
   getThreadTitleCache,
@@ -33,21 +39,49 @@ import {
   generateThreadTitle,
   restartCodexCli,
   resumeThread,
-
+  listLoadedThreads,
   startThread,
   subscribeCodexNotifications,
   startThreadTurn,
+  steerThreadTurn,
+  updateThreadGoalSettings,
   type RpcNotification,
   type ModelCatalogResult,
   type ResumedThread,
+  type StartedThread,
   type SkillInfo,
-  type ThreadQueueState,
+  type StoredQueuedMessage as QueuedMessage,
+  type ThreadQueueRemoval,
+  type ThreadTurnPage,
   type WorkspaceRootsState,
 } from '../api/codexGateway'
-import { normalizeFileChangeStatus, toUiFileChanges } from '../api/normalizers/v2'
+import { groupCollaborationMessages, isThreadRunning, normalizeThreadItemV2, normalizeThreadStatus, normalizeThreadSummaryV2 } from '../api/normalizers/v2'
+import type { Thread, ThreadItem } from '../api/appServerDtos'
+import { lastThreadReply } from '../api/threadPreview'
+import { projectSubagentProgress, subagentRuntimeStatus, subagentTargets, subagentTurnOutcome, type SubagentProgress } from '../components/content/subagentStatus'
+import { appendMcpToolProgress } from './mcpToolProgress'
+import { createNotificationBatch } from './notificationBatch'
+import { t } from './useUiLanguage'
+import { readTurnDiffUpdate, toTurnDiffMessage, type TurnDiffUpdate } from './turnDiff'
+import { findFinalAnswerIndex, findWorkedAnswerIndex, isFinalAnswer, normalizeCommandActions, publicReasoningSummary, transcriptItemKey } from '../utils/turnActivity'
+import { formatTurnDuration, readTimestampMs } from '../utils/turnDuration'
+import type { ThreadGoal, ThreadGoalDisplay, ThreadGoalEdit, ThreadGoalPatch } from '../api/threadGoal'
+import {
+  GOAL_BUDGET_NOT_UPDATED_ERROR,
+  GOAL_BUDGET_REACHED_ERROR,
+  GOAL_USAGE_LIMITED_ERROR,
+  goalCommandAction,
+  clearThreadGoal,
+  getThreadGoal,
+  parseThreadGoalNotification,
+  setThreadGoal,
+  validateGoalBudgetResume,
+  validateGoalObjective,
+} from '../api/threadGoal'
 import type {
   CollaborationModeKind,
   CollaborationModeOption,
+  ComposerServiceTier,
   CommandExecutionData,
   UiPendingRequestState,
   ReasoningEffort,
@@ -59,16 +93,25 @@ import type {
   UiPlanPresentation,
   UiPlanStep,
   UiProjectGroup,
+  UiPersistentTurnStatus,
   UiRateLimitSnapshot,
   UiServerRequest,
   UiServerRequestReply,
   UiThreadTokenUsage,
   UiTokenUsageBreakdown,
   UiThread,
+  UiThreadRuntimeStatus,
+  UiToolCallData,
+  UiTurnError,
   UiModelOption,
 } from '../types/codex'
-import { getPathParent, isProjectlessChatPath, normalizePathForUi, toHistoryProjectName, toProjectName } from '../pathUtils.js'
-import { DEFAULT_MODEL_REASONING_EFFORTS, normalizeReasoningEffort } from '../reasoningEffort.js'
+import { getPathParent, isAbsoluteLikePath, isProjectlessChatPath, normalizePathForUi, toHistoryProjectName, toProjectName } from '../pathUtils.js'
+import { isWorktreePath } from '../utils/pathHelpers'
+import { DEFAULT_MODEL_REASONING_EFFORTS, normalizeReasoningEffort, resolveDefaultReasoningEffort } from '../reasoningEffort.js'
+import { receiveThreadPermissionSettings, type ThreadPermissionOverrides } from '../api/threadPermissions'
+import { historyBeforeTurn } from '../app/turnHistoryActions'
+import { isCapacityTurnError, normalizeTurnError, turnErrorBrief, turnErrorMessage } from '../api/threadErrors'
+import { projectKey, sortThreads, threadTimestamp, visibleProjectRoots, type ProjectRootPaths, type ThreadSortMode } from '../utils/threadOrder'
 
 function flattenThreads(groups: UiProjectGroup[]): UiThread[] {
   return groups.flatMap((group) => group.threads)
@@ -88,16 +131,18 @@ const SELECTED_MODEL_BY_CONTEXT_STORAGE_KEY = 'codex-web-local.selected-model-by
 const LEGACY_SELECTED_MODEL_STORAGE_KEY = 'codex-web-local.selected-model-id.v1'
 const SELECTED_REASONING_EFFORT_BY_CONTEXT_STORAGE_KEY = 'codex-web-local.selected-reasoning-effort-by-context.v1'
 const PROJECT_ORDER_STORAGE_KEY = 'codex-web-local.project-order.v1'
+const THREAD_SORT_MODE_STORAGE_KEY = 'codex-web-local.sidebar-chat-sort-mode.v1'
 const PROJECT_DISPLAY_NAME_STORAGE_KEY = 'codex-web-local.project-display-name.v1'
 const COLLABORATION_MODE_STORAGE_KEY = 'codex-web-local.collaboration-mode-by-context.v1'
 const LEGACY_COLLABORATION_MODE_STORAGE_KEY = 'codex-web-local.collaboration-mode.v1'
 const LIVE_PLAN_MESSAGES_STORAGE_KEY = 'codex-web-local.live-plan-messages.v1'
+const THREAD_GOAL_BINDING_STORAGE_KEY = 'codes.threadGoalBindings.v1'
 const NEW_THREAD_COLLABORATION_MODE_CONTEXT = '__new-thread__'
 const EVENT_SYNC_DEBOUNCE_MS = 220
-const BACKGROUND_THREAD_PAGINATION_DELAY_MS = 250
-const AUTO_THREAD_HISTORY_LOAD_LIMIT = 1000
-const RATE_LIMIT_REFRESH_DEBOUNCE_MS = 500
-const TURN_START_FOLLOW_UP_SYNC_DELAY_MS = 3000
+const EXTERNAL_TURN_READ_INTERVAL_MS = 500
+const TURN_COMPLETION_GRACE_MS = 500
+const LIVE_COMMAND_OUTPUT_LIMIT = 12_000
+const EARLY_COMMAND_LIMIT = 64
 const RECENT_THREAD_MESSAGE_LOAD_REUSE_MS = 2000
 const GLOBAL_SERVER_REQUEST_SCOPE = '__global__'
 const MODEL_FALLBACK_ID = 'gpt-5.4-mini'
@@ -105,6 +150,102 @@ const CODEX_CLI_MISSING_MESSAGE = 'Codex CLI not found. Install @openai/codex or
 const MODEL_SELECTION_REQUIRED_MESSAGE = 'Selected model is hidden. Choose an available model before sending.'
 const OPTIMISTIC_USER_MESSAGE_TYPE = 'userMessage.optimistic'
 const OPTIMISTIC_USER_MESSAGE_META_PREFIX = 'optimistic-user:'
+
+type ThreadGoalBinding = {
+  objective: string
+  goalCreatedAt?: number
+  anchorMessageKey: string | null
+  sourceTurnId: string | null
+  knownGoalTurnId: string | null
+  appendTranscriptItem: boolean
+}
+
+type ThreadGoalTurnTiming = { startedAt: number | null; completedAt: number | null; status: string }
+
+type TurnChanges = {
+  turnId: string
+  lastItemId: string
+  refreshTextItemId?: string
+  external?: boolean
+  pageRead?: boolean
+  dirty: number
+  nextReadAt: number
+  timer?: number
+  request?: AbortController
+}
+
+function loadThreadGoalBindings(): Record<string, ThreadGoalBinding> {
+  if (typeof window === 'undefined') return {}
+  try {
+    const value = JSON.parse(window.localStorage.getItem(THREAD_GOAL_BINDING_STORAGE_KEY) || '{}') as Record<string, unknown>
+    const result: Record<string, ThreadGoalBinding> = {}
+    for (const [threadId, raw] of Object.entries(value)) {
+      if (!raw || typeof raw !== 'object') continue
+      const row = raw as Record<string, unknown>
+      if (typeof row.objective !== 'string') continue
+      result[threadId] = {
+        objective: row.objective,
+        ...(typeof row.goalCreatedAt === 'number' ? { goalCreatedAt: row.goalCreatedAt } : {}),
+        anchorMessageKey: typeof row.anchorMessageKey === 'string' ? row.anchorMessageKey : null,
+        sourceTurnId: typeof row.sourceTurnId === 'string' ? row.sourceTurnId : null,
+        knownGoalTurnId: typeof row.knownGoalTurnId === 'string' ? row.knownGoalTurnId : null,
+        appendTranscriptItem: row.appendTranscriptItem === true,
+      }
+    }
+    return result
+  } catch {
+    return {}
+  }
+}
+
+function persistThreadGoalBindings(bindings: Record<string, ThreadGoalBinding>): void {
+  if (typeof window === 'undefined') return
+  try { window.localStorage.setItem(THREAD_GOAL_BINDING_STORAGE_KEY, JSON.stringify(bindings)) } catch { return }
+}
+
+export class ThreadGoalSubmissionError extends Error {
+  constructor(readonly threadId: string, cause: unknown) {
+    super(cause instanceof Error ? cause.message : 'Failed to update goal', { cause })
+  }
+}
+
+function sameGoal(first: ThreadGoal | null | undefined, second: ThreadGoal | null | undefined): boolean {
+  if (!first || !second) return first === second
+  return first.threadId === second.threadId && first.createdAt === second.createdAt
+    && first.objective === second.objective && first.tokenBudget === second.tokenBudget && first.status === second.status
+}
+
+function localGoalKey(goal: ThreadGoal): string {
+  const content = JSON.stringify([goal.threadId, goal.objective, goal.tokenBudget])
+  let hash = 0xcbf29ce484222325n
+  for (const byte of new TextEncoder().encode(content)) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n)
+  }
+  return goal.createdAt + ':' + hash.toString(16)
+}
+
+function localGoalStatus(goal: ThreadGoal): 'active' | 'stopped' | 'different' | null {
+  try {
+    const value = window.localStorage.getItem('codes.activeGoal.' + goal.threadId)
+    if (!value) return null
+    const key = localGoalKey(goal)
+    if (value === key) return 'active'
+    if (value === 'stopped:' + key || value === 'stopped:' + goal.createdAt) return 'stopped'
+    return 'different'
+  } catch {
+    return null
+  }
+}
+
+function rememberLocalGoal(threadId: string, goal: ThreadGoal | null, stopped = false): void {
+  const key = 'codes.activeGoal.' + threadId
+  try {
+    if (goal?.status === 'active') window.localStorage.setItem(key, (stopped ? 'stopped:' : '') + localGoalKey(goal))
+    else window.localStorage.removeItem(key)
+  } catch {
+    return
+  }
+}
 
 function isCodexCliMissingError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? '')
@@ -523,7 +664,11 @@ function loadThreadTokenUsageMap(): Record<string, UiThreadTokenUsage> {
 
 function saveThreadTokenUsageMap(state: Record<string, UiThreadTokenUsage>): void {
   if (typeof window === 'undefined') return
-  window.localStorage.setItem(THREAD_TOKEN_USAGE_STORAGE_KEY, JSON.stringify(state))
+  try {
+    window.localStorage.setItem(THREAD_TOKEN_USAGE_STORAGE_KEY, JSON.stringify(state))
+  } catch {
+    // A full or disabled cache must not prevent the transcript from loading.
+  }
 }
 
 function readStoredString(value: unknown): string {
@@ -573,7 +718,7 @@ function normalizeStoredLivePlanMessage(value: unknown, fallbackPresentation?: U
   const id = readStoredString(record.id).trim()
   const text = readStoredString(record.text)
   const messageType = readStoredString(record.messageType)
-  if (!id || messageType !== 'plan.live') return null
+  if (!id || (messageType !== 'plan.live' && messageType !== 'plan')) return null
   const plan = normalizeStoredPlan(record.plan)
   const nextPlan = plan
     ? {
@@ -589,7 +734,7 @@ function normalizeStoredLivePlanMessage(value: unknown, fallbackPresentation?: U
     id,
     role: 'assistant',
     text,
-    messageType: 'plan.live',
+    messageType,
     ...(nextPlan ? { plan: nextPlan } : {}),
     ...(turnId ? { turnId } : {}),
     ...(sentAtIso ? { sentAtIso } : {}),
@@ -766,25 +911,6 @@ function mergeProjectOrder(previousOrder: string[], incomingGroups: UiProjectGro
   return areStringArraysEqual(previousOrder, nextOrder) ? previousOrder : nextOrder
 }
 
-export function sortProjectGroupsByUpdatedAt(groups: UiProjectGroup[]): UiProjectGroup[] {
-  const getThreadTimestamp = (thread: UiThread | undefined): number => {
-    if (!thread) return 0
-    const timestamp = Date.parse(thread.updatedAtIso || thread.createdAtIso)
-    return Number.isFinite(timestamp) ? timestamp : 0
-  }
-
-  return groups
-    .map((group) => ({
-      ...group,
-      threads: [...group.threads].sort(
-        (first, second) => getThreadTimestamp(second) - getThreadTimestamp(first),
-      ),
-    }))
-    .sort(
-      (first, second) => getThreadTimestamp(second.threads[0]) - getThreadTimestamp(first.threads[0]),
-    )
-}
-
 function areStringArraysEqual(first?: string[], second?: string[]): boolean {
   const left = Array.isArray(first) ? first : []
   const right = Array.isArray(second) ? second : []
@@ -858,7 +984,15 @@ function fileAttachmentsWithLocalImages(
 function areCommandExecutionsEqual(first?: CommandExecutionData, second?: CommandExecutionData): boolean {
   if (!first && !second) return true
   if (!first || !second) return false
-  return first.status === second.status && first.aggregatedOutput === second.aggregatedOutput && first.exitCode === second.exitCode
+  return first.command === second.command &&
+    first.cwd === second.cwd &&
+    JSON.stringify(first.actions ?? []) === JSON.stringify(second.actions ?? []) &&
+    first.processId === second.processId &&
+    first.status === second.status &&
+    first.durationMs === second.durationMs &&
+    first.aggregatedOutput === second.aggregatedOutput &&
+    first.exitCode === second.exitCode &&
+    JSON.stringify(first.terminalInteractions ?? []) === JSON.stringify(second.terminalInteractions ?? [])
 }
 
 function arePlanStepsEqual(first: UiPlanStep[] = [], second: UiPlanStep[] = []): boolean {
@@ -891,20 +1025,33 @@ function isUnsupportedChatGptModelError(error: unknown): boolean {
   )
 }
 
+export function isActiveWriterError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '')
+  return /\balready has an active writer\b/iu.test(message)
+}
+
 function areMessageFieldsEqual(first: UiMessage, second: UiMessage): boolean {
   return (
     first.id === second.id &&
+    first.clientId === second.clientId &&
     first.role === second.role &&
     first.text === second.text &&
+    JSON.stringify(first.turnError) === JSON.stringify(second.turnError) &&
     areStringArraysEqual(first.images, second.images) &&
     areSkillArraysEqual(first.skills, second.skills) &&
     areUiFileAttachmentsEqual(first.fileAttachments, second.fileAttachments) &&
     areUiFileChangesEqual(first.fileChanges, second.fileChanges) &&
     first.fileChangeStatus === second.fileChangeStatus &&
     first.messageType === second.messageType &&
+    first.phase === second.phase &&
+    first.generatedImage === second.generatedImage &&
+    first.generatedImageRef === second.generatedImageRef &&
+    first.outputDeferred === second.outputDeferred &&
     first.rawPayload === second.rawPayload &&
     first.isUnhandled === second.isUnhandled &&
     areCommandExecutionsEqual(first.commandExecution, second.commandExecution) &&
+    JSON.stringify(first.toolCall) === JSON.stringify(second.toolCall) &&
+    JSON.stringify(first.automation) === JSON.stringify(second.automation) &&
     arePlanDataEqual(first.plan, second.plan) &&
     first.turnId === second.turnId &&
     first.turnIndex === second.turnIndex &&
@@ -920,16 +1067,113 @@ function areMessageArraysEqual(first: UiMessage[], second: UiMessage[]): boolean
   return true
 }
 
+function sameTranscriptItem(message: UiMessage, target: Pick<UiMessage, 'id' | 'turnId' | 'turnIndex'>): boolean {
+  return message.id === target.id && transcriptItemKey(message) === transcriptItemKey(target)
+}
+
+function joinStreamSuffix(prefix: string, suffix: string): string {
+  if (prefix.startsWith(suffix) || prefix.endsWith(suffix)) return prefix
+  if (suffix.startsWith(prefix)) return suffix
+  const limit = Math.min(prefix.length, suffix.length)
+  const fallback = new Uint32Array(limit)
+  let matched = 0
+  for (let index = 1; index < limit; index += 1) {
+    while (matched && suffix[index] !== suffix[matched]) matched = fallback[matched - 1]
+    if (suffix[index] === suffix[matched]) matched += 1
+    fallback[index] = matched
+  }
+  matched = 0
+  for (let index = prefix.length - limit; index < prefix.length; index += 1) {
+    while (matched && prefix[index] !== suffix[matched]) matched = fallback[matched - 1]
+    if (prefix[index] === suffix[matched]) matched += 1
+  }
+  return prefix + suffix.slice(matched)
+}
+
+function appendStreamDelta(current: string, delta: string, snapshot?: string): string {
+  if (!snapshot || snapshot.length <= current.length || !snapshot.startsWith(current)) return current + delta
+  const next = current + delta
+  return snapshot.startsWith(next) || next.startsWith(snapshot) ? next : snapshot + delta
+}
+
+// A local optimistic ID precedes the server turn ID and stays stable until acknowledged.
+function messageOrderKey(message: UiMessage): string {
+  return message.messageType === OPTIMISTIC_USER_MESSAGE_TYPE ? message.id : transcriptItemKey(message)
+}
+
+function preserveCollabEvent(previous: UiToolCallData, incoming: UiToolCallData): UiToolCallData {
+  if (previous.status !== 'inProgress' && incoming.status === 'inProgress') return previous
+  if (previous.status !== incoming.status || !previous.agents?.length || incoming.subAgentActivity) return incoming
+  const agents = new Map(previous.agents.map(agent => [agent.threadId, agent]))
+  for (const agent of incoming.agents ?? []) {
+    const old = agents.get(agent.threadId)
+    if (old && !['pendingInit', 'running', 'unknown'].includes(old.status)
+      && ['pendingInit', 'running', 'unknown'].includes(agent.status)) continue
+    agents.set(agent.threadId, agent)
+  }
+  return { ...incoming, agents: [...agents.values()] }
+}
+
+function expandCollabEvents(messages: UiMessage[]): UiMessage[] {
+  if (!messages.some(message => message.toolCall?.collabEvents?.length)) return messages
+  return messages.flatMap((message) => {
+    const events = message.toolCall?.collabEvents
+    if (!events?.length) return [message]
+    return events.map(({ id, toolCall }) => id === message.id ? { ...message, toolCall } : {
+      id, toolCall, role: 'system' as const, text: toolCall.name, turnId: message.turnId, turnIndex: message.turnIndex,
+      messageType: toolCall.subAgentActivity ? 'subAgentActivity' : 'collabAgentToolCall',
+    })
+  })
+}
+
+/** A history page can have been captured before the terminal SSE event. */
+function preserveToolResult(previous: UiMessage | undefined, incoming: UiMessage): UiMessage {
+  if (incoming.messageType === 'imageGeneration'
+    && (incoming.toolCall?.status === 'inProgress' || incoming.toolCall?.status === 'completed')
+    && ((previous?.generatedImage && previous.images?.length) || (previous?.generatedImageRef && !incoming.generatedImageRef))) return previous
+  if (!previous || previous.messageType !== incoming.messageType) return incoming
+  if (incoming.messageType === 'agentMessage' && previous.text.startsWith(incoming.text)
+    && !(incoming.phase === 'final_answer' && previous.phase !== 'final_answer')) {
+    return { ...incoming, text: previous.text, phase: incoming.phase ?? previous.phase }
+  }
+  if (incoming.fileChangeStatus === 'inProgress' && previous.fileChangeStatus
+    && (previous.fileChangeStatus !== 'inProgress' || (!incoming.fileChanges?.length && previous.fileChanges?.length))) return previous
+  const command = incoming.commandExecution
+  const oldCommand = previous.commandExecution
+  if (command && oldCommand && command.status === 'inProgress' && oldCommand.status !== 'inProgress') return previous
+  if (command && oldCommand && (command.status === oldCommand.status || incoming.outputDeferred)
+    && oldCommand.aggregatedOutput !== command.aggregatedOutput && oldCommand.aggregatedOutput.startsWith(command.aggregatedOutput)) {
+    return { ...incoming, commandExecution: { ...command, aggregatedOutput: oldCommand.aggregatedOutput } }
+  }
+  const oldCall = previous.toolCall
+  const call = incoming.toolCall
+  if (!oldCall || !call) return incoming
+  if (call.kind === 'collab' && oldCall.kind === 'collab') return { ...incoming, toolCall: preserveCollabEvent(oldCall, call) }
+  if (oldCall.status !== 'inProgress' && call.status === 'inProgress') return previous
+  const output = oldCall.status === call.status && oldCall.output && oldCall.output.startsWith(call.output ?? '')
+    ? oldCall.output : call.output
+  const progress = oldCall.progress && (call.progress ?? []).every((line, index) => line === oldCall.progress?.[index])
+    ? oldCall.progress : call.progress
+  if (progress === call.progress && output === call.output) return incoming
+  return { ...incoming, toolCall: { ...call, output, progress } }
+}
+
 function mergeMessages(
   previous: UiMessage[],
   incoming: UiMessage[],
   options: { preserveMissing?: boolean } = {},
 ): UiMessage[] {
-  const previousById = new Map(previous.map((message) => [message.id, message]))
-  const incomingById = new Map(incoming.map((message) => [message.id, message]))
-
-  const mergedIncoming = incoming.map((incomingMessage) => {
-    const previousMessage = previousById.get(incomingMessage.id)
+  previous = expandCollabEvents(previous)
+  incoming = expandCollabEvents(incoming)
+  const previousById = new Map(previous.map((message) => [transcriptItemKey(message), message]))
+  const incomingById = new Map<string, UiMessage>()
+  for (const message of incoming) {
+    const key = transcriptItemKey(message)
+    incomingById.set(key, preserveToolResult(incomingById.get(key), message))
+  }
+  const mergedIncoming = Array.from(incomingById, ([key, message]) => {
+    const previousMessage = previousById.get(key)
+    const incomingMessage = options.preserveMissing ? preserveToolResult(previousMessage, message) : message
     if (previousMessage && areMessageFieldsEqual(previousMessage, incomingMessage)) {
       return previousMessage
     }
@@ -940,30 +1184,44 @@ function mergeMessages(
     return areMessageArraysEqual(previous, mergedIncoming) ? previous : mergedIncoming
   }
 
-  const mergedFromPrevious = previous.map((previousMessage) => {
-    const nextMessage = incomingById.get(previousMessage.id)
-    if (!nextMessage) {
-      return previousMessage
+  // The incoming snapshot owns the order of shared IDs. Retain an unloaded
+  // prefix or a late local item beside its nearest shared anchor; appending
+  // all new snapshot IDs to the old array puts Worked after the final answer.
+  const allIncomingIds = messageKeys(mergedIncoming)
+  const before = new Map<string, UiMessage[]>()
+  let pending: UiMessage[] = []
+  let noAnchor = true
+  for (const [key, message] of previousById) {
+    if (!incomingById.has(key)) {
+      if (!allIncomingIds.has(key)) pending.push(message)
+    } else {
+      noAnchor = false
+      if (pending.length) {
+        before.set(key, pending)
+        pending = []
+      }
     }
-    if (areMessageFieldsEqual(previousMessage, nextMessage)) {
-      return previousMessage
-    }
-    return nextMessage
-  })
-
-  const previousIdSet = new Set(previous.map((message) => message.id))
-  const appended = mergedIncoming.filter((message) => !previousIdSet.has(message.id))
-  const merged = [...mergedFromPrevious, ...appended]
-
+  }
+  // A completely disjoint previous page is older than the incoming one.
+  const merged: UiMessage[] = noAnchor ? [...pending] : []
+  for (const message of mergedIncoming) {
+    const missing = before.get(transcriptItemKey(message))
+    if (missing) merged.push(...missing)
+    merged.push(message)
+  }
+  if (!noAnchor) merged.push(...pending)
   return areMessageArraysEqual(previous, merged) ? previous : merged
 }
 
 function optimisticUserMessageMatchesPersisted(optimistic: UiMessage, persisted: UiMessage): boolean {
+  if (persisted.clientId || (optimistic.turnId && persisted.turnId && optimistic.turnId !== persisted.turnId)) return false
+  const sameImageTurn = !!optimistic.turnId && optimistic.turnId === persisted.turnId
+    && !!optimistic.images?.length && optimistic.images.length === persisted.images?.length
   return optimistic.role === 'user' &&
     persisted.role === 'user' &&
     optimistic.messageType === OPTIMISTIC_USER_MESSAGE_TYPE &&
     optimistic.text === persisted.text &&
-    areStringArraysEqual(optimistic.images, persisted.images) &&
+    (sameImageTurn || areStringArraysEqual(optimistic.images, persisted.images)) &&
     areSkillArraysEqual(optimistic.skills, persisted.skills) &&
     (
       areUiFileAttachmentsEqual(optimistic.fileAttachments, persisted.fileAttachments) ||
@@ -985,15 +1243,21 @@ function findPersistedOptimisticUserMessageMatchIndex(
   optimistic: UiMessage,
   persisted: UiMessage[],
   consumedIndexes: Set<number>,
+  order: Record<string, number>,
 ): number {
+  const exact = persisted.findIndex((message) => message.role === 'user' && message.clientId === optimistic.id)
+  if (exact >= 0) return exact
   const anchorId = readOptimisticUserMessageAnchorId(optimistic)
   const anchorIndex = anchorId
-    ? persisted.findIndex((message) => message.id === anchorId)
+    ? persisted.findIndex((message) => transcriptItemKey(message) === anchorId)
     : -1
   if (anchorId && anchorIndex < 0) return -1
 
+  const submittedOrder = order[optimistic.id]
   for (let index = anchorIndex + 1; index < persisted.length; index += 1) {
     if (consumedIndexes.has(index)) continue
+    const persistedOrder = order[transcriptItemKey(persisted[index])]
+    if (persistedOrder !== undefined && (optimistic.clientId || persistedOrder < submittedOrder)) continue
     if (optimisticUserMessageMatchesPersisted(optimistic, persisted[index])) {
       return index
     }
@@ -1001,7 +1265,12 @@ function findPersistedOptimisticUserMessageMatchIndex(
   return -1
 }
 
-function removePersistedOptimisticUserMessages(optimistic: UiMessage[], persisted: UiMessage[]): UiMessage[] {
+function removePersistedOptimisticUserMessages(
+  optimistic: UiMessage[],
+  persisted: UiMessage[],
+  order: Record<string, number>,
+  onMatch?: (localId: string, persistedId: string) => void,
+): UiMessage[] {
   if (optimistic.length === 0 || persisted.length === 0) return optimistic
 
   const consumedIndexes = new Set<number>()
@@ -1012,9 +1281,11 @@ function removePersistedOptimisticUserMessages(optimistic: UiMessage[], persiste
       optimisticMessage,
       persisted,
       consumedIndexes,
+      order,
     )
     if (matchIndex >= 0) {
       consumedIndexes.add(matchIndex)
+      onMatch?.(optimisticMessage.id, transcriptItemKey(persisted[matchIndex]))
       changed = true
     } else {
       next.push(optimisticMessage)
@@ -1036,6 +1307,7 @@ function areUiFileChangesEqual(first?: UiFileChange[], second?: UiFileChange[]):
       firstChange.operation !== secondChange.operation ||
       firstChange.movedToPath !== secondChange.movedToPath ||
       firstChange.diff !== secondChange.diff ||
+      firstChange.diffRef !== secondChange.diffRef ||
       firstChange.addedLineCount !== secondChange.addedLineCount ||
       firstChange.removedLineCount !== secondChange.removedLineCount
     ) {
@@ -1049,38 +1321,22 @@ function normalizeMessageText(value: string): string {
   return value.replace(/\s+/gu, ' ').trim()
 }
 
-function removeRedundantLiveAgentMessages(previous: UiMessage[], incoming: UiMessage[]): UiMessage[] {
-  const incomingMessageIds = new Set(incoming.map((message) => message.id))
-  const incomingAssistantTexts = new Set(
-    incoming
-      .filter((message) => message.role === 'assistant')
-      .map((message) => normalizeMessageText(message.text))
-      .filter((text) => text.length > 0),
-  )
-
-  if (incomingAssistantTexts.size === 0) {
-    return previous
-  }
-
-  const next = previous.filter((message) => {
-    if (message.messageType !== 'agentMessage.live') return true
-    if (incomingMessageIds.has(message.id)) return false
-    const normalized = normalizeMessageText(message.text)
-    if (normalized.length === 0) return false
-    return !incomingAssistantTexts.has(normalized)
-  })
-
-  return next.length === previous.length ? previous : next
+function messageKeys(messages: readonly UiMessage[]): Set<string> {
+  return new Set(messages.flatMap((message) => [
+    transcriptItemKey(message),
+    ...(message.messageType === 'plan' && message.turnId ? [transcriptItemKey({ turnId: message.turnId, id: message.turnId + ':plan' })] : []),
+    ...(message.toolCall?.collabEvents ?? []).map((event) => transcriptItemKey({ turnId: message.turnId, turnIndex: message.turnIndex, id: event.id })),
+  ]))
 }
 
 function removePersistedLiveMessages(previous: UiMessage[], incoming: UiMessage[]): UiMessage[] {
-  const incomingIds = new Set(incoming.map((message) => message.id))
-  const next = previous.filter((message) => !incomingIds.has(message.id))
+  const incomingIds = messageKeys(incoming)
+  const next = previous.filter((message) => !incomingIds.has(transcriptItemKey(message)))
   return next.length === previous.length ? previous : next
 }
 
 function upsertMessage(previous: UiMessage[], nextMessage: UiMessage): UiMessage[] {
-  const existingIndex = previous.findIndex((message) => message.id === nextMessage.id)
+  const existingIndex = previous.findIndex((message) => sameTranscriptItem(message, nextMessage))
   if (existingIndex < 0) {
     return [...previous, nextMessage]
   }
@@ -1095,9 +1351,28 @@ function upsertMessage(previous: UiMessage[], nextMessage: UiMessage): UiMessage
   return next
 }
 
+function preserveTerminalInteractions(previous: UiMessage | undefined, incoming: UiMessage): UiMessage {
+  const interactions = previous?.commandExecution?.terminalInteractions
+  const actions = previous?.commandExecution?.actions
+  if (!incoming.commandExecution) return incoming
+  const missingInteractions = interactions?.length && !incoming.commandExecution.terminalInteractions?.length
+  const missingActions = actions?.length && !incoming.commandExecution.actions?.length
+  if (!missingInteractions && !missingActions) return incoming
+  return {
+    ...incoming,
+    commandExecution: {
+      ...incoming.commandExecution,
+      processId: incoming.commandExecution.processId ?? previous?.commandExecution?.processId ?? null,
+      ...(missingInteractions ? { terminalInteractions: interactions } : {}),
+      ...(missingActions ? { actions } : {}),
+    },
+  }
+}
+
 type TurnSummaryState = {
   turnId: string
-  durationMs: number
+  durationMs: number | null
+  cancelled?: boolean
 }
 
 type TurnSummariesByTurnIdState = Record<string, TurnSummaryState>
@@ -1106,17 +1381,17 @@ type TurnActivityState = {
   label: string
   details: string[]
   startedAtMs?: number
+  replaceDetails?: boolean
 }
 
-type TurnErrorState = {
-  message: string
-  transient: boolean
-}
+type TurnErrorState = UiTurnError & { transient: boolean }
 
 type TurnStartedInfo = {
   threadId: string
   turnId: string
   startedAtMs: number
+  reasoningEffort: ReasoningEffort | ''
+  manualCompaction?: { receivedUsage: boolean }
 }
 
 type TurnCompletedInfo = {
@@ -1124,9 +1399,13 @@ type TurnCompletedInfo = {
   turnId: string
   completedAtMs: number
   startedAtMs?: number
+  cancelled: boolean
+  failed: boolean
+  interrupted: boolean
 }
 
 const WORKED_MESSAGE_TYPE = 'worked'
+const CLOSED_REASONING_ITEM = '__closed_reasoning_item__'
 
 function parseIsoTimestamp(value: string): number | null {
   if (!value) return null
@@ -1134,34 +1413,10 @@ function parseIsoTimestamp(value: string): number | null {
   return Number.isNaN(ms) ? null : ms
 }
 
-function formatTurnDuration(durationMs: number): string {
-  if (!Number.isFinite(durationMs) || durationMs <= 0) {
-    return '<1s'
-  }
-
-  const totalSeconds = Math.max(1, Math.round(durationMs / 1000))
-  const hours = Math.floor(totalSeconds / 3600)
-  const minutes = Math.floor((totalSeconds % 3600) / 60)
-  const seconds = totalSeconds % 60
-  const parts: string[] = []
-
-  if (hours > 0) {
-    parts.push(`${hours}h`)
-  }
-
-  if (minutes > 0 || hours > 0) {
-    parts.push(`${minutes}m`)
-  }
-
-  const displaySeconds = seconds > 0 || parts.length === 0 ? seconds : 0
-  parts.push(`${displaySeconds}s`)
-  return parts.join(' ')
-}
-
 function areTurnSummariesEqual(first?: TurnSummaryState, second?: TurnSummaryState): boolean {
   if (!first && !second) return true
   if (!first || !second) return false
-  return first.turnId === second.turnId && first.durationMs === second.durationMs
+  return first.turnId === second.turnId && first.durationMs === second.durationMs && first.cancelled === second.cancelled
 }
 
 function areTurnActivitiesEqual(first?: TurnActivityState, second?: TurnActivityState): boolean {
@@ -1180,7 +1435,7 @@ function buildTurnSummaryMessage(summary: TurnSummaryState): UiMessage {
   return {
     id: `turn-summary:${summary.turnId}`,
     role: 'system',
-    text: `Worked for ${formatTurnDuration(summary.durationMs)}`,
+    text: summary.durationMs === null ? 'Worked' : `Worked for ${formatTurnDuration(summary.durationMs)}`,
     messageType: WORKED_MESSAGE_TYPE,
     turnId: summary.turnId,
   }
@@ -1188,23 +1443,6 @@ function buildTurnSummaryMessage(summary: TurnSummaryState): UiMessage {
 
 function readMessageTurnId(message: UiMessage): string {
   return message.turnId?.trim() ?? ''
-}
-
-function findTurnSummaryInsertIndex(messages: UiMessage[], summary: TurnSummaryState): number {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index]
-    if (readMessageTurnId(message) === summary.turnId && message.role === 'assistant') {
-      return index
-    }
-  }
-
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (readMessageTurnId(messages[index]) === summary.turnId) {
-      return index + 1
-    }
-  }
-
-  return -1
 }
 
 function hasWorkedMessageForTurn(messages: UiMessage[], turnId: string): boolean {
@@ -1217,13 +1455,21 @@ export function insertTurnSummaryMessages(
   messages: UiMessage[],
   summaries: readonly TurnSummaryState[],
 ): UiMessage[] {
+  const cancelledTurnIds = new Set(summaries.filter((summary) => summary.cancelled).map((summary) => summary.turnId))
+  if (cancelledTurnIds.size > 0) {
+    messages = messages.filter((message) => message.messageType !== WORKED_MESSAGE_TYPE || !cancelledTurnIds.has(readMessageTurnId(message)))
+  }
   const entries = summaries
-    .filter((summary) => summary.turnId.trim().length > 0 && !hasWorkedMessageForTurn(messages, summary.turnId))
+    .filter((summary) => {
+      const turnId = summary.turnId.trim()
+      return !!turnId && !summary.cancelled && !hasWorkedMessageForTurn(messages, turnId)
+    })
     .map((summary, order) => ({
       order,
       summary,
-      insertIndex: findTurnSummaryInsertIndex(messages, summary),
+      insertIndex: findWorkedAnswerIndex(messages, summary.turnId),
     }))
+    .filter((entry) => entry.insertIndex >= 0)
 
   if (entries.length === 0) return messages
 
@@ -1235,11 +1481,7 @@ export function insertTurnSummaryMessages(
 
   for (const entry of entries) {
     const summaryMessage = buildTurnSummaryMessage(entry.summary)
-    if (entry.insertIndex < 0) {
-      next.push(summaryMessage)
-    } else {
-      next.splice(entry.insertIndex, 0, summaryMessage)
-    }
+    next.splice(entry.insertIndex, 0, summaryMessage)
   }
 
   return next
@@ -1273,11 +1515,15 @@ function areThreadFieldsEqual(first: UiThread, second: UiThread): boolean {
     first.projectName === second.projectName &&
     first.path === second.path &&
     first.cwd === second.cwd &&
+    first.parentThreadId === second.parentThreadId &&
     first.createdAtIso === second.createdAtIso &&
     first.updatedAtIso === second.updatedAtIso &&
+    first.recencyAtIso === second.recencyAtIso &&
     first.preview === second.preview &&
     first.unread === second.unread &&
     first.inProgress === second.inProgress &&
+    first.runtimeStatus === second.runtimeStatus &&
+    first.systemError === second.systemError &&
     first.pendingRequestState === second.pendingRequestState
   )
 }
@@ -1366,11 +1612,11 @@ function mergeThreadGroups(
 function mergeIncomingWithLocalInProgressThreads(
   previous: UiProjectGroup[],
   incoming: UiProjectGroup[],
-  inProgressById: Record<string, boolean>,
+  runtimeById: Record<string, UiThreadRuntimeStatus>,
 ): UiProjectGroup[] {
   const incomingThreadIds = new Set(flattenThreads(incoming).map((thread) => thread.id))
   const localInProgressThreads = flattenThreads(previous).filter(
-    (thread) => inProgressById[thread.id] === true && !incomingThreadIds.has(thread.id),
+    (thread) => isThreadRunning(runtimeById[thread.id]) && !incomingThreadIds.has(thread.id),
   )
 
   if (localInProgressThreads.length === 0) {
@@ -1429,16 +1675,32 @@ function getRemoteProjectById(rootsState: WorkspaceRootsState | null): Map<strin
 
 function getWorkspaceProjectOrderPaths(rootsState: WorkspaceRootsState | null): string[] {
   if (!rootsState) return []
-  const savedRoots = new Set(rootsState.order)
-  const remoteProjectIds = new Set((rootsState.remoteProjects ?? []).map((project) => project.id))
-  const orderedRoots = rootsState.projectOrder.filter((item) => savedRoots.has(item) || remoteProjectIds.has(item))
-  for (const rootPath of rootsState.order) {
-    if (!orderedRoots.includes(rootPath)) orderedRoots.push(rootPath)
+  return [...new Set([...rootsState.projectOrder, ...rootsState.order])]
+}
+
+function resolveWorkspaceProjects(state: WorkspaceRootsState) {
+  const paths = state.rootRealPaths ?? {}
+  const roots = new Set(state.order)
+  const remote = new Set(state.remoteProjects?.flatMap((project) => [project.id, project.remotePath]))
+  const missing = state.order.filter((root) => paths[root] === null)
+  const recoveredFrom = new Map<string, string>()
+  const candidates = state.projectOrder.filter((root) => {
+    if (roots.has(root) || !paths[root] || remote.has(root) || !isAbsoluteLikePath(root)) return false
+    if (isProjectlessChatPath(root) || isWorktreePath(root)) return false
+    if (state.active.includes(root) || state.labels[root]?.trim()) roots.add(root)
+    return true
+  })
+  for (const oldRoot of missing) {
+    const leaf = toProjectName(oldRoot)
+    if (state.order.some((root) => root !== oldRoot && toProjectName(root) === leaf)) continue
+    const matches = candidates.filter((root) => toProjectName(root) === leaf)
+    const uniqueRoots = visibleProjectRoots(matches, paths)
+    if (uniqueRoots.length !== 1) continue
+    const [replacement] = uniqueRoots
+    roots.add(replacement)
+    recoveredFrom.set(replacement, oldRoot)
   }
-  for (const remoteProjectId of remoteProjectIds) {
-    if (!orderedRoots.includes(remoteProjectId)) orderedRoots.push(remoteProjectId)
-  }
-  return orderedRoots
+  return { roots, recoveredFrom }
 }
 
 function getWorkspaceProjectOrderNames(
@@ -1452,30 +1714,19 @@ function getWorkspaceProjectOrderNames(
   })
 }
 
-function matchesWorkspaceRootProject(rootPath: string, projectName: string): boolean {
-  const normalizedRootPath = normalizePathForUi(rootPath).trim()
-  return normalizedRootPath === projectName || toProjectNameFromWorkspaceRoot(rootPath) === projectName
-}
-
 export function collectWorkspaceRootPathsForProjectRemoval(
   rootsState: WorkspaceRootsState,
   projectName: string,
 ): Set<string> {
+  const { roots, recoveredFrom } = resolveWorkspaceProjects(rootsState)
+  const paths = rootsState.rootRealPaths ?? {}
+  const key = projectKey(projectName, paths)
   const removedRootPaths = new Set<string>()
-  for (const rootPath of rootsState.order) {
-    if (matchesWorkspaceRootProject(rootPath, projectName)) {
-      removedRootPaths.add(rootPath)
-    }
-  }
-  for (const rootPath of rootsState.active) {
-    if (matchesWorkspaceRootProject(rootPath, projectName)) {
-      removedRootPaths.add(rootPath)
-    }
-  }
-  for (const rootPath of Object.keys(rootsState.labels)) {
-    if (matchesWorkspaceRootProject(rootPath, projectName)) {
-      removedRootPaths.add(rootPath)
-    }
+  for (const root of [...roots, ...rootsState.projectOrder, ...rootsState.active, ...Object.keys(rootsState.labels)]) {
+    if (root !== projectName && (!paths[root] || projectKey(root, paths) !== key)) continue
+    removedRootPaths.add(root)
+    const previous = recoveredFrom.get(root)
+    if (previous) removedRootPaths.add(previous)
   }
   return removedRootPaths
 }
@@ -1485,9 +1736,10 @@ export function buildWorkspaceRootsProjectOrderState(
   orderedProjectNames: string[],
   groups: UiProjectGroup[],
 ): Pick<WorkspaceRootsState, 'order' | 'active' | 'projectOrder'> {
-  const remoteProjectIds = new Set((rootsState.remoteProjects ?? []).map((project) => project.id))
+  const originalItems = new Set(rootsState.projectOrder)
   const rootByProjectName = new Map<string, string>()
   for (const rootPath of rootsState.order) {
+    rootByProjectName.set(rootPath, rootPath)
     const projectName = toProjectNameFromWorkspaceRoot(rootPath)
     if (!rootByProjectName.has(projectName)) {
       rootByProjectName.set(projectName, rootPath)
@@ -1495,7 +1747,7 @@ export function buildWorkspaceRootsProjectOrderState(
   }
   for (const group of groups) {
     const cwd = group.threads[0]?.cwd?.trim() ?? ''
-    if (!cwd) continue
+    if (!cwd || !rootsState.order.includes(cwd)) continue
     rootByProjectName.set(group.projectName, cwd)
   }
 
@@ -1507,7 +1759,7 @@ export function buildWorkspaceRootsProjectOrderState(
   }
 
   for (const projectName of orderedProjectNames) {
-    if (remoteProjectIds.has(projectName)) {
+    if (originalItems.has(projectName)) {
       pushProjectOrderItem(projectName)
       continue
     }
@@ -1527,14 +1779,9 @@ export function buildWorkspaceRootsProjectOrderState(
     }
   }
 
-  const nextActive = rootsState.active.filter((rootPath) => nextOrder.includes(rootPath))
-  if (nextActive.length === 0 && nextOrder.length > 0) {
-    nextActive.push(nextOrder[0])
-  }
-
   return {
     order: nextOrder,
-    active: nextActive,
+    active: [...rootsState.active],
     projectOrder: nextProjectOrder,
   }
 }
@@ -1545,15 +1792,16 @@ function orderGroupsByWorkspaceProjectOrder(
   duplicateLeafNames: Set<string>,
 ): UiProjectGroup[] {
   const order = getWorkspaceProjectOrderNames(rootsState, duplicateLeafNames)
+  return orderProjectGroups(groups, order)
+}
+
+function orderProjectGroups(groups: UiProjectGroup[], order: string[]): UiProjectGroup[] {
   if (order.length === 0) return groups
-  const orderIndexByName = new Map(order.map((name, index) => [name, index]))
-  return [...groups].sort((first, second) => {
-    if (isProjectlessGroup(first) || isProjectlessGroup(second)) return 0
-    const firstIndex = orderIndexByName.get(first.projectName) ?? Number.POSITIVE_INFINITY
-    const secondIndex = orderIndexByName.get(second.projectName) ?? Number.POSITIVE_INFINITY
-    if (firstIndex === secondIndex) return 0
-    return firstIndex - secondIndex
-  })
+  const index = new Map(order.map((name, position) => [name, position]))
+  const projects = groups.filter((group) => !isProjectlessGroup(group))
+    .sort((first, second) => (index.get(first.projectName) ?? index.size) - (index.get(second.projectName) ?? index.size))
+  let cursor = 0
+  return groups.map((group) => isProjectlessGroup(group) ? group : projects[cursor++])
 }
 
 function collectDuplicateProjectLeafNames(groups: UiProjectGroup[], rootsState: WorkspaceRootsState | null): Set<string> {
@@ -1645,50 +1893,95 @@ export function filterGroupsByWorkspaceRoots(
   return orderGroupsByWorkspaceProjectOrder(disambiguatedGroups, rootsState, duplicateLeafNames)
 }
 
-export function useDesktopState() {
+export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids: string[]) => void } = {}) {
   const projectGroups = ref<UiProjectGroup[]>([])
   const sourceGroups = ref<UiProjectGroup[]>([])
   const selectedThreadId = ref(loadSelectedThreadId())
+  // A subagent is a second, read-only view of a thread. Never replace the
+  // primary selection (and its draft, writer, and run settings) to inspect it.
+  const agentThreadId = ref('')
+  const agentReadFailed = ref(false)
+  const subagentProgress = ref(new Map<string, SubagentProgress>())
+  const threadContextById = ref<Record<string, NonNullable<ResumedThread['context']>>>({})
   const persistedMessagesByThreadId = ref<Record<string, UiMessage[]>>({})
   const optimisticUserMessagesByThreadId = ref<Record<string, UiMessage[]>>({})
   const livePlanMessagesByThreadId = ref<Record<string, UiMessage[]>>(loadLivePlanMessagesMap())
   const liveAgentMessagesByThreadId = ref<Record<string, UiMessage[]>>({})
-  const liveReasoningTextByThreadId = ref<Record<string, string>>({})
   const liveCommandsByThreadId = ref<Record<string, UiMessage[]>>({})
   const liveFileChangeMessagesByThreadId = ref<Record<string, UiMessage[]>>({})
-  const inProgressById = ref<Record<string, boolean>>({})
+  const liveTurnDiffByThreadId = ref<Record<string, UiMessage[]>>({})
+  // Live notifications arrive through several independent protocol channels.
+  // Keep their first-seen order so the conversation projection can put them
+  // back into the order in which the app-server emitted them.
+  const liveMessageOrderByThreadId = ref<Record<string, Record<string, number>>>({})
+  let nextLiveMessageOrder = 0
+  const threadRuntimeById = ref<Record<string, UiThreadRuntimeStatus>>({})
+  // The start RPC acknowledges a request, not a completed compaction. A
+  // manual request has no turn/item id until the corresponding SSE events.
+  type Compaction = { turnId: string; itemId: string; manual: boolean; startedAtMs: number; acknowledged?: boolean }
+  const compactions = ref<Record<string, Compaction>>({})
+  const interruptedByRestartByThreadId = ref<Record<string, string>>({})
+  const manualInterruptByThreadId = ref<Record<string, { turnId: string; accepted: boolean; interrupted: boolean }>>({})
+  let supersededRestartByThreadId: Record<string, string> = {}
+  const continuingThreads = ref(new Map<string, number>())
+  const isContinuingInterruptedTurn = computed(() => continuingThreads.value.has(selectedThreadId.value))
+  let continuationRevision = 0
+  // Another client may own the thread even when it is between turns. An
+  // unchanged idle snapshot is not evidence that ownership was released.
+  type WriterLock = { reason: string; observedRunning: boolean; needsHistory: boolean; retry: 'idle' | 'checking' | 'failed' }
+  const writerLocks = ref<Record<string, WriterLock>>({})
+  const threadGoalById = ref<Record<string, ThreadGoal | null>>({})
+  const threadGoalLoadingById = ref<Record<string, boolean>>({})
+  const threadGoalErrorById = ref<Record<string, string>>({})
+  const threadGoalRevisionById = new Map<string, number>()
+  const threadGoalMutationRevisionById = new Map<string, number>()
+  const threadGoalReadPromiseById = new Map<string, Promise<ThreadGoal | null | undefined>>()
+  const threadGoalBindings = ref<Record<string, ThreadGoalBinding>>(loadThreadGoalBindings())
+  const turnTimingByTurnIdByThreadId = ref<Record<string, Record<string, ThreadGoalTurnTiming>>>({})
+  const goalContinuationResumeInFlight = new Set<string>()
+  const goalResumeByThreadId = new Map<string, Promise<void>>()
+  let nextThreadGoalRevision = 0
   type FileAttachment = { label: string; path: string; fsPath: string }
   type TurnRunConfig = {
+    modelId: string
     reasoningEffort: ReasoningEffort | ''
+    serviceTier?: ComposerServiceTier
     collaborationMode: CollaborationModeKind
+    permissionOverrides?: ThreadPermissionOverrides
   }
   type SendMessageToThreadOptions = Partial<TurnRunConfig> & {
     mode?: 'steer' | 'queue'
     queueInsertIndex?: number
   }
   type SendMessageToNewThreadOptions = Partial<TurnRunConfig> & {
-    modelId?: string
     selectCreatedThread?: boolean
-  }
-  type QueuedMessage = {
-    id: string
-    text: string
-    imageUrls: string[]
-    skills: Array<{ name: string; path: string }>
-    fileAttachments: FileAttachment[]
-    collaborationMode: CollaborationModeKind
+    awaitTurnStart?: boolean
+    goalObjective?: string
   }
   type PendingTurnRequest = {
+    requestId: string
+    turnId?: string
+    awaitingReceipt?: boolean
+    earlyFailureTurnId?: string
+    retryOfTurnId?: string
+    modelId: string
     text: string
     imageUrls: string[]
     skills: Array<{ name: string; path: string }>
     fileAttachments: FileAttachment[]
     effort: ReasoningEffort | ''
+    serviceTier?: ComposerServiceTier
     collaborationMode: CollaborationModeKind
+    permissionOverrides?: ThreadPermissionOverrides
     fallbackRetried: boolean
+    continuation?: boolean
   }
   const queuedMessagesByThreadId = ref<Record<string, QueuedMessage[]>>({})
-  const queueProcessingByThreadId = ref<Record<string, boolean>>({})
+  const queueErrors = ref(new Map<string, string>())
+  const queueMutations = ref(new Set<string>())
+  const pendingQueueAdds = new Map<string, string>()
+  let pendingQueueReadChanges: Map<string, QueuedMessage[]> | null = null
+  let pendingQueueRefresh = false
   let hasLoadedPersistedQueueState = false
   const eventUnreadByThreadId = ref<Record<string, boolean>>({})
   const availableModelIds = ref<string[]>([])
@@ -1703,6 +1996,7 @@ export function useDesktopState() {
   const selectedReasoningEffortByContext = ref<Record<string, ReasoningEffort>>(
     loadSelectedReasoningEffortMap(),
   )
+  const explicitEffortContexts = new Set(Object.keys(selectedReasoningEffortByContext.value))
   const codexDefaultModelId = ref('')
   const codexDefaultReasoningEffort = ref<ReasoningEffort | ''>('medium')
   const catalogDefaultModelId = ref('')
@@ -1711,17 +2005,24 @@ export function useDesktopState() {
   const selectedCollaborationMode = ref<CollaborationModeKind>(
     readSelectedCollaborationMode(selectedCollaborationModeByContext.value, selectedThreadId.value),
   )
-  const selectedModelId = ref(readSelectedModel(
-    selectedModelIdByContext.value,
-    selectedThreadId.value,
-    codexDefaultModelId.value,
-  ))
-  const selectedReasoningEffort = ref<ReasoningEffort | ''>('medium')
-  const selectedSpeedMode = ref<SpeedMode>('standard')
+  const selectedModelId = computed(() => readModelIdForThread(selectedThreadId.value))
+  const selectedReasoningEffort = computed(() => readReasoningEffortForThread(selectedThreadId.value))
+  // The global default applies to new sessions only. Loaded sessions retain
+  // their own tier until the user explicitly changes it in that composer.
+  const defaultSpeedMode = ref<SpeedMode>('standard')
+  const speedByContext = ref<Record<string, { observed?: SpeedMode; explicit?: SpeedMode }>>(createStringKeyedRecord())
+  const selectedSpeedMode = computed(() => readSpeedModeForThread(selectedThreadId.value))
   const codexCliMissingError = ref('')
   const readStateByThreadId = ref<Record<string, string>>(loadReadStateMap())
   const unreadCutoffIso = ref(loadUnreadCutoffIso())
   const projectOrder = ref<string[]>(loadProjectOrder())
+  const localProjectRoots = ref<string[]>([])
+  const projectRootRealPaths = ref<ProjectRootPaths>({})
+  const configuredProjectRoots = computed(() => visibleProjectRoots(localProjectRoots.value, projectRootRealPaths.value))
+  const threadSortMode = ref<ThreadSortMode>(typeof window !== 'undefined'
+    && window.localStorage.getItem(THREAD_SORT_MODE_STORAGE_KEY) === 'created' ? 'created' : 'updated')
+  let threadSortRevision = 0
+  let projectOrderSave = Promise.resolve()
   const projectDisplayNameById = ref<Record<string, string>>(loadProjectDisplayNames())
   const loadedVersionByThreadId = ref<Record<string, string>>({})
   const loadedMessagesByThreadId = ref<Record<string, boolean>>({})
@@ -1731,16 +2032,37 @@ export function useDesktopState() {
   const turnIndexByTurnIdByThreadId = ref<Record<string, Record<string, number>>>({})
   const turnSummaryByThreadId = ref<Record<string, TurnSummariesByTurnIdState>>({})
   const turnActivityByThreadId = ref<Record<string, TurnActivityState>>({})
+  const persistentSleepByThreadId = ref<Record<string, { itemId: string; turnId: string; startedAtMs: number; durationMs: number }>>({})
+  // Public reasoning summaries arrive as arbitrary text fragments. Keep the
+  // fragments keyed by the protocol identity so the live status line can show
+  // the accumulated user-facing summary instead of whichever fragment arrived
+  // last. Private item/reasoning/textDelta notifications never touch this map.
+  const reasoningSummaryTextByKey = new Map<string, string>()
+  const latestReasoningSummaryByTurn = new Map<string, string>()
+  const latestReasoningSummaryIndexByTurn = new Map<string, number>()
+  const latestReasoningSummaryItemByTurn = new Map<string, string>()
   const newThreadActivity = ref<TurnActivityState | null>(null)
   const turnErrorByThreadId = ref<Record<string, TurnErrorState>>({})
   const activeTurnIdByThreadId = ref<Record<string, string>>({})
+  const activeTurnReasoningEffortByThreadId = ref<Record<string, ReasoningEffort>>({})
+  const activeTurnStartedAtMsByThreadId = ref<Record<string, number>>({})
+  const snapshotReasoningSummaryByThreadId = ref<Record<string, { turnId: string; text: string }>>({})
   const interruptBlockedUntilPersistedByThreadId = ref<Record<string, boolean>>({})
   const threadListedByServerById = ref<Record<string, boolean>>({})
   const persistedUserMessageByThreadId = ref<Record<string, boolean>>({})
   const pendingServerRequestsByThreadId = ref<Record<string, UiServerRequest[]>>({})
+  let pendingRequestsRevision = 0
+  // Existing server requests are restored through one HTTP snapshot because
+  // SSE only delivers changes. Keep request-id changes that arrive while that
+  // snapshot is in flight and replay them over its response so a stale read
+  // cannot hide a newly received request or resurrect one that was resolved.
+  const pendingRequestSnapshotOverlay = new Map<string, UiServerRequest | null>()
+  let pendingRequestSnapshotGeneration = 0
+  let pendingRequestSnapshotInFlight = false
   const pendingTurnRequestByThreadId = ref<Record<string, PendingTurnRequest>>({})
   const codexRateLimit = ref<UiRateLimitSnapshot | null>(null)
   const threadTokenUsageByThreadId = ref<Record<string, UiThreadTokenUsage>>(loadThreadTokenUsageMap())
+  const liveTokenUsageThreadIds = new Set<string>()
 
   const threadTitleById = ref<Record<string, string>>({})
 
@@ -1767,50 +2089,77 @@ export function useDesktopState() {
   const isRollingBack = ref(false)
 
   const error = ref('')
-  const isPolling = ref(false)
   const hasLoadedThreads = ref(false)
 
-  function shouldReuseAttachedImageFromPrompt(promptText: string): boolean {
-    const normalized = promptText.trim().toLowerCase()
-    if (!normalized) return false
-    return /\b(attached image|attached screenshot|save the attached|copy (the )?screenshot|save screenshot)\b/i.test(normalized)
+  let stopNotificationStream: (() => void) | null = null
+  const realtimeBatch = createNotificationBatch(applyRealtimeUpdates)
+  let runtimeStateEpoch = 0
+  let nextThreadProgressRevision = 0
+  const threadProgressRevisionById = new Map<string, number>()
+  let eventSyncTimer: number | null = null
+  let loadThreadsPromise: Promise<void> | null = null
+  const pendingThreadReads = new Set<Set<string>>()
+  const threadSummaryLoadById = new Map<string, Promise<boolean>>()
+  const loadMessagePromiseByThreadId = new Map<string, Promise<void>>()
+  const externalTurnDuringRead = new WeakMap<Promise<void>, string>()
+  const turnChanges = new Map<string, TurnChanges>()
+  const earlyCommands = new Map<string, { order: number; output: string; outputDeferred: boolean }>()
+  const pendingStreamDeltas = new WeakMap<Promise<void>, Set<string>>()
+  const streamSnapshots = new WeakMap<UiMessage[], Map<string, string>>()
+
+  function rememberPendingStream(threadId: string, target: Pick<UiMessage, 'id' | 'turnId'>): void {
+    const request = loadMessagePromiseByThreadId.get(threadId)
+    if (!request) return
+    const pending = pendingStreamDeltas.get(request) ?? new Set<string>()
+    pending.add(transcriptItemKey(target))
+    pendingStreamDeltas.set(request, pending)
   }
 
-  function findLatestUserLocalImageUrl(threadId: string): string {
-    const persisted = persistedMessagesByThreadId.value[threadId] ?? []
-    for (let index = persisted.length - 1; index >= 0; index -= 1) {
-      const message = persisted[index]
-      if (message.role !== 'user' || !Array.isArray(message.images) || message.images.length === 0) continue
-      for (let imageIndex = message.images.length - 1; imageIndex >= 0; imageIndex -= 1) {
-        const imageUrl = message.images[imageIndex]?.trim() ?? ''
-        if (!imageUrl) continue
-        if (extractLocalImagePathFromUrl(imageUrl)) return imageUrl
-      }
+  function bufferEarlyCommand(threadId: string, target: Pick<UiMessage, 'id' | 'turnId'>, delta: string, deferred: boolean): void {
+    const key = threadId + '\u0000' + transcriptItemKey(target)
+    let entry = earlyCommands.get(key)
+    if (!entry) {
+      entry = { order: nextLiveMessageOrder++, output: '', outputDeferred: false }
+      earlyCommands.set(key, entry)
+      if (earlyCommands.size > EARLY_COMMAND_LIMIT) earlyCommands.delete(earlyCommands.keys().next().value!)
     }
-    return ''
+    const output = entry.output + delta
+    entry.output = output.slice(-LIVE_COMMAND_OUTPUT_LIMIT)
+    entry.outputDeferred ||= deferred || output.length > LIVE_COMMAND_OUTPUT_LIMIT
   }
-  let stopNotificationStream: (() => void) | null = null
-  let eventSyncTimer: number | null = null
-  let rateLimitRefreshTimer: number | null = null
-  const delayedTurnSyncTimerByThreadId = new Map<string, number>()
-  let loadThreadsPromise: Promise<void> | null = null
-  const loadMessagePromiseByThreadId = new Map<string, Promise<void>>()
+
+  function streamSnapshot(threadId: string, message: UiMessage): string | undefined {
+    const persisted = persistedMessagesByThreadId.value[threadId]
+    if (!persisted?.length) return
+    let snapshots = streamSnapshots.get(persisted)
+    if (!snapshots) {
+      snapshots = new Map()
+      for (const row of persisted) {
+        if (row.messageType === 'agentMessage') snapshots.set(transcriptItemKey(row), row.text)
+        if (row.commandExecution?.status === 'inProgress') snapshots.set(transcriptItemKey(row), row.commandExecution.aggregatedOutput)
+      }
+      streamSnapshots.set(persisted, snapshots)
+    }
+    return snapshots.get(transcriptItemKey(message))
+  }
   let refreshSkillsPromise: Promise<void> | null = null
   let rateLimitRefreshPromise: Promise<void> | null = null
   let pendingThreadsRefresh = false
-  const pendingThreadMessageRefresh = new Set<string>()
+  const pendingThreadMessageRefresh = new Map<string, string>()
+  const pendingIdleTurns = ref(new Map<string, { turnId: string; timer: number }>())
+  const lastSettledTurnByThreadId = new Map<string, string>()
+  const pendingThreadReplacementRefresh = new Set<string>()
   const lastMessageLoadAtByThreadId = new Map<string, number>()
   let threadListNextCursor: string | null = null
-  let threadListBackgroundTimer: number | null = null
-  let isLoadingRemainingThreadPages = false
-  let hasLoadedAllThreadPages = false
+  let loadedThreadSortRevision = -1
+  const loadedThreadListCursors = new Set<string>()
   let loadedThreadListGroups: UiProjectGroup[] = []
   let loadedThreadListRootsState: WorkspaceRootsState | null = null
   let hasHydratedWorkspaceRootsState = false
-  let activeReasoningItemId = ''
   let shouldAutoScrollOnNextAgentEvent = false
   const pendingTurnStartsById = new Map<string, TurnStartedInfo>()
-  const fallbackRetryInFlightThreadIds = new Set<string>()
+  const completedItemIdsByTurn = new Map<string, Set<string>>()
+  const unconfirmedImages = new Map<string, { turnId: string; ids: Set<string> }>()
 
 
   const allThreads = computed(() => flattenThreads(projectGroups.value))
@@ -1819,12 +2168,99 @@ export function useDesktopState() {
   )
   const selectedThreadInProgress = computed(() => {
     const threadId = selectedThreadId.value
-    return Boolean(threadId && inProgressById.value[threadId] === true)
+    return Boolean(threadId && (compactions.value[threadId] || isThreadRunning(threadRuntimeById.value[threadId])))
   })
+  const selectedThreadCompactionPending = computed(() => {
+    const threadId = selectedThreadId.value
+    const turnId = activeTurnIdByThreadId.value[threadId]
+    return Boolean(compactions.value[threadId] && (!turnId || turnId.endsWith(':unknown')))
+  })
+  const selectedWriterLock = computed(() => writerLocks.value[selectedThreadId.value])
+  const selectedThreadWriterLocked = computed(() => Boolean(selectedWriterLock.value))
+  const selectedThreadWriterLockReason = computed(() => selectedWriterLock.value?.reason ?? '')
+  const selectedThreadGoal = computed<ThreadGoal | null>(() => {
+    const threadId = selectedThreadId.value.trim()
+    return threadId ? threadGoalById.value[threadId] ?? null : null
+  })
+
+  function setThreadGoalBinding(threadId: string, binding: ThreadGoalBinding | null): void {
+    if (!binding && !threadGoalBindings.value[threadId]) return
+    const next = { ...threadGoalBindings.value }
+    if (binding) next[threadId] = binding
+    else delete next[threadId]
+    threadGoalBindings.value = next
+    persistThreadGoalBindings(next)
+  }
+
+  function goalTurnForDisplay(threadId: string, goal: ThreadGoal, binding?: ThreadGoalBinding): string | null {
+    const timings = turnTimingByTurnIdByThreadId.value[threadId] ?? {}
+    const known = binding?.knownGoalTurnId
+    if (known) return timings[known]?.status === 'completed' ? known : null
+    // A completion can precede turn/completed. Pick the last eligible turn
+    // first, then check its status so the badge never jumps to an older answer.
+    const indices = turnIndexByTurnIdByThreadId.value[threadId] ?? {}
+    let latest: string | null = null
+    for (const [turnId, timing] of Object.entries(timings)) {
+      if (timing.startedAt !== null && timing.startedAt > goal.updatedAt) continue
+      if (timing.completedAt !== null && timing.completedAt < goal.createdAt) continue
+      if (!latest || (indices[turnId] ?? -1) >= (indices[latest] ?? -1)) latest = turnId
+    }
+    return latest && timings[latest].status === 'completed' ? latest : null
+  }
+
+  const selectedThreadGoalDisplay = computed<ThreadGoalDisplay | null>(() => {
+    const threadId = selectedThreadId.value.trim()
+    const goal = threadId ? threadGoalById.value[threadId] : null
+    if (!threadId || !goal) return null
+    const saved = threadGoalBindings.value[threadId]
+    const binding = saved?.goalCreatedAt === goal.createdAt && saved.objective === goal.objective ? saved : undefined
+    if (!binding && goal.status !== 'complete') return null
+    const transcript = messages.value
+    const sourceUser = binding?.sourceTurnId
+      ? transcript.find((message) => message.role === 'user'
+        && message.turnId === binding.sourceTurnId && message.text === binding.objective)
+      : undefined
+    const answerTurnId = goal.status === 'complete' ? goalTurnForDisplay(threadId, goal, binding) : null
+    const answerIndex = answerTurnId ? findFinalAnswerIndex(transcript, answerTurnId) : -1
+    const anchorIndex = binding?.anchorMessageKey
+      ? transcript.findIndex((message) => messageOrderKey(message) === binding.anchorMessageKey)
+      : -1
+    // A null anchor means an empty conversation at submission, not the end of
+    // whichever page happens to be loaded after the first answer arrives.
+    const synthetic = binding?.appendTranscriptItem && (anchorIndex >= 0 || !hasMoreOlderMessagesByThreadId.value[threadId])
+      ? {
+          message: {
+            id: 'goal-user:' + threadId + ':' + goal.createdAt,
+            role: 'user' as const,
+            text: goal.objective,
+            messageType: 'threadGoal.synthetic',
+          },
+          index: anchorIndex + 1,
+        }
+      : undefined
+    return {
+      userMessageKey: sourceUser ? transcriptItemKey(sourceUser) : null,
+      answerMessageKey: answerIndex >= 0 ? transcriptItemKey(transcript[answerIndex]) : null,
+      timeUsedSeconds: goal.timeUsedSeconds,
+      ...(synthetic ? { synthetic } : {}),
+    }
+  })
+
+  function createGoalBinding(threadId: string, objective: string, sourceTurnId: string | null, appendTranscriptItem: boolean): ThreadGoalBinding {
+    const anchor = appendTranscriptItem ? messagesForThread(threadId).at(-1) : undefined
+    return {
+      objective,
+      anchorMessageKey: anchor ? messageOrderKey(anchor) : null,
+      sourceTurnId,
+      knownGoalTurnId: null,
+      appendTranscriptItem,
+    }
+  }
   const isSelectedThreadInterruptPending = computed(() => {
     const threadId = selectedThreadId.value
     if (!threadId) return false
-    return interruptBlockedUntilPersistedByThreadId.value[threadId] === true
+    const interruption = manualInterruptByThreadId.value[threadId]
+    return interruptBlockedUntilPersistedByThreadId.value[threadId] === true || !!interruption && !interruption.interrupted
   })
   const selectedThreadServerRequests = computed<UiServerRequest[]>(() => {
     const rows: UiServerRequest[] = []
@@ -1837,33 +2273,103 @@ export function useDesktopState() {
     }
     return rows.sort((first, second) => first.receivedAtIso.localeCompare(second.receivedAtIso))
   })
-  const selectedLiveOverlay = computed<UiLiveOverlay | null>(() => {
+  const canContinueSelectedInterruption = computed(() => {
     const threadId = selectedThreadId.value
+    return !!threadId && !selectedThreadInProgress.value && !activeTurnIdByThreadId.value[threadId]
+      && !selectedThreadWriterLocked.value && threadGoalById.value[threadId] === null && !selectedThreadServerRequests.value.length
+      && !selectedThread.value?.parentThreadId && !threadContextById.value[threadId]?.parentThreadId
+  })
+  const selectedInterruptedTurnId = computed(() => canContinueSelectedInterruption.value
+    ? interruptedByRestartByThreadId.value[selectedThreadId.value] ?? '' : '')
+  const selectedManualInterruptedTurnId = computed(() => {
+    if (!canContinueSelectedInterruption.value || isInterruptingTurn.value) return ''
+    const interruption = manualInterruptByThreadId.value[selectedThreadId.value]
+    return interruption?.accepted && interruption.interrupted ? interruption.turnId : ''
+  })
+  function readLiveOverlay(threadId: string): UiLiveOverlay | null {
     if (!threadId) return null
 
-    const isInProgress = inProgressById.value[threadId] === true
-    const activity = turnActivityByThreadId.value[threadId]
-    const reasoningText = isInProgress
-      ? (liveReasoningTextByThreadId.value[threadId] ?? '').trim()
-      : ''
-    const errorText = (turnErrorByThreadId.value[threadId]?.message ?? '').trim()
+    const isInProgress = isThreadRunning(threadRuntimeById.value[threadId])
+    const compaction = compactions.value[threadId]
+    const activity = compaction
+      ? { label: 'Compacting context', details: [], startedAtMs: compaction.startedAtMs }
+      : turnActivityByThreadId.value[threadId]
+    const activeTurnId = activeTurnIdByThreadId.value[threadId] ?? ''
+    const snapshotSummary = snapshotReasoningSummaryByThreadId.value[threadId]
+    const publicSummary = snapshotSummary?.turnId === activeTurnId ? snapshotSummary.text : ''
+    const currentErrorState = turnErrorByThreadId.value[threadId]
+    const errorState = currentErrorState?.transient
+      || (!currentErrorState?.turnId && !currentErrorState?.itemId)
+      ? currentErrorState : undefined
+    const errorText = (errorState?.message ?? '').trim()
 
-    if (!activity && !reasoningText && !errorText) return null
+    if (!isInProgress && !activity && !errorText) return null
     return {
-      activityLabel: activity?.label || 'Thinking',
+      turnId: activeTurnIdByThreadId.value[threadId] || undefined,
+      // Live notifications own the current state. A TUI-owned turn may have no
+      // notification stream in this client, so recover only its public summary
+      // from the selected turn snapshot as the fallback status line.
+      activityLabel: publicSummary
+        && (!activity || activity.label === 'Thinking' || activity.label === 'Working')
+        ? publicSummary
+        : activity?.label || 'Working',
+      activityDetails: activity?.details ?? [],
       activityStartedAtMs: activity?.startedAtMs ?? null,
-      reasoningText,
       errorText,
+      ...(errorState ? {
+        error: {
+          message: errorState.message,
+          ...(errorState.turnId ? { turnId: errorState.turnId } : {}),
+          ...(errorState.itemId ? { itemId: errorState.itemId } : {}),
+          willRetry: errorState.willRetry,
+          ...(errorState.codexErrorInfo ? { codexErrorInfo: errorState.codexErrorInfo } : {}),
+          ...(errorState.additionalDetails ? { additionalDetails: errorState.additionalDetails } : {}),
+        },
+      } : {}),
     }
-  })
+  }
+  const selectedLiveOverlay = computed(() => readLiveOverlay(selectedThreadId.value))
   const newThreadLiveOverlay = computed<UiLiveOverlay | null>(() => {
     const activity = newThreadActivity.value
     if (!activity) return null
     return {
       activityLabel: activity.label,
+      activityDetails: activity.details,
       activityStartedAtMs: activity.startedAtMs ?? null,
-      reasoningText: '',
       errorText: '',
+    }
+  })
+  const selectedPersistentTurnStatus = computed<UiPersistentTurnStatus | null>(() => {
+    const threadId = selectedThreadId.value
+    if (!threadId || !isThreadRunning(threadRuntimeById.value[threadId])) return null
+    // Composer selection configures the next turn. The running turn can have
+    // been started by TUI (or the user may already have changed that selection),
+    // so only its own resolved effort controls the Persist status.
+    const effort = activeTurnReasoningEffortByThreadId.value[threadId] ?? ''
+    if (effort.trim().toLowerCase() !== 'persistent') return null
+    const turnId = activeTurnIdByThreadId.value[threadId] ?? ''
+    const trackedSleep = persistentSleepByThreadId.value[threadId]
+    const latestCurrentTurnMessage = [...messages.value].reverse().find((message) =>
+      (!turnId || message.turnId === turnId) && message.messageType !== WORKED_MESSAGE_TYPE && message.messageType !== 'turnDiff',
+    )
+    if (trackedSleep && (!turnId || trackedSleep.turnId === turnId)
+      && (!latestCurrentTurnMessage
+        || (latestCurrentTurnMessage.id === trackedSleep.itemId && latestCurrentTurnMessage.toolCall?.status === 'inProgress'))) {
+      return { isSleeping: true, startedAtMs: trackedSleep.startedAtMs, durationMs: trackedSleep.durationMs }
+    }
+    if (latestCurrentTurnMessage?.messageType === 'sleep' && latestCurrentTurnMessage.toolCall?.status === 'inProgress') {
+      return {
+        isSleeping: true,
+        startedAtMs: latestCurrentTurnMessage.sleep?.startedAtMs ?? null,
+        durationMs: latestCurrentTurnMessage.sleep?.durationMs ?? null,
+      }
+    }
+    return {
+      isSleeping: false,
+      startedAtMs: activeTurnStartedAtMsByThreadId.value[threadId]
+        ?? turnActivityByThreadId.value[threadId]?.startedAtMs
+        ?? null,
+      durationMs: null,
     }
   })
   const codexQuota = computed<UiRateLimitSnapshot | null>(() => codexRateLimit.value)
@@ -1872,24 +2378,204 @@ export function useDesktopState() {
     if (!threadId) return null
     return threadTokenUsageByThreadId.value[threadId] ?? null
   })
-  const messages = computed<UiMessage[]>(() => {
-    const threadId = selectedThreadId.value
+
+  function rememberLiveMessageOrder(threadId: string, key: string, localId?: string): void {
+    if (!threadId || !key) return
+    const earlyKey = threadId + '\u0000' + key
+    const early = earlyCommands.get(earlyKey)
+    if (early) earlyCommands.delete(earlyKey)
+    const previous = liveMessageOrderByThreadId.value[threadId] ?? {}
+    const submittedOrder = localId ? previous[localId] : undefined
+    if (typeof previous[key] === 'number' && submittedOrder === undefined) return
+    const next = { ...previous, [key]: submittedOrder ?? early?.order ?? nextLiveMessageOrder++ }
+    if (localId) delete next[localId]
+    liveMessageOrderByThreadId.value = { ...liveMessageOrderByThreadId.value, [threadId]: next }
+  }
+
+  function sortLiveMessagesByNotificationOrder(threadId: string, source: UiMessage[]): UiMessage[] {
+    const order = liveMessageOrderByThreadId.value[threadId] ?? {}
+    return source
+      .map((message, index) => ({ message, index, order: order[messageOrderKey(message)] }))
+      .sort((first, second) => {
+        const firstOrder = first.order
+        const secondOrder = second.order
+        if (typeof firstOrder === 'number' && typeof secondOrder === 'number') {
+          return firstOrder - secondOrder
+        }
+        if (typeof firstOrder === 'number') return -1
+        if (typeof secondOrder === 'number') return 1
+        return first.index - second.index
+      })
+      .map(({ message }) => message)
+  }
+
+  function liveMessagesForThread(threadId: string): UiMessage[] {
+    return [
+      ...(livePlanMessagesByThreadId.value[threadId] ?? []),
+      ...(liveCommandsByThreadId.value[threadId] ?? []),
+      ...(liveFileChangeMessagesByThreadId.value[threadId] ?? []),
+      ...(liveTurnDiffByThreadId.value[threadId] ?? []),
+      ...(liveAgentMessagesByThreadId.value[threadId] ?? []),
+    ]
+  }
+
+  function pruneLiveMessageOrder(threadId: string): void {
+    if (!liveMessageOrderByThreadId.value[threadId] || liveMessagesForThread(threadId).length
+      || optimisticUserMessagesByThreadId.value[threadId]?.length) return
+    liveMessageOrderByThreadId.value = omitKey(liveMessageOrderByThreadId.value, threadId)
+  }
+
+  /** Match the live sequence to persisted neighbors without sorting history
+   * by timestamp. Only an explicit final or Worked is a reliable boundary
+   * while streaming: unphased replies may still be progress updates. */
+  function mergeLiveMessagesIntoTranscript(
+    threadId: string,
+    persisted: UiMessage[],
+    optimistic: UiMessage[],
+    live: UiMessage[],
+  ): UiMessage[] {
+    const rows = [...persisted, ...optimistic]
+    if (!live.length) return rows
+    const order = liveMessageOrderByThreadId.value[threadId] ?? {}
+    const liveIds = messageKeys(live)
+    const anchors: UiMessage[] = []
+    const indexById = new Map<string, number>()
+    const boundaryByTurn = new Map<string, number>()
+    const boundaryBeforeUser = new Map<number, number>()
+    const startByTurn = new Map<string, number>()
+    const endByTurn = new Map<string, number>()
+    rows.forEach((row, index) => {
+      const key = transcriptItemKey(row)
+      indexById.set(key, index)
+      if (row.messageType === 'plan' && row.turnId) indexById.set(transcriptItemKey({ turnId: row.turnId, id: row.turnId + ':plan' }), index)
+      if (typeof order[messageOrderKey(row)] === 'number' && !liveIds.has(key)) anchors.push(row)
+      if (!row.turnId) return
+      if (!startByTurn.has(row.turnId)) startByTurn.set(row.turnId, index)
+      endByTurn.set(row.turnId, index + 1)
+      const boundary = boundaryByTurn.get(row.turnId)
+      if (row.role === 'user') {
+        if (boundary !== undefined) boundaryBeforeUser.set(index, boundary)
+        boundaryByTurn.delete(row.turnId)
+      } else if (row.messageType === WORKED_MESSAGE_TYPE || (row.phase === 'final_answer' && isFinalAnswer(row)
+        && (boundary === undefined || rows[boundary].messageType !== WORKED_MESSAGE_TYPE))) {
+        boundaryByTurn.set(row.turnId, index)
+      }
+    })
+
+    const anchorByTurn = new Map<string, number>()
+    let nextUser = rows.length
+    const before = new Map<number, UiMessage[]>()
+    const sequence = sortLiveMessagesByNotificationOrder(threadId, [...live, ...anchors])
+    for (let index = sequence.length - 1; index >= 0; index -= 1) {
+      const item = sequence[index]
+      const turn = item.turnId ?? ''
+      const anchor = indexById.get(transcriptItemKey(item))
+      if (anchor !== undefined) {
+        anchorByTurn.set(turn, anchor)
+        if (item.role === 'user') {
+          nextUser = anchor
+          boundaryByTurn.set(turn, boundaryBeforeUser.get(anchor) ?? anchor)
+        }
+        const snapshot = rows[anchor]
+        if (snapshot === item || (snapshot.messageType === 'plan' && item.messageType === 'plan.live')) continue
+        // Feed a repeated collaboration event to the projection below. It
+        // updates just that nested event without dropping sibling events.
+        if (!snapshot.toolCall?.collabEvents || item.toolCall?.kind !== 'collab') {
+          if (item.messageType === 'agentMessage.live' && snapshot.text.startsWith(item.text)) {
+            rows[anchor] = { ...snapshot, phase: snapshot.phase ?? item.phase }
+          } else if (snapshot.commandExecution && item.commandExecution?.status === 'inProgress'
+            && snapshot.commandExecution.aggregatedOutput.startsWith(item.commandExecution.aggregatedOutput)) {
+            rows[anchor] = preserveTerminalInteractions(item, snapshot)
+          } else {
+            rows[anchor] = preserveToolResult(snapshot, item)
+          }
+          continue
+        }
+      }
+      const start = item.role === 'user' && sequence[index - 1]?.turnId !== turn ? startByTurn.get(turn) : undefined
+      const nextAnchor = start !== undefined && rows[start].role !== 'user' ? start : (anchorByTurn.get(turn) ?? nextUser)
+      const end = endByTurn.get(turn) ?? rows.length
+      const boundary = item.role === 'user' || item.phase === 'final_answer' ? end : (boundaryByTurn.get(turn) ?? end)
+      const destination = item.toolCall?.kind === 'collab' && anchor !== undefined
+        ? anchor + 1 : Math.min(nextAnchor, boundary)
+      const pending = before.get(destination) ?? []
+      pending.push(item)
+      before.set(destination, pending)
+    }
+
+    const merged: UiMessage[] = []
+    for (let index = 0; index <= rows.length; index += 1) {
+      const pending = before.get(index)
+      if (pending) {
+        pending.reverse()
+        const closingTurn = rows[index - 1]?.turnId
+        if (index < rows.length && closingTurn && endByTurn.get(closingTurn) === index) {
+          const final = findFinalAnswerIndex(pending, closingTurn)
+          if (final >= 0 && final < pending.length - 1 && pending[final].phase === 'final_answer') {
+            pending.push(...pending.splice(final, 1))
+          }
+        }
+        merged.push(...pending)
+      }
+      if (index < rows.length) merged.push(rows[index])
+    }
+    return merged
+  }
+
+  function messagesForThread(threadId: string, parentThreadId?: string | null): UiMessage[] {
     if (!threadId) return []
 
     const persisted = persistedMessagesByThreadId.value[threadId] ?? []
     const optimisticUser = removePersistedOptimisticUserMessages(
       optimisticUserMessagesByThreadId.value[threadId] ?? [],
       persisted,
+      liveMessageOrderByThreadId.value[threadId] ?? {},
     )
-    const livePlan = livePlanMessagesByThreadId.value[threadId] ?? []
-    const liveAgent = liveAgentMessagesByThreadId.value[threadId] ?? []
-    const liveCommands = liveCommandsByThreadId.value[threadId] ?? []
-    const liveFileChanges = liveFileChangeMessagesByThreadId.value[threadId] ?? []
-    const combined = [...persisted, ...optimisticUser, ...livePlan, ...liveCommands, ...liveFileChanges, ...liveAgent]
+    const liveMessages = liveMessagesForThread(threadId)
+    const combined = mergeLiveMessagesIntoTranscript(
+      threadId,
+      persisted,
+      optimisticUser.filter((message) => !message.clientId),
+      liveMessages,
+    )
+    combined.push(...optimisticUser.filter((message) => message.clientId))
+    const grouped = groupCollaborationMessages(combined, parentThreadId)
 
     const summaries = Object.values(turnSummaryByThreadId.value[threadId] ?? {})
-    if (summaries.length === 0) return combined
-    return insertTurnSummaryMessages(combined, summaries)
+    // Preserve the existing final-answer disclosure while waiting for its
+    // duration. This marker is only for display, never committed to history.
+    const closing = pendingIdleTurns.value.get(threadId)?.turnId
+    if (closing && threadRuntimeById.value[threadId] === 'ready'
+      && liveMessages.some(item => item.turnId === closing && item.phase === 'final_answer' && isFinalAnswer(item))
+      && canCommitCompletedTurnLocally(threadId, closing, false)) {
+      summaries.push({ turnId: closing, durationMs: null })
+    }
+    if (summaries.length === 0) return grouped
+    return insertTurnSummaryMessages(grouped, summaries)
+  }
+
+  function getThreadReply(threadId: string): string {
+    return lastThreadReply(messagesForThread(threadId))
+  }
+
+  const parentMessages = computed(() => messagesForThread(selectedThreadId.value, selectedThread.value?.parentThreadId))
+  const agentTargets = computed(() => subagentTargets(parentMessages.value, selectedThreadId.value))
+  const messages = computed(() => projectSubagentProgress(parentMessages.value, selectedThreadId.value, agentTargets.value, subagentProgress.value))
+  const agentTranscript = computed(() => {
+    const id = agentThreadId.value
+    const settings = threadContextById.value[id]
+    const activeEffort = activeTurnReasoningEffortByThreadId.value[id]
+    const context = settings && activeEffort ? { ...settings, effort: activeEffort } : settings
+    const parentThreadId = context?.parentThreadId || selectedThreadId.value
+    return {
+      id, context, parentThreadId,
+      messages: messagesForThread(id, parentThreadId),
+      liveOverlay: readLiveOverlay(id),
+      failed: agentReadFailed.value,
+      loaded: loadedMessagesByThreadId.value[id] === true,
+      hasMore: hasMoreOlderMessagesByThreadId.value[id] === true,
+      loadingMore: loadingOlderMessagesByThreadId.value[id] === true,
+    }
   })
   const hasMoreOlderMessages = computed(() => {
     const threadId = selectedThreadId.value
@@ -1901,6 +2587,14 @@ export function useDesktopState() {
   })
 
   function getFirstPersistedTurnId(threadId: string): string {
+    let firstId = ''
+    let firstIndex = Infinity
+    for (const [turnId, index] of Object.entries(turnIndexByTurnIdByThreadId.value[threadId] ?? {})) {
+      if (index >= firstIndex) continue
+      firstId = turnId
+      firstIndex = index
+    }
+    if (firstId) return firstId
     const persisted = persistedMessagesByThreadId.value[threadId] ?? []
     for (const message of persisted) {
       const turnId = message.turnId?.trim() ?? ''
@@ -1909,10 +2603,15 @@ export function useDesktopState() {
     return ''
   }
 
+  function latestTurnId(indices: Record<string, number>): string {
+    return Object.keys(indices).reduce((latest, id) => !latest || indices[id] > indices[latest] ? id : latest, '')
+  }
+
   function readModelIdForThread(threadId: string): string {
-    const fallbackModelId = isNewThreadContextId(toThreadContextId(threadId))
+    const contextId = toThreadContextId(threadId)
+    const fallbackModelId = isNewThreadContextId(contextId)
       ? catalogDefaultModelId.value || codexDefaultModelId.value
-      : codexDefaultModelId.value
+      : threadContextById.value[contextId]?.model || codexDefaultModelId.value
     return readSelectedModel(selectedModelIdByContext.value, threadId, fallbackModelId).trim()
   }
 
@@ -1949,7 +2648,13 @@ export function useDesktopState() {
     if (isUnconfiguredCodexModel && defaultEffort && option.reasoningEfforts.includes(defaultEffort)) {
       return defaultEffort
     }
-    return option.defaultReasoningEffort
+    return resolveDefaultReasoningEffort(option.reasoningEfforts, option.defaultReasoningEffort)
+  }
+
+  function effortForModel(modelId: string, preferred: ReasoningEffort | ''): ReasoningEffort | '' {
+    const option = findModelOption(modelId)
+    if (preferred && (!option || option.reasoningEfforts.includes(preferred))) return preferred
+    return readManualModelDefaultReasoningEffort(modelId)
   }
 
   function readNewThreadDefaultReasoningEffort(modelId: string): ReasoningEffort | '' {
@@ -1968,7 +2673,12 @@ export function useDesktopState() {
     if (localEffort && (!option || option.reasoningEfforts.includes(localEffort))) {
       return localEffort
     }
-    return isNewThreadContextId(toThreadContextId(threadId))
+    const contextId = toThreadContextId(threadId)
+    const settings = threadContextById.value[contextId]
+    if (!(contextId in selectedReasoningEffortByContext.value) && settings?.effort && (!settings.model || settings.model === modelId)) {
+      return effortForModel(modelId, settings.effort)
+    }
+    return isNewThreadContextId(contextId) && !selectedModelIdByContext.value[contextId]
       ? readNewThreadDefaultReasoningEffort(modelId)
       : readManualModelDefaultReasoningEffort(modelId)
   }
@@ -1978,9 +2688,9 @@ export function useDesktopState() {
     effort: ReasoningEffort | '',
     options: { preserveLocalSelection?: boolean } = {},
   ): void {
-    const normalizedThreadId = threadId.trim()
+    const normalizedThreadId = toThreadContextId(threadId)
     const normalizedEffort = normalizeReasoningEffort(effort)
-    if (!normalizedThreadId || !normalizedEffort) return
+    if (!normalizedEffort) return
 
     const modelOption = findModelOption(readModelIdForThread(normalizedThreadId))
     if (modelOption && !modelOption.reasoningEfforts.includes(normalizedEffort)) return
@@ -1989,14 +2699,16 @@ export function useDesktopState() {
       selectedReasoningEffortByContext.value,
       normalizedThreadId,
     )
-    if (options.preserveLocalSelection && existingEffort) return
+    if (existingEffort === normalizedEffort || (options.preserveLocalSelection && normalizedThreadId in selectedReasoningEffortByContext.value)) return
     const nextEffortMap = cloneStringKeyedRecord(selectedReasoningEffortByContext.value)
     nextEffortMap[normalizedThreadId] = normalizedEffort
     selectedReasoningEffortByContext.value = nextEffortMap
-    saveSelectedReasoningEffortMap(nextEffortMap)
+    if (!isNewThreadContextId(normalizedThreadId)) saveSelectedReasoningEffortMap(nextEffortMap)
   }
 
   function resetNewThreadRunConfig(): void {
+    explicitEffortContexts.delete(NEW_THREAD_COLLABORATION_MODE_CONTEXT)
+    delete speedByContext.value[NEW_THREAD_COLLABORATION_MODE_CONTEXT]
     const nextModelMap = omitStringKeyedRecordKey(
       selectedModelIdByContext.value,
       NEW_THREAD_COLLABORATION_MODE_CONTEXT,
@@ -2013,12 +2725,6 @@ export function useDesktopState() {
       selectedReasoningEffortByContext.value = nextEffortMap
       saveSelectedReasoningEffortMap(nextEffortMap)
     }
-    if (isNewThreadContextId(toThreadContextId(selectedThreadId.value))) {
-      selectedModelId.value = readModelIdForThread(NEW_THREAD_COLLABORATION_MODE_CONTEXT)
-    }
-    selectedReasoningEffort.value = readNewThreadDefaultReasoningEffort(
-      readModelIdForThread(NEW_THREAD_COLLABORATION_MODE_CONTEXT),
-    )
   }
 
   function isModelSelectableForThread(threadId: string): boolean {
@@ -2043,47 +2749,32 @@ export function useDesktopState() {
 
   function setSelectedThreadId(nextThreadId: string): void {
     if (selectedThreadId.value === nextThreadId) return
+    realtimeBatch.flush()
+    pauseTurnChanges(selectedThreadId.value)
+    pauseTurnChanges(agentThreadId.value)
+    continuationRevision += 1
+    agentThreadId.value = ''
     selectedThreadId.value = nextThreadId
+    scheduleTurnChanges(nextThreadId)
     saveSelectedThreadId(nextThreadId)
-    selectedModelId.value = readModelIdForThread(nextThreadId)
     ensureAvailableModelOptions(selectedModelId.value)
-    selectedReasoningEffort.value = readReasoningEffortForThread(nextThreadId)
     selectedCollaborationMode.value = readSelectedCollaborationMode(
       selectedCollaborationModeByContext.value,
       nextThreadId,
     )
-    activeReasoningItemId = ''
     shouldAutoScrollOnNextAgentEvent = false
   }
 
   function setSelectedModelIdForThread(threadId: string, modelId: string): void {
     const normalizedModelId = modelId.trim()
     const contextId = toThreadContextId(threadId)
-    if (normalizedModelId) {
-      const nextModelMap = cloneStringKeyedRecord(selectedModelIdByContext.value)
-      nextModelMap[contextId] = normalizedModelId
-      selectedModelIdByContext.value = nextModelMap
-    } else {
-      selectedModelIdByContext.value = omitStringKeyedRecordKey(selectedModelIdByContext.value, contextId)
-    }
-    if (threadId.trim() === selectedThreadId.value) {
-      selectedModelId.value = readModelIdForThread(selectedThreadId.value)
-      ensureAvailableModelOptions(selectedModelId.value)
-    } else {
-      ensureAvailableModelOptions(normalizedModelId)
-    }
-    const nextEffort = readManualModelDefaultReasoningEffort(normalizedModelId)
-    if (normalizedModelId) {
-      if (isNewThreadContextId(contextId)) {
-        selectedReasoningEffort.value = nextEffort
-      } else {
-        setThreadReasoningEffort(threadId, nextEffort)
-      }
-    }
-    if (threadId.trim() === selectedThreadId.value && !isNewThreadContextId(contextId)) {
-      selectedReasoningEffort.value = nextEffort
-    }
-    saveSelectedModelMap(selectedModelIdByContext.value)
+    const previousEffort = readReasoningEffortForThread(contextId)
+    const preserveEffort = explicitEffortContexts.has(contextId) || readModelIdForThread(contextId) === normalizedModelId
+    setThreadModelId(contextId, normalizedModelId)
+    const nextEffort = normalizedModelId ? effortForModel(normalizedModelId, preserveEffort ? previousEffort : '') : ''
+    if (previousEffort !== nextEffort) explicitEffortContexts.delete(contextId)
+    if (nextEffort) setThreadReasoningEffort(contextId, nextEffort)
+    else setSelectedReasoningEffort('', contextId)
   }
 
   function setSelectedModelId(modelId: string): void {
@@ -2112,12 +2803,6 @@ export function useDesktopState() {
       selectedModelIdByContext.value = omitStringKeyedRecordKey(selectedModelIdByContext.value, normalizedThreadId)
     }
     ensureAvailableModelOptions(normalizedModelId)
-    if (selectedThreadId.value === normalizedThreadId) {
-      selectedModelId.value = readModelIdForThread(selectedThreadId.value)
-      if (!options.preserveLocalSelection) {
-        selectedReasoningEffort.value = readManualModelDefaultReasoningEffort(selectedModelId.value)
-      }
-    }
     saveSelectedModelMap(selectedModelIdByContext.value)
   }
 
@@ -2126,6 +2811,7 @@ export function useDesktopState() {
     if (!normalizedThreadId) return
 
     if (!usage) {
+      liveTokenUsageThreadIds.delete(normalizedThreadId)
       if (!(normalizedThreadId in threadTokenUsageByThreadId.value)) return
       threadTokenUsageByThreadId.value = omitKey(threadTokenUsageByThreadId.value, normalizedThreadId)
       saveThreadTokenUsageMap(threadTokenUsageByThreadId.value)
@@ -2171,15 +2857,18 @@ export function useDesktopState() {
 
   function setCodexRateLimit(nextSnapshot: UiRateLimitSnapshot | null): void {
     codexRateLimit.value = nextSnapshot
+    accountRateLimitSnapshots.value = nextSnapshot ? [nextSnapshot] : []
   }
 
-  async function applyFallbackModelSelection(threadId: string = selectedThreadId.value): Promise<void> {
-    if (threadId.trim()) {
-      setThreadModelId(threadId, MODEL_FALLBACK_ID)
-    } else {
-      setSelectedModelId(MODEL_FALLBACK_ID)
-    }
+  function applyFallbackModelSelection(threadId: string, modelId: string, effort: ReasoningEffort | ''): ReasoningEffort | '' {
     ensureAvailableModelOptions(MODEL_FALLBACK_ID)
+    const fallbackEffort = effortForModel(MODEL_FALLBACK_ID, effort)
+    if (readModelIdForThread(threadId) === modelId) {
+      const previousEffort = readReasoningEffortForThread(threadId)
+      setSelectedModelIdForThread(threadId, MODEL_FALLBACK_ID)
+      if (previousEffort === effort && fallbackEffort) setThreadReasoningEffort(threadId, fallbackEffort)
+    }
+    return fallbackEffort
   }
 
   function setPendingTurnRequest(threadId: string, request: PendingTurnRequest): void {
@@ -2189,8 +2878,9 @@ export function useDesktopState() {
     }
   }
 
-  function clearPendingTurnRequest(threadId: string): void {
-    if (!pendingTurnRequestByThreadId.value[threadId]) return
+  function clearPendingTurnRequest(threadId: string, requestId?: string): void {
+    const pending = pendingTurnRequestByThreadId.value[threadId]
+    if (!pending || (requestId && pending.requestId !== requestId)) return
     pendingTurnRequestByThreadId.value = omitKey(pendingTurnRequestByThreadId.value, threadId)
   }
 
@@ -2199,37 +2889,99 @@ export function useDesktopState() {
     resumedThreadById.value = omitKey(resumedThreadById.value, threadId)
   }
 
-  function applyResumedThreadSnapshot(threadId: string, resumedThread: ResumedThread): void {
-    setThreadModelId(threadId, resumedThread.model, { preserveLocalSelection: true })
-    setThreadReasoningEffort(threadId, resumedThread.reasoningEffort, { preserveLocalSelection: true })
-    if (Array.isArray(resumedThread.messages)) {
-      setPersistedMessagesForThread(threadId, resumedThread.messages)
+  function updateActiveTurnMetadata(
+    threadId: string,
+    turnId: string,
+    effort: ReasoningEffort | '',
+    startedAtMs: number | null,
+  ): void {
+    const changes = turnChanges.get(threadId)
+    if (changes && turnId && changes.turnId !== turnId) forgetTurnChanges(threadId)
+    if (turnId) supersedeInterruptedTurn(threadId)
+    const interruption = manualInterruptByThreadId.value[threadId]
+    if (turnId && interruption && (turnId !== interruption.turnId || interruption.interrupted)) {
+      manualInterruptByThreadId.value = omitKey(manualInterruptByThreadId.value, threadId)
     }
-    if (resumedThread.turnIndexByTurnId && typeof resumedThread.turnIndexByTurnId === 'object') {
-      replaceTurnIndexLookupForThread(threadId, resumedThread.turnIndexByTurnId)
+    // Sparse snapshots must not erase metadata reported for this same turn.
+    // A new turn never inherits its predecessor's effort or timestamp.
+    const sameTurn = !!turnId && turnId === activeTurnIdByThreadId.value[threadId]
+    if (!sameTurn) {
+      activeTurnIdByThreadId.value = turnId
+        ? { ...activeTurnIdByThreadId.value, [threadId]: turnId }
+        : omitKey(activeTurnIdByThreadId.value, threadId)
     }
-    hasMoreOlderMessagesByThreadId.value = {
-      ...hasMoreOlderMessagesByThreadId.value,
-      [threadId]: resumedThread.hasMoreOlder === true,
+    if (turnId && effort) {
+      activeTurnReasoningEffortByThreadId.value = { ...activeTurnReasoningEffortByThreadId.value, [threadId]: effort }
+    } else if (!sameTurn) {
+      activeTurnReasoningEffortByThreadId.value = omitKey(activeTurnReasoningEffortByThreadId.value, threadId)
     }
-    setThreadInProgress(threadId, resumedThread.inProgress === true)
-    if (resumedThread.activeTurnId) {
-      activeTurnIdByThreadId.value = {
-        ...activeTurnIdByThreadId.value,
-        [threadId]: resumedThread.activeTurnId,
-      }
-    } else if (activeTurnIdByThreadId.value[threadId]) {
-      activeTurnIdByThreadId.value = omitKey(activeTurnIdByThreadId.value, threadId)
-    }
-    if (threadId === selectedThreadId.value) {
-      selectedModelId.value = readModelIdForThread(threadId)
-      selectedReasoningEffort.value = readReasoningEffortForThread(threadId)
+    if (turnId && typeof startedAtMs === 'number' && Number.isFinite(startedAtMs)) {
+      activeTurnStartedAtMsByThreadId.value = { ...activeTurnStartedAtMsByThreadId.value, [threadId]: startedAtMs }
+    } else if (!sameTurn) {
+      activeTurnStartedAtMsByThreadId.value = omitKey(activeTurnStartedAtMsByThreadId.value, threadId)
     }
   }
 
-  async function ensureThreadResumedForHistoryMutation(threadId: string): Promise<void> {
+  function recordSubmittedTurn(
+    threadId: string,
+    turnId: string,
+    request: PendingTurnRequest,
+    optimistic: UiMessage | null,
+  ): void {
+    const pending = pendingTurnRequestByThreadId.value[threadId]
+    if (!pending || pending.requestId !== request.requestId) return
+    const activeTurnId = activeTurnIdByThreadId.value[threadId]
+    if (!turnId || turnId.endsWith(':unknown') || (activeTurnId && activeTurnId !== turnId && !activeTurnId.endsWith(':unknown'))) {
+      clearPendingTurnRequest(threadId, request.requestId)
+      return
+    }
+    pending.turnId = turnId
+    pending.awaitingReceipt = false
+    const interruption = manualInterruptByThreadId.value[threadId]
+    if (interruption?.interrupted) manualInterruptByThreadId.value = omitKey(manualInterruptByThreadId.value, threadId)
+    if (optimistic) {
+      const message = optimisticUserMessagesByThreadId.value[threadId]?.find((entry) => entry.id === optimistic.id)
+      if (message) message.turnId = turnId
+    }
+    if (pending.earlyFailureTurnId === turnId) {
+      void retryPendingTurnWithFallback(threadId, turnId)
+      return
+    }
+    // turn/started may have beaten the RPC response with the resolved settings.
+    if (turnId !== activeTurnId) updateActiveTurnMetadata(threadId, turnId, request.effort, Date.now())
+    maybeUnblockInterruptForActiveTurn(threadId, turnId)
+  }
+
+  function allowsModelFallback(failure: UiTurnError | null): boolean {
+    return !!failure && !failure.willRetry && !isCapacityTurnError(failure) && failure.codexErrorInfo !== 'modelNotFound'
+      && isUnsupportedChatGptModelError(new Error(failure.message))
+  }
+
+  function canRetryPendingTurn(threadId: string, turnId: string, failure: UiTurnError | null): boolean {
+    if (!turnId || turnId.endsWith(':unknown') || !allowsModelFallback(failure)) return false
+    const pending = pendingTurnRequestByThreadId.value[threadId]
+    return !!pending && !pending.continuation && !pending.fallbackRetried && pending.modelId !== MODEL_FALLBACK_ID
+      && (pending.turnId === turnId || pending.awaitingReceipt === true)
+  }
+
+  function applyResumedThreadSnapshot(threadId: string, resumedThread: ResumedThread, submitted?: TurnRunConfig): void {
+    if (resumedThread.speedMode) observeThreadSpeed(threadId, resumedThread.speedMode)
+    setThreadModelId(threadId, submitted?.modelId || resumedThread.model, { preserveLocalSelection: true })
+    setThreadReasoningEffort(threadId, submitted?.reasoningEffort ?? resumedThread.reasoningEffort, { preserveLocalSelection: true })
+    if (resumedThread.historyExcluded || (!resumedThread.messages?.length && !Object.keys(resumedThread.turnIndexByTurnId ?? {}).length)) return
+    applyLatestThreadPage(threadId, resumedThread)
+    setThreadRuntimeStatus(threadId, resumedThread.runtimeStatus ?? (resumedThread.inProgress ? 'working' : 'idle'))
+    setSnapshotReasoningSummary(threadId, resumedThread.activeTurnId, resumedThread.activeTurnReasoningSummary)
+    updateActiveTurnMetadata(
+      threadId, resumedThread.activeTurnId, resumedThread.activeTurnReasoningEffort, resumedThread.activeTurnStartedAtMs,
+    )
+  }
+
+  async function ensureThreadResumedForHistoryMutation(threadId: string, requestId?: string): Promise<void> {
     if (!threadId || resumedThreadById.value[threadId] === true) return
     const resumedThread = await resumeThread(threadId)
+    if (requestId && pendingTurnRequestByThreadId.value[threadId]?.requestId !== requestId) return
+    assertThreadWritable(threadId)
     applyResumedThreadSnapshot(threadId, resumedThread)
     resumedThreadById.value = {
       ...resumedThreadById.value,
@@ -2237,55 +2989,81 @@ export function useDesktopState() {
     }
   }
 
-  async function retryPendingTurnWithFallback(threadId: string): Promise<void> {
-    if (fallbackRetryInFlightThreadIds.has(threadId)) return
-    const pending = pendingTurnRequestByThreadId.value[threadId]
-    if (!pending || pending.fallbackRetried) return
+  function assertThreadWritable(threadId: string): void {
+    const lock = writerLocks.value[threadId]
+    if (lock) throw new Error(lock.reason)
+  }
 
-    fallbackRetryInFlightThreadIds.add(threadId)
-    setPendingTurnRequest(threadId, {
-      ...pending,
-      fallbackRetried: true,
-    })
+  function startPendingTurn(threadId: string, pending: PendingTurnRequest): Promise<string> {
+    assertThreadWritable(threadId)
+    pending.awaitingReceipt = true
+    const args: Parameters<typeof startThreadTurn> = [
+      threadId,
+      pending.text,
+      pending.imageUrls,
+      pending.modelId || undefined,
+      pending.effort || undefined,
+      pending.skills.length > 0 ? pending.skills : undefined,
+      pending.fileAttachments,
+      pending.collaborationMode,
+    ]
+    const serviceTier = serviceTierForModel(pending.modelId, pending.serviceTier)
+    if (serviceTier !== undefined) args.push({ ...pending.permissionOverrides, serviceTier })
+    else if (pending.permissionOverrides) args.push(pending.permissionOverrides)
+    return startThreadTurn(...args)
+  }
+
+  async function retryPendingTurnWithFallback(threadId: string, failedTurnId: string): Promise<void> {
+    if (writerLocks.value[threadId]) return
+    const pending = pendingTurnRequestByThreadId.value[threadId]
+    if (!pending || pending.continuation || pending.fallbackRetried || !failedTurnId || failedTurnId.endsWith(':unknown')) return
+    if (pending.awaitingReceipt) {
+      pending.earlyFailureTurnId = failedTurnId
+      return
+    }
+    if (pending.turnId !== failedTurnId) return
+
+    const effort = applyFallbackModelSelection(threadId, pending.modelId, pending.effort)
+    const retryRequest = {
+      ...pending, turnId: undefined, earlyFailureTurnId: undefined, retryOfTurnId: failedTurnId,
+      modelId: MODEL_FALLBACK_ID, effort, fallbackRetried: true,
+    }
+    setPendingTurnRequest(threadId, retryRequest)
+    const ownsRetry = () => pendingTurnRequestByThreadId.value[threadId]?.requestId === retryRequest.requestId
 
     let retryOptimisticUserMessage: UiMessage | null = null
 
     try {
-      await applyFallbackModelSelection(threadId)
       // 回放到兜底模型前先移除失败用户轮次，避免真实消息重复。
       let removedFailedUserTurn = false
       try {
-        const rolledBackMessages = await rollbackThread(threadId, 1)
-        setPersistedMessagesForThread(threadId, rolledBackMessages)
+        await revertThread(threadId, failedTurnId)
+        if (!ownsRetry()) return
+        truncateThreadHistory(threadId, failedTurnId)
         markThreadNeedsResume(threadId)
         removedFailedUserTurn = true
         clearLivePlansForThread(threadId)
         setLiveAgentMessagesForThread(threadId, [])
-        clearLiveReasoningForThread(threadId)
         if (liveCommandsByThreadId.value[threadId]) {
           liveCommandsByThreadId.value = omitKey(liveCommandsByThreadId.value, threadId)
         }
-      } catch {
+      } catch (cause) {
+        if (isActiveWriterError(cause)) throw cause
         // 回滚失败时保留原用户消息，继续尝试兜底重放。
       }
+      if (!ownsRetry()) return
       setTurnErrorForThread(threadId, null)
       error.value = ''
       setTurnSummaryForThread(threadId, null)
-      setTurnActivityForThread(threadId, {
-        label: 'Thinking',
-        details: buildPendingTurnDetails(MODEL_FALLBACK_ID, pending.effort, pending.collaborationMode),
-      })
-      setThreadInProgress(threadId, true)
+      await ensureThreadResumedForHistoryMutation(threadId, retryRequest.requestId)
 
-      if (resumedThreadById.value[threadId] !== true) {
-        const resumedThread = await resumeThread(threadId)
-        applyResumedThreadSnapshot(threadId, resumedThread)
-        resumedThreadById.value = {
-          ...resumedThreadById.value,
-          [threadId]: true,
-        }
+      if (!ownsRetry()) return
+      if (activeTurnIdByThreadId.value[threadId]) {
+        clearPendingTurnRequest(threadId, retryRequest.requestId)
+        return
       }
-
+      setTurnActivityForThread(threadId, { label: 'Thinking', details: [], replaceDetails: true })
+      setThreadInProgress(threadId, true)
       if (removedFailedUserTurn) {
         retryOptimisticUserMessage = appendOptimisticUserMessage(
           threadId,
@@ -2296,69 +3074,79 @@ export function useDesktopState() {
         )
       }
 
-      await startThreadTurn(
-        threadId,
-        pending.text,
-        pending.imageUrls,
-        MODEL_FALLBACK_ID,
-        pending.effort || undefined,
-        pending.skills.length > 0 ? pending.skills : undefined,
-        pending.fileAttachments,
-        pending.collaborationMode,
-      )
+      const startedTurnId = await startPendingTurn(threadId, retryRequest)
+      if (!ownsRetry()) return
+      recordSubmittedTurn(threadId, startedTurnId, retryRequest, retryOptimisticUserMessage)
 
       resumedThreadById.value = {
         ...resumedThreadById.value,
         [threadId]: true,
       }
-
-      scheduleRateLimitRefresh()
-      pendingThreadMessageRefresh.add(threadId)
-      await syncFromNotifications()
     } catch (unknownError) {
-      const errorMessage = unknownError instanceof Error ? unknownError.message : 'Unknown application error'
-      setTurnErrorForThread(threadId, errorMessage)
-      error.value = errorMessage
-      setThreadInProgress(threadId, false)
-      setTurnActivityForThread(threadId, null)
       if (retryOptimisticUserMessage) {
         removeOptimisticUserMessage(threadId, retryOptimisticUserMessage.id)
       }
-    } finally {
-      fallbackRetryInFlightThreadIds.delete(threadId)
+      if (!ownsRetry()) return
+      clearPendingTurnRequest(threadId, retryRequest.requestId)
+      handleTurnStartFailure(threadId, unknownError, 'error')
     }
   }
 
-  function setSelectedReasoningEffort(effort: ReasoningEffort | ''): void {
-    const option = findModelOption(readModelIdForThread(selectedThreadId.value))
+  function setSelectedReasoningEffort(effort: ReasoningEffort | '', threadId = selectedThreadId.value): void {
+    const contextId = toThreadContextId(threadId)
+    const option = findModelOption(readModelIdForThread(contextId))
     if (effort && option && !option.reasoningEfforts.includes(effort)) return
-    selectedReasoningEffort.value = effort
-    const contextId = toThreadContextId(selectedThreadId.value)
-    if (isNewThreadContextId(contextId)) return
     if (effort) {
-      setThreadReasoningEffort(selectedThreadId.value, effort)
+      explicitEffortContexts.add(contextId)
+      setThreadReasoningEffort(contextId, effort)
     } else {
-      const nextEffortMap = omitStringKeyedRecordKey(selectedReasoningEffortByContext.value, contextId)
-      selectedReasoningEffortByContext.value = nextEffortMap
-      saveSelectedReasoningEffortMap(nextEffortMap)
+      explicitEffortContexts.delete(contextId)
+      selectedReasoningEffortByContext.value[contextId] = ''
+      saveSelectedReasoningEffortMap(selectedReasoningEffortByContext.value)
     }
   }
 
-  async function updateSelectedSpeedMode(mode: SpeedMode): Promise<void> {
-    const nextMode: SpeedMode = mode === 'fast' ? 'fast' : 'standard'
-    if (isUpdatingSpeedMode.value || selectedSpeedMode.value === nextMode) {
-      return
-    }
+  function observeThreadSpeed(threadId: string, mode: SpeedMode): void {
+    speedByContext.value[threadId] = { ...speedByContext.value[threadId], observed: mode }
+  }
 
-    const previousMode = selectedSpeedMode.value
-    selectedSpeedMode.value = nextMode
+  function readSpeedModeForThread(threadId: string): SpeedMode {
+    if (!findModelOption(readModelIdForThread(threadId))?.supportsFastMode) return 'standard'
+    const contextId = toThreadContextId(threadId)
+    const speed = speedByContext.value[contextId]
+    return speed?.explicit ?? speed?.observed ?? (isNewThreadContextId(contextId) ? defaultSpeedMode.value : 'standard')
+  }
+
+  function readServiceTierForThread(threadId: string): ComposerServiceTier | undefined {
+    const explicit = speedByContext.value[toThreadContextId(threadId)]?.explicit
+    return explicit === 'standard' ? null : explicit
+  }
+
+  function serviceTierForModel(modelId: string, tier: ComposerServiceTier | undefined) {
+    return tier === 'fast' && !findModelOption(modelId)?.supportsFastMode ? null : tier
+  }
+
+  function restoreQueuedServiceTier(threadId: string, tier: ComposerServiceTier | undefined): void {
+    const contextId = toThreadContextId(threadId)
+    speedByContext.value[contextId] = {
+      observed: speedByContext.value[contextId]?.observed,
+      explicit: tier === null ? 'standard' : tier,
+    }
+  }
+
+  async function updateSelectedSpeedMode(mode: SpeedMode, threadId = selectedThreadId.value): Promise<void> {
+    const contextId = toThreadContextId(threadId)
+    if (isUpdatingSpeedMode.value || (mode === 'fast' && !findModelOption(readModelIdForThread(contextId))?.supportsFastMode)) return
+    if (speedByContext.value[contextId]?.explicit === mode) return
+
     isUpdatingSpeedMode.value = true
     error.value = ''
 
     try {
-      await setCodexSpeedMode(nextMode)
+      await setCodexSpeedMode(mode)
+      defaultSpeedMode.value = mode
+      speedByContext.value[contextId] = { ...speedByContext.value[contextId], explicit: mode }
     } catch (unknownError) {
-      selectedSpeedMode.value = previousMode
       error.value = unknownError instanceof Error ? unknownError.message : 'Failed to update Fast mode'
     } finally {
       isUpdatingSpeedMode.value = false
@@ -2375,18 +3163,6 @@ export function useDesktopState() {
     } catch {
       // Keep the last known collaboration mode choices on transient failures.
     }
-  }
-
-  function buildPendingTurnDetails(
-    modelId: string,
-    effort: ReasoningEffort | '',
-    collaborationMode: CollaborationModeKind = selectedCollaborationMode.value,
-  ): string[] {
-    const modelLabel = readModelLabel(modelId).trim() || modelId.trim() || 'default'
-    const effortLabel = effort || 'default'
-    const modeLabel = collaborationMode === 'plan' ? 'Plan' : 'Default'
-    const speedLabel = selectedSpeedMode.value === 'fast' ? 'Fast' : 'Standard'
-    return [`Mode: ${modeLabel}`, `Model: ${modelLabel}`, `Thinking: ${effortLabel}`, `Speed: ${speedLabel}`]
   }
 
   function applyModelCatalogResult(result: ModelCatalogResult): void {
@@ -2442,32 +3218,14 @@ export function useDesktopState() {
       const effectiveSelectedModelId = readModelIdForThread(selectedThreadId.value)
       const selectedOption = findModelOption(effectiveSelectedModelId)
       const selectedModelStillKnown = effectiveSelectedModelId && selectedOption !== null
-      const selectedContextId = toThreadContextId(selectedThreadId.value)
       if (!effectiveSelectedModelId || !selectedModelStillKnown) {
         const fallbackModelId = chooseFallbackModelId(
           [catalogDefaultModelId.value, normalizedConfiguredModelId],
           availableModelIds.value,
         )
-        if (isNewThreadContextId(selectedContextId)) {
-          selectedModelId.value = fallbackModelId
-        } else {
-          setSelectedModelId(fallbackModelId)
-        }
-      } else if (selectedModelId.value.trim() !== effectiveSelectedModelId) {
-        if (isNewThreadContextId(selectedContextId)) {
-          selectedModelId.value = effectiveSelectedModelId
-        } else {
-          setThreadModelId(selectedThreadId.value, effectiveSelectedModelId, { preserveLocalSelection: true })
-        }
+        setSelectedModelId(fallbackModelId)
       }
-
-      const hasExplicitNewThreadModel = Boolean(
-        normalizeStoredModelId(selectedModelIdByContext.value[NEW_THREAD_COLLABORATION_MODE_CONTEXT]),
-      )
-      selectedReasoningEffort.value = isNewThreadContextId(selectedContextId) && !hasExplicitNewThreadModel
-        ? readNewThreadDefaultReasoningEffort(readModelIdForThread(selectedThreadId.value))
-        : readReasoningEffortForThread(selectedThreadId.value)
-      selectedSpeedMode.value = currentConfig.speedMode
+      defaultSpeedMode.value = currentConfig.speedMode
     } catch (unknownError) {
       if (isCodexCliMissingError(unknownError)) {
         codexCliMissingError.value = CODEX_CLI_MISSING_MESSAGE
@@ -2504,7 +3262,7 @@ export function useDesktopState() {
 
     if (!isCodexCliRestartConfirming.value) {
       isCodexCliRestartConfirming.value = true
-      codexCliRestartMessage.value = 'Click again to restart Codex CLI. Running turns and pending requests will be interrupted.'
+      codexCliRestartMessage.value = 'Click again to restart Codex CLI. Finish all running turns and pending requests first.'
       return
     }
 
@@ -2513,7 +3271,7 @@ export function useDesktopState() {
 
     try {
       await restartCodexCli()
-      clearBridgeRuntimeState()
+      clearBridgeRuntimeState({ preserveWriterLocks: true })
       await refreshAll({
         includeSelectedThreadMessages: true,
         awaitAncillaryRefreshes: true,
@@ -2521,6 +3279,8 @@ export function useDesktopState() {
       if (error.value) {
         codexCliRestartError.value = error.value
       } else {
+        await loadPendingServerRequestsFromBridge()
+        if (selectedThreadId.value) await continueActiveGoalOnOpen(selectedThreadId.value)
         codexCliRestartMessage.value = 'Codex CLI restarted.'
       }
     } catch (unknownError) {
@@ -2530,60 +3290,15 @@ export function useDesktopState() {
     }
   }
 
-  async function refreshRateLimits(): Promise<void> {
-    if (rateLimitRefreshPromise) {
-      await rateLimitRefreshPromise
-      return
-    }
-
-    rateLimitRefreshPromise = (async () => {
-      try {
-        const snapshot = await getAccountRateLimits()
-        setCodexRateLimit(snapshot)
-        accountRateLimitSnapshots.value = snapshot ? [snapshot] : []
-      } catch {
-        // Keep the last known rate-limit state if the endpoint is temporarily unavailable.
-      } finally {
-        rateLimitRefreshPromise = null
-      }
-    })()
-
-    await rateLimitRefreshPromise
-  }
-
-  function scheduleRateLimitRefresh(): void {
-    if (typeof window === 'undefined') {
-      void refreshRateLimits()
-      return
-    }
-
-    if (rateLimitRefreshTimer !== null) {
-      window.clearTimeout(rateLimitRefreshTimer)
-    }
-
-    rateLimitRefreshTimer = window.setTimeout(() => {
-      rateLimitRefreshTimer = null
-      void refreshRateLimits()
-    }, RATE_LIMIT_REFRESH_DEBOUNCE_MS)
-  }
-
-  function clearDelayedTurnSync(threadId: string): void {
-    if (!threadId || typeof window === 'undefined') return
-    const timerId = delayedTurnSyncTimerByThreadId.get(threadId)
-    if (timerId === undefined) return
-    window.clearTimeout(timerId)
-    delayedTurnSyncTimerByThreadId.delete(threadId)
-  }
-
-  function scheduleDelayedTurnSync(threadId: string): void {
-    if (!threadId || typeof window === 'undefined') return
-    clearDelayedTurnSync(threadId)
-    const timerId = window.setTimeout(() => {
-      delayedTurnSyncTimerByThreadId.delete(threadId)
-      pendingThreadMessageRefresh.add(threadId)
-      void syncFromNotifications()
-    }, TURN_START_FOLLOW_UP_SYNC_DELAY_MS)
-    delayedTurnSyncTimerByThreadId.set(threadId, timerId)
+  function refreshRateLimits(): Promise<void> {
+    if (rateLimitRefreshPromise) return rateLimitRefreshPromise
+    const request = getAccountRateLimits().then((snapshot) => {
+      if (rateLimitRefreshPromise === request) setCodexRateLimit(snapshot)
+    }).catch(() => {}).finally(() => {
+      if (rateLimitRefreshPromise === request) rateLimitRefreshPromise = null
+    })
+    rateLimitRefreshPromise = request
+    return request
   }
 
   function applyCachedTitlesToGroups(groups: UiProjectGroup[]): UiProjectGroup[] {
@@ -2627,7 +3342,8 @@ export function useDesktopState() {
     const flaggedGroups: UiProjectGroup[] = withTitles.map((group) => ({
       projectName: group.projectName,
       threads: group.threads.map((thread) => {
-        const inProgress = inProgressById.value[thread.id] === true
+        const runtimeStatus = threadRuntimeById.value[thread.id] ?? thread.runtimeStatus ?? (thread.inProgress ? 'working' : 'idle')
+        const inProgress = isThreadRunning(runtimeStatus)
         const pendingRequestState = readPendingRequestState(getThreadPendingRequests(thread.id))
         const isSelected = selectedThreadId.value === thread.id
         const unreadByEvent = eventUnreadByThreadId.value[thread.id] === true
@@ -2640,6 +3356,7 @@ export function useDesktopState() {
 
         return {
           ...thread,
+          runtimeStatus,
           inProgress,
           unread,
           pendingRequestState,
@@ -2682,34 +3399,42 @@ export function useDesktopState() {
       sourceGroups.value = [{ projectName, threads: [nextThread] }, ...sourceGroups.value]
     }
 
-    const nextProjectOrder = mergeProjectOrder(projectOrder.value, sourceGroups.value)
-    if (!areStringArraysEqual(projectOrder.value, nextProjectOrder)) {
-      projectOrder.value = nextProjectOrder
-      saveProjectOrder(projectOrder.value)
-    }
+    sourceGroups.value = orderProjectGroups(sourceGroups.value, projectOrder.value)
     applyThreadFlags()
   }
 
   function pruneThreadScopedState(flatThreads: UiThread[]): void {
     const activeThreadIds = new Set(flatThreads.map((thread) => thread.id))
+    for (const [id, progress] of subagentProgress.value) {
+      if (!activeThreadIds.has(progress.parentId) && progress.parentId !== selectedThreadId.value) subagentProgress.value.delete(id)
+    }
+    if (agentThreadId.value) activeThreadIds.add(agentThreadId.value)
     const currentThreadId = selectedThreadId.value.trim()
     if (currentThreadId) {
       activeThreadIds.add(currentThreadId)
     }
+    for (const id of turnChanges.keys()) {
+      if (!activeThreadIds.has(id)) forgetTurnChanges(id)
+    }
+    for (const id of unconfirmedImages.keys()) {
+      if (!activeThreadIds.has(id)) unconfirmedImages.delete(id)
+    }
     const nextSelectedModelMap = pruneThreadContextStateMap(selectedModelIdByContext.value, activeThreadIds)
     if (nextSelectedModelMap !== selectedModelIdByContext.value) {
       selectedModelIdByContext.value = nextSelectedModelMap
-      selectedModelId.value = readModelIdForThread(selectedThreadId.value)
       ensureAvailableModelOptions(selectedModelId.value)
       saveSelectedModelMap(nextSelectedModelMap)
     }
+    speedByContext.value = pruneThreadContextStateMap(speedByContext.value, activeThreadIds)
     const nextSelectedReasoningEffortMap = pruneThreadContextStateMap(
       selectedReasoningEffortByContext.value,
       activeThreadIds,
     )
     if (nextSelectedReasoningEffortMap !== selectedReasoningEffortByContext.value) {
       selectedReasoningEffortByContext.value = nextSelectedReasoningEffortMap
-      selectedReasoningEffort.value = readReasoningEffortForThread(selectedThreadId.value)
+      for (const contextId of explicitEffortContexts) {
+        if (!(contextId in nextSelectedReasoningEffortMap)) explicitEffortContexts.delete(contextId)
+      }
       saveSelectedReasoningEffortMap(nextSelectedReasoningEffortMap)
     }
     const nextSelectedCollaborationModeMap = pruneThreadContextStateMap(
@@ -2729,9 +3454,16 @@ export function useDesktopState() {
       readStateByThreadId.value = nextReadState
       saveReadStateMap(nextReadState)
     }
+    threadContextById.value = pruneThreadStateMap(threadContextById.value, activeThreadIds)
     loadedMessagesByThreadId.value = pruneThreadStateMap(loadedMessagesByThreadId.value, activeThreadIds)
+    hasMoreOlderMessagesByThreadId.value = pruneThreadStateMap(hasMoreOlderMessagesByThreadId.value, activeThreadIds)
     loadedVersionByThreadId.value = pruneThreadStateMap(loadedVersionByThreadId.value, activeThreadIds)
     resumedThreadById.value = pruneThreadStateMap(resumedThreadById.value, activeThreadIds)
+    compactions.value = pruneThreadStateMap(compactions.value, activeThreadIds)
+    interruptedByRestartByThreadId.value = pruneThreadStateMap(interruptedByRestartByThreadId.value, activeThreadIds)
+    manualInterruptByThreadId.value = pruneThreadStateMap(manualInterruptByThreadId.value, activeThreadIds)
+    supersededRestartByThreadId = pruneThreadStateMap(supersededRestartByThreadId, activeThreadIds)
+    writerLocks.value = pruneThreadStateMap(writerLocks.value, activeThreadIds)
     turnIndexByTurnIdByThreadId.value = pruneThreadStateMap(turnIndexByTurnIdByThreadId.value, activeThreadIds)
     persistedMessagesByThreadId.value = pruneThreadStateMap(persistedMessagesByThreadId.value, activeThreadIds)
     optimisticUserMessagesByThreadId.value = pruneThreadStateMap(optimisticUserMessagesByThreadId.value, activeThreadIds)
@@ -2741,34 +3473,51 @@ export function useDesktopState() {
       livePlanMessagesByThreadId.value = nextLivePlans
       saveLivePlanMessagesMap(livePlanMessagesByThreadId.value)
     }
-    liveReasoningTextByThreadId.value = pruneThreadStateMap(liveReasoningTextByThreadId.value, activeThreadIds)
     liveCommandsByThreadId.value = pruneThreadStateMap(liveCommandsByThreadId.value, activeThreadIds)
     liveFileChangeMessagesByThreadId.value = pruneThreadStateMap(liveFileChangeMessagesByThreadId.value, activeThreadIds)
+    liveTurnDiffByThreadId.value = pruneThreadStateMap(liveTurnDiffByThreadId.value, activeThreadIds)
+    liveMessageOrderByThreadId.value = pruneThreadStateMap(liveMessageOrderByThreadId.value, activeThreadIds)
     turnSummaryByThreadId.value = pruneThreadStateMap(turnSummaryByThreadId.value, activeThreadIds)
     turnActivityByThreadId.value = pruneThreadStateMap(turnActivityByThreadId.value, activeThreadIds)
+    persistentSleepByThreadId.value = pruneThreadStateMap(persistentSleepByThreadId.value, activeThreadIds)
     turnErrorByThreadId.value = pruneThreadStateMap(turnErrorByThreadId.value, activeThreadIds)
     activeTurnIdByThreadId.value = pruneThreadStateMap(activeTurnIdByThreadId.value, activeThreadIds)
+    activeTurnReasoningEffortByThreadId.value = pruneThreadStateMap(activeTurnReasoningEffortByThreadId.value, activeThreadIds)
+    activeTurnStartedAtMsByThreadId.value = pruneThreadStateMap(activeTurnStartedAtMsByThreadId.value, activeThreadIds)
+    snapshotReasoningSummaryByThreadId.value = pruneThreadStateMap(snapshotReasoningSummaryByThreadId.value, activeThreadIds)
+    for (const key of reasoningSummaryTextByKey.keys()) {
+      const threadId = key.split('\u0000', 1)[0] ?? ''
+      if (!activeThreadIds.has(threadId)) reasoningSummaryTextByKey.delete(key)
+    }
+    for (const map of [latestReasoningSummaryByTurn, latestReasoningSummaryIndexByTurn, latestReasoningSummaryItemByTurn]) {
+      for (const key of map.keys()) {
+        const threadId = key.split('\u0000', 1)[0] ?? ''
+        if (!activeThreadIds.has(threadId)) map.delete(key)
+      }
+    }
     interruptBlockedUntilPersistedByThreadId.value = pruneThreadStateMap(
       interruptBlockedUntilPersistedByThreadId.value,
       activeThreadIds,
     )
     threadListedByServerById.value = pruneThreadStateMap(threadListedByServerById.value, activeThreadIds)
     persistedUserMessageByThreadId.value = pruneThreadStateMap(persistedUserMessageByThreadId.value, activeThreadIds)
-    const nextQueuedMessages = pruneThreadStateMap(queuedMessagesByThreadId.value, activeThreadIds)
-    if (nextQueuedMessages !== queuedMessagesByThreadId.value) {
-      queuedMessagesByThreadId.value = nextQueuedMessages
-      persistQueueState()
-    }
+    // Persisted queues can belong to threads outside the loaded sidebar pages.
     threadTokenUsageByThreadId.value = pruneThreadStateMap(threadTokenUsageByThreadId.value, activeThreadIds)
-    eventUnreadByThreadId.value = pruneThreadStateMap(eventUnreadByThreadId.value, activeThreadIds)
-    inProgressById.value = pruneThreadStateMap(inProgressById.value, activeThreadIds)
-    const nextPending: Record<string, UiServerRequest[]> = {}
-    for (const [threadId, requests] of Object.entries(pendingServerRequestsByThreadId.value)) {
-      if (threadId === GLOBAL_SERVER_REQUEST_SCOPE || activeThreadIds.has(threadId)) {
-        nextPending[threadId] = requests
-      }
+    for (const id of liveTokenUsageThreadIds) {
+      if (!activeThreadIds.has(id)) liveTokenUsageThreadIds.delete(id)
     }
-    pendingServerRequestsByThreadId.value = nextPending
+    eventUnreadByThreadId.value = pruneThreadStateMap(eventUnreadByThreadId.value, activeThreadIds)
+    threadRuntimeById.value = pruneThreadStateMap(threadRuntimeById.value, activeThreadIds)
+    threadGoalById.value = pruneThreadStateMap(threadGoalById.value, activeThreadIds)
+    turnTimingByTurnIdByThreadId.value = pruneThreadStateMap(turnTimingByTurnIdByThreadId.value, activeThreadIds)
+    threadGoalLoadingById.value = pruneThreadStateMap(threadGoalLoadingById.value, activeThreadIds)
+    threadGoalErrorById.value = pruneThreadStateMap(threadGoalErrorById.value, activeThreadIds)
+    for (const threadId of threadGoalRevisionById.keys()) {
+      if (!activeThreadIds.has(threadId)) threadGoalRevisionById.delete(threadId)
+    }
+    for (const threadId of threadGoalMutationRevisionById.keys()) {
+      if (!activeThreadIds.has(threadId)) threadGoalMutationRevisionById.delete(threadId)
+    }
   }
 
   function markThreadAsRead(threadId: string): void {
@@ -2817,7 +3566,7 @@ export function useDesktopState() {
     let changed = false
     const nextByTurnId: TurnSummariesByTurnIdState = {}
     for (const [turnId, summary] of Object.entries(previousByTurnId)) {
-      if (hasWorkedMessageForTurn(messages, turnId)) {
+      if (!summary.cancelled && hasWorkedMessageForTurn(messages, turnId)) {
         changed = true
         continue
       }
@@ -2833,23 +3582,102 @@ export function useDesktopState() {
       : omitKey(turnSummaryByThreadId.value, threadId)
   }
 
-  function setThreadInProgress(threadId: string, nextInProgress: boolean): void {
+  function setThreadInProgress(
+    threadId: string,
+    nextInProgress: boolean,
+    options: { preserveLive?: boolean } = {},
+  ): void {
+    if (nextInProgress === isThreadRunning(threadRuntimeById.value[threadId])) return
+    setThreadRuntimeStatus(threadId, nextInProgress ? 'working' : 'idle', options)
+  }
+
+  function setThreadRuntimeStatus(
+    threadId: string,
+    status: UiThreadRuntimeStatus,
+    options: { preserveLive?: boolean } = {},
+  ): void {
     if (!threadId) return
-    const currentValue = inProgressById.value[threadId] === true
-    if (currentValue === nextInProgress) return
-    if (nextInProgress) {
-      inProgressById.value = {
-        ...inProgressById.value,
-        [threadId]: true,
-      }
-    } else {
-      inProgressById.value = omitKey(inProgressById.value, threadId)
-      clearCompletedTurnLiveState(threadId)
+    const previous = threadRuntimeById.value[threadId]
+    if (previous === status) return
+    if (isThreadRunning(status)) finishPendingIdle(threadId)
+    // A status notification invalidates this thread's older reads. Other
+    // threads can continue loading while a sibling agent starts or finishes.
+    threadProgressRevisionById.set(threadId, ++nextThreadProgressRevision)
+    threadRuntimeById.value = { ...threadRuntimeById.value, [threadId]: status }
+    const stopped = isThreadRunning(previous) && !isThreadRunning(status)
+    if (stopped) {
+      forgetTurnChanges(threadId)
+      if (!options.preserveLive) clearCompletedTurnLiveState(threadId)
       clearInterruptPersistenceGate(threadId)
     }
     applyThreadFlags()
-    if (!nextInProgress && !hasActiveInProgressThreads() && threadListNextCursor) {
-      scheduleRemainingThreadPages()
+  }
+
+  function lockThreadForActiveWriter(threadId: string, cause: unknown, firstReadFailed = false): boolean {
+    if (!threadId || threadId === NEW_THREAD_COLLABORATION_MODE_CONTEXT || !isActiveWriterError(cause)) return false
+    pauseTurnChanges(threadId)
+    delete manualInterruptByThreadId.value[threadId]
+    delete compactions.value[threadId]
+    const reason = cause instanceof Error ? cause.message : String(cause)
+    const pending = pendingTurnRequestByThreadId.value[threadId]
+    if (pending && !pending.turnId && !activeTurnIdByThreadId.value[threadId]) {
+      setThreadInProgress(threadId, false, { preserveLive: true })
+    }
+    const observedRunning = isThreadRunning(threadRuntimeById.value[threadId])
+    const needsHistory = firstReadFailed || writerLocks.value[threadId]?.needsHistory === true
+    writerLocks.value[threadId] = { reason, observedRunning, needsHistory, retry: 'idle' }
+    // Discard reads started before the conflict, even if progress didn't change.
+    threadProgressRevisionById.set(threadId, ++nextThreadProgressRevision)
+    markThreadNeedsResume(threadId)
+    clearPendingTurnRequest(threadId)
+    setTurnActivityForThread(threadId, null)
+    setTurnErrorForThread(threadId, null)
+    return true
+  }
+
+  function observeWriterProgress(threadId: string, running: boolean): void {
+    const lock = writerLocks.value[threadId]
+    if (!lock) return
+    if (running) lock.observedRunning = true
+    else if (lock.observedRunning && lock.retry !== 'checking') delete writerLocks.value[threadId]
+  }
+
+  // Only an explicit retry can resume a thread between turns. Never acquire a
+  // writer or replay a rejected message after a connection is restored.
+  async function retrySelectedWriterLock(): Promise<void> {
+    const threadId = selectedThreadId.value
+    const lock = writerLocks.value[threadId]
+    if (!lock || lock.retry === 'checking') return
+    lock.retry = 'checking'
+    const revision = threadProgressRevisionById.get(threadId)
+    const epoch = runtimeStateEpoch
+    try {
+      const resumed = await resumeThread(threadId)
+      if (writerLocks.value[threadId] !== lock) return
+      if (epoch !== runtimeStateEpoch) {
+        lock.retry = 'failed'
+        return
+      }
+      if (threadProgressRevisionById.get(threadId) === revision) {
+        threadProgressRevisionById.set(threadId, ++nextThreadProgressRevision)
+        applyResumedThreadSnapshot(threadId, resumed)
+      }
+      // thread/resume excludes turns. Restore the page blocked on entry before
+      // showing the draft, without refreshing an already visible transcript.
+      if (lock.needsHistory && !loadedMessagesByThreadId.value[threadId]) {
+        await loadMessages(threadId, { silent: true })
+        if (writerLocks.value[threadId] !== lock) return
+        if (epoch !== runtimeStateEpoch || !loadedMessagesByThreadId.value[threadId]) {
+          lock.retry = 'failed'
+          return
+        }
+      }
+      resumedThreadById.value[threadId] = true
+      delete writerLocks.value[threadId]
+    } catch (cause) {
+      if (writerLocks.value[threadId] !== lock) return
+      lock.retry = 'failed'
+      if (isActiveWriterError(cause)) lock.reason = cause instanceof Error ? cause.message : String(cause)
     }
   }
 
@@ -2959,6 +3787,20 @@ export function useDesktopState() {
     }
   }
 
+  function setSnapshotReasoningSummary(threadId: string, turnId: string, summary: string | undefined): void {
+    const text = summary?.trim() ?? ''
+    if (!turnId || !text) {
+      snapshotReasoningSummaryByThreadId.value = omitKey(snapshotReasoningSummaryByThreadId.value, threadId)
+      return
+    }
+    const previous = snapshotReasoningSummaryByThreadId.value[threadId]
+    if (previous?.turnId === turnId && previous.text === text) return
+    snapshotReasoningSummaryByThreadId.value = {
+      ...snapshotReasoningSummaryByThreadId.value,
+      [threadId]: { turnId, text },
+    }
+  }
+
   function setNewThreadActivity(activity: TurnActivityState | null): void {
     const previous = newThreadActivity.value ?? undefined
     if (!activity) {
@@ -2973,12 +3815,359 @@ export function useDesktopState() {
     newThreadActivity.value = nextActivity
   }
 
+  function refreshThreadGoal(threadId: string, options: { silent?: boolean } = {}): Promise<ThreadGoal | null | undefined> {
+    const normalized = threadId.trim()
+    if (!normalized || threadGoalMutationRevisionById.has(normalized)) return Promise.resolve(undefined)
+    if (options.silent && goalContinuationResumeInFlight.has(normalized)) return Promise.resolve(undefined)
+    const existingRead = threadGoalReadPromiseById.get(normalized)
+    if (existingRead) return existingRead
+    threadGoalLoadingById.value = { ...threadGoalLoadingById.value, [normalized]: true }
+    // Give every request a unique generation. Per-thread revisions are pruned
+    // with thread state, so a fresh request must not reuse an old request's 0.
+    const revision = bumpThreadGoalRevision(normalized)
+    const readPromise = (async () => {
+      try {
+        const goal = await getThreadGoal(normalized)
+        if ((threadGoalRevisionById.get(normalized) ?? 0) !== revision) return
+        threadGoalById.value = { ...threadGoalById.value, [normalized]: goal }
+        if (threadGoalErrorById.value[normalized]) {
+          const next = { ...threadGoalErrorById.value }; delete next[normalized]; threadGoalErrorById.value = next
+        }
+        return goal
+      } catch (unknownError) {
+        // A transient read must not make an active goal disappear.
+        if ((threadGoalRevisionById.get(normalized) ?? 0) === revision && !options.silent) {
+          threadGoalErrorById.value = {
+            ...threadGoalErrorById.value,
+            [normalized]: unknownError instanceof Error ? unknownError.message : 'Failed to load goal',
+          }
+        }
+      } finally {
+        // A newer read may have started after a notification or mutation. Do not
+        // let this stale request clear that request's loading indicator.
+        if ((threadGoalRevisionById.get(normalized) ?? 0) === revision) {
+          const next = { ...threadGoalLoadingById.value }; delete next[normalized]; threadGoalLoadingById.value = next
+          // Only this read owns the in-flight entry while its revision is
+          // current. A newer read or mutation bumps the revision first, so an
+          // unchanged revision means no one replaced the entry.
+          threadGoalReadPromiseById.delete(normalized)
+        }
+      }
+    })()
+    threadGoalReadPromiseById.set(normalized, readPromise)
+    return readPromise
+  }
+
+  async function ensureThreadGoal(threadId: string): Promise<ThreadGoal | null | undefined> {
+    const normalized = threadId.trim()
+    if (!normalized || threadGoalMutationRevisionById.has(normalized)) return
+    const pending = threadGoalReadPromiseById.get(normalized)
+    if (pending) return pending
+    if (Object.hasOwn(threadGoalById.value, normalized)) return threadGoalById.value[normalized]
+    return refreshThreadGoal(normalized)
+  }
+
+  async function resumeForGoal(threadId: string, config?: TurnRunConfig): Promise<void> {
+    if (resumedThreadById.value[threadId]) return
+    const existing = goalResumeByThreadId.get(threadId)
+    if (existing) return existing
+    const epoch = runtimeStateEpoch
+    const progressRevision = threadProgressRevisionById.get(threadId)
+    const resume = (config ? resumeThread(threadId, config) : resumeThread(threadId)).then((resumed) => {
+      if (epoch !== runtimeStateEpoch || writerLocks.value[threadId]) return
+      if (threadProgressRevisionById.get(threadId) === progressRevision
+        && (!isThreadRunning(threadRuntimeById.value[threadId]) || resumed.inProgress)) {
+        applyResumedThreadSnapshot(threadId, resumed, config)
+      }
+      resumedThreadById.value[threadId] = true
+    })
+    goalResumeByThreadId.set(threadId, resume)
+    try {
+      await resume
+    } finally {
+      if (goalResumeByThreadId.get(threadId) === resume) goalResumeByThreadId.delete(threadId)
+    }
+  }
+
+  function canResumeGoalThread(threadId: string): boolean {
+    return threadId === selectedThreadId.value
+      && !selectedThreadInProgress.value && !activeTurnIdByThreadId.value[threadId]
+      && !pendingTurnRequestByThreadId.value[threadId] && !selectedThreadServerRequests.value.length
+      && !resumedThreadById.value[threadId] && !writerLocks.value[threadId] && !isRestartingCodexCli.value
+  }
+
+  async function continueActiveGoalOnOpen(threadId: string): Promise<void> {
+    const normalized = threadId.trim()
+    if (!normalized || normalized !== selectedThreadId.value || goalContinuationResumeInFlight.has(normalized)) return
+    const goal = await refreshThreadGoal(normalized, { silent: true })
+    if (goal?.status !== 'active' || goalContinuationResumeInFlight.has(normalized)) return
+    const revision = threadGoalRevisionById.get(normalized)
+    const epoch = runtimeStateEpoch
+    const canResume = () => canResumeGoalThread(normalized)
+      && threadGoalRevisionById.get(normalized) === revision
+      && threadGoalById.value[normalized]?.status === 'active'
+      && !threadGoalMutationRevisionById.has(normalized)
+    if (!canResume()) return
+    goalContinuationResumeInFlight.add(normalized)
+    try {
+      if ((await listLoadedThreads()).includes(normalized) || !canResume()) return
+      const progressRevision = threadProgressRevisionById.get(normalized)
+      const detail = await getThreadDetail(normalized)
+      if (detail.inProgress || detail.activeTurnId) return
+      const localStatus = localGoalStatus(goal)
+      if (localStatus === 'stopped' || localStatus === 'different') return
+      if (detail.runtimeStatus === 'notLoaded' ? localStatus !== 'active' : !['idle', 'ready', 'interrupted'].includes(detail.runtimeStatus)) return
+      if (!canResume() || threadProgressRevisionById.get(normalized) !== progressRevision) return
+      await resumeForGoal(normalized)
+    } catch (unknownError) {
+      if (epoch === runtimeStateEpoch) lockThreadForActiveWriter(normalized, unknownError)
+    } finally {
+      if (epoch === runtimeStateEpoch) goalContinuationResumeInFlight.delete(normalized)
+    }
+  }
+
+  // A budget update can return active without loading the thread. Only load
+  // its writer after confirmation, using the snapshot we just received. A
+  // running Persistent turn will continue on its own when that turn finishes.
+  async function resumeAfterBudgetChange(goal: ThreadGoal, mutation: number, selection: number): Promise<void> {
+    const { threadId } = goal
+    const epoch = runtimeStateEpoch
+    const progress = threadProgressRevisionById.get(threadId)
+    const canResume = () => epoch === runtimeStateEpoch && selection === continuationRevision
+      && threadGoalMutationRevisionById.get(threadId) === mutation
+      && sameGoal(threadGoalById.value[threadId], goal)
+      && threadProgressRevisionById.get(threadId) === progress
+      && !!threadRuntimeById.value[threadId] && threadRuntimeById.value[threadId] !== 'error'
+      && canResumeGoalThread(threadId)
+    if (!canResume()) return
+    try {
+      if ((await listLoadedThreads()).includes(threadId) || !canResume()) return
+      await resumeForGoal(threadId)
+    } catch (cause) {
+      if (epoch !== runtimeStateEpoch || selection !== continuationRevision) return
+      if (isActiveWriterError(cause)) throw cause
+      const reason = cause instanceof Error ? t(cause.message) : t('Failed to resume')
+      throw new Error(t('The budget was updated, but the thread could not resume: {reason}', { reason }), { cause })
+    }
+  }
+
+  function bumpThreadGoalRevision(threadId: string): number {
+    nextThreadGoalRevision += 1
+    threadGoalRevisionById.set(threadId, nextThreadGoalRevision)
+    return nextThreadGoalRevision
+  }
+
+  function submitGoalCommand(
+    threadId: string,
+    objective: string,
+    edit: ThreadGoalEdit,
+    options?: Partial<TurnRunConfig>,
+  ): Promise<ThreadGoal> {
+    // Omission retains the previous cap. Only an unfinished goal can resume.
+    const text = objective.trim()
+    return updateThreadGoal(threadId, {
+      objective: text, status: 'active',
+      ...(goalCommandAction(edit.expected, text) === 'resume' ? {} : { tokenBudget: null }),
+    }, options, edit)
+  }
+
+  async function updateThreadGoal(
+    threadId: string,
+    patch: ThreadGoalPatch,
+    options?: Partial<TurnRunConfig>,
+    edit?: ThreadGoalEdit,
+  ): Promise<ThreadGoal> {
+    validateGoalObjective(patch.objective)
+    const normalized = threadId.trim()
+    const lock = writerLocks.value[normalized]
+    if (lock) throw new Error(lock.reason)
+    const selection = continuationRevision
+    const changed = 'The goal has changed. Reopen the editor to review it.'
+    const goalAtAction = edit ? edit.expected : threadGoalById.value[normalized]
+    const resuming = patch.status === 'active' && (!patch.objective || patch.objective.trim() === goalAtAction?.objective.trim())
+    const budgetLimitedResume = resuming && goalAtAction?.status === 'budgetLimited'
+    const canWakeAfterBudgetChange = budgetLimitedResume && canResumeGoalThread(normalized)
+    if (resuming && goalAtAction?.status === 'usageLimited') throw new Error(GOAL_USAGE_LIMITED_ERROR)
+    if (budgetLimitedResume) {
+      // Resuming an exhausted goal must be an explicit budget change from the
+      // exact goal the user saw. A status-only toggle cannot clear exhaustion.
+      if (!edit || !Object.hasOwn(patch, 'tokenBudget')) throw new Error(GOAL_BUDGET_REACHED_ERROR)
+      const current = threadGoalById.value[normalized]
+      if (current !== undefined && !sameGoal(current, goalAtAction)) throw new Error(changed)
+      validateGoalBudgetResume(goalAtAction, patch.tokenBudget)
+    }
+    const revision = bumpThreadGoalRevision(normalized)
+    threadGoalMutationRevisionById.set(normalized, revision)
+    threadGoalReadPromiseById.delete(normalized)
+    threadGoalLoadingById.value = omitKey(threadGoalLoadingById.value, normalized)
+    let expected = goalAtAction ?? null
+    const assertCurrent = () => {
+      if (writerLocks.value[normalized]) throw new Error(writerLocks.value[normalized].reason)
+      if (threadGoalMutationRevisionById.get(normalized) !== revision) throw new Error('Goal update canceled')
+      if (threadGoalRevisionById.get(normalized) !== revision && !sameGoal(threadGoalById.value[normalized], expected)) {
+        throw new Error(changed)
+      }
+    }
+    let pausedForReplacement = false
+    try {
+      if (budgetLimitedResume) {
+        // The budget changes the existing goal directly. Loading its writer or
+        // reapplying composer settings could restart or disturb a Persistent
+        // turn before the explicit new budget has reached app-server.
+        const latest = await getThreadGoal(normalized)
+        assertCurrent()
+        const notified = threadGoalById.value[normalized]
+        if (threadGoalRevisionById.get(normalized) === revision) {
+          threadGoalById.value = { ...threadGoalById.value, [normalized]: latest }
+        }
+        if (!latest || !sameGoal(latest, goalAtAction)) throw new Error(changed)
+        validateGoalBudgetResume(latest, patch.tokenBudget)
+        if (notified && sameGoal(notified, goalAtAction)) validateGoalBudgetResume(notified, patch.tokenBudget)
+      } else if (patch.status === 'active') {
+        const config = options && resolveTurnRunConfig(normalized, options)
+        if (config && findModelOption(config.modelId)?.isSelectable === false) throw new Error(MODEL_SELECTION_REQUIRED_MESSAGE)
+        const loaded = resumedThreadById.value[normalized] || (await listLoadedThreads()).includes(normalized)
+        if (!loaded || goalAtAction !== undefined) {
+          const latest = await getThreadGoal(normalized)
+          assertCurrent()
+          if (!sameGoal(latest, expected)) {
+            threadGoalById.value = { ...threadGoalById.value, [normalized]: latest }
+            throw new Error(changed)
+          }
+        }
+        if (!loaded) {
+          if (expected?.status === 'active' && patch.objective && !resuming) {
+            const paused = await setThreadGoal(normalized, { status: 'paused' })
+            expected = { ...expected, status: 'paused' }
+            assertCurrent()
+            if (!sameGoal(paused, expected)) throw new Error(changed)
+            pausedForReplacement = true
+            threadGoalById.value = { ...threadGoalById.value, [normalized]: paused }
+            rememberLocalGoal(normalized, paused)
+            edit?.onPaused?.(paused)
+          }
+          await resumeForGoal(normalized, config)
+          assertCurrent()
+        }
+        if (config) {
+          await updateThreadGoalSettings(normalized, config.modelId, config.reasoningEffort || undefined, {
+            ...config.permissionOverrides, serviceTier: config.serviceTier,
+          })
+          assertCurrent()
+        }
+      }
+      const beforeSet = threadGoalRevisionById.get(normalized)
+      // Capture the position before sending. Notifications for the next turn
+      // can arrive before the RPC response. A retry from home already owns a
+      // real user message and must not append a second, synthetic one.
+      let binding = threadGoalBindings.value[normalized]
+      if (edit?.appendTranscriptItem && patch.objective
+        && !(binding?.objective === patch.objective.trim() && binding.goalCreatedAt === undefined && !binding.appendTranscriptItem)) {
+        binding = createGoalBinding(normalized, patch.objective.trim(), null, true)
+      }
+      const goal = await setThreadGoal(normalized, patch)
+      if (threadGoalMutationRevisionById.get(normalized) !== revision) {
+        if (budgetLimitedResume) throw new Error(changed)
+        return goal
+      }
+      if (threadGoalRevisionById.get(normalized) === beforeSet) {
+        threadGoalById.value = { ...threadGoalById.value, [normalized]: goal }
+      }
+      if (budgetLimitedResume) {
+        // A later notification may have replaced or exhausted the goal before
+        // either RPC returns. Never overwrite that state with an earlier ACK.
+        const confirmedBudgetChange = (): ThreadGoal => {
+          const latest = threadGoalById.value[normalized]
+          if (!latest || latest.threadId !== normalized || latest.createdAt !== goalAtAction.createdAt
+            || latest.objective !== goalAtAction.objective) throw new Error(changed)
+          if (latest.status === 'budgetLimited') throw new Error(GOAL_BUDGET_REACHED_ERROR)
+          if (latest.status === 'usageLimited') throw new Error(GOAL_USAGE_LIMITED_ERROR)
+          if (latest.tokenBudget !== patch.tokenBudget || (latest.status !== 'active' && latest.status !== 'complete')) {
+            throw new Error(GOAL_BUDGET_NOT_UPDATED_ERROR)
+          }
+          return latest
+        }
+        const confirmed = confirmedBudgetChange()
+        rememberLocalGoal(normalized, confirmed)
+        if (!canWakeAfterBudgetChange || confirmed.status !== 'active') return confirmed
+        await resumeAfterBudgetChange(confirmed, revision, selection)
+        return confirmedBudgetChange()
+      }
+      const current = threadGoalById.value[normalized]
+      if (current?.createdAt === goal.createdAt && current.objective === goal.objective && binding?.objective === goal.objective) {
+        const notified = threadGoalBindings.value[normalized]
+        setThreadGoalBinding(normalized, {
+          ...binding,
+          goalCreatedAt: goal.createdAt,
+          knownGoalTurnId: current.status === 'complete' && notified?.goalCreatedAt === goal.createdAt ? notified.knownGoalTurnId : null,
+        })
+      }
+      if (current && sameGoal(current, goal)) rememberLocalGoal(normalized, current)
+      return goal
+    } catch (cause) {
+      lockThreadForActiveWriter(normalized, cause)
+      if (pausedForReplacement) {
+        const reason = cause instanceof Error ? t(cause.message) : t('Failed to update goal')
+        throw new Error(t('The previous goal was paused. The replacement failed: {reason}', { reason }), { cause })
+      }
+      throw cause
+    } finally {
+      if (threadGoalMutationRevisionById.get(normalized) === revision) {
+        threadGoalMutationRevisionById.delete(normalized)
+      }
+    }
+  }
+
+  function clearThreadGoalState(threadIds: Iterable<string>): void {
+    const ids = [...threadIds].map((threadId) => threadId.trim()).filter(Boolean)
+    if (ids.length === 0) return
+    for (const threadId of ids) {
+      // Invalidate a read that may finish after archive/delete.
+      bumpThreadGoalRevision(threadId)
+      rememberLocalGoal(threadId, null)
+      threadGoalMutationRevisionById.delete(threadId)
+      threadGoalReadPromiseById.delete(threadId)
+      setThreadGoalBinding(threadId, null)
+    }
+    threadGoalById.value = omitKeys(threadGoalById.value, new Set(ids))
+    turnTimingByTurnIdByThreadId.value = omitKeys(turnTimingByTurnIdByThreadId.value, new Set(ids))
+    threadGoalLoadingById.value = omitKeys(threadGoalLoadingById.value, new Set(ids))
+    threadGoalErrorById.value = omitKeys(threadGoalErrorById.value, new Set(ids))
+  }
+
+  async function clearThreadGoalForThread(threadId: string): Promise<boolean> {
+    const normalized = threadId.trim()
+    if (writerLocks.value[normalized]) return false
+    const revision = bumpThreadGoalRevision(normalized)
+    threadGoalMutationRevisionById.set(normalized, revision)
+    threadGoalReadPromiseById.delete(normalized)
+    threadGoalLoadingById.value = omitKey(threadGoalLoadingById.value, normalized)
+    try {
+      const cleared = await clearThreadGoal(normalized)
+      if (cleared && threadGoalRevisionById.get(normalized) === revision) {
+        threadGoalById.value = { ...threadGoalById.value, [normalized]: null }
+        rememberLocalGoal(normalized, null)
+        setThreadGoalBinding(normalized, null)
+      }
+      return cleared
+    } catch (cause) {
+      lockThreadForActiveWriter(normalized, cause)
+      throw cause
+    } finally {
+      if (threadGoalMutationRevisionById.get(normalized) === revision) {
+        threadGoalMutationRevisionById.delete(normalized)
+      }
+    }
+  }
+
   function normalizeTurnActivity(activity: TurnActivityState, previous?: TurnActivityState): TurnActivityState {
     const normalizedLabel = sanitizeDisplayText(activity.label) || 'Thinking'
     const incomingDetails = activity.details
       .map((line) => sanitizeDisplayText(line))
       .filter((line) => line.length > 0 && line !== normalizedLabel)
-    const mergedDetails = Array.from(new Set([...(previous?.details ?? []), ...incomingDetails])).slice(-3)
+    const mergedDetails = activity.replaceDetails || previous?.label !== normalizedLabel
+      ? incomingDetails
+      : Array.from(new Set([...(previous?.details ?? []), ...incomingDetails])).slice(-3)
     return {
       label: normalizedLabel,
       details: mergedDetails,
@@ -2991,12 +4180,12 @@ export function useDesktopState() {
   function setTurnErrorForThread(
     threadId: string,
     message: string | null,
-    options: { transient?: boolean } = {},
+    options: Partial<TurnErrorState> = {},
   ): void {
     if (!threadId) return
 
     const previous = turnErrorByThreadId.value[threadId]
-    const normalizedMessage = message ? normalizeMessageText(message) : ''
+    const normalizedMessage = message ? turnErrorBrief(message) : ''
     if (!normalizedMessage) {
       if (previous) {
         turnErrorByThreadId.value = omitKey(turnErrorByThreadId.value, threadId)
@@ -3004,12 +4193,27 @@ export function useDesktopState() {
       return
     }
 
-    const transient = options.transient === true
-    if (previous?.message === normalizedMessage && previous.transient === transient) return
+    const willRetry = options.willRetry === true
+    const transient = willRetry || options.transient === true
+    const turnId = options.turnId?.trim()
+    const itemId = options.itemId?.trim()
+    const additionalDetails = options.additionalDetails?.trim()
+    if (previous?.message === normalizedMessage && previous.transient === transient && previous.willRetry === willRetry
+      && previous.turnId === turnId && previous.itemId === itemId
+      && previous.additionalDetails === additionalDetails
+      && previous.codexErrorInfo === options.codexErrorInfo) return
 
     turnErrorByThreadId.value = {
       ...turnErrorByThreadId.value,
-      [threadId]: { message: normalizedMessage, transient },
+      [threadId]: {
+        message: normalizedMessage,
+        transient,
+        willRetry,
+        ...(turnId ? { turnId } : {}),
+        ...(itemId ? { itemId } : {}),
+        ...(options.codexErrorInfo ? { codexErrorInfo: options.codexErrorInfo } : {}),
+        ...(additionalDetails ? { additionalDetails } : {}),
+      },
     }
   }
 
@@ -3017,6 +4221,19 @@ export function useDesktopState() {
     if (!threadId) return
     if (!turnErrorByThreadId.value[threadId]?.transient) return
     setTurnErrorForThread(threadId, null)
+  }
+
+  function appendTurnErrorMessage(threadId: string, errorState: UiTurnError): void {
+    if (!threadId || errorState.willRetry) return
+    const turnId = errorState.turnId?.trim() || activeTurnIdByThreadId.value[threadId] || ''
+    if (!turnId && !errorState.itemId?.trim()) return
+    const turnIndex = turnId ? turnIndexByTurnIdByThreadId.value[threadId]?.[turnId] : undefined
+    const nextMessage = turnErrorMessage({ ...errorState, ...(turnId ? { turnId } : {}) }, turnIndex)
+    const previous = persistedMessagesByThreadId.value[threadId] ?? []
+    const next = upsertMessage(previous, nextMessage)
+    if (next === previous) return
+    setPersistedMessagesForThread(threadId, next)
+    rememberLiveMessageOrder(threadId, messageOrderKey(nextMessage))
   }
 
   function clearAllTransientTurnErrors(): void {
@@ -3039,8 +4256,23 @@ export function useDesktopState() {
 
   function setPersistedMessagesForThread(threadId: string, nextMessages: UiMessage[]): void {
     const previous = persistedMessagesByThreadId.value[threadId] ?? []
+    const cachedCommands = new Map(
+      [...previous, ...(liveCommandsByThreadId.value[threadId] ?? [])]
+        .filter((message) => message.commandExecution?.terminalInteractions?.length || message.commandExecution?.actions?.length)
+        .map((message) => [transcriptItemKey(message), message]),
+    )
+    nextMessages = nextMessages.map((message) => message.commandExecution ? preserveTerminalInteractions(cachedCommands.get(transcriptItemKey(message)), message) : message)
     const optimisticUserMessages = optimisticUserMessagesByThreadId.value[threadId] ?? []
-    const nextOptimisticUserMessages = removePersistedOptimisticUserMessages(optimisticUserMessages, nextMessages)
+    const nextOptimisticUserMessages = removePersistedOptimisticUserMessages(
+      optimisticUserMessages,
+      nextMessages,
+      liveMessageOrderByThreadId.value[threadId] ?? {},
+      (localId, persistedId) => {
+        rememberLiveMessageOrder(threadId, persistedId, localId)
+        const binding = threadGoalBindings.value[threadId]
+        if (binding?.anchorMessageKey === localId) setThreadGoalBinding(threadId, { ...binding, anchorMessageKey: persistedId })
+      },
+    )
     if (nextOptimisticUserMessages !== optimisticUserMessages) {
       if (nextOptimisticUserMessages.length === 0) {
         optimisticUserMessagesByThreadId.value = omitKey(optimisticUserMessagesByThreadId.value, threadId)
@@ -3065,11 +4297,14 @@ export function useDesktopState() {
     imageUrls: string[],
     skills: Array<{ name: string; path: string }>,
     fileAttachments: FileAttachment[],
+    steerTurnId?: string,
   ): UiMessage {
+    realtimeBatch.flush()
     const persisted = persistedMessagesByThreadId.value[threadId] ?? []
-    const anchorId = persisted.at(-1)?.id ?? ''
+    const anchorId = persisted.length ? transcriptItemKey(persisted[persisted.length - 1]) : ''
+    const id = `optimistic-user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     const nextMessage: UiMessage = {
-      id: `optimistic-user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      id,
       role: 'user',
       text,
       images: imageUrls.length > 0 ? [...imageUrls] : undefined,
@@ -3078,10 +4313,12 @@ export function useDesktopState() {
         ? fileAttachments.map((file) => ({ label: file.label, path: file.path }))
         : undefined,
       messageType: OPTIMISTIC_USER_MESSAGE_TYPE,
+      ...(steerTurnId ? { turnId: steerTurnId, clientId: id } : {}),
       rawPayload: `${OPTIMISTIC_USER_MESSAGE_META_PREFIX}${anchorId}`,
       sentAtIso: new Date().toISOString(),
     }
     const previous = optimisticUserMessagesByThreadId.value[threadId] ?? []
+    if (!steerTurnId) rememberLiveMessageOrder(threadId, messageOrderKey(nextMessage))
     optimisticUserMessagesByThreadId.value = {
       ...optimisticUserMessagesByThreadId.value,
       [threadId]: [...previous, nextMessage],
@@ -3094,6 +4331,8 @@ export function useDesktopState() {
     if (!previous) return
     const next = previous.filter((message) => message.id !== messageId)
     if (next.length === previous.length) return
+    const order = liveMessageOrderByThreadId.value[threadId]
+    if (order) liveMessageOrderByThreadId.value[threadId] = omitKey(order, messageId)
     optimisticUserMessagesByThreadId.value = next.length > 0
       ? {
           ...optimisticUserMessagesByThreadId.value,
@@ -3109,12 +4348,14 @@ export function useDesktopState() {
       ...liveAgentMessagesByThreadId.value,
       [threadId]: nextMessages,
     }
+    pruneLiveMessageOrder(threadId)
   }
 
   function clearLiveAgentMessagesForThread(threadId: string): void {
     if (!threadId) return
     if (!(threadId in liveAgentMessagesByThreadId.value)) return
     liveAgentMessagesByThreadId.value = omitKey(liveAgentMessagesByThreadId.value, threadId)
+    pruneLiveMessageOrder(threadId)
   }
 
   function setLiveFileChangeMessagesForThread(threadId: string, nextMessages: UiMessage[]): void {
@@ -3124,6 +4365,7 @@ export function useDesktopState() {
       ...liveFileChangeMessagesByThreadId.value,
       [threadId]: nextMessages,
     }
+    pruneLiveMessageOrder(threadId)
   }
 
   function setLivePlanMessagesForThread(threadId: string, nextMessages: UiMessage[]): void {
@@ -3134,52 +4376,39 @@ export function useDesktopState() {
       [threadId]: nextMessages,
     }
     saveLivePlanMessagesMap(livePlanMessagesByThreadId.value)
+    pruneLiveMessageOrder(threadId)
   }
 
   function upsertLivePlanMessage(threadId: string, nextMessage: UiMessage): void {
+    rememberLiveMessageOrder(threadId, messageOrderKey(nextMessage))
     const previous = livePlanMessagesByThreadId.value[threadId] ?? []
     const next = upsertMessage(previous, nextMessage)
     setLivePlanMessagesForThread(threadId, next)
   }
 
-  function upsertLiveAgentMessage(threadId: string, nextMessage: UiMessage): void {
+  function upsertLiveAgentMessage(threadId: string, nextMessage: UiMessage, started = false): void {
+    rememberLiveMessageOrder(threadId, messageOrderKey(nextMessage))
     const previous = liveAgentMessagesByThreadId.value[threadId] ?? []
-    const next = upsertMessage(previous, nextMessage)
+    const existing = previous.find((message) => sameTranscriptItem(message, nextMessage))
+      ?? persistedMessagesByThreadId.value[threadId]?.find((message) => sameTranscriptItem(message, nextMessage))
+    const messageWithContext: UiMessage = {
+      ...nextMessage,
+      text: started && existing?.text ? joinStreamSuffix(nextMessage.text, existing.text)
+        : nextMessage.messageType === 'agentMessage.live' ? nextMessage.text || existing?.text || '' : nextMessage.text,
+      turnId: nextMessage.turnId || existing?.turnId,
+      turnIndex: nextMessage.turnIndex ?? existing?.turnIndex,
+      phase: nextMessage.phase ?? existing?.phase,
+      sentAtIso: existing?.sentAtIso ?? nextMessage.sentAtIso,
+    }
+    const next = upsertMessage(previous, preserveToolResult(existing, messageWithContext))
     setLiveAgentMessagesForThread(threadId, next)
   }
 
   function upsertLiveFileChangeMessage(threadId: string, nextMessage: UiMessage): void {
+    rememberLiveMessageOrder(threadId, messageOrderKey(nextMessage))
     const previous = liveFileChangeMessagesByThreadId.value[threadId] ?? []
     const next = upsertMessage(previous, nextMessage)
     setLiveFileChangeMessagesForThread(threadId, next)
-  }
-
-  function setLiveReasoningText(threadId: string, text: string): void {
-    if (!threadId) return
-    const normalized = text.trim()
-    const previous = liveReasoningTextByThreadId.value[threadId] ?? ''
-    if (normalized.length === 0) {
-      if (!previous) return
-      liveReasoningTextByThreadId.value = omitKey(liveReasoningTextByThreadId.value, threadId)
-      return
-    }
-    if (previous === normalized) return
-    liveReasoningTextByThreadId.value = {
-      ...liveReasoningTextByThreadId.value,
-      [threadId]: normalized,
-    }
-  }
-
-  function appendLiveReasoningText(threadId: string, delta: string): void {
-    if (!threadId) return
-    const previous = liveReasoningTextByThreadId.value[threadId] ?? ''
-    setLiveReasoningText(threadId, `${previous}${delta}`)
-  }
-
-  function clearLiveReasoningForThread(threadId: string): void {
-    if (!threadId) return
-    if (!(threadId in liveReasoningTextByThreadId.value)) return
-    liveReasoningTextByThreadId.value = omitKey(liveReasoningTextByThreadId.value, threadId)
   }
 
   function clearLivePlansForThread(threadId: string): void {
@@ -3195,21 +4424,72 @@ export function useDesktopState() {
     liveFileChangeMessagesByThreadId.value = omitKey(liveFileChangeMessagesByThreadId.value, threadId)
   }
 
+  function clearLiveTurnDiffForThread(threadId: string): void {
+    if (!threadId || !(threadId in liveTurnDiffByThreadId.value)) return
+    liveTurnDiffByThreadId.value = omitKey(liveTurnDiffByThreadId.value, threadId)
+  }
+
+  function upsertLiveTurnDiff(update: TurnDiffUpdate): void {
+    const { threadId } = update
+    const message = toTurnDiffMessage(update)
+    rememberLiveMessageOrder(threadId, messageOrderKey(message))
+    const previous = liveTurnDiffByThreadId.value[threadId] ?? []
+    const next = upsertMessage(previous, message)
+    if (next === previous) return
+    liveTurnDiffByThreadId.value = { ...liveTurnDiffByThreadId.value, [threadId]: next }
+  }
+
   function clearCompletedTurnLiveState(threadId: string): void {
     if (!threadId) return
-    clearLivePlansForThread(threadId)
-    clearLiveReasoningForThread(threadId)
-    setTurnActivityForThread(threadId, null)
-    if (threadId === selectedThreadId.value) {
-      activeReasoningItemId = ''
+    for (const key of earlyCommands.keys()) {
+      if (key.startsWith(threadId + '\u0000')) earlyCommands.delete(key)
     }
+    if (compactions.value[threadId]?.turnId) delete compactions.value[threadId]
+    clearReasoningSummariesForThread(threadId)
+    setSnapshotReasoningSummary(threadId, '', '')
+    clearLivePlansForThread(threadId)
+    clearLiveTurnDiffForThread(threadId)
+    setTurnActivityForThread(threadId, null)
     if (liveCommandsByThreadId.value[threadId]) {
       liveCommandsByThreadId.value = omitKey(liveCommandsByThreadId.value, threadId)
+    }
+    if (liveAgentMessagesByThreadId.value[threadId]) {
+      liveAgentMessagesByThreadId.value = omitKey(liveAgentMessagesByThreadId.value, threadId)
+    }
+    if (liveFileChangeMessagesByThreadId.value[threadId]) {
+      liveFileChangeMessagesByThreadId.value = omitKey(liveFileChangeMessagesByThreadId.value, threadId)
     }
     if (activeTurnIdByThreadId.value[threadId]) {
       activeTurnIdByThreadId.value = omitKey(activeTurnIdByThreadId.value, threadId)
     }
+    activeTurnReasoningEffortByThreadId.value = omitKey(activeTurnReasoningEffortByThreadId.value, threadId)
+    activeTurnStartedAtMsByThreadId.value = omitKey(activeTurnStartedAtMsByThreadId.value, threadId)
+    if (liveMessageOrderByThreadId.value[threadId]) {
+      liveMessageOrderByThreadId.value = omitKey(liveMessageOrderByThreadId.value, threadId)
+    }
     clearPendingTurnRequest(threadId)
+  }
+
+  function retainVisibleLiveMessages(threadId: string): void {
+    const live = liveMessagesForThread(threadId)
+    if (live.length === 0) return
+    const previous = persistedMessagesByThreadId.value[threadId] ?? []
+    const combined = mergeLiveMessagesIntoTranscript(threadId, previous, [], live)
+    const parentId = threadContextById.value[threadId]?.parentThreadId || (threadId === selectedThreadId.value
+      ? selectedThread.value?.parentThreadId : threadId === agentThreadId.value ? selectedThreadId.value : undefined)
+    const indices = turnIndexByTurnIdByThreadId.value[threadId] ?? {}
+    const settled = combined.map((message): UiMessage => {
+      const turnIndex = message.turnId ? indices[message.turnId] : undefined
+      if (turnIndex !== undefined && turnIndex !== message.turnIndex) message = { ...message, turnIndex }
+      if (message.messageType === 'agentMessage.live') return { ...message, messageType: 'agentMessage' }
+      if (message.messageType === 'plan.live') {
+        return { ...message, messageType: 'plan', plan: message.plan && { ...message.plan, isStreaming: false } }
+      }
+      return message
+    })
+    const grouped = groupCollaborationMessages(settled, parentId)
+    const summaries = Object.values(turnSummaryByThreadId.value[threadId] ?? {})
+    setPersistedMessagesForThread(threadId, insertTurnSummaryMessages(grouped, summaries))
   }
 
   function normalizePlanStepStatus(value: unknown): UiPlanStep['status'] {
@@ -3261,6 +4541,10 @@ export function useDesktopState() {
       .filter((row) => row.step.length > 0)
 
     if (!threadId || !turnId) return null
+    const planId = `${turnId}:plan`
+    if ((livePlanMessagesByThreadId.value[threadId] ?? []).some((message) => message.id === planId && message.messageType === 'plan')) {
+      return null
+    }
 
     const explanation = readString(params?.explanation).trim()
     const plan: UiPlanData = {
@@ -3273,7 +4557,8 @@ export function useDesktopState() {
     return {
       threadId,
       message: {
-        id: `${turnId}:plan`,
+        id: planId,
+        turnId,
         role: 'assistant',
         text: buildPlanMessageText(plan),
         messageType: 'plan.live',
@@ -3292,6 +4577,7 @@ export function useDesktopState() {
 
     const messageId = `${turnId}:plan`
     const existing = (livePlanMessagesByThreadId.value[threadId] ?? []).find((message) => message.id === messageId)
+    if (existing?.messageType === 'plan') return null
     const nextText = `${existing?.text ?? ''}${delta}`
     const nextPlan: UiPlanData | undefined = existing?.plan
       ? { ...existing.plan, isStreaming: true, presentation: resolveLivePlanPresentation(threadId, existing) }
@@ -3301,10 +4587,46 @@ export function useDesktopState() {
       threadId,
       message: {
         id: messageId,
+        turnId,
         role: 'assistant',
         text: nextText,
         messageType: 'plan.live',
         plan: nextPlan,
+      },
+    }
+  }
+
+  /**
+   * The completed plan item is authoritative. Its text can differ from the
+   * concatenation of item/plan/delta notifications, so replace the streamed
+   * plan with the normalized item rather than appending another card.
+   */
+  function readPlanCompleted(notification: RpcNotification): { threadId: string; message: UiMessage } | null {
+    if (notification.method !== 'item/completed') return null
+    const params = asRecord(notification.params)
+    const item = asRecord(params?.item)
+    if (!item || item.type !== 'plan') return null
+
+    const threadId = extractThreadIdFromNotification(notification)
+    const turnId = readString(params?.turnId) || readString(params?.turn_id)
+    if (!threadId || !turnId) return null
+
+    const normalized = normalizeThreadItemV2(item as unknown as ThreadItem)[0]
+    if (!normalized || normalized.messageType !== 'plan') return null
+
+    const existing = (livePlanMessagesByThreadId.value[threadId] ?? [])
+      .find((message) => message.id === `${turnId}:plan`)
+    const presentation = resolveLivePlanPresentation(threadId, existing)
+    return {
+      threadId,
+      message: {
+        ...normalized,
+        id: `${turnId}:plan`,
+        messageType: 'plan',
+        turnId,
+        ...(normalized.plan
+          ? { plan: { ...normalized.plan, isStreaming: false, presentation } }
+          : {}),
       },
     }
   }
@@ -3478,28 +4800,37 @@ export function useDesktopState() {
     return ''
   }
 
-  function readTurnErrorMessage(notification: RpcNotification): string {
-    if (notification.method !== 'turn/completed') return ''
+  function readTurnErrorState(notification: RpcNotification): UiTurnError | null {
+    if (notification.method !== 'turn/completed') return null
     const params = asRecord(notification.params)
     const turn = asRecord(params?.turn)
-    if (!turn || turn.status !== 'failed') return ''
-    const errorPayload = asRecord(turn.error)
-    return readString(errorPayload?.message)
+    if (!turn || (turn.status !== 'failed' && turn.status !== 'errored')) return null
+    const turnId = readString(turn.id) || readString(params?.turnId)
+    return normalizeTurnError(turn.error, { turnId, willRetry: false })
   }
 
-  function readNotificationErrorState(notification: RpcNotification): { message: string; transient: boolean } | null {
+  function readExplicitErrorTurnId(notification: RpcNotification): string {
+    const params = asRecord(notification.params)
+    return readString(params?.turnId).trim() || readString(params?.turn_id).trim()
+      || readString(asRecord(params?.turn)?.id).trim() || readString(asRecord(params?.error)?.turnId).trim()
+  }
+
+  function readNotificationErrorState(notification: RpcNotification): UiTurnError | null {
     if (notification.method !== 'error') return null
     const params = asRecord(notification.params)
-    const message = (
-      readString(params?.message) ||
-      readString(asRecord(params?.error)?.message)
-    )
-    if (!message) return null
-
-    return {
-      message,
-      transient: params?.willRetry === true,
+    const turnId = readExplicitErrorTurnId(notification)
+      || activeTurnIdByThreadId.value[extractThreadIdFromNotification(notification)] || undefined
+    const payload = params?.error ?? {
+      message: params?.message,
+      codexErrorInfo: params?.codexErrorInfo,
+      additionalDetails: params?.additionalDetails,
+      itemId: params?.itemId,
     }
+    return normalizeTurnError(payload, {
+      turnId,
+      itemId: readString(params?.itemId),
+      willRetry: params?.willRetry === true,
+    })
   }
 
   function normalizeServerRequest(params: unknown): UiServerRequest | null {
@@ -3533,6 +4864,7 @@ export function useDesktopState() {
 
     return {
       id,
+      runtimeId: readString(row.runtimeId) || undefined,
       method,
       threadId,
       turnId,
@@ -3671,6 +5003,8 @@ export function useDesktopState() {
   }
 
   function upsertPendingServerRequest(request: UiServerRequest): void {
+    pendingRequestsRevision += 1
+    if (pendingRequestSnapshotInFlight) pendingRequestSnapshotOverlay.set(String(request.id), request)
     const threadId = request.threadId || GLOBAL_SERVER_REQUEST_SCOPE
     const current = pendingServerRequestsByThreadId.value[threadId] ?? []
     const index = current.findIndex((row) => row.id === request.id)
@@ -3688,10 +5022,13 @@ export function useDesktopState() {
     applyThreadFlags()
   }
 
-  function removePendingServerRequestById(requestId: number): void {
+  function removePendingServerRequestById(requestId: number | string): void {
+    pendingRequestsRevision += 1
+    const normalizedRequestId = String(requestId)
+    if (pendingRequestSnapshotInFlight) pendingRequestSnapshotOverlay.set(normalizedRequestId, null)
     const next: Record<string, UiServerRequest[]> = {}
     for (const [threadId, requests] of Object.entries(pendingServerRequestsByThreadId.value)) {
-      const filtered = requests.filter((request) => request.id !== requestId)
+      const filtered = requests.filter((request) => String(request.id) !== normalizedRequestId)
       if (filtered.length > 0) {
         next[threadId] = filtered
       }
@@ -3714,6 +5051,16 @@ export function useDesktopState() {
     }
 
     pendingServerRequestsByThreadId.value = next
+    applyThreadFlags()
+  }
+
+  function applyPendingRequestSnapshotOverlay(requests: UiServerRequest[]): UiServerRequest[] {
+    const byId = new Map(requests.map((request) => [String(request.id), request]))
+    for (const [id, request] of pendingRequestSnapshotOverlay) {
+      if (request) byId.set(id, request)
+      else byId.delete(id)
+    }
+    return [...byId.values()]
   }
 
   function handleServerRequestNotification(notification: RpcNotification): boolean {
@@ -3724,10 +5071,10 @@ export function useDesktopState() {
       return true
     }
 
-    if (notification.method === 'server/request/resolved') {
+    if (notification.method === 'server/request/resolved' || notification.method === 'serverRequest/resolved') {
       const row = asRecord(notification.params)
-      const id = row?.id
-      if (typeof id === 'number' && Number.isInteger(id)) {
+      const id = row?.requestId ?? row?.id
+      if ((typeof id === 'number' && Number.isInteger(id)) || typeof id === 'string') {
         removePendingServerRequestById(id)
       }
       return true
@@ -3740,11 +5087,163 @@ export function useDesktopState() {
     return value.replace(/\s+/gu, ' ').trim()
   }
 
+  function reasoningSummaryKey(threadId: string, turnId: string, itemId: string, summaryIndex: number): string {
+    return [threadId, turnId, itemId, String(summaryIndex)].join('\u0000')
+  }
+
+  function clearReasoningSummariesForThread(threadId: string): void {
+    const prefix = `${threadId}\u0000`
+    for (const key of reasoningSummaryTextByKey.keys()) {
+      if (key.startsWith(prefix)) reasoningSummaryTextByKey.delete(key)
+    }
+    for (const key of latestReasoningSummaryByTurn.keys()) {
+      if (key.startsWith(prefix)) latestReasoningSummaryByTurn.delete(key)
+    }
+    for (const key of latestReasoningSummaryIndexByTurn.keys()) {
+      if (key.startsWith(prefix)) latestReasoningSummaryIndexByTurn.delete(key)
+    }
+    for (const key of latestReasoningSummaryItemByTurn.keys()) {
+      if (key.startsWith(prefix)) latestReasoningSummaryItemByTurn.delete(key)
+    }
+  }
+
+  function clearReasoningSummaryItem(threadId: string, params: Record<string, unknown> | null): boolean {
+    if (!params) return false
+    const itemId = readString(params.itemId) || readString(asRecord(params.item)?.id)
+    const turnId = readString(params.turnId) || readString(params.turn_id) || activeTurnIdByThreadId.value[threadId] || ''
+    if (!itemId) return false
+    const prefix = reasoningSummaryKey(threadId, turnId, itemId, 0).slice(0, -1)
+    for (const key of reasoningSummaryTextByKey.keys()) {
+      if (key.startsWith(prefix)) reasoningSummaryTextByKey.delete(key)
+    }
+    const turnKey = `${threadId}\u0000${turnId}`
+    if (latestReasoningSummaryItemByTurn.get(turnKey) === itemId) {
+      latestReasoningSummaryByTurn.delete(turnKey)
+      latestReasoningSummaryIndexByTurn.delete(turnKey)
+      latestReasoningSummaryItemByTurn.set(turnKey, CLOSED_REASONING_ITEM)
+      return true
+    }
+    return false
+  }
+
+  function appendPublicReasoningSummary(
+    threadId: string,
+    params: Record<string, unknown>,
+  ): string {
+    const delta = readString(params.delta)
+    const itemId = readString(params.itemId) || 'reasoning'
+    const turnId = readString(params.turnId) || readString(params.turn_id) || activeTurnIdByThreadId.value[threadId] || ''
+    const turnKey = `${threadId}\u0000${turnId}`
+    if (!delta) return latestReasoningSummaryByTurn.get(turnKey) ?? ''
+    const previousItemId = latestReasoningSummaryItemByTurn.get(turnKey)
+    if (previousItemId && previousItemId !== itemId) {
+      return latestReasoningSummaryByTurn.get(turnKey) ?? ''
+    }
+    const summaryIndex = Math.max(0, Math.trunc(readNumber(params.summaryIndex) ?? readNumber(params.summary_index) ?? 0))
+    const key = reasoningSummaryKey(threadId, turnId, itemId, summaryIndex)
+    const accumulated = `${reasoningSummaryTextByKey.get(key) ?? ''}${delta}`
+    reasoningSummaryTextByKey.set(key, accumulated)
+
+    const previousIndex = latestReasoningSummaryIndexByTurn.get(turnKey)
+    if (previousIndex === undefined || summaryIndex >= previousIndex) {
+      latestReasoningSummaryItemByTurn.set(turnKey, itemId)
+      latestReasoningSummaryIndexByTurn.set(turnKey, summaryIndex)
+      const summary = publicReasoningSummary(accumulated)
+      if (summary) latestReasoningSummaryByTurn.set(turnKey, summary)
+    }
+    return latestReasoningSummaryByTurn.get(turnKey) ?? publicReasoningSummary(accumulated)
+  }
+
+  function activateReasoningSummaryItem(threadId: string, params: Record<string, unknown> | null): void {
+    const item = asRecord(params?.item)
+    const itemId = readString(item?.id)
+    const turnId = readString(params?.turnId) || readString(params?.turn_id) || activeTurnIdByThreadId.value[threadId] || ''
+    if (!itemId || !turnId) return
+    const turnKey = `${threadId}\u0000${turnId}`
+    if (latestReasoningSummaryItemByTurn.get(turnKey) === itemId) return
+    const prefix = `${threadId}\u0000${turnId}\u0000`
+    for (const key of reasoningSummaryTextByKey.keys()) {
+      if (key.startsWith(prefix)) reasoningSummaryTextByKey.delete(key)
+    }
+    latestReasoningSummaryItemByTurn.set(turnKey, itemId)
+    latestReasoningSummaryIndexByTurn.delete(turnKey)
+    latestReasoningSummaryByTurn.delete(turnKey)
+  }
+
+  function closeReasoningSummariesForTurn(threadId: string, turnId: string): void {
+    if (!threadId || !turnId) return
+    const turnKey = `${threadId}\u0000${turnId}`
+    if (latestReasoningSummaryItemByTurn.get(turnKey) === CLOSED_REASONING_ITEM) return
+    const prefix = `${threadId}\u0000${turnId}\u0000`
+    for (const key of reasoningSummaryTextByKey.keys()) {
+      if (key.startsWith(prefix)) reasoningSummaryTextByKey.delete(key)
+    }
+    latestReasoningSummaryByTurn.delete(turnKey)
+    latestReasoningSummaryIndexByTurn.delete(turnKey)
+    latestReasoningSummaryItemByTurn.set(turnKey, CLOSED_REASONING_ITEM)
+  }
+
   function readTurnActivity(notification: RpcNotification): { threadId: string; activity: TurnActivityState } | null {
     const threadId = extractThreadIdFromNotification(notification)
     if (!threadId) return null
 
+    if (notification.method === 'hook/started' || notification.method === 'hook/completed') {
+      const params = asRecord(notification.params)
+      const run = asRecord(params?.run)
+      const details = [
+        readString(run?.eventName),
+        readString(run?.handlerType),
+        readString(run?.statusMessage),
+      ].filter((value) => value.length > 0)
+      return {
+        threadId,
+        activity: {
+          label: notification.method === 'hook/started' ? 'Running hook' : 'Hook completed',
+          details,
+        },
+      }
+    }
+
+    if (notification.method === 'model/rerouted') {
+      const params = asRecord(notification.params)
+      const fromModel = readString(params?.fromModel)
+      const toModel = readString(params?.toModel)
+      const reason = readString(params?.reason)
+      return {
+        threadId,
+        activity: {
+          label: 'Model rerouted',
+          details: [fromModel && toModel ? `${fromModel} → ${toModel}` : '', reason].filter(Boolean),
+        },
+      }
+    }
+
+    if (notification.method === 'model/safetyBuffering/updated') {
+      const params = asRecord(notification.params)
+      if (params?.showBufferingUi !== true) return null
+      const reasons = Array.isArray(params?.reasons)
+        ? params.reasons.filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+        : []
+      const useCases = Array.isArray(params?.useCases)
+        ? params.useCases.filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+        : []
+      return {
+        threadId,
+        activity: { label: 'Safety buffering', details: [...reasons, ...useCases] },
+      }
+    }
+
+    if (notification.method === 'model/verification') {
+      const params = asRecord(notification.params)
+      const verifications = Array.isArray(params?.verifications)
+        ? params.verifications.filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+        : []
+      return { threadId, activity: { label: 'Verifying model', details: verifications } }
+    }
+
     if (notification.method === 'turn/started') {
+      clearReasoningSummariesForThread(threadId)
+      setTurnActivityForThread(threadId, null)
       return {
         threadId,
         activity: {
@@ -3759,6 +5258,7 @@ export function useDesktopState() {
       const item = asRecord(params?.item)
       const itemType = readString(item?.type).toLowerCase()
       if (itemType === 'reasoning') {
+        activateReasoningSummaryItem(threadId, params)
         return {
           threadId,
           activity: {
@@ -3766,6 +5266,14 @@ export function useDesktopState() {
             details: [],
           },
         }
+      }
+      const generatingImage = isImageGenerationItem(item)
+      if (generatingImage || ['agentmessage', 'commandexecution', 'filechange', 'mcptoolcall', 'dynamictoolcall', 'websearch'].includes(itemType)) {
+        closeReasoningSummariesForTurn(
+          threadId,
+          readString(params?.turnId) || readString(params?.turn_id) || activeTurnIdByThreadId.value[threadId] || '',
+        )
+        setSnapshotReasoningSummary(threadId, '', '')
       }
       if (itemType === 'agentmessage') {
         return {
@@ -3785,6 +5293,10 @@ export function useDesktopState() {
             details: cmd ? [cmd] : [],
           },
         }
+      }
+      if (generatingImage || itemType === 'mcptoolcall' || itemType === 'dynamictoolcall' || itemType === 'websearch') {
+        const label = itemType === 'websearch' ? 'Searching the web' : 'Calling tool'
+        return { threadId, activity: { label, details: [], replaceDetails: true } }
       }
       if (itemType === 'filechange') {
         const changes = Array.isArray(item?.changes) ? item.changes : []
@@ -3820,21 +5332,37 @@ export function useDesktopState() {
       }
     }
 
-    if (
-      notification.method === 'item/reasoning/summaryTextDelta' ||
-      notification.method === 'item/reasoning/summaryPartAdded' ||
-      notification.method === 'item/reasoning/textDelta'
-    ) {
+    if (notification.method === 'item/mcpToolCall/progress') {
+      const params = asRecord(notification.params)
+      const message = readString(params?.message)
       return {
         threadId,
         activity: {
-          label: 'Thinking',
-          details: [],
+          label: 'Running MCP tool',
+          details: message ? [message] : [],
         },
       }
     }
 
+    if (notification.method === 'item/reasoning/summaryTextDelta' || notification.method === 'item/reasoning/summaryPartAdded') {
+      const params = asRecord(notification.params)
+      if (!params) return null
+      const activeTurnId = activeTurnIdByThreadId.value[threadId]
+      const turnId = readString(params.turnId) || readString(params.turn_id) || activeTurnId || ''
+      const turnKey = `${threadId}\u0000${turnId}`
+      if (latestReasoningSummaryItemByTurn.get(turnKey) === CLOSED_REASONING_ITEM) return null
+      const summary = notification.method === 'item/reasoning/summaryTextDelta'
+        ? appendPublicReasoningSummary(threadId, params)
+        : latestReasoningSummaryByTurn.get(turnKey)
+      return { threadId, activity: { label: summary || 'Thinking', details: [], replaceDetails: true } }
+    }
+
     if (notification.method === 'item/agentMessage/delta') {
+      const params = asRecord(notification.params)
+      closeReasoningSummariesForTurn(
+        threadId,
+        readString(params?.turnId) || readString(params?.turn_id) || activeTurnIdByThreadId.value[threadId] || '',
+      )
       return {
         threadId,
         activity: {
@@ -3845,6 +5373,39 @@ export function useDesktopState() {
     }
 
     return null
+  }
+
+  function readThreadStatusChanged(notification: RpcNotification): { threadId: string; status: UiThreadRuntimeStatus; inProgress: boolean } | null {
+    if (notification.method !== 'thread/status/changed' && notification.method !== 'codes/thread/activity') return null
+    const params = asRecord(notification.params)
+    const threadId = readString(params?.threadId)
+    const status = normalizeThreadStatus(params?.status)
+    // notLoaded describes ownership or availability, not an idle turn. Preserve
+    // the last known progress state and let thread/read reconcile it.
+    if (!threadId || !status || status === 'notLoaded') return null
+    if (status === 'idle') {
+      const previous = threadRuntimeById.value[threadId]
+      // An idle notification can follow turn/completed (including a failure).
+      // Without a new turn it adds no information about that turn's outcome.
+      return { threadId, status: isThreadRunning(previous) ? 'ready' : previous ?? 'idle', inProgress: false }
+    }
+    return { threadId, status, inProgress: isThreadRunning(status) }
+  }
+
+  function applyThreadReadStateChanged(notification: RpcNotification): boolean {
+    if (notification.method !== 'thread/readState/changed') return false
+    const params = asRecord(notification.params)
+    const threadId = readString(params?.threadId)
+    const readState = asRecord(params?.readState)
+    if (!threadId || !readState) return true
+    const hasUnreadPosition = readState.firstUnread !== null && readState.firstUnread !== undefined
+    if (hasUnreadPosition && threadId !== selectedThreadId.value) {
+      markThreadUnreadByEvent(threadId)
+    } else if (!hasUnreadPosition && eventUnreadByThreadId.value[threadId]) {
+      eventUnreadByThreadId.value = omitKey(eventUnreadByThreadId.value, threadId)
+      applyThreadFlags()
+    }
+    return true
   }
 
   function readTurnStartedInfo(notification: RpcNotification): TurnStartedInfo | null {
@@ -3859,21 +5420,27 @@ export function useDesktopState() {
 
     const turnPayload = asRecord(params.turn)
     const turnId =
-      readString(turnPayload?.id) ||
-      readString(params.turnId) ||
+      readString(turnPayload?.id).trim() ||
+      readString(params.turnId).trim() ||
+      readString(params.turn_id).trim() ||
       `${threadId}:unknown`
     if (!turnId) return null
 
     const startedAtMs =
-      parseIsoTimestamp(readString(turnPayload?.startedAt)) ??
-      parseIsoTimestamp(readString(params.startedAt)) ??
+      readTimestampMs(turnPayload?.startedAt) ??
+      readTimestampMs(params.startedAt) ??
       parseIsoTimestamp(notification.atIso) ??
       Date.now()
+    const settings = asRecord(asRecord(turnPayload?.collaborationMode)?.settings)
+    const reasoningEffort = normalizeReasoningEffort(
+      turnPayload?.reasoningEffort ?? turnPayload?.effort ?? params.reasoningEffort ?? params.effort ?? settings?.reasoningEffort ?? settings?.reasoning_effort,
+    )
 
     return {
       threadId,
       turnId,
       startedAtMs,
+      reasoningEffort,
     }
   }
 
@@ -3889,37 +5456,41 @@ export function useDesktopState() {
 
     const turnPayload = asRecord(params.turn)
     const turnId =
-      readString(turnPayload?.id) ||
-      readString(params.turnId) ||
+      readString(turnPayload?.id).trim() ||
+      readString(params.turnId).trim() ||
+      readString(params.turn_id).trim() ||
       `${threadId}:unknown`
     if (!turnId) return null
 
     const completedAtMs =
-      parseIsoTimestamp(readString(turnPayload?.completedAt)) ??
-      parseIsoTimestamp(readString(params.completedAt)) ??
+      readTimestampMs(turnPayload?.completedAt) ??
+      readTimestampMs(params.completedAt) ??
       parseIsoTimestamp(notification.atIso) ??
       Date.now()
 
     const startedAtMs =
-      parseIsoTimestamp(readString(turnPayload?.startedAt)) ??
-      parseIsoTimestamp(readString(params.startedAt)) ??
+      readTimestampMs(turnPayload?.startedAt) ??
+      readTimestampMs(params.startedAt) ??
       undefined
+    const status = readString(turnPayload?.status) || readString(params.status)
 
     return {
       threadId,
       turnId,
       completedAtMs,
       startedAtMs,
+      cancelled: !!status && status !== 'completed',
+      failed: status === 'failed',
+      interrupted: status === 'interrupted' || status === 'aborted',
     }
-  }
-
-  function liveReasoningMessageId(reasoningItemId: string): string {
-    return `${reasoningItemId}:live-reasoning`
   }
 
   function inferNextTurnIndex(threadId: string): number {
     const persisted = persistedMessagesByThreadId.value[threadId] ?? []
     let maxTurnIndex = -1
+    for (const index of Object.values(turnIndexByTurnIdByThreadId.value[threadId] ?? {})) {
+      maxTurnIndex = Math.max(maxTurnIndex, index)
+    }
     for (const message of persisted) {
       if (typeof message.turnIndex === 'number' && Number.isFinite(message.turnIndex)) {
         maxTurnIndex = Math.max(maxTurnIndex, message.turnIndex)
@@ -3958,109 +5529,37 @@ export function useDesktopState() {
     }
   }
 
-  function rebindLiveFileChangeTurnIndices(threadId: string): void {
-    const current = liveFileChangeMessagesByThreadId.value[threadId]
-    if (!current || current.length === 0) return
+  function reconcileTurnIndices(messages: UiMessage[], indices: Record<string, number>, previousIndices?: Record<string, number>): UiMessage[] {
+    const next: UiMessage[] = []
+    for (const message of messages) {
+      const turnId = message.turnId
+      const turnIndex = turnId ? indices[turnId] : undefined
+      if (turnId && turnIndex === undefined && previousIndices?.[turnId] !== undefined) continue
+      next.push(turnIndex !== undefined && turnIndex !== message.turnIndex ? { ...message, turnIndex } : message)
+    }
+    return areMessageArraysEqual(messages, next) ? messages : next
+  }
 
-    const turnIndexByTurnId = turnIndexByTurnIdByThreadId.value[threadId] ?? {}
-    let changed = false
-    const next = current.map((message) => {
-      if (typeof message.turnIndex === 'number' || !message.turnId) {
-        return message
-      }
-      const turnIndex = turnIndexByTurnId[message.turnId]
-      if (typeof turnIndex !== 'number') return message
-      changed = true
-      return { ...message, turnIndex }
-    })
-
-    if (!changed) return
-    liveFileChangeMessagesByThreadId.value = {
-      ...liveFileChangeMessagesByThreadId.value,
-      [threadId]: next,
+  function rebindLiveTurnIndices(threadId: string, previousIndices?: Record<string, number>): void {
+    const indices = turnIndexByTurnIdByThreadId.value[threadId] ?? {}
+    for (const source of [liveAgentMessagesByThreadId, liveCommandsByThreadId, liveFileChangeMessagesByThreadId, livePlanMessagesByThreadId, liveTurnDiffByThreadId]) {
+      const current = source.value[threadId]
+      if (!current?.length) continue
+      const next = reconcileTurnIndices(current, indices, previousIndices)
+      if (next === current) continue
+      source.value[threadId] = next
+      if (source === livePlanMessagesByThreadId) saveLivePlanMessagesMap(source.value)
     }
   }
 
-  function readReasoningStartedItemId(notification: RpcNotification): string {
-    const params = asRecord(notification.params)
-    if (!params) return ''
-
-    if (notification.method === 'item/started') {
-      const item = asRecord(params.item)
-      if (!item || item.type !== 'reasoning') return ''
-      return readString(item.id)
-    }
-
-    return ''
-  }
-
-  function readReasoningDelta(notification: RpcNotification): { messageId: string; delta: string } | null {
-    const params = asRecord(notification.params)
-    if (!params) return null
-
-    // Канонический источник дельт для UI — уже нормализованный item/*.
-    if (notification.method === 'item/reasoning/summaryTextDelta') {
-      const itemId = readString(params.itemId)
-      const delta = readString(params.delta)
-      if (!itemId || !delta) return null
-      return { messageId: liveReasoningMessageId(itemId), delta }
-    }
-
-    // codex also emits the full reasoning-chain stream as item/reasoning/textDelta
-    // (alongside the summary stream). Without handling it, reasoning text the
-    // model streams via this channel is dropped and the UI shows only the
-    // summary, making long thinking phases look like a stall.
-    if (notification.method === 'item/reasoning/textDelta') {
-      const itemId = readString(params.itemId)
-      const delta = readString(params.delta)
-      if (!itemId || !delta) return null
-      return { messageId: liveReasoningMessageId(itemId), delta }
-    }
-
-    return null
-  }
-
-  function readReasoningSectionBreakMessageId(notification: RpcNotification): string {
-    const params = asRecord(notification.params)
-    if (!params) return ''
-
-    // Канонический source для section break — item/*
-    if (notification.method === 'item/reasoning/summaryPartAdded') {
-      const itemId = readString(params.itemId)
-      if (!itemId) return ''
-      return liveReasoningMessageId(itemId)
-    }
-
-    return ''
-  }
-
-  function readReasoningCompletedId(notification: RpcNotification): string {
-    const params = asRecord(notification.params)
-    if (!params) return ''
-
-    if (notification.method === 'item/completed') {
-      const item = asRecord(params.item)
-      if (!item || item.type !== 'reasoning') return ''
-      return liveReasoningMessageId(readString(item.id))
-    }
-
-    return ''
-  }
-
-  function readAgentMessageStartedId(notification: RpcNotification): string {
-    const params = asRecord(notification.params)
-    if (!params) return ''
-
-    if (notification.method === 'item/started') {
-      const item = asRecord(params.item)
-      if (!item || item.type !== 'agentMessage') return ''
-      return readString(item.id)
-    }
-
-    return ''
-  }
-
-  function readAgentMessageDelta(notification: RpcNotification): { messageId: string; delta: string } | null {
+  function readAgentMessageDelta(notification: RpcNotification): {
+    messageId: string
+    delta: string
+    threadId: string
+    turnId: string
+    turnIndex?: number
+    phase?: string
+  } | null {
     const params = asRecord(notification.params)
     if (!params) return null
 
@@ -4069,86 +5568,158 @@ export function useDesktopState() {
       const messageId = readString(params.itemId)
       const delta = readString(params.delta)
       if (!messageId || !delta) return null
-      return { messageId, delta }
+      const threadId = extractThreadIdFromNotification(notification)
+      const turnId = readString(params.turnId)
+        || readString(params.turn_id)
+        || (threadId ? activeTurnIdByThreadId.value[threadId] ?? '' : '')
+      const turnIndex = threadId && turnId
+        ? turnIndexByTurnIdByThreadId.value[threadId]?.[turnId]
+        : undefined
+      const rawPhase = readString(params.phase).trim()
+      return {
+        messageId,
+        delta,
+        threadId,
+        turnId,
+        ...(typeof turnIndex === 'number' ? { turnIndex } : {}),
+        ...(rawPhase ? { phase: rawPhase } : {}),
+      }
     }
 
     return null
   }
 
-  function readAgentMessageCompleted(notification: RpcNotification): UiMessage | null {
+  function readAgentMessageItem(notification: RpcNotification): UiMessage | null {
     const params = asRecord(notification.params)
     if (!params) return null
 
-    if (notification.method === 'item/completed') {
+    if (notification.method === 'item/started' || notification.method === 'item/completed') {
       const item = asRecord(params.item)
       if (!item || item.type !== 'agentMessage') return null
       const id = readString(item.id)
       const text = readString(item.text)
-      if (!id || !text) return null
+      if (!id) return null
+      const threadId = extractThreadIdFromNotification(notification)
+      const turnId = readString(params.turnId)
+        || readString(params.turn_id)
+        || (threadId ? activeTurnIdByThreadId.value[threadId] ?? '' : '')
+      const turnIndex = threadId && turnId
+        ? turnIndexByTurnIdByThreadId.value[threadId]?.[turnId]
+        : undefined
+      const phase = readString(item.phase).trim()
       return {
         id,
         role: 'assistant',
         text,
         messageType: 'agentMessage.live',
+        ...(phase ? { phase } : {}),
+        ...(turnId ? { turnId } : {}),
+        ...(typeof turnIndex === 'number' ? { turnIndex } : {}),
       }
     }
 
     return null
   }
 
-  function toLocalImageUrl(path: string): string {
-    return `/codex-local-image?path=${encodeURIComponent(path)}`
+  function isImageGenerationItem(item: Record<string, unknown> | null): boolean {
+    return item?.type === 'imageGeneration' || item?.type === 'image_generation'
+      || (item?.type === 'imageView' && item.generatedImage === true)
   }
 
-  function toImageGenerationUrl(value: string): string {
-    const trimmed = value.trim()
-    if (!trimmed) return ''
-    if (
-      trimmed.startsWith('data:') ||
-      trimmed.startsWith('http://') ||
-      trimmed.startsWith('https://') ||
-      trimmed.startsWith('/codex-local-image?')
-    ) {
-      return trimmed
+  function stopPendingImageGeneration(threadId: string, turnId: string, outcome: 'completed' | 'failed' | 'interrupted'): void {
+    if (!turnId) return
+    // A turn can finish before its image. Only that provisional interruption
+    // may be replaced by a late terminal event, never a real failure or stop.
+    const status = outcome === 'failed' ? 'failed' : 'interrupted'
+    const ids = new Set<string>()
+    for (const message of messagesForThread(threadId)) {
+      if (message.turnId !== turnId || message.messageType !== 'imageGeneration' || message.toolCall?.status !== 'inProgress') continue
+      if (outcome === 'completed') ids.add(message.id)
+      upsertLiveAgentMessage(threadId, { ...message, toolCall: { ...message.toolCall, status } })
     }
-    const compact = trimmed.replace(/\s+/gu, '')
-    if (!/^[A-Za-z0-9+/]+={0,2}$/u.test(compact)) return ''
-    return `data:image/png;base64,${compact}`
+    if (ids.size) unconfirmedImages.set(threadId, { turnId, ids })
+    else if (outcome !== 'completed') unconfirmedImages.delete(threadId)
   }
 
-  function readCompletedImageView(notification: RpcNotification): UiMessage | null {
-    if (notification.method !== 'item/completed') return null
+  function readRichItemNotification(notification: RpcNotification): UiMessage | null {
+    const patchUpdated = notification.method === 'item/fileChange/patchUpdated'
+    if (!patchUpdated && notification.method !== 'item/started' && notification.method !== 'item/completed') return null
     const params = asRecord(notification.params)
-    const item = asRecord(params?.item)
+    const item = patchUpdated
+      ? { type: 'fileChange', id: readString(params?.itemId), status: 'inProgress', changes: params?.changes }
+      : asRecord(params?.item)
     if (!item) return null
-    const id = readString(item.id)
-    if (!id) return null
-    if (item.type === 'imageView') {
-      const path = readString(item.path)
-      if (!path) return null
-      return {
-        id,
-        role: 'assistant',
-        text: '',
-        images: [toLocalImageUrl(path)],
-        messageType: 'imageView',
+    const itemType = readString(item.type)
+    if (itemType === 'contextCompaction' && notification.method === 'item/started') return null
+    const generation = isImageGenerationItem(item)
+    if ((generation || itemType === 'imageView') && !readString(item.id)) return null
+    if (itemType === 'imageView' && !generation && notification.method !== 'item/completed') return null
+    const knownRichItem = generation || itemType === 'imageView' || itemType === 'fileChange' || itemType === 'mcpToolCall' || itemType === 'dynamicToolCall' || itemType === 'functionCallOutput' || itemType === 'hookPrompt' || itemType === 'sleep' || itemType === 'collabAgentToolCall' || itemType === 'subAgentActivity' || itemType === 'webSearch' || itemType === 'enteredReviewMode' || itemType === 'exitedReviewMode' || itemType === 'contextCompaction'
+    const threadId = extractThreadIdFromNotification(notification)
+    const turnId =
+      readString(params?.turnId) ||
+      readString(params?.turn_id) ||
+      (threadId ? activeTurnIdByThreadId.value[threadId] ?? '' : '')
+    let normalizedItem = item
+    if (generation) {
+      const status = notification.method === 'item/started' ? 'inProgress' : readString(item.status).trim() || 'completed'
+      normalizedItem = { ...item, turnId, status }
+    } else if (itemType === 'sleep') {
+      const sleepEventTimeMs = parseIsoTimestamp(notification.atIso) ?? Date.now()
+      normalizedItem = {
+        ...item,
+        status: notification.method === 'item/completed' ? 'completed' : 'inProgress',
+        ...(notification.method === 'item/completed'
+          ? { completedAtMs: readNumber(item.completedAtMs) ?? sleepEventTimeMs }
+          : { startedAtMs: readNumber(item.startedAtMs) ?? sleepEventTimeMs }),
       }
     }
-    if (item.type !== 'imageGeneration' && item.type !== 'image_generation') return null
-    const result = readString(item.result)
-    const imageUrl = result ? toImageGenerationUrl(result) : ''
-    if (!imageUrl) return null
+    const normalized = normalizeThreadItemV2(normalizedItem as unknown as ThreadItem)[0]
+    if (!normalized || (!knownRichItem && !normalized.isUnhandled)) return null
+    // WebSearchItem has no status field; the notification phase carries it.
+    if (normalized.toolCall?.kind === 'webSearch' && notification.method === 'item/started') {
+      normalized.toolCall.status = 'inProgress'
+    }
+    const turnIndex = threadId && turnId
+      ? turnIndexByTurnIdByThreadId.value[threadId]?.[turnId]
+      : undefined
     return {
-      id,
-      role: 'assistant',
-      text: '',
-      images: [imageUrl],
-      messageType: 'imageView',
-
+      ...normalized,
+      turnId: turnId || undefined,
+      ...(typeof turnIndex === 'number' ? { turnIndex } : {}),
     }
   }
 
-  function readCommandExecutionStarted(notification: RpcNotification): UiMessage | null {
+  function notificationItem(notification: RpcNotification, id: string): Pick<UiMessage, 'id' | 'turnId'> {
+    const params = asRecord(notification.params)
+    const turnId = readString(params?.turnId) || readString(params?.turn_id)
+      || activeTurnIdByThreadId.value[extractThreadIdFromNotification(notification)]
+    return { id, turnId }
+  }
+
+  function commandForNotification(threadId: string, target: Pick<UiMessage, 'id' | 'turnId'>): UiMessage | undefined {
+    return liveCommandsByThreadId.value[threadId]?.find((message) => sameTranscriptItem(message, target))
+      ?? persistedMessagesByThreadId.value[threadId]?.find((message) => sameTranscriptItem(message, target))
+  }
+
+  function richToolForNotification(threadId: string, notification: RpcNotification, id: string): UiMessage | undefined {
+    const target = notificationItem(notification, id)
+    return liveAgentMessagesByThreadId.value[threadId]?.find((message) => sameTranscriptItem(message, target))
+      ?? persistedMessagesByThreadId.value[threadId]?.find((message) => sameTranscriptItem(message, target))
+  }
+
+  function readMcpToolProgress(notification: RpcNotification): { threadId: string; itemId: string; message: string } | null {
+    if (notification.method !== 'item/mcpToolCall/progress') return null
+    const params = asRecord(notification.params)
+    if (!params) return null
+    const threadId = readString(params.threadId)
+    const itemId = readString(params.itemId)
+    const message = readString(params.message)
+    if (!threadId || !itemId || !message.trim()) return null
+    return { threadId, itemId, message }
+  }
+
+  function readCommandExecutionStarted(notification: RpcNotification, existing?: UiMessage): UiMessage | null {
     if (notification.method !== 'item/started') return null
     const params = asRecord(notification.params)
     const item = asRecord(params?.item)
@@ -4157,8 +5728,16 @@ export function useDesktopState() {
     const command = readString(item.command)
     if (!id) return null
     const cwd = typeof item.cwd === 'string' ? item.cwd : null
+    const processId = typeof item.processId === 'string' ? item.processId : null
     const threadId = extractThreadIdFromNotification(notification)
-    const turnId = readString(params?.turnId) || readString(params?.turn_id)
+    const target = notificationItem(notification, id)
+    const early = earlyCommands.get(threadId + '\u0000' + transcriptItemKey(target))
+    if (early) rememberPendingStream(threadId, target)
+    const output = joinStreamSuffix(readString(item.aggregatedOutput), early?.output ?? '')
+    const outputDeferred = item.outputDeferred === true || early?.outputDeferred || existing?.outputDeferred || output.length > LIVE_COMMAND_OUTPUT_LIMIT
+    const aggregatedOutput = output.slice(-LIVE_COMMAND_OUTPUT_LIMIT)
+    if (existing?.commandExecution && existing.commandExecution.aggregatedOutput.length >= aggregatedOutput.length) return null
+    const { turnId } = target
     const turnIndex = threadId && turnId
       ? turnIndexByTurnIdByThreadId.value[threadId]?.[turnId]
       : undefined
@@ -4167,20 +5746,34 @@ export function useDesktopState() {
       role: 'system',
       text: command,
       messageType: 'commandExecution',
-      commandExecution: { command, cwd, status: 'inProgress', aggregatedOutput: '', exitCode: null },
+      ...(outputDeferred ? { outputDeferred: true } : {}),
+      commandExecution: { command, actions: normalizeCommandActions(item.commandActions), cwd, processId, status: 'inProgress', aggregatedOutput, exitCode: null, durationMs: null, terminalInteractions: [] },
       turnId: turnId || undefined,
       turnIndex: typeof turnIndex === 'number' ? turnIndex : undefined,
     }
   }
 
-  function readCommandOutputDelta(notification: RpcNotification): { itemId: string; delta: string } | null {
+  function readCommandOutputDelta(notification: RpcNotification): { itemId: string; delta: string; outputDeferred: boolean } | null {
     if (notification.method !== 'item/commandExecution/outputDelta') return null
     const params = asRecord(notification.params)
     if (!params) return null
     const itemId = readString(params.itemId)
     const delta = readString(params.delta)
-    if (!itemId || !delta) return null
-    return { itemId, delta }
+    const outputDeferred = params.outputDeferred === true
+    if (!itemId || (!delta && !outputDeferred)) return null
+    return { itemId, delta, outputDeferred }
+  }
+
+  function readTerminalInteraction(notification: RpcNotification): { threadId: string; itemId: string; processId: string; stdin: string } | null {
+    if (notification.method !== 'item/commandExecution/terminalInteraction') return null
+    const params = asRecord(notification.params)
+    if (!params) return null
+    const threadId = readString(params.threadId)
+    const itemId = readString(params.itemId)
+    const processId = readString(params.processId)
+    const stdin = readString(params.stdin)
+    if (!threadId || !itemId || !processId || !stdin) return null
+    return { threadId, itemId, processId, stdin }
   }
 
   function readCommandExecutionCompleted(notification: RpcNotification): UiMessage | null {
@@ -4192,13 +5785,25 @@ export function useDesktopState() {
     const command = readString(item.command)
     if (!id) return null
     const cwd = typeof item.cwd === 'string' ? item.cwd : null
+    const processId = typeof item.processId === 'string' ? item.processId : null
     const statusRaw = readString(item.status)
     const status: CommandExecutionData['status'] =
       statusRaw === 'failed' ? 'failed' : statusRaw === 'declined' ? 'declined' : statusRaw === 'interrupted' ? 'interrupted' : 'completed'
-    const aggregatedOutput = typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput : ''
-    const exitCode = typeof item.exitCode === 'number' ? item.exitCode : null
     const threadId = extractThreadIdFromNotification(notification)
-    const turnId = readString(params?.turnId) || readString(params?.turn_id)
+    const target = notificationItem(notification, id)
+    const existing = commandForNotification(threadId, target)
+    const early = earlyCommands.get(threadId + '\u0000' + transcriptItemKey(target))
+    const streamed = existing?.commandExecution?.aggregatedOutput ?? early?.output ?? ''
+    const snapshot = existing && streamSnapshot(threadId, existing)
+    const existingOutput = snapshot?.startsWith(streamed) ? snapshot : streamed
+    const itemOutput = readString(item.aggregatedOutput)
+    const outputDeferred = item.outputDeferred === true || existing?.outputDeferred || early?.outputDeferred
+      || itemOutput.length > LIVE_COMMAND_OUTPUT_LIMIT || (!itemOutput && existingOutput.length > LIVE_COMMAND_OUTPUT_LIMIT)
+    const aggregatedOutput = (!itemOutput || (outputDeferred && existingOutput.length > itemOutput.length)
+      ? existingOutput : itemOutput).slice(-LIVE_COMMAND_OUTPUT_LIMIT)
+    const exitCode = typeof item.exitCode === 'number' ? item.exitCode : null
+    const durationMs = typeof item.durationMs === 'number' && Number.isFinite(item.durationMs) ? Math.max(0, item.durationMs) : null
+    const { turnId } = target
     const turnIndex = threadId && turnId
       ? turnIndexByTurnIdByThreadId.value[threadId]?.[turnId]
       : undefined
@@ -4207,44 +5812,26 @@ export function useDesktopState() {
       role: 'system',
       text: command,
       messageType: 'commandExecution',
-      commandExecution: { command, cwd, status, aggregatedOutput, exitCode },
-      turnId: turnId || undefined,
-      turnIndex: typeof turnIndex === 'number' ? turnIndex : undefined,
-    }
-  }
-
-  function readCompletedFileChange(notification: RpcNotification): UiMessage | null {
-    if (notification.method !== 'item/completed') return null
-    const params = asRecord(notification.params)
-    const item = asRecord(params?.item)
-    if (!item || item.type !== 'fileChange') return null
-    const id = readString(item.id)
-    if (!id) return null
-    const threadId = readString(params?.threadId)
-    const turnId = readString(params?.turnId)
-    const turnIndex = threadId && turnId
-      ? turnIndexByTurnIdByThreadId.value[threadId]?.[turnId]
-      : undefined
-
-    const fileChanges = toUiFileChanges(item.changes)
-    const fileChangeStatus = normalizeFileChangeStatus(item.status)
-    if (fileChanges.length === 0 || fileChangeStatus !== 'completed') return null
-
-    return {
-      id,
-      role: 'system',
-      text: '',
-      messageType: 'fileChange',
-      fileChangeStatus,
-      fileChanges,
+      ...(outputDeferred ? { outputDeferred: true } : {}),
+      commandExecution: { command, actions: normalizeCommandActions(item.commandActions), cwd, processId, status, aggregatedOutput, exitCode, durationMs, terminalInteractions: [] },
       turnId: turnId || undefined,
       turnIndex: typeof turnIndex === 'number' ? turnIndex : undefined,
     }
   }
 
   function upsertLiveCommand(threadId: string, msg: UiMessage): void {
+    rememberLiveMessageOrder(threadId, messageOrderKey(msg))
     const previous = liveCommandsByThreadId.value[threadId] ?? []
-    const next = upsertMessage(previous, msg)
+    const existing = previous.find((message) => sameTranscriptItem(message, msg))
+    const persisted = persistedMessagesByThreadId.value[threadId] ?? []
+    const persistedCommand = !existing ? persisted.find((message) => sameTranscriptItem(message, msg)) : undefined
+    if (persistedCommand) {
+      setPersistedMessagesForThread(threadId, upsertMessage(persisted, preserveTerminalInteractions(persistedCommand, msg)))
+      pruneLiveMessageOrder(threadId)
+      return
+    }
+    const nextMessage = preserveTerminalInteractions(existing, msg)
+    const next = upsertMessage(previous, nextMessage)
     if (next === previous) return
     liveCommandsByThreadId.value = { ...liveCommandsByThreadId.value, [threadId]: next }
   }
@@ -4252,8 +5839,8 @@ export function useDesktopState() {
   function removeLiveCommandsPersistedIn(threadId: string, persistedMessages: UiMessage[]): void {
     const current = liveCommandsByThreadId.value[threadId]
     if (!current || current.length === 0) return
-    const persistedIds = new Set(persistedMessages.map((m) => m.id))
-    const next = current.filter((m) => !persistedIds.has(m.id))
+    const persistedIds = messageKeys(persistedMessages)
+    const next = current.filter((m) => !persistedIds.has(transcriptItemKey(m)))
     if (next.length === current.length) return
     if (next.length === 0) {
       liveCommandsByThreadId.value = omitKey(liveCommandsByThreadId.value, threadId)
@@ -4265,22 +5852,8 @@ export function useDesktopState() {
   function removeLiveFileChangesPersistedIn(threadId: string, persistedMessages: UiMessage[]): void {
     const current = liveFileChangeMessagesByThreadId.value[threadId]
     if (!current || current.length === 0) return
-    const persistedIds = new Set(persistedMessages.map((message) => message.id))
-    const persistedTurnIds = new Set(
-      persistedMessages
-        .filter((message) => message.messageType === 'fileChange' && typeof message.turnId === 'string' && message.turnId.length > 0)
-        .map((message) => message.turnId as string),
-    )
-    const persistedTurnIndices = new Set(
-      persistedMessages
-        .filter((message) => message.messageType === 'fileChange' && typeof message.turnIndex === 'number')
-        .map((message) => message.turnIndex as number),
-    )
-    const next = current.filter((message) => (
-      !persistedIds.has(message.id)
-      && !(message.turnId && persistedTurnIds.has(message.turnId))
-      && !(typeof message.turnIndex === 'number' && persistedTurnIndices.has(message.turnIndex))
-    ))
+    const persistedIds = messageKeys(persistedMessages)
+    const next = current.filter((message) => !persistedIds.has(transcriptItemKey(message)))
     if (next.length === current.length) return
     if (next.length === 0) {
       liveFileChangeMessagesByThreadId.value = omitKey(liveFileChangeMessagesByThreadId.value, threadId)
@@ -4289,29 +5862,272 @@ export function useDesktopState() {
     }
   }
 
-  function isAgentContentEvent(notification: RpcNotification): boolean {
-    if (notification.method === 'item/agentMessage/delta') {
-      return true
+  function turnStateKey(threadId: string, turnId: string): string {
+    return threadId + '\u0000' + turnId
+  }
+
+  function isSettledTurn(threadId: string, turnId: string, confirmedActive = false): boolean {
+    if (!turnId || turnId.endsWith(':unknown')) return false
+    if (lastSettledTurnByThreadId.get(threadId) === turnId || turnSummaryByThreadId.value[threadId]?.[turnId]) return true
+    const timing = turnTimingByTurnIdByThreadId.value[threadId]?.[turnId]
+    if (timing?.status === 'interrupted' && timing.completedAt === null) {
+      return !confirmedActive && !(activeTurnIdByThreadId.value[threadId] === turnId && isThreadRunning(threadRuntimeById.value[threadId]))
     }
+    return !!timing && (timing.completedAt != null || ['completed', 'failed', 'interrupted', 'aborted'].includes(timing.status))
+  }
 
-    const params = asRecord(notification.params)
-    if (!params) return false
+  function isSupersededTurn(threadId: string, turnId: string): boolean {
+    const activeTurnId = activeTurnIdByThreadId.value[threadId]
+    if (!activeTurnId || activeTurnId === turnId) return false
+    const indices = turnIndexByTurnIdByThreadId.value[threadId] ?? {}
+    const turnIndex = indices[turnId]
+    const activeIndex = indices[activeTurnId]
+    // A next turn can publish its first snapshot before turn/started. Keep
+    // that snapshot when its index is unknown or newer; reject only a known
+    // older turn after the active turn has advanced.
+    return typeof turnIndex === 'number' && typeof activeIndex === 'number' && turnIndex < activeIndex
+  }
 
-    if (notification.method === 'item/completed') {
-      const item = asRecord(params.item)
-      return item?.type === 'agentMessage'
+  function pauseTurnChanges(threadId: string): void {
+    const changes = turnChanges.get(threadId)
+    if (!changes) return
+    if (changes.timer !== undefined) window.clearTimeout(changes.timer)
+    changes.timer = undefined
+    if (changes.request) {
+      changes.request.abort()
+      changes.request = undefined
+      changes.dirty++
     }
+  }
 
-    return false
+  function forgetTurnChanges(threadId: string): void {
+    pauseTurnChanges(threadId)
+    turnChanges.delete(threadId)
+  }
+
+  function changesForTurn(threadId: string, turnId: string): TurnChanges {
+    const previous = turnChanges.get(threadId)
+    if (previous?.turnId === turnId) return previous
+    if (previous) forgetTurnChanges(threadId)
+    const changes = { turnId, lastItemId: '', dirty: 0, nextReadAt: 0 }
+    turnChanges.set(threadId, changes)
+    return changes
+  }
+
+  function canReadChanges(threadId: string, changes: TurnChanges): boolean {
+    if (!stopNotificationStream || isRestartingCodexCli.value || turnChanges.get(threadId) !== changes
+      || (threadId !== selectedThreadId.value && threadId !== agentThreadId.value)
+      || (!changes.pageRead && !loadedMessagesByThreadId.value[threadId] && !writerLocks.value[threadId])
+      || loadMessagePromiseByThreadId.has(threadId) || pendingThreadReplacementRefresh.has(threadId)
+      || !isThreadRunning(threadRuntimeById.value[threadId]) || isSettledTurn(threadId, changes.turnId)) return false
+    const activeId = activeTurnIdByThreadId.value[threadId]
+    return activeId ? activeId === changes.turnId : !pendingTurnRequestByThreadId.value[threadId]
+  }
+
+  function scheduleTurnChanges(threadId: string): void {
+    const changes = turnChanges.get(threadId)
+    if (!changes?.dirty || changes.timer !== undefined || changes.request || !canReadChanges(threadId, changes)) return
+    changes.timer = window.setTimeout(() => {
+      changes.timer = undefined
+      if (changes.dirty && canReadChanges(threadId, changes)) void readTurnChanges(threadId, changes)
+    }, Math.max(0, changes.nextReadAt - Date.now()))
+  }
+
+  async function readTurnChanges(threadId: string, changes: TurnChanges): Promise<void> {
+    const { turnId, lastItemId, refreshTextItemId } = changes
+    const request = new AbortController()
+    changes.request = request
+    changes.dirty = 0
+    changes.nextReadAt = Date.now() + EXTERNAL_TURN_READ_INTERVAL_MS
+    try {
+      const rows = persistedMessagesByThreadId.value[threadId] ?? []
+      const refresh = expandCollabEvents(rows.filter(message => message.turnId === turnId))
+        .filter(message => message.commandExecution?.status === 'inProgress' || message.fileChangeStatus === 'inProgress'
+          || message.toolCall?.status === 'inProgress' && !message.toolCall.subAgentActivity)
+        .map(message => message.id)
+      if (refreshTextItemId) refresh.push(refreshTextItemId)
+      const result = await getThreadTurnChanges(threadId, turnId, lastItemId, refresh.slice(-100), request.signal)
+      if (request.signal.aborted || !canReadChanges(threadId, changes)) return
+      if (result.messages.length) mergeTurnChanges(threadId, turnId, result.messages)
+      if (result.refreshTextItemId || result.lastItemId !== lastItemId || result.messages.some(message => message.id === refreshTextItemId)) {
+        changes.refreshTextItemId = result.refreshTextItemId
+      }
+      changes.lastItemId = result.lastItemId
+    } catch {
+      return
+    } finally {
+      if (changes.request === request) {
+        changes.request = undefined
+        scheduleTurnChanges(threadId)
+      }
+    }
+  }
+
+  function mergeTurnChanges(threadId: string, turnId: string, updates: UiMessage[]): void {
+    const previous = persistedMessagesByThreadId.value[threadId] ?? []
+    const merged = expandCollabEvents(previous).slice()
+    const positions = new Map<string, number>()
+    merged.forEach((message, index) => {
+      if (message.turnId === turnId) positions.set(message.id, index)
+    })
+    if (snapshotReasoningSummaryByThreadId.value[threadId]?.turnId === turnId && updates.some(message => !positions.has(message.id))) {
+      setSnapshotReasoningSummary(threadId, '', '')
+    }
+    const turnIndex = turnIndexByTurnIdByThreadId.value[threadId]?.[turnId] ?? inferNextTurnIndex(threadId)
+    setTurnIndexForThread(threadId, turnId, turnIndex)
+    for (const update of updates) {
+      const position = positions.get(update.id) ?? merged.length
+      const existing = merged[position]
+      const message = preserveToolResult(existing, { ...update, turnIndex, sentAtIso: update.sentAtIso ?? existing?.sentAtIso })
+      if (!existing || !areMessageFieldsEqual(existing, message)) merged[position] = message
+      positions.set(update.id, position)
+    }
+    setPersistedMessagesForThread(threadId, merged)
+    removeLiveCommandsPersistedIn(threadId, updates)
+    pruneLiveMessageOrder(threadId)
+  }
+
+  function rememberCompletedItem(threadId: string, turnId: string, itemId: string): void {
+    if (!threadId || !turnId || !itemId) return
+    const key = turnStateKey(threadId, turnId)
+    const ids = completedItemIdsByTurn.get(key) ?? new Set<string>()
+    ids.add(itemId)
+    completedItemIdsByTurn.set(key, ids)
+  }
+
+  function clearCompletedItems(threadId: string, turnId?: string): void {
+    if (turnId) {
+      completedItemIdsByTurn.delete(turnStateKey(threadId, turnId))
+      return
+    }
+    unconfirmedImages.delete(threadId)
+    const prefix = threadId + '\u0000'
+    for (const key of completedItemIdsByTurn.keys()) {
+      if (key.startsWith(prefix)) completedItemIdsByTurn.delete(key)
+    }
+  }
+
+  function canCommitCompletedTurnLocally(threadId: string, turnId: string, cancelled: boolean, manualCompaction?: TurnStartedInfo['manualCompaction']): boolean {
+    if (!threadId || !turnId) return false
+    if (threadId !== selectedThreadId.value && threadId !== agentThreadId.value) return false
+    const live = liveMessagesForThread(threadId).filter((message) => message.turnId === turnId)
+    const completedItems = completedItemIdsByTurn.get(turnStateKey(threadId, turnId))
+    // Lifecycle activity records use a fresh item id for each phase. A started
+    // row therefore remains in the live collection after its matching
+    // completed row arrives. Treat that pair as settled; otherwise a complete
+    // turn would always fall back to a history read even though the local
+    // projection contains the full delegation result.
+    const completedAgentIds = new Set<string>()
+    for (const message of live) {
+      const activity = message.toolCall?.subAgentActivity
+      if (!activity) continue
+      if (activity.kind === 'completed' || activity.kind === 'interrupted' || activity.completedAtMs !== null) {
+        completedAgentIds.add(activity.agentThreadId)
+      }
+    }
+    const unfinished = live.some((message) => (
+      message.commandExecution?.status === 'inProgress' ||
+      message.fileChangeStatus === 'inProgress' ||
+      (message.toolCall?.status === 'inProgress' && !(
+        message.toolCall.subAgentActivity?.kind === 'started' &&
+        completedAgentIds.has(message.toolCall.subAgentActivity.agentThreadId)
+      ))
+    ))
+    if (unfinished) return false
+    const pendingUser = (optimisticUserMessagesByThreadId.value[threadId] ?? [])
+      .some((message) => !message.turnId || message.turnId === turnId)
+    if (pendingUser) return false
+    // A manual compaction has no assistant reply. The completed item and
+    // refreshed context meter together form its entire successful result.
+    if (manualCompaction) {
+      return !cancelled && manualCompaction.receivedUsage && live.length === 1
+        && live[0].toolCall?.kind === 'contextCompaction' && live[0].toolCall.status === 'completed'
+        && completedItems?.has(live[0].id) === true
+    }
+    if (cancelled) return live.length > 0 || Boolean(completedItems?.size)
+    const persisted = (persistedMessagesByThreadId.value[threadId] ?? []).filter(message => message.turnId === turnId)
+    const transcript = mergeLiveMessagesIntoTranscript(threadId, persisted, [], live)
+    const answer = transcript[findFinalAnswerIndex(transcript)]
+    return !!answer && live.some(message => message.id === answer.id && isFinalAnswer(message)
+      && (message.phase === 'final_answer' || completedItems?.has(message.id) === true))
+  }
+
+  function observeSubagentProgress(threadId: string, turnId: string, runtime: UiThreadRuntimeStatus, atMs: number, atIso?: string): void {
+    const status = subagentRuntimeStatus(runtime)
+    if (!status || !threadId || !atMs) return
+    const previous = subagentProgress.value.get(threadId)
+    const target = threadId !== selectedThreadId.value ? agentTargets.value.get(threadId) : undefined
+    if (!target && !previous && threadId !== agentThreadId.value) return
+    const parentId = target ? selectedThreadId.value : previous?.parentId ?? selectedThreadId.value
+    const anchor = target?.anchor ?? previous?.anchor ?? ''
+    const live = atIso !== undefined
+    const received = atIso && parseIsoTimestamp(atIso)
+    if (received && atMs % 1000 === 0 && Math.floor(received / 1000) === atMs / 1000) atMs = received
+    if (previous && (atMs < previous.atMs || (!live && atMs === previous.atMs))) return
+    const wasRunning = previous?.status === 'working' || previous?.status === 'waiting'
+    if (turnId && previous?.turnId === turnId && previous.anchor && previous.anchor !== anchor
+      && !(wasRunning && target?.waiting)) return
+    if (turnId && previous?.turnId && previous.turnId !== turnId) {
+      const indices = turnIndexByTurnIdByThreadId.value[threadId]
+      if (indices?.[turnId] < indices?.[previous.turnId]) return
+      if (live && !isThreadRunning(runtime) && wasRunning) return
+    }
+    if (turnId && isThreadRunning(runtime) && isSettledTurn(threadId, turnId)) return
+    subagentProgress.value.set(threadId, { turnId, status, atMs, live, anchor, parentId })
   }
 
   function applyRealtimeUpdates(notification: RpcNotification): void {
+    if (notification.method === 'codes/thread/itemsChanged') {
+      const params = asRecord(notification.params)
+      const threadId = readString(params?.threadId)
+      const turnId = readString(params?.turnId)
+      const activeId = activeTurnIdByThreadId.value[threadId]
+      const awaitingPage = loadMessagePromiseByThreadId.has(threadId) || (!loadedMessagesByThreadId.value[threadId]
+        && (threadId === selectedThreadId.value || threadId === agentThreadId.value))
+      if (!threadId || !turnId || (activeId && activeId !== turnId) || isSettledTurn(threadId, turnId)
+        || (!isThreadRunning(threadRuntimeById.value[threadId]) && !awaitingPage)) return
+      changesForTurn(threadId, turnId).dirty++
+      scheduleTurnChanges(threadId)
+      return
+    }
+    if (notification.method === 'thread/settings/updated') {
+      receiveThreadPermissionSettings(notification.params)
+      const params = asRecord(notification.params)
+      const threadId = readString(params?.threadId)
+      const tier = asRecord(params?.threadSettings)?.serviceTier
+      if (threadId && tier !== undefined) observeThreadSpeed(threadId, tier === 'fast' ? 'fast' : 'standard')
+      return
+    }
     if (handleServerRequestNotification(notification)) {
       return
     }
 
-    if (notification.method === 'account/rateLimits/updated') {
-      scheduleRateLimitRefresh()
+    const goalNotification = parseThreadGoalNotification(notification)
+    if (goalNotification) {
+      if (goalNotification.goal?.status !== 'active') rememberLocalGoal(goalNotification.threadId, null)
+      if (!goalNotification.goal) setThreadGoalBinding(goalNotification.threadId, null)
+      bumpThreadGoalRevision(goalNotification.threadId)
+      threadGoalReadPromiseById.delete(goalNotification.threadId)
+      threadGoalById.value = { ...threadGoalById.value, [goalNotification.threadId]: goalNotification.goal }
+      if (goalNotification.goal) {
+        const binding = threadGoalBindings.value[goalNotification.threadId]
+        if (binding && binding.objective === goalNotification.goal.objective
+          && (binding.goalCreatedAt === undefined || binding.goalCreatedAt === goalNotification.goal.createdAt)
+          && (binding.goalCreatedAt === undefined || (goalNotification.goal.status === 'complete' && goalNotification.turnId))) {
+          setThreadGoalBinding(goalNotification.threadId, {
+            ...binding,
+            goalCreatedAt: goalNotification.goal.createdAt,
+            knownGoalTurnId: goalNotification.goal.status === 'complete' ? goalNotification.turnId : null,
+          })
+        } else if (binding?.goalCreatedAt && binding.goalCreatedAt !== goalNotification.goal.createdAt) {
+          setThreadGoalBinding(goalNotification.threadId, null)
+        }
+      }
+      threadGoalLoadingById.value = omitKey(threadGoalLoadingById.value, goalNotification.threadId)
+      const nextErrors = { ...threadGoalErrorById.value }
+      delete nextErrors[goalNotification.threadId]
+      threadGoalErrorById.value = nextErrors
+      return
     }
 
     if (notification.method === 'thread/name/updated') {
@@ -4326,63 +6142,397 @@ export function useDesktopState() {
     }
 
     if (notification.method === 'account/rateLimits/updated') {
-      setCodexRateLimit(pickCodexRateLimitSnapshot(notification.params))
+      const snapshot = pickCodexRateLimitSnapshot(notification.params)
+      if (snapshot) {
+        rateLimitRefreshPromise = null
+        setCodexRateLimit(snapshot)
+      }
       return
     }
 
     const tokenUsageUpdate = readThreadTokenUsageUpdate(notification)
     if (tokenUsageUpdate) {
+      const started = pendingTurnStartsById.get(readString(asRecord(notification.params)?.turnId))
+      if (started?.manualCompaction && started.threadId === tokenUsageUpdate.threadId) started.manualCompaction.receivedUsage = true
+      liveTokenUsageThreadIds.add(tokenUsageUpdate.threadId)
       setThreadTokenUsage(tokenUsageUpdate.threadId, tokenUsageUpdate.usage)
       return
     }
 
-    const turnActivity = readTurnActivity(notification)
-    if (turnActivity) {
-      setTurnActivityForThread(turnActivity.threadId, turnActivity.activity)
+    const threadStatus = readThreadStatusChanged(notification)
+    if (threadStatus) {
+      const { threadId, inProgress, status } = threadStatus
+      const external = notification.method === 'codes/thread/activity' ? asRecord(notification.params) : null
+      const turnId = readString(external?.turnId)
+      const activeId = activeTurnIdByThreadId.value[threadId]
+      const wasRunning = isThreadRunning(threadRuntimeById.value[threadId])
+      if (external?.newThread === true) {
+        pendingThreadsRefresh = true
+        scheduleNotificationSync()
+      }
+      if (external && !inProgress && activeId && turnId !== activeId) return
+      if (external && turnId && (pendingIdleTurns.value.get(threadId)?.turnId === turnId
+        || (inProgress ? isSettledTurn(threadId, turnId, true) : lastSettledTurnByThreadId.get(threadId) === turnId))) return
+      observeWriterProgress(threadId, inProgress)
+      if (inProgress || normalizeThreadStatus(asRecord(notification.params)?.status) === 'error' || wasRunning) {
+        observeSubagentProgress(threadId, turnId || readString(asRecord(notification.params)?.turnId) || activeId || '', status,
+          readNumber(external?.activeTurnStartedAtMs) ?? parseIsoTimestamp(notification.atIso) ?? Date.now(), notification.atIso ?? '')
+      }
+      setThreadRuntimeStatus(threadId, status, { preserveLive: true })
+      if (inProgress && turnId) {
+        changesForTurn(threadId, turnId).external = true
+        const request = loadMessagePromiseByThreadId.get(threadId)
+        if (request) externalTurnDuringRead.set(request, turnId)
+        updateActiveTurnMetadata(threadId, turnId, normalizeReasoningEffort(external?.activeTurnReasoningEffort), readNumber(external?.activeTurnStartedAtMs))
+        scheduleTurnChanges(threadId)
+        if (external?.activeTurnReasoningSummary) {
+          setSnapshotReasoningSummary(threadId, turnId, readString(external.activeTurnReasoningSummary))
+        }
+      } else if (!inProgress) {
+        forgetTurnChanges(threadId)
+        // A cold thread/resume emits idle before /compact can be sent.
+        if (wasRunning || compactions.value[threadId]?.turnId
+          || normalizeThreadStatus(asRecord(notification.params)?.status) === 'error') delete compactions.value[threadId]
+        persistentSleepByThreadId.value = omitKey(persistentSleepByThreadId.value, threadId)
+        setTurnActivityForThread(threadId, null)
+        updateActiveTurnMetadata(threadId, '', '', null)
+        if (wasRunning || turnId) {
+          markThreadUnreadByEvent(threadId)
+          // idle releases the composer immediately, but is not a turn result.
+          // Let a local stream finish before falling back to its latest page.
+          if (!external && status === 'ready' && activeId && !activeId.endsWith(':unknown')
+            && (threadId === selectedThreadId.value || threadId === agentThreadId.value || loadedMessagesByThreadId.value[threadId])
+            && (pendingTurnStartsById.get(activeId)?.threadId === threadId
+              || completedItemIdsByTurn.has(turnStateKey(threadId, activeId)) || liveMessagesForThread(threadId).some(item => item.turnId === activeId))) {
+            waitForTurnCompletion(threadId, activeId)
+          } else queueTranscriptRefresh(threadId, turnId || activeId)
+        }
+      }
     }
 
-    const notificationThreadId = extractThreadIdFromNotification(notification)
-    const notificationErrorState = readNotificationErrorState(notification)
-    if (!notificationErrorState && notificationThreadId) {
-      clearTransientTurnErrorForThread(notificationThreadId)
+    if (applyThreadReadStateChanged(notification)) return
+
+    const lifecycleThreadId = extractThreadIdFromNotification(notification)
+    if (notification.method === 'thread/closed'
+      || (notification.method === 'thread/status/changed' && normalizeThreadStatus(asRecord(notification.params)?.status) === 'notLoaded')) {
+      markThreadNeedsResume(lifecycleThreadId)
+    }
+    if (notification.method === 'thread/deleted' || notification.method === 'thread/archived') {
+      if (lifecycleThreadId) {
+        removeThreadIdsFromLoadedLists([lifecycleThreadId], notification.method === 'thread/archived')
+      }
+      return
+    }
+    if (notification.method === 'thread/unarchived' || notification.method === 'thread/started') {
+      if (notification.method === 'thread/started' && applyStartedThread(notification)) return
+      pendingThreadsRefresh = true
+      scheduleNotificationSync()
+    }
+    if (notification.method === 'thread/queue/changed' && lifecycleThreadId) {
+      const snapshot = asRecord(notification.params)?.queue
+      const queue = Array.isArray(snapshot)
+        ? snapshot.map((item) => ({ ...(item as Record<string, unknown>) } as unknown as QueuedMessage))
+        : null
+      if (queue) {
+        setThreadQueue(lifecycleThreadId, queue)
+      } else {
+        scheduleQueueStateRefresh()
+      }
+      return
+    }
+    if (lifecycleThreadId && (notification.method === 'thread/compacted' || notification.method === 'thread/reverted')) {
+      const turnId = readString(asRecord(notification.params)?.turnId)
+      if (!turnId || compactions.value[lifecycleThreadId]?.turnId === turnId) delete compactions.value[lifecycleThreadId]
+      if (notification.method === 'thread/reverted') {
+        setThreadTokenUsage(lifecycleThreadId, null)
+        pendingThreadReplacementRefresh.add(lifecycleThreadId)
+        threadProgressRevisionById.set(lifecycleThreadId, ++nextThreadProgressRevision)
+      }
+      queueTranscriptRefresh(lifecycleThreadId)
     }
 
     const startedTurn = readTurnStartedInfo(notification)
     if (startedTurn) {
-      pendingTurnStartsById.set(startedTurn.turnId, startedTurn)
-      setTurnIndexForThread(startedTurn.threadId, startedTurn.turnId, inferNextTurnIndex(startedTurn.threadId))
-      activeTurnIdByThreadId.value = {
-        ...activeTurnIdByThreadId.value,
-        [startedTurn.threadId]: startedTurn.turnId,
+      const { threadId, turnId } = startedTurn
+      const current = activeTurnIdByThreadId.value[threadId]
+      if (isSettledTurn(threadId, turnId) || pendingIdleTurns.value.get(threadId)?.turnId === turnId) return
+      if (current && !current.endsWith(':unknown') && turnId.endsWith(':unknown')) return
+      if (current === turnId && (pendingTurnStartsById.get(turnId)?.threadId === threadId
+        || liveMessagesForThread(threadId).some((message) => message.turnId === turnId))) return
+      const compact = compactions.value[threadId]
+      if (compact) {
+        if (compact.turnId && compact.turnId !== turnId && !compact.turnId.endsWith(':unknown')) delete compactions.value[threadId]
+        else {
+          compact.turnId = turnId
+          if (compact.manual) startedTurn.manualCompaction = { receivedUsage: false }
+        }
       }
+    }
+
+    const eventParams = asRecord(notification.params)
+    const activeId = activeTurnIdByThreadId.value[lifecycleThreadId]
+    const eventTurnId = readString(asRecord(eventParams?.turn)?.id) || readString(eventParams?.turnId) || readString(eventParams?.turn_id)
+    const settled = isSettledTurn(lifecycleThreadId, eventTurnId)
+    const closingTurn = pendingIdleTurns.value.get(lifecycleThreadId)?.turnId
+    const ownsActivity = !!startedTurn || !eventTurnId
+      || (!settled && eventTurnId !== closingTurn && (!activeId || activeId.endsWith(':unknown') || eventTurnId === activeId))
+    const trackTranscript = lifecycleThreadId === selectedThreadId.value || lifecycleThreadId === agentThreadId.value
+      || ((ownsActivity && !!activeId || !!closingTurn && closingTurn === eventTurnId)
+        && (loadedMessagesByThreadId.value[lifecycleThreadId] || loadMessagePromiseByThreadId.has(lifecycleThreadId)))
+    if (notification.method === 'item/completed' && isImageGenerationItem(asRecord(eventParams?.item))) {
+      if (activeId && eventTurnId && activeId !== eventTurnId && !activeId.endsWith(':unknown')) return
+      const pending = unconfirmedImages.get(lifecycleThreadId)
+      if (settled || pending) {
+        const itemId = readString(asRecord(eventParams?.item)?.id)
+        if (!pending || pending.turnId !== eventTurnId || !pending.ids.has(itemId)) return
+        const messages = persistedMessagesByThreadId.value[lifecycleThreadId] ?? []
+        const previous = messages.find(message => message.turnId === eventTurnId && message.id === itemId)
+        if (previous?.messageType !== 'imageGeneration' || previous.toolCall?.status !== 'interrupted') return
+        const result = readRichItemNotification(notification)
+        if (!result || (!result.generatedImage && !result.generatedImageRef
+          && result.toolCall?.status !== 'failed' && result.toolCall?.status !== 'interrupted')) return
+        pending.ids.delete(itemId)
+        if (!pending.ids.size) unconfirmedImages.delete(lifecycleThreadId)
+        setPersistedMessagesForThread(lifecycleThreadId, upsertMessage(messages, { ...result, sentAtIso: previous.sentAtIso }))
+        return
+      }
+    }
+    let previousCommand: UiMessage | undefined
+    const fileProgress = notification.method === 'item/fileChange/patchUpdated' || notification.method === 'item/fileChange/outputDelta'
+    if (fileProgress || notification.method === 'item/started' || notification.method === 'item/agentMessage/delta'
+      || notification.method === 'item/commandExecution/outputDelta' || notification.method === 'item/mcpToolCall/progress') {
+      const item = asRecord(eventParams?.item)
+      const itemId = readString(item?.id) || readString(eventParams?.itemId)
+      const turnId = eventTurnId || activeId
+      if (turnId && completedItemIdsByTurn.get(turnStateKey(lifecycleThreadId, turnId))?.has(itemId)) return
+      if (settled && (notification.method === 'item/agentMessage/delta' || item?.type === 'agentMessage')) return
+      if (notification.method === 'item/commandExecution/outputDelta' || item?.type === 'commandExecution') {
+        previousCommand = commandForNotification(lifecycleThreadId, { id: itemId, turnId })
+        if (previousCommand?.commandExecution && previousCommand.commandExecution.status !== 'inProgress') return
+      }
+      const generation = isImageGenerationItem(item)
+      if (generation && (settled || !itemId)) return
+      if (generation || notification.method === 'item/mcpToolCall/progress' || item?.type === 'mcpToolCall' || item?.type === 'dynamicToolCall') {
+        const previous = richToolForNotification(lifecycleThreadId, notification, itemId)
+        if (previous?.toolCall && previous.toolCall.status !== 'inProgress') return
+      }
+      if (fileProgress || item?.type === 'fileChange') {
+        if (settled || !itemId) return
+        const target = { id: itemId, turnId }
+        const previous = liveFileChangeMessagesByThreadId.value[lifecycleThreadId]?.find(message => sameTranscriptItem(message, target))
+          ?? persistedMessagesByThreadId.value[lifecycleThreadId]?.find(message => sameTranscriptItem(message, target))
+        if (previous?.fileChangeStatus && (previous.fileChangeStatus !== 'inProgress' || notification.method === 'item/started')) return
+      }
+    }
+
+    const turnActivity = ownsActivity ? readTurnActivity(notification) : null
+    if (turnActivity) {
+      setTurnActivityForThread(turnActivity.threadId, turnActivity.activity)
+    }
+
+    if (notification.method === 'item/started' || notification.method === 'item/completed') {
+      const params = asRecord(notification.params)
+      const item = asRecord(params?.item)
+      const threadId = extractThreadIdFromNotification(notification)
+      const current = activeTurnIdByThreadId.value[threadId]
+      if (ownsActivity && notification.method === 'item/started' && isThreadRunning(threadRuntimeById.value[threadId])
+        && (!current || current.endsWith(':unknown'))) {
+        const id = readString(params?.turnId).trim() || readString(params?.turn_id).trim()
+        if (id && !id.endsWith(':unknown')) {
+          const started = current ? pendingTurnStartsById.get(current) : undefined
+          if (started) {
+            pendingTurnStartsById.delete(current)
+            pendingTurnStartsById.set(id, { ...started, turnId: id })
+          }
+          updateActiveTurnMetadata(threadId, id, started?.reasoningEffort ?? '', started?.startedAtMs ?? null)
+          clearTransientTurnErrorForThread(threadId)
+        }
+      }
+      if (ownsActivity && threadId && item?.type === 'contextCompaction') {
+        const turnId = eventTurnId || activeTurnIdByThreadId.value[threadId] || ''
+        const itemId = readString(item.id)
+        const currentCompaction = compactions.value[threadId]
+        if (notification.method === 'item/started') {
+          if (turnId && (lastSettledTurnByThreadId.get(threadId) === turnId
+            || (current && current !== turnId && !current.endsWith(':unknown'))
+            || completedItemIdsByTurn.get(turnStateKey(threadId, turnId))?.has(itemId))) return
+          if (turnId && !current) {
+            setThreadInProgress(threadId, true)
+            updateActiveTurnMetadata(threadId, turnId, '', readNumber(item.startedAtMs))
+          }
+          compactions.value[threadId] = {
+            manual: currentCompaction?.manual ?? false, turnId, itemId,
+            startedAtMs: readNumber(item.startedAtMs) ?? currentCompaction?.startedAtMs ?? Date.now(),
+          }
+        } else if (currentCompaction && (!currentCompaction.turnId || currentCompaction.turnId === turnId)
+          && (!currentCompaction.itemId || currentCompaction.itemId === itemId)) {
+          delete compactions.value[threadId]
+        }
+      }
+      if (ownsActivity && threadId && item?.type === 'sleep') {
+        const itemId = readString(item.id)
+        const turnId = readString(params?.turnId) || readString(params?.turn_id) || activeTurnIdByThreadId.value[threadId] || ''
+        if (notification.method === 'item/started' && itemId && turnId) {
+          persistentSleepByThreadId.value = {
+            ...persistentSleepByThreadId.value,
+            [threadId]: {
+              itemId,
+              turnId,
+              startedAtMs: parseIsoTimestamp(notification.atIso) ?? Date.now(),
+              durationMs: Math.max(0, readNumber(item.durationMs) ?? 0),
+            },
+          }
+        } else if (persistentSleepByThreadId.value[threadId]?.itemId === itemId) {
+          persistentSleepByThreadId.value = omitKey(persistentSleepByThreadId.value, threadId)
+        }
+      } else if (ownsActivity && notification.method === 'item/started' && threadId) {
+        persistentSleepByThreadId.value = omitKey(persistentSleepByThreadId.value, threadId)
+      }
+      if (threadId && item?.type === 'userMessage' && readString(item.id)) {
+        const turnId = readString(params?.turnId) || readString(params?.turn_id) || activeTurnIdByThreadId.value[threadId]
+        const turnIndex = turnId ? turnIndexByTurnIdByThreadId.value[threadId]?.[turnId] : undefined
+        const messages = normalizeThreadItemV2(item as unknown as ThreadItem)
+        const previous = persistedMessagesByThreadId.value[threadId] ?? []
+        let persisted = previous
+        for (const message of messages) persisted = upsertMessage(persisted, { ...message, turnId, turnIndex })
+        setPersistedMessagesForThread(threadId, persisted)
+        for (const message of persisted.slice(previous.length)) rememberLiveMessageOrder(threadId, messageOrderKey(message))
+        markThreadMessagesPersisted(threadId, messages)
+        return
+      }
+    }
+
+    if (notification.method === 'item/completed') {
+      const params = asRecord(notification.params)
+      const item = asRecord(params?.item)
+      const turnId = readString(params?.turnId) || readString(params?.turn_id) || activeTurnIdByThreadId.value[lifecycleThreadId]
+      if (trackTranscript) {
+        rememberCompletedItem(lifecycleThreadId, turnId, readString(item?.id))
+      }
+      if (ownsActivity && readString(item?.type).toLowerCase() === 'reasoning') {
+        const reasoningThreadId = extractThreadIdFromNotification(notification)
+        const wasLatest = clearReasoningSummaryItem(reasoningThreadId, {
+          ...params,
+          itemId: readString(item?.id),
+        })
+        if (wasLatest) {
+          setTurnActivityForThread(reasoningThreadId, { label: 'Thinking', details: [], replaceDetails: true })
+        }
+      }
+    }
+
+    const notificationThreadId = extractThreadIdFromNotification(notification)
+    const notificationErrorState = readNotificationErrorState(notification)
+    if (notificationErrorState && lockThreadForActiveWriter(notificationThreadId, notificationErrorState.message)) return
+    const activeErrorTurnId = activeTurnIdByThreadId.value[notificationThreadId] ?? ''
+    const staleErrorTurn = Boolean(notificationErrorState?.turnId && (
+      (activeErrorTurnId && !activeErrorTurnId.endsWith(':unknown') && activeErrorTurnId !== notificationErrorState.turnId)
+      || (!activeErrorTurnId && lastSettledTurnByThreadId.get(notificationThreadId) === notificationErrorState.turnId)
+    ))
+    if (notificationErrorState && staleErrorTurn) {
+      if (!notificationErrorState.willRetry) appendTurnErrorMessage(notificationThreadId, notificationErrorState)
+      return
+    }
+    const resumedTurnOutput = notification.method === 'item/started'
+      || notification.method === 'item/completed'
+      || notification.method === 'item/agentMessage/delta'
+      || notification.method === 'turn/completed'
+    if (ownsActivity && !notificationErrorState && resumedTurnOutput && notificationThreadId) {
+      clearTransientTurnErrorForThread(notificationThreadId)
+    }
+
+    if (startedTurn) {
+      clearCompletedItems(startedTurn.threadId)
+      observeWriterProgress(startedTurn.threadId, true)
+      persistentSleepByThreadId.value = omitKey(persistentSleepByThreadId.value, startedTurn.threadId)
+      retainVisibleLiveMessages(startedTurn.threadId)
+      pendingTurnStartsById.set(startedTurn.turnId, startedTurn)
+      if (threadGoalById.value[startedTurn.threadId] || threadGoalMutationRevisionById.has(startedTurn.threadId)) {
+        const timings = turnTimingByTurnIdByThreadId.value[startedTurn.threadId] ??= {}
+        timings[startedTurn.turnId] = {
+          startedAt: Math.floor(startedTurn.startedAtMs / 1000), completedAt: null, status: 'inProgress',
+        }
+      }
+      if (typeof turnIndexByTurnIdByThreadId.value[startedTurn.threadId]?.[startedTurn.turnId] !== 'number') {
+        setTurnIndexForThread(startedTurn.threadId, startedTurn.turnId, inferNextTurnIndex(startedTurn.threadId))
+      }
+      const pending = pendingTurnRequestByThreadId.value[startedTurn.threadId]
+      if ((pending?.turnId && pending.turnId !== startedTurn.turnId)
+        || (pending?.retryOfTurnId && !pending.awaitingReceipt && !pending.turnId && pending.retryOfTurnId !== startedTurn.turnId)) {
+        clearPendingTurnRequest(startedTurn.threadId, pending.requestId)
+      }
+      const submittedEffort = pending && (!pending.turnId || pending.turnId === startedTurn.turnId)
+        ? pending.effort : ''
+      updateActiveTurnMetadata(
+        startedTurn.threadId,
+        startedTurn.turnId,
+        startedTurn.reasoningEffort || submittedEffort,
+        startedTurn.startedAtMs,
+      )
       maybeUnblockInterruptForActiveTurn(startedTurn.threadId, startedTurn.turnId)
       clearLivePlansForThread(startedTurn.threadId)
       clearLiveFileChangesForThread(startedTurn.threadId)
+      clearLiveTurnDiffForThread(startedTurn.threadId)
+      clearLiveAgentMessagesForThread(startedTurn.threadId)
+      if (liveCommandsByThreadId.value[startedTurn.threadId]) {
+        liveCommandsByThreadId.value = omitKey(liveCommandsByThreadId.value, startedTurn.threadId)
+      }
+      pruneLiveMessageOrder(startedTurn.threadId)
       setTurnErrorForThread(startedTurn.threadId, null)
       setTurnActivityForThread(startedTurn.threadId, {
         label: turnActivityByThreadId.value[startedTurn.threadId]?.label ?? 'Thinking',
         details: turnActivityByThreadId.value[startedTurn.threadId]?.details ?? [],
         startedAtMs: startedTurn.startedAtMs,
       })
-      setThreadInProgress(startedTurn.threadId, true)
-      scheduleQueueStateRefresh(startedTurn.threadId)
+      setThreadRuntimeStatus(startedTurn.threadId, 'working')
+      observeSubagentProgress(startedTurn.threadId, startedTurn.turnId, 'working', startedTurn.startedAtMs, notification.atIso ?? '')
       if (eventUnreadByThreadId.value[startedTurn.threadId]) {
         eventUnreadByThreadId.value = omitKey(eventUnreadByThreadId.value, startedTurn.threadId)
       }
     }
 
     const completedTurn = readTurnCompletedInfo(notification)
-    const turnErrorMessage = readTurnErrorMessage(notification)
+    const turnError = readTurnErrorState(notification)
+    const turnErrorMessage = turnError?.message ?? ''
     const completedThreadId = completedTurn?.threadId ?? extractThreadIdFromNotification(notification)
-    const completedThreadModelId = completedThreadId ? readModelIdForThread(completedThreadId) : ''
-    const shouldRetryWithFallback =
-      Boolean(completedThreadId) &&
-      Boolean(turnErrorMessage) &&
-      completedThreadModelId !== MODEL_FALLBACK_ID &&
-      isUnsupportedChatGptModelError(new Error(turnErrorMessage))
     if (completedTurn) {
-      const pendingTurnRequest = pendingTurnRequestByThreadId.value[completedTurn.threadId]
+      const compact = compactions.value[completedTurn.threadId]
+      if (compact?.turnId === completedTurn.turnId) delete compactions.value[completedTurn.threadId]
+      const manualInterruption = manualInterruptByThreadId.value[completedTurn.threadId]
+      if (manualInterruption?.turnId === completedTurn.turnId) {
+        if (completedTurn.interrupted) {
+          manualInterruptByThreadId.value = {
+            ...manualInterruptByThreadId.value,
+            [completedTurn.threadId]: { ...manualInterruption, interrupted: true },
+          }
+        } else {
+          manualInterruptByThreadId.value = omitKey(manualInterruptByThreadId.value, completedTurn.threadId)
+        }
+      }
+    }
+    const shouldRetryWithFallback = completedTurn && canRetryPendingTurn(completedThreadId, completedTurn.turnId, turnError)
+    if (completedTurn) {
+      const activeId = activeTurnIdByThreadId.value[completedTurn.threadId]
+      const closesIdle = closingTurn === completedTurn.turnId
+      if (closesIdle) {
+        clearPendingIdle(completedTurn.threadId)
+        // A fallback page may have started while waiting. Even a ready → ready
+        // transition supersedes that older snapshot of the turn.
+        threadProgressRevisionById.set(completedTurn.threadId, ++nextThreadProgressRevision)
+      }
+      if (pendingTurnRequestByThreadId.value[completedThreadId]?.retryOfTurnId === completedTurn.turnId) return
+      if (!activeId && lastSettledTurnByThreadId.get(completedTurn.threadId) === completedTurn.turnId
+        && !pendingTurnStartsById.has(completedTurn.turnId) && !liveMessagesForThread(completedTurn.threadId).length) return
       const startedTurnState = pendingTurnStartsById.get(completedTurn.turnId)
+      if (threadGoalById.value[completedTurn.threadId] || threadGoalMutationRevisionById.has(completedTurn.threadId)) {
+        const timings = turnTimingByTurnIdByThreadId.value[completedTurn.threadId] ??= {}
+        const start = completedTurn.startedAtMs ?? startedTurnState?.startedAtMs
+        timings[completedTurn.turnId] = {
+          startedAt: start === undefined ? timings[completedTurn.turnId]?.startedAt ?? null : Math.floor(start / 1000),
+          completedAt: Math.floor(completedTurn.completedAtMs / 1000),
+          status: completedTurn.cancelled ? 'interrupted' : 'completed',
+        }
+      }
       if (startedTurnState) {
         pendingTurnStartsById.delete(completedTurn.turnId)
       }
@@ -4395,31 +6545,56 @@ export function useDesktopState() {
           : null) ??
         (startedTurnState ? completedTurn.completedAtMs - startedTurnState.startedAtMs : null)
 
-      const durationMs = typeof rawDurationMs === 'number' ? Math.max(0, rawDurationMs) : 0
+      const durationMs = typeof rawDurationMs === 'number' && rawDurationMs > 0 ? rawDurationMs : null
       setTurnSummaryForThread(completedTurn.threadId, {
         turnId: completedTurn.turnId,
         durationMs,
+        cancelled: completedTurn.cancelled || !!turnErrorMessage,
       })
-      if (activeTurnIdByThreadId.value[completedTurn.threadId]) {
-        activeTurnIdByThreadId.value = omitKey(activeTurnIdByThreadId.value, completedTurn.threadId)
-      }
-      setThreadInProgress(completedTurn.threadId, false)
+      // A delayed completion still contributes its duration to history, but
+      // must never finish a newer turn or release its writer lock.
+      if (!activeId && isThreadRunning(threadRuntimeById.value[completedTurn.threadId])
+        && lastSettledTurnByThreadId.get(completedTurn.threadId) === completedTurn.turnId) return
+      if (activeId && activeId !== completedTurn.turnId && !completedTurn.turnId.endsWith(':unknown')) return
+      const turnId = completedTurn.turnId.endsWith(':unknown') ? activeId : completedTurn.turnId
+      stopPendingImageGeneration(completedTurn.threadId, turnId,
+        completedTurn.failed || turnError ? 'failed' : completedTurn.cancelled ? 'interrupted' : 'completed')
+      observeWriterProgress(completedTurn.threadId, false)
+      updateActiveTurnMetadata(completedTurn.threadId, '', '', null)
+      const outcome = completedTurn.failed ? 'error' : completedTurn.cancelled ? 'interrupted' : 'ready'
+      const childOutcome = subagentTurnOutcome(readString(asRecord(eventParams?.turn)?.status) || readString(eventParams?.status))
+      if (childOutcome) observeSubagentProgress(completedTurn.threadId, completedTurn.turnId, childOutcome, completedTurn.completedAtMs, notification.atIso ?? '')
+      setThreadRuntimeStatus(completedTurn.threadId, outcome, { preserveLive: true })
+      persistentSleepByThreadId.value = omitKey(persistentSleepByThreadId.value, completedTurn.threadId)
       setTurnActivityForThread(completedTurn.threadId, null)
+      clearReasoningSummariesForThread(completedTurn.threadId)
       markThreadUnreadByEvent(completedTurn.threadId)
       if (!shouldRetryWithFallback) {
-        clearPendingTurnRequest(completedTurn.threadId)
-        scheduleQueueStateRefresh(completedTurn.threadId)
+        const threadId = completedTurn.threadId
+        const compact = startedTurnState?.manualCompaction
+        if (compact && !completedTurn.cancelled && !compact.receivedUsage) liveTokenUsageThreadIds.delete(threadId)
+        const complete = canCommitCompletedTurnLocally(threadId, turnId, completedTurn.cancelled, compact)
+        retainVisibleLiveMessages(threadId)
+        clearCompletedTurnLiveState(threadId)
+        updateThreadAfterTurn(threadId, notification.atIso)
+        if (complete) {
+          lastSettledTurnByThreadId.set(threadId, turnId)
+          if (pendingThreadMessageRefresh.get(threadId) === turnId) pendingThreadMessageRefresh.delete(threadId)
+        } else {
+          queueTranscriptRefresh(threadId, turnId)
+        }
+        clearCompletedItems(threadId, turnId)
       }
     }
 
-    if (turnErrorMessage) {
-      const failedThreadId = completedTurn?.threadId || extractThreadIdFromNotification(notification)
-      if (failedThreadId) {
-        setTurnErrorForThread(failedThreadId, turnErrorMessage)
-      }
-      error.value = turnErrorMessage
-      if (failedThreadId && shouldRetryWithFallback) {
-        void retryPendingTurnWithFallback(failedThreadId)
+    if (turnError) {
+      if (!lockThreadForActiveWriter(completedThreadId, turnError.message)) {
+        setTurnErrorForThread(completedThreadId, turnError.message, turnError)
+        appendTurnErrorMessage(completedThreadId, turnError)
+        error.value = turnErrorMessage
+        if (shouldRetryWithFallback && completedTurn) {
+          void retryPendingTurnWithFallback(completedThreadId, completedTurn.turnId)
+        }
       }
     } else if (completedTurn) {
       setTurnErrorForThread(completedTurn.threadId, null)
@@ -4427,110 +6602,162 @@ export function useDesktopState() {
 
     if (notificationErrorState) {
       const errorThreadId = notificationThreadId
-      const errorThreadModelId = errorThreadId ? readModelIdForThread(errorThreadId) : selectedModelId.value.trim()
+      const failedTurnId = readExplicitErrorTurnId(notification)
+      if (failedTurnId && pendingTurnRequestByThreadId.value[errorThreadId]?.retryOfTurnId === failedTurnId) return
       if (errorThreadId) {
-        setTurnErrorForThread(errorThreadId, notificationErrorState.message, {
-          transient: notificationErrorState.transient,
-        })
-      }
-      error.value = notificationErrorState.message
-      if (errorThreadModelId !== MODEL_FALLBACK_ID && isUnsupportedChatGptModelError(new Error(notificationErrorState.message))) {
-        if (errorThreadId) {
-          void retryPendingTurnWithFallback(errorThreadId)
-        } else {
-          void applyFallbackModelSelection()
+        if (!notificationErrorState.willRetry) {
+          delete compactions.value[errorThreadId]
+          stopPendingImageGeneration(errorThreadId, notificationErrorState.turnId ?? activeErrorTurnId, 'failed')
+          observeSubagentProgress(errorThreadId, notificationErrorState.turnId ?? '', 'error', parseIsoTimestamp(notification.atIso) ?? Date.now(), notification.atIso ?? '')
+          setThreadRuntimeStatus(errorThreadId, 'error', { preserveLive: true })
+          setTurnActivityForThread(errorThreadId, null)
+          updateActiveTurnMetadata(errorThreadId, '', '', null)
         }
+        setTurnErrorForThread(errorThreadId, notificationErrorState.message, notificationErrorState)
+        if (!notificationErrorState.willRetry) appendTurnErrorMessage(errorThreadId, notificationErrorState)
+      }
+      if (!notificationErrorState.willRetry) error.value = notificationErrorState.message
+      if (canRetryPendingTurn(errorThreadId, failedTurnId, notificationErrorState)) {
+        void retryPendingTurnWithFallback(errorThreadId, failedTurnId)
+      } else if (!errorThreadId && selectedModelId.value.trim() !== MODEL_FALLBACK_ID && allowsModelFallback(notificationErrorState)) {
+        setSelectedModelId(MODEL_FALLBACK_ID)
       }
     }
 
     const planUpdate = readPlanUpdate(notification)
     if (planUpdate) {
       upsertLivePlanMessage(planUpdate.threadId, planUpdate.message)
-      setTurnActivityForThread(planUpdate.threadId, {
+      const activeStep = planUpdate.message.plan?.steps.find((step) => step.status === 'inProgress')
+      if (ownsActivity) setTurnActivityForThread(planUpdate.threadId, {
         label: 'Planning',
-        details: planUpdate.message.plan?.steps.map((step) => step.step).slice(0, 2) ?? [],
+        details: activeStep ? [activeStep.step] : [],
+        replaceDetails: true,
       })
     }
 
     const planDelta = readPlanDelta(notification)
     if (planDelta) {
       upsertLivePlanMessage(planDelta.threadId, planDelta.message)
-      setTurnActivityForThread(planDelta.threadId, {
+      if (ownsActivity) setTurnActivityForThread(planDelta.threadId, {
         label: 'Planning',
         details: [],
       })
     }
 
-    if (!notificationThreadId || notificationThreadId !== selectedThreadId.value) return
-
-    const startedAgentMessageId = readAgentMessageStartedId(notification)
-    if (startedAgentMessageId) {
-      activeReasoningItemId = ''
+    const planCompleted = readPlanCompleted(notification)
+    if (planCompleted) {
+      upsertLivePlanMessage(planCompleted.threadId, planCompleted.message)
     }
+
+    if (!notificationThreadId || !trackTranscript) return
 
     const liveAgentMessageDelta = readAgentMessageDelta(notification)
     if (liveAgentMessageDelta) {
-      const existing = (liveAgentMessagesByThreadId.value[notificationThreadId] ?? [])
-        .find((message) => message.id === liveAgentMessageDelta.messageId)
-      const nextText = `${existing?.text ?? ''}${liveAgentMessageDelta.delta}`
-      upsertLiveAgentMessage(notificationThreadId, {
+      const liveThreadId = liveAgentMessageDelta.threadId || notificationThreadId
+      const target = { id: liveAgentMessageDelta.messageId, turnId: liveAgentMessageDelta.turnId }
+      const existing = liveAgentMessagesByThreadId.value[liveThreadId]?.find((message) => sameTranscriptItem(message, target))
+        ?? persistedMessagesByThreadId.value[liveThreadId]?.find((message) => sameTranscriptItem(message, target))
+      if (!existing?.text) rememberPendingStream(liveThreadId, target)
+      const nextText = appendStreamDelta(existing?.text ?? '', liveAgentMessageDelta.delta,
+        existing && streamSnapshot(liveThreadId, existing))
+      upsertLiveAgentMessage(liveThreadId, {
         id: liveAgentMessageDelta.messageId,
         role: 'assistant',
         text: nextText,
         messageType: 'agentMessage.live',
+        ...(existing?.phase || liveAgentMessageDelta.phase
+          ? { phase: liveAgentMessageDelta.phase ?? existing?.phase }
+          : {}),
+        ...(liveAgentMessageDelta.turnId ? { turnId: liveAgentMessageDelta.turnId } : existing?.turnId ? { turnId: existing.turnId } : {}),
+        ...(typeof liveAgentMessageDelta.turnIndex === 'number'
+          ? { turnIndex: liveAgentMessageDelta.turnIndex }
+          : typeof existing?.turnIndex === 'number' ? { turnIndex: existing.turnIndex } : {}),
       })
     }
 
-    const completedAgentMessage = readAgentMessageCompleted(notification)
-    if (completedAgentMessage) {
-      upsertLiveAgentMessage(notificationThreadId, completedAgentMessage)
+    const agentMessageItem = readAgentMessageItem(notification)
+    if (agentMessageItem) {
+      // The started item carries phase even before the first text delta. Keep
+      // that record to avoid treating a commentary delta as a final answer.
+      upsertLiveAgentMessage(notificationThreadId, agentMessageItem, notification.method === 'item/started')
     }
 
-    const completedImageView = readCompletedImageView(notification)
-    if (completedImageView) {
-      upsertLiveAgentMessage(notificationThreadId, completedImageView)
-
+    const richItem = readRichItemNotification(notification)
+    if (richItem?.messageType === 'fileChange') {
+      upsertLiveFileChangeMessage(notificationThreadId, richItem)
+    } else if (richItem) {
+      upsertLiveAgentMessage(notificationThreadId, richItem)
     }
 
-    const startedReasoningItemId = readReasoningStartedItemId(notification)
-    if (startedReasoningItemId) {
-      activeReasoningItemId = startedReasoningItemId
-    }
-
-    const liveReasoningDelta = readReasoningDelta(notification)
-    if (liveReasoningDelta) {
-      appendLiveReasoningText(notificationThreadId, liveReasoningDelta.delta)
-    }
-
-    const sectionBreakMessageId = readReasoningSectionBreakMessageId(notification)
-    if (sectionBreakMessageId) {
-      const current = liveReasoningTextByThreadId.value[notificationThreadId] ?? ''
-      if (current.trim().length > 0 && !current.endsWith('\n\n')) {
-        setLiveReasoningText(notificationThreadId, `${current}\n\n`)
+    const mcpProgress = readMcpToolProgress(notification)
+    if (mcpProgress) {
+      const previous = richToolForNotification(notificationThreadId, notification, mcpProgress.itemId)
+      if (previous?.toolCall?.kind === 'mcp') {
+        upsertLiveAgentMessage(notificationThreadId, {
+          ...previous,
+          toolCall: appendMcpToolProgress(previous.toolCall, mcpProgress.message),
+        })
       }
     }
 
-    const completedReasoningMessageId = readReasoningCompletedId(notification)
-    if (completedReasoningMessageId) {
-      if (completedReasoningMessageId === liveReasoningMessageId(activeReasoningItemId)) {
-        activeReasoningItemId = ''
-      }
+    const turnDiff = notification.method === 'turn/diff/updated' ? readTurnDiffUpdate(notification.params) : null
+    // A turn snapshot is a full replacement. Once its turn is settled, a
+    // delayed snapshot from the same turn must not overwrite the visible
+    // result (or clear it with an empty diff). A snapshot for a newer turn can
+    // arrive before turn/started and is kept; the turn id is its only anchor.
+    if (turnDiff && turnDiff.threadId === notificationThreadId
+      && !isSettledTurn(notificationThreadId, turnDiff.turnId)
+      && !isSupersededTurn(notificationThreadId, turnDiff.turnId)) {
+      upsertLiveTurnDiff(turnDiff)
     }
 
-    const commandStarted = readCommandExecutionStarted(notification)
+    const commandStarted = readCommandExecutionStarted(notification, previousCommand)
     if (commandStarted) {
       upsertLiveCommand(notificationThreadId, commandStarted)
-      setTurnActivityForThread(notificationThreadId, { label: 'Running command', details: [commandStarted.commandExecution?.command ?? ''] })
     }
 
     const commandDelta = readCommandOutputDelta(notification)
     if (commandDelta) {
-      const current = (liveCommandsByThreadId.value[notificationThreadId] ?? []).find((m) => m.id === commandDelta.itemId)
-      if (current?.commandExecution) {
+      const current = previousCommand
+      if (!current) {
+        bufferEarlyCommand(notificationThreadId, notificationItem(notification, commandDelta.itemId), commandDelta.delta, commandDelta.outputDeferred)
+      } else if (current.commandExecution?.status === 'inProgress') {
+        if (!current.commandExecution.aggregatedOutput && commandDelta.delta) rememberPendingStream(notificationThreadId, current)
+        const output = appendStreamDelta(current.commandExecution.aggregatedOutput, commandDelta.delta,
+          streamSnapshot(notificationThreadId, current))
+        const aggregatedOutput = output.slice(-LIVE_COMMAND_OUTPUT_LIMIT)
+        const outputDeferred = commandDelta.outputDeferred
+          || current.outputDeferred === true
+          || aggregatedOutput.length < output.length
         upsertLiveCommand(notificationThreadId, {
           ...current,
-          commandExecution: { ...current.commandExecution, aggregatedOutput: `${current.commandExecution.aggregatedOutput}${commandDelta.delta}` },
+          commandExecution: { ...current.commandExecution, aggregatedOutput },
+          ...(outputDeferred ? { outputDeferred: true } : {}),
         })
+      }
+    }
+
+    const terminalInteraction = readTerminalInteraction(notification)
+    if (terminalInteraction && terminalInteraction.threadId === notificationThreadId) {
+      const liveCommands = liveCommandsByThreadId.value[notificationThreadId] ?? []
+      const persistedMessages = persistedMessagesByThreadId.value[notificationThreadId] ?? []
+      const target = notificationItem(notification, terminalInteraction.itemId)
+      const liveCommand = liveCommands.find((message) => sameTranscriptItem(message, target))
+      const current = liveCommand ?? persistedMessages.find((message) => sameTranscriptItem(message, target))
+      if (current?.commandExecution) {
+        const interactions = current.commandExecution.terminalInteractions ?? []
+        const nextInteraction = { processId: terminalInteraction.processId, stdin: terminalInteraction.stdin }
+        const nextInteractions = [...interactions, nextInteraction]
+        const nextMessage: UiMessage = {
+          ...current,
+          commandExecution: {
+            ...current.commandExecution,
+            processId: current.commandExecution.processId ?? terminalInteraction.processId,
+            terminalInteractions: nextInteractions,
+          },
+        }
+        if (liveCommand) upsertLiveCommand(notificationThreadId, nextMessage)
+        else setPersistedMessagesForThread(notificationThreadId, upsertMessage(persistedMessages, nextMessage))
       }
     }
 
@@ -4539,91 +6766,105 @@ export function useDesktopState() {
       upsertLiveCommand(notificationThreadId, commandCompleted)
     }
 
-    const completedFileChange = readCompletedFileChange(notification)
-    if (completedFileChange) {
-      upsertLiveFileChangeMessage(notificationThreadId, completedFileChange)
-    }
-
-    if (isAgentContentEvent(notification)) {
-      activeReasoningItemId = ''
-      clearLiveReasoningForThread(notificationThreadId)
-    }
-
-    if (notification.method === 'turn/completed') {
-      activeReasoningItemId = ''
-      shouldAutoScrollOnNextAgentEvent = false
-      clearLiveReasoningForThread(notificationThreadId)
-      if (liveCommandsByThreadId.value[notificationThreadId]) {
-        liveCommandsByThreadId.value = omitKey(liveCommandsByThreadId.value, notificationThreadId)
-      }
-      const completedThreadId = extractThreadIdFromNotification(notification)
-      if (completedThreadId) {
-        setThreadInProgress(completedThreadId, false)
-        setTurnActivityForThread(completedThreadId, null)
-        markThreadUnreadByEvent(completedThreadId)
-        if (!shouldRetryWithFallback) {
-          clearPendingTurnRequest(completedThreadId)
-          scheduleQueueStateRefresh(completedThreadId)
-        }
-      }
-    }
-
+    if (completedTurn) shouldAutoScrollOnNextAgentEvent = false
   }
 
-  function queueEventDrivenSync(notification: RpcNotification): void {
-    if (notification.method === 'thread/tokenUsage/updated') return
+  function clearPendingIdle(threadId: string): void {
+    const pending = pendingIdleTurns.value.get(threadId)
+    if (!pending) return
+    window.clearTimeout(pending.timer)
+    pendingIdleTurns.value.delete(threadId)
+  }
 
-    const method = notification.method
-    const shouldRefreshMessages =
-      method === 'turn/started' ||
-      method === 'turn/completed' ||
-      method === 'error'
-    const shouldRefreshThreads =
-      method.startsWith('thread/') ||
-      method === 'turn/completed'
+  // A newly started turn (even before its RPC receipt) owns the composer.
+  // Remember the old id so delayed starts, errors and external status echoes
+  // cannot take it back. There need not be a matching turn/completed event.
+  function finishPendingIdle(threadId: string): void {
+    const pending = pendingIdleTurns.value.get(threadId)
+    if (!pending) return
+    clearPendingIdle(threadId)
+    lastSettledTurnByThreadId.set(threadId, pending.turnId)
+    pendingTurnStartsById.delete(pending.turnId)
+    clearCompletedItems(threadId, pending.turnId)
+  }
 
-    if (!shouldRefreshMessages && !shouldRefreshThreads) return
+  function waitForTurnCompletion(threadId: string, turnId: string): void {
+    clearPendingIdle(threadId)
+    const timer = window.setTimeout(async () => {
+      // Do not mark a turn settled merely because the fallback read has begun:
+      // final items and even errors can still arrive while that page is in flight.
+      if (!isThreadRunning(threadRuntimeById.value[threadId])) {
+        delete loadedVersionByThreadId.value[threadId]
+        lastMessageLoadAtByThreadId.delete(threadId)
+        if (threadId !== selectedThreadId.value && threadId !== agentThreadId.value) delete loadedMessagesByThreadId.value[threadId]
+        await refreshChangedTranscript(threadId, turnId)
+      }
+      if (pendingIdleTurns.value.get(threadId)?.turnId === turnId) finishPendingIdle(threadId)
+    }, TURN_COMPLETION_GRACE_MS)
+    pendingIdleTurns.value.set(threadId, { turnId, timer })
+  }
 
-    const threadId = extractThreadIdFromNotification(notification)
-    if (threadId && shouldRefreshMessages) {
-      pendingThreadMessageRefresh.add(threadId)
-    }
-
-    if (shouldRefreshThreads) {
-      pendingThreadsRefresh = true
-    }
-
+  function scheduleNotificationSync(): void {
     if (eventSyncTimer !== null || typeof window === 'undefined') return
     eventSyncTimer = window.setTimeout(() => {
       eventSyncTimer = null
-      void syncFromNotifications()
+      if (pendingThreadsRefresh) {
+        pendingThreadsRefresh = false
+        void loadThreads().catch(() => {})
+      }
+      if (pendingQueueRefresh) {
+        pendingQueueRefresh = false
+        void refreshQueueState()
+      }
+      for (const threadId of pendingThreadMessageRefresh.keys()) {
+        pendingThreadMessageRefresh.delete(threadId)
+        void refreshChangedTranscript(threadId)
+      }
     }, EVENT_SYNC_DEBOUNCE_MS)
   }
 
-  async function hydrateWorkspaceRootsStateIfNeeded(
-    groups: UiProjectGroup[],
-    rootsState: WorkspaceRootsState | null,
-  ): Promise<void> {
-    if (hasHydratedWorkspaceRootsState) return
+  async function refreshChangedTranscript(threadId: string, idleTurnId?: string): Promise<void> {
+    const epoch = runtimeStateEpoch
+    const previous = loadMessagePromiseByThreadId.get(threadId)
+    if (previous) await previous.catch(() => {})
+    if (epoch !== runtimeStateEpoch || pendingThreadMessageRefresh.has(threadId)) return
+    if (idleTurnId && pendingIdleTurns.value.get(threadId)?.turnId !== idleTurnId) return
+    const replace = pendingThreadReplacementRefresh.has(threadId)
+    if (!replace && isThreadRunning(threadRuntimeById.value[threadId])) return
+    if (threadId === agentThreadId.value) await refreshAgentTranscript()
+    else if (threadId === selectedThreadId.value) {
+      await loadMessages(threadId, { silent: true, force: true, replace }).catch(() => {})
+    }
+  }
+
+  function queueTranscriptRefresh(threadId: string, turnId = ''): void {
+    if (!threadId || (turnId && lastSettledTurnByThreadId.get(threadId) === turnId)) return
+    clearPendingIdle(threadId)
+    if (turnId) lastSettledTurnByThreadId.set(threadId, turnId)
+    delete loadedVersionByThreadId.value[threadId]
+    lastMessageLoadAtByThreadId.delete(threadId)
+    if (threadId !== selectedThreadId.value && threadId !== agentThreadId.value) {
+      delete loadedMessagesByThreadId.value[threadId]
+      return
+    }
+    if (!turnId || !pendingThreadMessageRefresh.has(threadId)) pendingThreadMessageRefresh.set(threadId, turnId)
+    scheduleNotificationSync()
+  }
+
+  function hydrateWorkspaceRootsStateIfNeeded(rootsState: WorkspaceRootsState | null): void {
+    if (hasHydratedWorkspaceRootsState || !rootsState) return
     hasHydratedWorkspaceRootsState = true
+    loadedThreadListRootsState = rootsState
 
     try {
-      if (!rootsState) return
-      const hydratedOrder: string[] = []
-      for (const rootPath of getWorkspaceProjectOrderPaths(rootsState)) {
-        const projectName = toHistoryProjectName(rootPath)
-        if (hydratedOrder.includes(projectName)) continue
-        hydratedOrder.push(projectName)
-      }
-
-      if (hydratedOrder.length > 0) {
-        const mergedOrder = rootsState.projectOrder.length > 0
-          ? mergeProjectOrder(hydratedOrder, groups)
-          : mergeProjectOrder(projectOrder.value, groups)
-        if (!areStringArraysEqual(projectOrder.value, mergedOrder)) {
-          projectOrder.value = mergedOrder
-        }
-      }
+      // Hydrate only from the workspace configuration. Historical CWDs can
+      // arrive on later pages, via search, or when opening a child agent.
+      const roots = getWorkspaceProjectOrderPaths(rootsState)
+      const localOrder = mergeProjectOrder(projectOrder.value, roots.map((projectName) => ({ projectName, threads: [] })))
+      projectOrder.value = rootsState.projectOrder.length ? roots : localOrder.filter((root) => roots.includes(root))
+      projectRootRealPaths.value = { ...rootsState.rootRealPaths }
+      const projects = resolveWorkspaceProjects(rootsState)
+      localProjectRoots.value = projectOrder.value.filter((root) => projects.roots.has(root))
 
       if (Object.keys(rootsState.labels).length > 0 || (rootsState.remoteProjects ?? []).length > 0) {
         const nextLabels = { ...projectDisplayNameById.value }
@@ -4638,7 +6879,13 @@ export function useDesktopState() {
             changed = true
           }
         }
-        for (const rootPath of rootsState.order) {
+        for (const [root, previous] of projects.recoveredFrom) {
+          if (!nextLabels[root] && nextLabels[previous]) {
+            nextLabels[root] = nextLabels[previous]
+            changed = true
+          }
+        }
+        for (const rootPath of projects.roots) {
           const projectName = toHistoryProjectName(rootPath)
           const leafName = toProjectNameFromWorkspaceRoot(rootPath)
           const parentLeafName = toProjectName(getPathParent(rootPath))
@@ -4663,12 +6910,19 @@ export function useDesktopState() {
     }
   }
 
+  async function loadWorkspaceRootOptionsState(): Promise<void> {
+    const roots = await loadWorkspaceRootsStateForThreadList()
+    if (!roots) return
+    if (!hasHydratedWorkspaceRootsState) hydrateWorkspaceRootsStateIfNeeded(roots)
+    else if (roots.rootRealPaths) projectRootRealPaths.value = { ...roots.rootRealPaths }
+  }
+
   async function loadThreadTitleCacheIfNeeded(): Promise<void> {
     if (Object.keys(threadTitleById.value).length > 0) return
     try {
       const cache = await getThreadTitleCache()
       if (Object.keys(cache.titles).length > 0) {
-        threadTitleById.value = cache.titles
+        threadTitleById.value = { ...cache.titles, ...threadTitleById.value }
       }
     } catch {
       // Title cache is optional; keep UI functional.
@@ -4699,112 +6953,84 @@ export function useDesktopState() {
     }
   }
 
-  function filterGroupsByWorkspaceRoots(
-    groups: UiProjectGroup[],
-    rootsState: WorkspaceRootsState | null,
-  ): UiProjectGroup[] {
-    const duplicateLeafNames = collectDuplicateProjectLeafNames(groups, rootsState)
-    const disambiguatedGroups = disambiguateProjectGroupsByCwd(groups, rootsState)
-    if (!rootsState || (rootsState.order.length === 0 && rootsState.projectOrder.length === 0)) return disambiguatedGroups
-    return orderGroupsByWorkspaceProjectOrder(disambiguatedGroups, rootsState, duplicateLeafNames)
-  }
-
   function applyThreadGroups(groups: UiProjectGroup[], rootsState: WorkspaceRootsState | null): void {
-    const visibleGroups = filterGroupsByWorkspaceRoots(groups, rootsState)
+    const visibleGroups = disambiguateProjectGroupsByCwd(groups, rootsState)
     const migratedDisplayNames = migrateProjectDisplayNamesForGroups(projectDisplayNameById.value, visibleGroups)
     if (migratedDisplayNames !== projectDisplayNameById.value) {
       projectDisplayNameById.value = migratedDisplayNames
       saveProjectDisplayNames(projectDisplayNameById.value)
     }
-    const hasWorkspaceRootsState = Boolean(
-      rootsState && (rootsState.order.length > 0 || rootsState.projectOrder.length > 0 || (rootsState.remoteProjects ?? []).length > 0),
-    )
-
-    const nextProjectOrder = rootsState?.projectOrder.length
-      ? mergeProjectOrder(
-        getWorkspaceProjectOrderNames(rootsState, collectDuplicateProjectLeafNames(groups, rootsState)),
-        visibleGroups,
-      )
-      : mergeProjectOrder(projectOrder.value, visibleGroups)
-    if (!areStringArraysEqual(projectOrder.value, nextProjectOrder)) {
-      projectOrder.value = nextProjectOrder
-      if (!hasWorkspaceRootsState) {
-        saveProjectOrder(projectOrder.value)
-      }
-    }
-
     markServerListedThreads(new Set(flattenThreads(visibleGroups).map((thread) => thread.id)))
     const mergedWithInProgress = mergeIncomingWithLocalInProgressThreads(
       sourceGroups.value,
       visibleGroups,
-      inProgressById.value,
+      threadRuntimeById.value,
     )
-    sourceGroups.value = sortProjectGroupsByUpdatedAt(
-      mergeThreadGroups(sourceGroups.value, mergedWithInProgress),
-    )
-    inProgressById.value = pruneThreadStateMap(
-      inProgressById.value,
-      new Set(flattenThreads(sourceGroups.value).map((thread) => thread.id)),
-    )
+    const previous = new Map(sourceGroups.value.map((group) => [group.projectName, group.threads]))
+    const ordered = orderProjectGroups(mergedWithInProgress, projectOrder.value)
+    for (const group of ordered) {
+      sortThreads(group.threads, threadSortMode.value, previous.get(group.projectName))
+    }
+    sourceGroups.value = mergeThreadGroups(sourceGroups.value, ordered)
+    const retainedIds = new Set(flattenThreads(sourceGroups.value).map((thread) => thread.id))
+    if (agentThreadId.value) retainedIds.add(agentThreadId.value)
+    threadRuntimeById.value = pruneThreadStateMap(threadRuntimeById.value, retainedIds)
     applyThreadFlags()
   }
 
-  function normalizeQueueStateForPersistence(state: Record<string, QueuedMessage[]>): ThreadQueueState {
-    const next: ThreadQueueState = {}
-    for (const [threadId, queue] of Object.entries(state)) {
-      const normalizedThreadId = threadId.trim()
-      if (!normalizedThreadId || queue.length === 0) continue
-      next[normalizedThreadId] = queue.map((message) => ({
-        id: message.id,
-        text: message.text,
-        imageUrls: [...message.imageUrls],
-        skills: message.skills.map((skill) => ({ name: skill.name, path: skill.path })),
-        fileAttachments: message.fileAttachments.map((attachment) => ({
-          label: attachment.label,
-          path: attachment.path,
-          fsPath: attachment.fsPath,
-        })),
-        collaborationMode: message.collaborationMode,
-      }))
-    }
-    return next
-  }
-
-  function persistQueueState(): void {
-    void setThreadQueueState(normalizeQueueStateForPersistence(queuedMessagesByThreadId.value)).catch(() => {
-      // Queue persistence is best-effort; keep the current in-memory queue usable.
-    })
+  function reportQueueError(threadId: string, cause: unknown, action: 'add' | 'reorder' | 'remove'): void {
+    if (lockThreadForActiveWriter(threadId, cause)) return
+    const conflict = asRecord(cause)?.status === 409
+    const message = conflict && action !== 'add'
+      ? 'This message is no longer queued.'
+      : action === 'remove' ? 'Could not remove the queued message. It may still be sent.'
+      : 'Could not update the queue. Try again.'
+    queueErrors.value.set(threadId, message)
+    if (conflict) void refreshQueueState()
   }
 
   async function loadPersistedQueueStateIfNeeded(): Promise<void> {
     if (hasLoadedPersistedQueueState) return
-    hasLoadedPersistedQueueState = true
-    try {
-      queuedMessagesByThreadId.value = await getThreadQueueState()
-    } catch {
-      // Backend queue state is optional during startup.
-    }
+    await refreshQueueState()
   }
 
-  function removeArchivedThreadFromLoadedLists(threadId: string): void {
-    loadedThreadListGroups = removeThreadFromGroups(loadedThreadListGroups, threadId)
-    sourceGroups.value = removeThreadFromGroups(sourceGroups.value, threadId)
-    inProgressById.value = omitKey(inProgressById.value, threadId)
-    applyThreadFlags()
+  function trackThreadRemovals(): Set<string> {
+    const removedIds = new Set<string>()
+    pendingThreadReads.add(removedIds)
+    return removedIds
   }
 
-  function removeThreadIdsFromLoadedLists(threadIds: string[]): void {
-    const normalizedThreadIds = [...new Set(threadIds.map((threadId) => threadId.trim()).filter(Boolean))]
-    if (normalizedThreadIds.length === 0) return
+  function withoutRemovedThreads(groups: UiProjectGroup[], removedIds: Set<string>): UiProjectGroup[] {
+    for (const threadId of removedIds) groups = removeThreadFromGroups(groups, threadId)
+    return groups
+  }
 
-    for (const threadId of normalizedThreadIds) {
-      loadedThreadListGroups = removeThreadFromGroups(loadedThreadListGroups, threadId)
-      sourceGroups.value = removeThreadFromGroups(sourceGroups.value, threadId)
+  function removeThreadIdsFromLoadedLists(threadIds: string[], archived = false): void {
+    const removedIds = new Set(threadIds.map((threadId) => threadId.trim()).filter(Boolean))
+    if (!removedIds.size) return
+    onThreadsRemoved?.([...removedIds])
+    for (const pending of pendingThreadReads) {
+      for (const threadId of removedIds) pending.add(threadId)
+    }
+    for (const threadId of removedIds) {
+      forgetTurnChanges(threadId)
+      threadSummaryLoadById.delete(threadId)
     }
 
-    const threadIdSet = new Set(normalizedThreadIds)
-    inProgressById.value = omitKeys(inProgressById.value, threadIdSet)
-    threadTitleById.value = omitKeys(threadTitleById.value, threadIdSet)
+    if (removedIds.has(selectedThreadId.value)) {
+      const currentId = selectedThreadId.value
+      const candidates = allThreads.value.filter((thread) => thread.id === currentId
+        || (!removedIds.has(thread.id) && !thread.parentThreadId))
+      const nextId = findAdjacentThreadId(candidates, currentId) || candidates.find((thread) => thread.id !== currentId)?.id
+      void selectThread(nextId ?? '')
+    }
+
+    loadedThreadListGroups = withoutRemovedThreads(loadedThreadListGroups, removedIds)
+    sourceGroups.value = withoutRemovedThreads(sourceGroups.value, removedIds)
+    clearThreadGoalState(removedIds)
+    for (const id of removedIds) subagentProgress.value.delete(id)
+    threadRuntimeById.value = omitKeys(threadRuntimeById.value, removedIds)
+    if (!archived) threadTitleById.value = omitKeys(threadTitleById.value, removedIds)
     applyThreadFlags()
   }
 
@@ -4817,7 +7043,11 @@ export function useDesktopState() {
       threadById.set(thread.id, thread)
     }
     for (const thread of flattenThreads(incoming)) {
-      threadById.set(thread.id, thread)
+      const current = threadById.get(thread.id)
+      // Older pagination and partial summaries can race the live first page.
+      // A stale snapshot must not move the conversation back down the list.
+      const keepRecency = current?.recencyAtIso && (!thread.recencyAtIso || threadTimestamp(thread) < threadTimestamp(current))
+      threadById.set(thread.id, keepRecency ? { ...thread, recencyAtIso: current.recencyAtIso } : thread)
     }
     const groupsByProject = new Map<string, UiThread[]>()
     for (const thread of threadById.values()) {
@@ -4828,18 +7058,59 @@ export function useDesktopState() {
       else groupsByProject.set(projectName, [nextThread])
     }
 
-    return Array.from(groupsByProject.entries())
-      .map(([projectName, threads]) => ({
-        projectName,
-        threads: threads.sort(
-          (first, second) => new Date(second.updatedAtIso).getTime() - new Date(first.updatedAtIso).getTime(),
-        ),
-      }))
-      .sort((first, second) => {
-        const firstUpdated = new Date(first.threads[0]?.updatedAtIso ?? 0).getTime()
-        const secondUpdated = new Date(second.threads[0]?.updatedAtIso ?? 0).getTime()
-        return secondUpdated - firstUpdated
-      })
+    return Array.from(groupsByProject, ([projectName, threads]) => ({ projectName, threads }))
+  }
+
+  function applyStartedThread(notification: RpcNotification): boolean {
+    const thread = asRecord(asRecord(notification.params)?.thread)
+    if (thread?.ephemeral === true) return true
+    if (!thread || !readString(thread.id).trim()) return false
+    const previous = allThreads.value.find((row) => row.id === thread.id)
+    if (typeof thread.cwd !== 'string') return Boolean(previous)
+    const createdAt = readNumber(thread.createdAt) ?? readNumber(thread.updatedAt)
+      ?? (parseIsoTimestamp(notification.atIso) ?? Date.now()) / 1000
+    const updatedAt = readNumber(thread.updatedAt) ?? createdAt
+    if (previous && (parseIsoTimestamp(previous.updatedAtIso) ?? 0) > updatedAt * 1000) return true
+    const summary = normalizeThreadSummaryV2({
+      thread: { ...thread, createdAt, updatedAt, preview: readString(thread.preview) } as Thread,
+    })
+    if (previous) {
+      if (summary.title === 'Untitled thread') summary.title = previous.title
+      if (!summary.preview) summary.preview = previous.preview
+      if (previous.inProgress && !summary.inProgress) {
+        summary.inProgress = true
+        summary.runtimeStatus = previous.runtimeStatus
+      }
+    }
+    insertThreadSummaries([summary])
+    return true
+  }
+
+  function updateThreadAfterTurn(threadId: string, atIso: string): void {
+    const current = allThreads.value.find((row) => row.id === threadId)
+    if (!current) return
+    const completedAt = parseIsoTimestamp(atIso) ?? Date.now()
+    const updatedAtIso = new Date(Math.max(completedAt, parseIsoTimestamp(current.updatedAtIso) ?? 0)).toISOString()
+    const recencyAtIso = new Date(Math.max(completedAt, threadTimestamp(current))).toISOString()
+    const reply = lastThreadReply(persistedMessagesByThreadId.value[threadId] ?? [])
+    const runtimeStatus = threadRuntimeById.value[threadId] ?? current.runtimeStatus
+    const next = {
+      ...current, updatedAtIso, recencyAtIso, preview: reply.slice(0, 500) || current.preview,
+      runtimeStatus, inProgress: isThreadRunning(runtimeStatus),
+    }
+    const group = sourceGroups.value.find((row) => row.projectName === current.projectName)
+    if (!group) return
+    const replace = (row: UiThread) => row.id === threadId ? next : row
+    group.threads = sortThreads(group.threads.map(replace), threadSortMode.value, group.threads)
+    const cached = loadedThreadListGroups.find((row) => row.projectName === current.projectName)
+    if (cached && cached.threads.some((row) => row.id === threadId)) {
+      cached.threads = cached.threads.map(replace)
+    } else {
+      loadedThreadListGroups = mergeThreadGroupPages(loadedThreadListGroups, [{ projectName: current.projectName, threads: [next] }])
+    }
+    if (loadedMessagesByThreadId.value[threadId]) loadedVersionByThreadId.value[threadId] = updatedAtIso
+    if (threadId === selectedThreadId.value) markThreadAsRead(threadId)
+    else applyThreadFlags()
   }
 
   function insertThreadSummaries(threads: UiThread[]): void {
@@ -4852,6 +7123,7 @@ export function useDesktopState() {
         return thread.id.trim().length > 0 && rows.findIndex((candidate) => candidate.id === thread.id) === index
       })
     if (normalizedThreads.length === 0) return
+    adoptThreadListProgress(normalizedThreads, new Map(threadProgressRevisionById))
 
     const incomingGroups = normalizedThreads.map((thread) => ({
       projectName: thread.projectName,
@@ -4861,77 +7133,77 @@ export function useDesktopState() {
     applyThreadGroups(loadedThreadListGroups, loadedThreadListRootsState)
   }
 
-  function hasActiveInProgressThreads(): boolean {
-    return Object.values(inProgressById.value).some((value) => value === true)
-  }
-
-  function loadedThreadListThreadCount(): number {
-    return flattenThreads(loadedThreadListGroups).length
-  }
-
-  function canAutoLoadMoreThreadPages(): boolean {
-    return loadedThreadListThreadCount() < AUTO_THREAD_HISTORY_LOAD_LIMIT
-  }
-
-  function scheduleRemainingThreadPages(rootsState: WorkspaceRootsState | null = loadedThreadListRootsState): void {
-    if (!threadListNextCursor || isLoadingRemainingThreadPages || hasActiveInProgressThreads()) return
-    if (!canAutoLoadMoreThreadPages()) return
-
-    loadedThreadListRootsState = rootsState
-
-    if (typeof window === 'undefined') {
-      void loadRemainingThreadPages(rootsState, { manual: false })
-      return
-    }
-
-    if (threadListBackgroundTimer !== null) {
-      window.clearTimeout(threadListBackgroundTimer)
-    }
-
-    threadListBackgroundTimer = window.setTimeout(() => {
-      threadListBackgroundTimer = null
-      if (!threadListNextCursor || hasActiveInProgressThreads()) return
-      if (!canAutoLoadMoreThreadPages()) return
-      void loadRemainingThreadPages(loadedThreadListRootsState, { manual: false })
-    }, BACKGROUND_THREAD_PAGINATION_DELAY_MS)
-  }
-
-  async function loadRemainingThreadPages(
-    rootsState: WorkspaceRootsState | null,
-    options: { manual?: boolean } = {},
-  ): Promise<void> {
-    if (isLoadingRemainingThreadPages || !threadListNextCursor || hasActiveInProgressThreads()) return
-    const manual = options.manual === true
-    if (!manual && !canAutoLoadMoreThreadPages()) return
-    isLoadingRemainingThreadPages = true
-    if (manual) {
-      isLoadingMoreThreadHistory.value = true
-    }
-
-    try {
-      const page = await getThreadGroupsPage(threadListNextCursor, getBackgroundThreadListLimit())
-      threadListNextCursor = page.nextCursor
-      hasMoreThreadHistory.value = page.nextCursor !== null
-      hasLoadedAllThreadPages = page.nextCursor === null
-      isThreadListFullyLoaded.value = hasLoadedAllThreadPages
-      loadedThreadListGroups = mergeThreadGroupPages(loadedThreadListGroups, page.groups)
-      applyThreadGroups(loadedThreadListGroups, rootsState)
-    } catch {
-      // Keep the first page usable; a later refresh can retry remaining pages.
-    } finally {
-      isLoadingRemainingThreadPages = false
-      if (manual) {
-        isLoadingMoreThreadHistory.value = false
+  function adoptThreadListProgress(threads: UiThread[], revisions: ReadonlyMap<string, number>): void {
+    const next = { ...threadRuntimeById.value }
+    for (const thread of threads) {
+      // A response requested before a turn/status notification must not undo
+      // that newer state. A submitted local turn may also precede thread/list.
+      if (threadProgressRevisionById.get(thread.id) !== revisions.get(thread.id)) continue
+      const current = next[thread.id]
+      const status = thread.runtimeStatus ?? (thread.inProgress ? 'working' : 'idle')
+      if (status === current) continue
+      // A turn-less list cannot tell a failed or interrupted turn from a
+      // successful one. Retain the known outcome until a new turn or detail.
+      if ((current === 'error' || current === 'interrupted') && !thread.inProgress && status !== 'error') continue
+      if (current === 'ready' && revisions.has(thread.id) && (status === 'notLoaded' || status === 'idle')) continue
+      if (!thread.inProgress && !thread.systemError && isThreadRunning(current)) {
+        // A list outcome can still describe the previous turn. Let a detail
+        // page or notification settle the live turn by ID instead.
+        if (activeTurnIdByThreadId.value[thread.id]
+          && (status === 'ready' || status === 'error' || status === 'interrupted')) continue
+        if (pendingTurnRequestByThreadId.value[thread.id]) continue
+        if ((thread.id === selectedThreadId.value || thread.id === agentThreadId.value)
+          && (loadedMessagesByThreadId.value[thread.id] === true || status === 'notLoaded')) continue
       }
-      if (threadListNextCursor && !hasActiveInProgressThreads() && canAutoLoadMoreThreadPages()) {
-        scheduleRemainingThreadPages(rootsState)
-      }
+      next[thread.id] = status === 'idle' && isThreadRunning(current) ? 'ready' : status
     }
+    threadRuntimeById.value = next
   }
 
   async function loadMoreThreadHistory(): Promise<void> {
-    if (!threadListNextCursor) return
-    await loadRemainingThreadPages(loadedThreadListRootsState, { manual: true })
+    const cursor = threadListNextCursor
+    if (!cursor || isLoadingMoreThreadHistory.value) return
+    const removedIds = trackThreadRemovals()
+    const requestEpoch = runtimeStateEpoch
+    const sortRevision = threadSortRevision
+    const progressRevisions = new Map(threadProgressRevisionById)
+    isLoadingMoreThreadHistory.value = true
+
+    try {
+      const page = await getThreadGroupsPage(cursor, getThreadHistoryPageLimit(), threadSortMode.value)
+      if (requestEpoch !== runtimeStateEpoch || sortRevision !== threadSortRevision || cursor !== threadListNextCursor) return
+      loadedThreadListCursors.add(cursor)
+      const repeatedCursor = page.nextCursor !== null && loadedThreadListCursors.has(page.nextCursor)
+      threadListNextCursor = repeatedCursor ? null : page.nextCursor
+      if (repeatedCursor) loadedThreadSortRevision = -1
+      hasMoreThreadHistory.value = threadListNextCursor !== null
+      isThreadListFullyLoaded.value = page.nextCursor === null
+      const groups = withoutRemovedThreads(page.groups, removedIds)
+      loadedThreadListGroups = mergeThreadGroupPages(loadedThreadListGroups, groups)
+      adoptThreadListProgress(flattenThreads(groups), progressRevisions)
+      applyThreadGroups(loadedThreadListGroups, loadedThreadListRootsState)
+    } catch {
+      return
+    } finally {
+      pendingThreadReads.delete(removedIds)
+      isLoadingMoreThreadHistory.value = false
+    }
+  }
+
+  async function setThreadSortMode(mode: ThreadSortMode): Promise<void> {
+    if (mode === threadSortMode.value) return
+    threadSortMode.value = mode
+    const revision = ++threadSortRevision
+    if (typeof window !== 'undefined') window.localStorage.setItem(THREAD_SORT_MODE_STORAGE_KEY, mode)
+    // Cursor positions belong to one server sort key. Reuse the rendered
+    // rows until page one of the new order arrives, but never reuse its cursor.
+    threadListNextCursor = null
+    hasMoreThreadHistory.value = false
+    isThreadListFullyLoaded.value = false
+    sourceGroups.value = sourceGroups.value.map((group) => ({ ...group, threads: sortThreads([...group.threads], mode) }))
+    applyThreadFlags()
+    if (loadThreadsPromise) await loadThreadsPromise.catch(() => {})
+    if (revision === threadSortRevision) await loadThreads().catch(() => {})
   }
 
   async function loadThreads() {
@@ -4940,55 +7212,155 @@ export function useDesktopState() {
       return
     }
 
-    loadThreadsPromise = (async () => {
+    const requestEpoch = runtimeStateEpoch
+    const sortRevision = threadSortRevision
+    const progressRevisions = new Map(threadProgressRevisionById)
+    const loadPromise = (async () => {
+    const removedIds = trackThreadRemovals()
     if (!hasLoadedThreads.value) {
       isLoadingThreads.value = true
     }
 
     try {
       const [page, rootsState] = await Promise.all([
-        getThreadGroupsPage(),
+        getThreadGroupsPage(null, undefined, threadSortMode.value),
         loadWorkspaceRootsStateForThreadList(),
         loadThreadTitleCacheIfNeeded(),
       ])
-      loadedThreadListRootsState = rootsState
-      const groups = page.groups
-      loadedThreadListGroups = hasLoadedThreads.value
-        ? mergeThreadGroupPages(loadedThreadListGroups, groups)
-        : groups
-      threadListNextCursor = hasLoadedThreads.value && !hasLoadedAllThreadPages
-        ? threadListNextCursor
-        : page.nextCursor
-      hasMoreThreadHistory.value = threadListNextCursor !== null
-      hasLoadedAllThreadPages = page.nextCursor === null
-      isThreadListFullyLoaded.value = hasLoadedAllThreadPages
-      await hydrateWorkspaceRootsStateIfNeeded(groups, rootsState)
-
-      applyThreadGroups(loadedThreadListGroups, rootsState)
-      hasLoadedThreads.value = true
-      if (!hasLoadedAllThreadPages && canAutoLoadMoreThreadPages()) {
-        scheduleRemainingThreadPages(rootsState)
+      if (requestEpoch !== runtimeStateEpoch || sortRevision !== threadSortRevision) return
+      loadedThreadListRootsState = rootsState ?? loadedThreadListRootsState
+      const groups = withoutRemovedThreads(page.groups, removedIds)
+      loadedThreadListGroups = mergeThreadGroupPages(loadedThreadListGroups, groups)
+      if (loadedThreadSortRevision !== sortRevision || page.nextCursor === null) {
+        loadedThreadSortRevision = sortRevision
+        loadedThreadListCursors.clear()
+        threadListNextCursor = page.nextCursor
       }
+      hasMoreThreadHistory.value = threadListNextCursor !== null
+      isThreadListFullyLoaded.value = threadListNextCursor === null
+      hydrateWorkspaceRootsStateIfNeeded(loadedThreadListRootsState)
 
+      adoptThreadListProgress(flattenThreads(groups), progressRevisions)
+      applyThreadGroups(loadedThreadListGroups, loadedThreadListRootsState)
       const flatThreads = flattenThreads(projectGroups.value)
       pruneThreadScopedState(flatThreads)
 
-      const currentExists = flatThreads.some((thread) => thread.id === selectedThreadId.value)
-
-      if (!currentExists && !selectedThreadId.value) {
+      if (!hasLoadedThreads.value && !selectedThreadId.value) {
         setSelectedThreadId(flatThreads[0]?.id ?? '')
       }
+      hasLoadedThreads.value = true
     } finally {
-      isLoadingThreads.value = false
+      pendingThreadReads.delete(removedIds)
+      if (requestEpoch === runtimeStateEpoch) isLoadingThreads.value = false
     }
     })().finally(() => {
-      loadThreadsPromise = null
+      if (loadThreadsPromise === loadPromise) loadThreadsPromise = null
     })
 
-    await loadThreadsPromise
+    loadThreadsPromise = loadPromise
+    await loadPromise
   }
 
-  async function loadMessages(threadId: string, options: { silent?: boolean } = {}) {
+  function applyLatestThreadPage(threadId: string, page: ThreadTurnPage, replace = false, keepActive = false): void {
+    const persisted = persistedMessagesByThreadId.value[threadId] ?? []
+    const previousIndices = turnIndexByTurnIdByThreadId.value[threadId] ?? {}
+    const start = page.startTurnIndex ?? page.messages[0]?.turnIndex ?? 0
+    const nextIndices = { ...page.turnIndexByTurnId }
+    const boundaryMatches = !replace && start > 0 && Object.entries(nextIndices)
+      .some(([turnId, index]) => index === start && previousIndices[turnId] === start)
+    const activeId = keepActive ? activeTurnIdByThreadId.value[threadId] : page.activeTurnId
+    if (!replace && activeId && nextIndices[activeId] === undefined) {
+      nextIndices[activeId] = Math.max(previousIndices[activeId] ?? 0, start + Object.keys(nextIndices).length)
+    }
+    if (boundaryMatches) {
+      for (const [turnId, index] of Object.entries(previousIndices)) {
+        if (index < start && nextIndices[turnId] === undefined) nextIndices[turnId] = index
+      }
+    }
+    const previous = reconcileTurnIndices(persisted, nextIndices, previousIndices)
+    hasMoreOlderMessagesByThreadId.value[threadId] = page.hasMoreOlder === true && !Object.values(nextIndices).includes(0)
+    replaceTurnIndexLookupForThread(threadId, nextIndices)
+    const timings = turnTimingByTurnIdByThreadId.value[threadId]
+    if (page.turnTimingById || timings) {
+      turnTimingByTurnIdByThreadId.value = {
+        ...turnTimingByTurnIdByThreadId.value,
+        [threadId]: {
+          ...(replace ? {} : Object.fromEntries(Object.entries(timings ?? {}).filter(([turnId]) => nextIndices[turnId] !== undefined))),
+          ...page.turnTimingById,
+        },
+      }
+    }
+    rebindLiveTurnIndices(threadId, previousIndices)
+    if (replace) {
+      clearCompletedItems(threadId)
+      clearLiveAgentMessagesForThread(threadId)
+      clearLiveFileChangesForThread(threadId)
+      if (liveCommandsByThreadId.value[threadId]) liveCommandsByThreadId.value = omitKey(liveCommandsByThreadId.value, threadId)
+    }
+    const request = loadMessagePromiseByThreadId.get(threadId)
+    const pending = request && !replace ? pendingStreamDeltas.get(request) : undefined
+    const liveTools = new Map(liveMessagesForThread(threadId)
+      .filter((message) => message.toolCall || message.commandExecution || message.fileChangeStatus)
+      .map((message) => [transcriptItemKey(message), message]))
+    const incoming = !replace && (liveTools.size || pending?.size || earlyCommands.size) ? expandCollabEvents(page.messages).map((message) => {
+      const key = transcriptItemKey(message)
+      const early = earlyCommands.get(threadId + '\u0000' + key)
+      const live = liveTools.get(key)
+      if (message.commandExecution?.status === 'inProgress' && (early || pending?.has(key))) {
+        const output = joinStreamSuffix(message.commandExecution.aggregatedOutput, live?.commandExecution?.aggregatedOutput ?? early?.output ?? '')
+        const aggregatedOutput = output.slice(-LIVE_COMMAND_OUTPUT_LIMIT)
+        const outputDeferred = early?.outputDeferred || live?.outputDeferred || output.length > LIVE_COMMAND_OUTPUT_LIMIT
+        message = {
+          ...message,
+          commandExecution: { ...message.commandExecution, aggregatedOutput },
+          ...(outputDeferred ? { outputDeferred: true } : {}),
+        }
+        if (live?.commandExecution?.status === 'inProgress') {
+          upsertLiveCommand(threadId, {
+            ...live,
+            commandExecution: { ...live.commandExecution, aggregatedOutput },
+            ...(message.outputDeferred ? { outputDeferred: true } : {}),
+          })
+        }
+      }
+      return preserveToolResult(live, message)
+    }) : page.messages
+    const missingUsers: UiMessage[] = []
+    const order = liveMessageOrderByThreadId.value[threadId]
+    const incomingIds = !replace && order ? messageKeys(incoming) : null
+    const history = incomingIds ? previous.filter((message) => {
+      if (message.role !== 'user' || order[messageOrderKey(message)] === undefined || incomingIds.has(transcriptItemKey(message))) return true
+      missingUsers.push(message)
+      return false
+    }) : previous
+    const merged = mergeMessages(history, incoming, { preserveMissing: !replace })
+    setPersistedMessagesForThread(threadId, missingUsers.length
+      ? mergeLiveMessagesIntoTranscript(threadId, merged, [], missingUsers) : merged)
+    const replies = liveAgentMessagesByThreadId.value[threadId]
+    if (replies?.length) {
+      const byId = new Map(incoming.filter(message => message.messageType === 'agentMessage')
+        .map(message => [transcriptItemKey(message), message]))
+      setLiveAgentMessagesForThread(threadId, replies.map((message) => {
+        const key = transcriptItemKey(message)
+        const reply = byId.get(key)
+        if (!reply || message.messageType !== 'agentMessage.live') return message
+        const completed = completedItemIdsByTurn.get(turnStateKey(threadId, message.turnId ?? ''))?.has(message.id)
+        if (completed && !message.text.startsWith(reply.text)) return { ...reply, messageType: 'agentMessage.live' }
+        if (completed || !pending?.has(key)) return message
+        return { ...message, phase: message.phase ?? reply.phase, text: joinStreamSuffix(reply.text, message.text) }
+      }))
+    }
+    removeLiveCommandsPersistedIn(threadId, incoming.filter(message => message.commandExecution && message.commandExecution.status !== 'inProgress'))
+    if (!page.inProgress || !page.activeTurnId) return
+    const live = liveCommandsByThreadId.value[threadId] ?? []
+    const restored = merged.filter((message) => message.turnId === page.activeTurnId
+      && message.commandExecution?.status === 'inProgress' && !live.some((command) => sameTranscriptItem(command, message)))
+    if (!restored.length) return
+    for (const message of restored) rememberLiveMessageOrder(threadId, messageOrderKey(message))
+    liveCommandsByThreadId.value = { ...liveCommandsByThreadId.value, [threadId]: [...live, ...restored] }
+  }
+
+  async function loadMessages(threadId: string, options: { silent?: boolean; force?: boolean; replace?: boolean; inspectedAgent?: boolean } = {}) {
     if (!threadId) {
       return
     }
@@ -5000,6 +7372,13 @@ export function useDesktopState() {
     }
 
     const alreadyLoaded = loadedMessagesByThreadId.value[threadId] === true
+    const requestEpoch = runtimeStateEpoch
+    const progressRevision = threadProgressRevisionById.get(threadId)
+    const runtimeAtRequest = threadRuntimeById.value[threadId]
+    const activeTurnIdAtRequest = activeTurnIdByThreadId.value[threadId] ?? ''
+    const idleTurnAtRequest = pendingIdleTurns.value.get(threadId)?.turnId
+    const compactionAtRequest = compactions.value[threadId]
+    const acknowledgedCompaction = compactionAtRequest?.acknowledged ? compactionAtRequest : undefined
     const shouldShowLoading = options.silent !== true && !alreadyLoaded
     if (shouldShowLoading) {
       isLoadingMessages.value = true
@@ -5012,12 +7391,15 @@ export function useDesktopState() {
       const loadedRecently =
         Date.now() - (lastMessageLoadAtByThreadId.get(threadId) ?? 0) < RECENT_THREAD_MESSAGE_LOAD_REUSE_MS
       const canReuseLoadedMessages =
+        options.force !== true &&
+        options.replace !== true &&
+        !pendingThreadReplacementRefresh.has(threadId) &&
         alreadyLoaded &&
         (
           loadedRecently ||
           (
             (version.length === 0 || loadedVersion === version) &&
-            inProgressById.value[threadId] !== true
+            !isThreadRunning(threadRuntimeById.value[threadId])
           )
         )
 
@@ -5026,31 +7408,123 @@ export function useDesktopState() {
         return
       }
 
-      const detail = await getThreadDetail(threadId)
-
-      const { messages: nextMessages, inProgress, activeTurnId, turnIndexByTurnId } = detail
-      hasMoreOlderMessagesByThreadId.value = {
-        ...hasMoreOlderMessagesByThreadId.value,
-        [threadId]: detail.hasMoreOlder === true,
+      pauseTurnChanges(threadId)
+      const changesAtRequest = turnChanges.get(threadId)
+      const pendingAtRequest = alreadyLoaded && changesAtRequest?.lastItemId ? changesAtRequest.dirty : 0
+      let detail: Awaited<ReturnType<typeof getThreadDetail>>
+      try {
+        detail = await getThreadDetail(threadId)
+      } catch (loadError) {
+        // The side inspector is read-only. A writer conflict there means its
+        // transcript is unavailable, not that the parent composer lost ownership.
+        // Let refreshAgentTranscript surface the local retry notice instead.
+        if (requestEpoch === runtimeStateEpoch && !options.inspectedAgent
+          && lockThreadForActiveWriter(threadId, loadError, !alreadyLoaded)) return
+        throw loadError
       }
+      if (requestEpoch !== runtimeStateEpoch) return
+      realtimeBatch.flush()
+      // The store can still show the turn that just went idle as running.
+      // Never let that snapshot restart it; a different active id is new work.
+      if (idleTurnAtRequest && (idleTurnAtRequest !== pendingIdleTurns.value.get(threadId)?.turnId
+        || (detail.inProgress && detail.activeTurnId === idleTurnAtRequest))) return
+      const liveTurnId = activeTurnIdByThreadId.value[threadId] ?? ''
+      const current = threadRuntimeById.value[threadId]
+      const wasRunning = isThreadRunning(current)
+      const turnChanged = liveTurnId !== activeTurnIdAtRequest
+      const newerStatus = turnChanged || progressRevision !== threadProgressRevisionById.get(threadId)
+      if (detail.inProgress && isSettledTurn(threadId, detail.activeTurnId, true)) {
+        if (newerStatus || liveTurnId || isThreadRunning(runtimeAtRequest)) return
+        threadProgressRevisionById.set(threadId, ++nextThreadProgressRevision)
+        detail = { ...detail, inProgress: false, activeTurnId: '', runtimeStatus: runtimeAtRequest ?? 'ready' }
+      }
+      const { messages: nextMessages, activeTurnId, turnIndexByTurnId } = detail
+      const interrupted = detail.interruptedTurnCursor
+      const external = turnChanges.get(threadId)
+      const externalInterrupted = external?.external && wasRunning && liveTurnId === external.turnId
+        && interrupted?.turnId === liveTurnId
+      if (turnChanged && (!liveTurnId || liveTurnId !== activeTurnId)) {
+        const request = loadMessagePromiseByThreadId.get(threadId)
+        if (!liveTurnId || alreadyLoaded || options.replace || detail.inProgress || activeTurnId
+          || (!externalInterrupted && liveTurnId in turnIndexByTurnId) || !request || externalTurnDuringRead.get(request) !== liveTurnId) return
+      }
+      if (newerStatus && (!wasRunning || writerLocks.value[threadId] || pendingThreadReplacementRefresh.has(threadId)
+        || (liveTurnId && activeTurnId && activeTurnId !== liveTurnId))) return
+      const superseded = detail.lastInterruptedTurnId && detail.lastInterruptedTurnId === supersededRestartByThreadId[threadId]
+      if (superseded && activeTurnIdAtRequest) return
+      if (detail.lastInterruptedTurnId && detail.interruptedByRestartTurnId === detail.lastInterruptedTurnId) {
+        if (!superseded && interruptedByRestartByThreadId.value[threadId] !== detail.lastInterruptedTurnId) {
+          markThreadNeedsResume(threadId)
+          interruptedByRestartByThreadId.value[threadId] = detail.interruptedByRestartTurnId
+        }
+      } else if (interruptedByRestartByThreadId.value[threadId]) {
+        matchesInterruptedTurn(threadId, detail)
+      }
+      if (detail.context) threadContextById.value[threadId] = detail.context
+      if (detail.speedMode) observeThreadSpeed(threadId, detail.speedMode)
+      // A first page can refresh a previous browser session's cache, but the
+      // rollout may still lag behind a live usage event in this session.
+      if (detail.tokenUsage !== undefined && !liveTokenUsageThreadIds.has(threadId)) {
+        const usage = normalizeThreadTokenUsage(detail.tokenUsage)
+        if (usage || detail.tokenUsage === null) setThreadTokenUsage(threadId, usage)
+      }
+      const replace = options.replace === true || pendingThreadReplacementRefresh.has(threadId)
+      const latestPageTurnId = latestTurnId(turnIndexByTurnId)
+      const latestPageTiming = detail.turnTimingById?.[latestPageTurnId]
+      // An external writer can be listed as active while the latest page returns
+      // an unloaded shell. Leave all live data (including its summary) intact.
+      const unloaded = detail.unloaded === true || detail.runtimeStatus === 'notLoaded'
+      if (unloaded && wasRunning && !latestPageTurnId && !nextMessages.length) return
+      // An unloaded snapshot may contain only earlier, completed turns. Show
+      // that history on entry, but keep the external turn and its live text.
+      const pending = Boolean(writerLocks.value[threadId] || pendingTurnRequestByThreadId.value[threadId]
+        || pendingServerRequestsByThreadId.value[threadId]?.length || manualInterruptByThreadId.value[threadId]
+        || current === 'awaiting-approval' || current === 'awaiting-response')
+      const completedPage = detail.runtimeStatus === 'notLoaded' && !detail.inProgress && !activeTurnId
+        && latestPageTiming?.status === 'completed' && nextMessages.some(message => message.turnId === latestPageTurnId)
+      const keepActive = newerStatus || externalInterrupted || unloaded && wasRunning && !detail.inProgress && (
+        pending || !activeTurnIdAtRequest || !(activeTurnIdAtRequest in turnIndexByTurnId)
+        || (detail.runtimeStatus === 'notLoaded' && !completedPage))
+      const inProgress = detail.inProgress || keepActive
+      // notLoaded describes writer ownership. Only a completed last turn on
+      // this page can supply the missing sidebar outcome on a cold read.
+      let completedUnloaded = completedPage && !keepActive && !pending
+      if (unloaded && !replace && (current === 'error' || current === 'interrupted')) {
+        const previous = turnIndexByTurnIdByThreadId.value[threadId] ?? {}
+        const last = latestTurnId(previous)
+        const lastStatus = turnTimingByTurnIdByThreadId.value[threadId]?.[last]?.status
+        const outcomeId = turnErrorByThreadId.value[threadId]?.turnId ?? lastSettledTurnByThreadId.get(threadId)
+          ?? (lastStatus === 'failed' || lastStatus === 'interrupted' || lastStatus === 'aborted' ? last : '')
+        const outcomeIndex = outcomeId ? turnIndexByTurnId[outcomeId] ?? previous[outcomeId] : undefined
+        // Reject a truncated read before replacing the index map: otherwise
+        // it would also remove the newer error row from the transcript.
+        if (outcomeId && previous[outcomeId] !== undefined && !(outcomeId in turnIndexByTurnId)
+          && previous[outcomeId] >= (turnIndexByTurnId[latestPageTurnId] ?? -1)) return
+        if (outcomeIndex === undefined || turnIndexByTurnId[latestPageTurnId] <= outcomeIndex) completedUnloaded = false
+      }
+      // A reconnect may miss every compact event. Reconcile only the request
+      // already acknowledged when this read began, never an in-flight resume.
+      if (!inProgress && acknowledgedCompaction && compactions.value[threadId] === acknowledgedCompaction) {
+        delete compactions.value[threadId]
+      }
+      if (!keepActive) setSnapshotReasoningSummary(threadId, activeTurnId, detail.activeTurnReasoningSummary)
       markThreadMessagesPersisted(threadId, nextMessages)
-      replaceTurnIndexLookupForThread(threadId, turnIndexByTurnId)
-      rebindLiveFileChangeTurnIndices(threadId)
-      const previousPersisted = persistedMessagesByThreadId.value[threadId] ?? []
-      const mergedMessages = mergeMessages(previousPersisted, nextMessages, {
-        preserveMissing: options.silent === true,
-      })
-      setPersistedMessagesForThread(threadId, mergedMessages)
+      applyLatestThreadPage(threadId, detail, replace, keepActive)
+      pendingThreadReplacementRefresh.delete(threadId)
 
       const previousLiveAgent = liveAgentMessagesByThreadId.value[threadId] ?? []
       if (inProgress) {
-        const nextLiveAgent = removeRedundantLiveAgentMessages(previousLiveAgent, nextMessages)
+        // Keep the live text accumulator across snapshots: the next delta is
+        // relative to the previous delta, not necessarily to the latest read.
+        const nextLiveAgent = removePersistedLiveMessages(previousLiveAgent, nextMessages.filter((message) => message.role !== 'assistant'))
         setLiveAgentMessagesForThread(threadId, nextLiveAgent)
       } else {
+        if (!replace) retainVisibleLiveMessages(threadId)
         clearLiveAgentMessagesForThread(threadId)
       }
-      removeLiveCommandsPersistedIn(threadId, nextMessages)
+      if (!inProgress) removeLiveCommandsPersistedIn(threadId, nextMessages)
       removeLiveFileChangesPersistedIn(threadId, nextMessages)
+      pruneLiveMessageOrder(threadId)
 
       loadedMessagesByThreadId.value = {
         ...loadedMessagesByThreadId.value,
@@ -5064,26 +7538,71 @@ export function useDesktopState() {
           [threadId]: version,
         }
       }
-      setThreadInProgress(threadId, inProgress)
-      if (activeTurnId) {
-        activeTurnIdByThreadId.value = {
-          ...activeTurnIdByThreadId.value,
-          [threadId]: activeTurnId,
+      if (newerStatus && !liveTurnId && activeTurnId && detail.inProgress) {
+        updateActiveTurnMetadata(threadId, activeTurnId, detail.activeTurnReasoningEffort, detail.activeTurnStartedAtMs)
+      }
+      if (!keepActive) {
+        const runtimeStatus = detail.runtimeStatus ?? (inProgress ? 'working' : 'idle')
+        if (!unloaded && (options.inspectedAgent || detail.context?.parentThreadId)) {
+          const turnId = activeTurnId || latestPageTurnId
+          const timing = detail.turnTimingById?.[turnId]
+          const outcome = inProgress ? runtimeStatus : subagentTurnOutcome(timing?.status ?? '')
+          const atMs = inProgress ? detail.activeTurnStartedAtMs ?? (timing?.startedAt ?? 0) * 1000 : (timing?.completedAt ?? 0) * 1000
+          if (turnId && outcome && atMs) observeSubagentProgress(threadId, turnId, outcome, atMs)
         }
-      } else if (activeTurnIdByThreadId.value[threadId]) {
-        activeTurnIdByThreadId.value = omitKey(activeTurnIdByThreadId.value, threadId)
+        if (!unloaded || (activeTurnIdAtRequest && activeTurnIdAtRequest in turnIndexByTurnId)) {
+          observeWriterProgress(threadId, inProgress)
+        }
+        const finished = completedUnloaded || wasRunning && runtimeStatus === 'idle'
+        const keepOutcome = idleTurnAtRequest && runtimeStatus === 'idle' && (current === 'ready' || current === 'error')
+        if (completedUnloaded && current === 'error') setTurnErrorForThread(threadId, null)
+        // An already-ready list row acquires a confirmed outcome even when
+        // the status setter would otherwise see no change.
+        if (completedUnloaded && current === 'ready' && !threadProgressRevisionById.has(threadId)) {
+          threadProgressRevisionById.set(threadId, ++nextThreadProgressRevision)
+        }
+        if (!keepOutcome && (runtimeStatus !== 'notLoaded' || finished || !current)) {
+          setThreadRuntimeStatus(threadId, finished ? 'ready' : runtimeStatus)
+        }
+        updateActiveTurnMetadata(threadId, activeTurnId, detail.activeTurnReasoningEffort, detail.activeTurnStartedAtMs)
+        if (inProgress && activeTurnId && detail.activeTurnCompactionId
+          && !completedItemIdsByTurn.get(turnStateKey(threadId, activeTurnId))?.has(detail.activeTurnCompactionId)) {
+          const existing = compactions.value[threadId]
+          compactions.value[threadId] = {
+            turnId: activeTurnId, itemId: detail.activeTurnCompactionId,
+            manual: existing?.manual ?? !nextMessages.some((message) => message.turnId === activeTurnId),
+            startedAtMs: existing?.startedAtMs ?? detail.activeTurnStartedAtMs ?? Date.now(),
+          }
+        }
       }
       if (!inProgress) {
         clearCompletedTurnLiveState(threadId)
       }
+      const cursorTurn = activeTurnId || interrupted?.turnId
+      if (cursorTurn && (!keepActive || !liveTurnId || cursorTurn === liveTurnId)) {
+        const changes = changesForTurn(threadId, cursorTurn)
+        const lastItemId = detail.activeTurnLastItemId || interrupted?.lastItemId
+        if (lastItemId) {
+          if (pendingAtRequest && changes === changesAtRequest && changes.dirty === pendingAtRequest
+            && changes.lastItemId !== lastItemId && nextMessages.some(message => message.turnId === cursorTurn && message.id === changes.lastItemId)) {
+            changes.dirty = 0
+          }
+          changes.lastItemId = lastItemId
+          changes.refreshTextItemId = detail.refreshTextItemId ?? interrupted?.refreshTextItemId
+        }
+      } else if (!inProgress) forgetTurnChanges(threadId)
       markThreadAsRead(threadId)
       } finally {
-      if (shouldShowLoading) {
+      if (shouldShowLoading && requestEpoch === runtimeStateEpoch) {
         isLoadingMessages.value = false
       }
       }
     })().finally(() => {
+      if (loadMessagePromiseByThreadId.get(threadId) !== loadPromise) return
       loadMessagePromiseByThreadId.delete(threadId)
+      const changes = turnChanges.get(threadId)
+      if (changes) changes.pageRead = true
+      scheduleTurnChanges(threadId)
     })
 
     loadMessagePromiseByThreadId.set(threadId, loadPromise)
@@ -5095,6 +7614,7 @@ export function useDesktopState() {
     if (loadingOlderMessagesByThreadId.value[threadId] === true) return
     if (hasMoreOlderMessagesByThreadId.value[threadId] !== true) return
 
+    const requestEpoch = runtimeStateEpoch
     const beforeTurnId = getFirstPersistedTurnId(threadId)
     if (!beforeTurnId) {
       hasMoreOlderMessagesByThreadId.value = {
@@ -5111,26 +7631,37 @@ export function useDesktopState() {
 
     try {
       const page = await getOlderThreadMessages(threadId, beforeTurnId)
+      if (requestEpoch !== runtimeStateEpoch || pendingThreadReplacementRefresh.has(threadId)
+        || beforeTurnId !== getFirstPersistedTurnId(threadId)) return
       const previousPersisted = persistedMessagesByThreadId.value[threadId] ?? []
-      const mergedMessages = mergeMessages(page.messages, previousPersisted, { preserveMissing: true })
+      const currentIndices = turnIndexByTurnIdByThreadId.value[threadId] ?? {}
+      const boundary = currentIndices[beforeTurnId] ?? previousPersisted.find((message) => message.turnId === beforeTurnId)?.turnIndex
+      if (boundary === undefined) return
+      const olderIndices = Object.fromEntries(Object.entries(page.turnIndexByTurnId)
+        .filter(([turnId, index]) => index < boundary && currentIndices[turnId] === undefined))
+      const older = page.messages.filter((message) => message.turnId && olderIndices[message.turnId] !== undefined)
+      const mergedMessages = mergeMessages(older, previousPersisted, { preserveMissing: true })
       setPersistedMessagesForThread(threadId, mergedMessages)
-      replaceTurnIndexLookupForThread(threadId, {
-        ...(turnIndexByTurnIdByThreadId.value[threadId] ?? {}),
-        ...page.turnIndexByTurnId,
-      })
-      rebindLiveFileChangeTurnIndices(threadId)
+      replaceTurnIndexLookupForThread(threadId, { ...olderIndices, ...currentIndices })
+      if (page.turnTimingById) {
+        const olderTimings = Object.fromEntries(Object.entries(page.turnTimingById).filter(([turnId]) => olderIndices[turnId] !== undefined))
+        turnTimingByTurnIdByThreadId.value = {
+          ...turnTimingByTurnIdByThreadId.value,
+          [threadId]: { ...olderTimings, ...turnTimingByTurnIdByThreadId.value[threadId] },
+        }
+      }
+      rebindLiveTurnIndices(threadId)
       hasMoreOlderMessagesByThreadId.value = {
         ...hasMoreOlderMessagesByThreadId.value,
-        [threadId]: page.hasMoreOlder,
+        [threadId]: page.hasMoreOlder && getFirstPersistedTurnId(threadId) !== beforeTurnId,
       }
     } catch (loadError) {
+      if (requestEpoch !== runtimeStateEpoch) return
+      if (lockThreadForActiveWriter(threadId, loadError)) return
       error.value = loadError instanceof Error ? loadError.message : 'Failed to load earlier messages'
       throw loadError
     } finally {
-      loadingOlderMessagesByThreadId.value = {
-        ...loadingOlderMessagesByThreadId.value,
-        [threadId]: false,
-      }
+      if (requestEpoch === runtimeStateEpoch) loadingOlderMessagesByThreadId.value[threadId] = false
     }
   }
 
@@ -5138,6 +7669,98 @@ export function useDesktopState() {
     if (!threadId) return
     if (loadedMessagesByThreadId.value[threadId] === true) return
     await loadMessages(threadId, options)
+  }
+
+  function parentOfThread(threadId: string): string {
+    return threadContextById.value[threadId]?.parentThreadId
+      || allThreads.value.find((thread) => thread.id === threadId)?.parentThreadId || ''
+  }
+
+  async function refreshAgentTranscript(): Promise<void> {
+    const id = agentThreadId.value
+    if (!id) return
+    try {
+      await loadMessages(id, { silent: true, force: true, inspectedAgent: true })
+      if (agentThreadId.value === id) agentReadFailed.value = false
+    } catch {
+      // A missing or archived child must not replace the parent's content
+      // with a new chat or a global error. Keep any prior transcript visible.
+      if (agentThreadId.value === id) agentReadFailed.value = true
+    }
+  }
+
+  function inspectAgent(threadId: string): Promise<void> {
+    realtimeBatch.flush()
+    pauseTurnChanges(agentThreadId.value)
+    agentThreadId.value = threadId !== selectedThreadId.value ? threadId : ''
+    agentReadFailed.value = false
+    return refreshAgentTranscript()
+  }
+
+  /** Hydrate a directly linked thread that is missing from the current list. */
+  async function ensureThreadSummaryLoaded(threadId: string): Promise<boolean> {
+    const normalizedThreadId = threadId.trim()
+    if (!normalizedThreadId) return false
+    if (flattenThreads(projectGroups.value).some((thread) => thread.id === normalizedThreadId)) return true
+    const existing = threadSummaryLoadById.get(normalizedThreadId)
+    if (existing) return existing
+    const removedIds = trackThreadRemovals()
+    const request = getThreadSummary(normalizedThreadId).then((summary) => {
+      if (removedIds.has(normalizedThreadId)) return false
+      insertThreadSummaries([summary])
+      return allThreads.value.some((thread) => thread.id === normalizedThreadId)
+    }).catch((loadError) => {
+      if (!removedIds.has(normalizedThreadId)) lockThreadForActiveWriter(normalizedThreadId, loadError)
+      return false
+    })
+    threadSummaryLoadById.set(normalizedThreadId, request)
+    try {
+      return await request
+    } finally {
+      pendingThreadReads.delete(removedIds)
+      if (threadSummaryLoadById.get(normalizedThreadId) === request) threadSummaryLoadById.delete(normalizedThreadId)
+    }
+  }
+
+  async function reloadThreadMessages(threadId: string): Promise<void> {
+    await loadMessages(threadId, { force: true })
+  }
+
+  async function compactSelectedThread(): Promise<void> {
+    const threadId = selectedThreadId.value.trim()
+    if (!threadId || writerLocks.value[threadId] || selectedThreadInProgress.value || continuingThreads.value.has(threadId)) return
+    compactions.value[threadId] = { manual: true, turnId: '', itemId: '', startedAtMs: Date.now() }
+    const request = compactions.value[threadId]
+    error.value = ''
+    setTurnErrorForThread(threadId, null)
+    try {
+      // Opening a saved transcript does not load its writer in app-server.
+      // Resume without turns, then recheck ownership before starting work.
+      if (!resumedThreadById.value[threadId]) {
+        const resumed = await resumeThread(threadId)
+        if (compactions.value[threadId] !== request) return
+        resumedThreadById.value[threadId] = true
+        if (resumed.inProgress || isThreadRunning(threadRuntimeById.value[threadId])) {
+          delete compactions.value[threadId]
+          if (resumed.inProgress && !isThreadRunning(threadRuntimeById.value[threadId])) {
+            setThreadInProgress(threadId, true)
+            updateActiveTurnMetadata(threadId, resumed.activeTurnId, resumed.activeTurnReasoningEffort, resumed.activeTurnStartedAtMs)
+          }
+          return
+        }
+      }
+      await compactThread(threadId)
+      if (compactions.value[threadId] === request) request.acknowledged = true
+    } catch (cause) {
+      // A delayed transport error must not undo a turn that already started
+      // over SSE, or change a newer request after a bridge restart.
+      if (compactions.value[threadId] !== request || request.turnId) return
+      delete compactions.value[threadId]
+      if (!lockThreadForActiveWriter(threadId, cause)) {
+        error.value = cause instanceof Error ? cause.message : t('Failed to compact thread')
+        setTurnErrorForThread(threadId, error.value)
+      }
+    }
   }
 
   async function refreshSkills(): Promise<void> {
@@ -5222,78 +7845,69 @@ export function useDesktopState() {
     }
   }
 
-  async function archiveThreadById(threadId: string) {
-    const wasSelectedThread = selectedThreadId.value === threadId
-    const nextSelectedThreadId = wasSelectedThread
-      ? findAdjacentThreadId(flattenThreads(projectGroups.value), threadId)
-      : ''
-
-    if (wasSelectedThread) {
-      setSelectedThreadId(nextSelectedThreadId)
-      if (nextSelectedThreadId) {
-        void loadMessages(nextSelectedThreadId, { silent: true })
-      }
-    }
+  async function archiveThreadById(threadId: string): Promise<boolean> {
+    const normalizedThreadId = threadId.trim()
+    if (!normalizedThreadId) return false
 
     try {
-      await archiveThread(threadId)
-      removeArchivedThreadFromLoadedLists(threadId)
-      await loadThreads()
-
-      if (wasSelectedThread && nextSelectedThreadId && selectedThreadId.value === nextSelectedThreadId) {
-        await ensureThreadMessagesLoaded(nextSelectedThreadId, { silent: true })
-      }
+      await archiveThread(normalizedThreadId)
     } catch (unknownError) {
       error.value = unknownError instanceof Error ? unknownError.message : 'Unknown application error'
+      return false
+    }
+    removeThreadIdsFromLoadedLists([normalizedThreadId], true)
+    // The archive RPC has committed. A list refresh can fail independently;
+    // let callers clean up pins and avoid retrying an already archived chat.
+    await loadThreads().catch(() => {})
+    return true
+  }
+
+  async function unarchiveThreadById(threadId: string): Promise<boolean> {
+    const normalizedThreadId = threadId.trim()
+    if (!normalizedThreadId) return false
+    try {
+      await unarchiveThread(normalizedThreadId)
+      await loadThreads()
+      return true
+    } catch (unknownError) {
+      error.value = unknownError instanceof Error ? unknownError.message : 'Unknown application error'
+      return false
     }
   }
 
-  async function deleteThreadSessionById(threadId: string): Promise<void> {
+  async function deleteThreadSessionById(threadId: string): Promise<boolean> {
     const normalizedThreadId = threadId.trim()
-    if (!normalizedThreadId) return
+    if (!normalizedThreadId) return false
 
-    const selectedThreadWasDeleted = selectedThreadId.value === normalizedThreadId
-    const adjacentThreadId = selectedThreadWasDeleted
-      ? findAdjacentThreadId(flattenThreads(projectGroups.value), normalizedThreadId)
-      : ''
-
+    let deletedThreadIds: string[]
     try {
       const result = await deleteThreadSession(normalizedThreadId)
-      const deletedThreadIds = result.deletedThreadIds.length > 0
+      deletedThreadIds = result.deletedThreadIds.length > 0
         ? result.deletedThreadIds
         : [normalizedThreadId]
-      removeThreadIdsFromLoadedLists(deletedThreadIds)
-
-      const flatThreads = flattenThreads(projectGroups.value)
-      const currentExists = flatThreads.some((thread) => thread.id === selectedThreadId.value)
-      if (selectedThreadWasDeleted || !currentExists) {
-        const nextSelectedThreadId = flatThreads.some((thread) => thread.id === adjacentThreadId)
-          ? adjacentThreadId
-          : (flatThreads[0]?.id ?? '')
-        setSelectedThreadId(nextSelectedThreadId)
-        if (nextSelectedThreadId) {
-          void loadMessages(nextSelectedThreadId, { silent: true })
-        }
-      }
-
-      pruneThreadScopedState(flatThreads)
-      await loadThreads()
     } catch (unknownError) {
       error.value = unknownError instanceof Error ? unknownError.message : 'Unknown application error'
+      return false
     }
+    removeThreadIdsFromLoadedLists(deletedThreadIds)
+    pruneThreadScopedState(allThreads.value)
+    await loadThreads().catch(() => {})
+    return true
   }
 
-  async function renameThreadById(threadId: string, threadName: string) {
+  async function renameThreadById(threadId: string, threadName: string): Promise<boolean> {
     const normalizedName = threadName.trim()
-    if (!threadId || !normalizedName) return
+    if (!threadId || !normalizedName) return false
 
     try {
       await renameThread(threadId, normalizedName)
       threadTitleById.value = { ...threadTitleById.value, [threadId]: normalizedName }
       applyThreadFlags()
       void persistThreadTitle(threadId, normalizedName)
+      return true
     } catch (unknownError) {
       error.value = unknownError instanceof Error ? unknownError.message : 'Unknown application error'
+      return false
     }
   }
 
@@ -5316,6 +7930,7 @@ export function useDesktopState() {
       insertOptimisticThread(nextThreadId, sourceCwd, sourceTitle)
       setThreadModelId(nextThreadId, forkedThread.model)
       setThreadReasoningEffort(nextThreadId, sourceReasoningEffort)
+      if (forkedThread.speedMode) observeThreadSpeed(nextThreadId, forkedThread.speedMode)
       resumedThreadById.value = {
         ...resumedThreadById.value,
         [nextThreadId]: true,
@@ -5334,7 +7949,7 @@ export function useDesktopState() {
     const normalizedThreadId = threadId.trim()
     if (!normalizedThreadId || !Number.isInteger(turnIndex) || turnIndex < 0) return ''
 
-    if (inProgressById.value[normalizedThreadId] === true) {
+    if (isThreadRunning(threadRuntimeById.value[normalizedThreadId])) {
       error.value = 'Finish the current turn before forking from a response.'
       return ''
     }
@@ -5349,20 +7964,17 @@ export function useDesktopState() {
     }
 
     const sourceMessages = persistedMessagesByThreadId.value[normalizedThreadId] ?? []
-    let lastTurnIndex = -1
-    for (const message of sourceMessages) {
-      if (typeof message.turnIndex === 'number' && Number.isFinite(message.turnIndex)) {
-        lastTurnIndex = Math.max(lastTurnIndex, message.turnIndex)
-      }
+    const lastTurnId = sourceMessages.find((message) => message.turnIndex === turnIndex && message.turnId?.trim())?.turnId ?? ''
+    if (!lastTurnId) {
+      error.value = 'Could not find the selected turn. Reload and try again.'
+      return ''
     }
-
-    if (lastTurnIndex >= 0 && turnIndex > lastTurnIndex) return ''
 
     const sourceThread = flattenThreads(sourceGroups.value).find((row) => row.id === normalizedThreadId) ?? null
 
     try {
       error.value = ''
-      const forked = await forkThread(normalizedThreadId)
+      const forked = await forkThread(normalizedThreadId, { lastTurnId })
       const forkedThreadId = forked.threadId.trim()
       if (!forkedThreadId) return ''
 
@@ -5372,18 +7984,13 @@ export function useDesktopState() {
       insertOptimisticThread(forkedThreadId, forkedCwd, forkedThreadTitle)
       setThreadModelId(forkedThreadId, forked.model)
       setThreadReasoningEffort(forkedThreadId, sourceReasoningEffort)
-      setPersistedMessagesForThread(forkedThreadId, forked.messages)
-      loadedMessagesByThreadId.value = {
-        ...loadedMessagesByThreadId.value,
-        [forkedThreadId]: true,
-      }
+      if (forked.speedMode) observeThreadSpeed(forkedThreadId, forked.speedMode)
       resumedThreadById.value = {
         ...resumedThreadById.value,
         [forkedThreadId]: true,
       }
       clearLivePlansForThread(forkedThreadId)
       setLiveAgentMessagesForThread(forkedThreadId, [])
-      clearLiveReasoningForThread(forkedThreadId)
       if (liveCommandsByThreadId.value[forkedThreadId]) {
         liveCommandsByThreadId.value = omitKey(liveCommandsByThreadId.value, forkedThreadId)
       }
@@ -5392,15 +7999,9 @@ export function useDesktopState() {
       setTurnErrorForThread(forkedThreadId, null)
       setThreadInProgress(forkedThreadId, false)
 
-      const turnsToRollback = lastTurnIndex - turnIndex
-      if (turnsToRollback > 0) {
-        const rolledBackMessages = await rollbackThread(forkedThreadId, turnsToRollback)
-        setPersistedMessagesForThread(forkedThreadId, rolledBackMessages)
-        markThreadNeedsResume(forkedThreadId)
-      }
-
       await renameThreadById(forkedThreadId, forkedThreadTitle)
       setSelectedThreadId(forkedThreadId)
+      await loadMessages(forkedThreadId)
       void loadThreads().catch(() => {})
       return forkedThreadId
     } catch (unknownError) {
@@ -5409,23 +8010,24 @@ export function useDesktopState() {
     }
   }
 
-  async function maybeReplyToPendingUserInputRequest(
+  function maybeReplyToPendingUserInputRequest(
     threadId: string,
     text: string,
     imageUrls: string[] = [],
     skills: Array<{ name: string; path: string }> = [],
     fileAttachments: FileAttachment[] = [],
-  ): Promise<boolean> {
-    if (!threadId || !text.trim()) return false
-    if (imageUrls.length > 0 || skills.length > 0 || fileAttachments.length > 0) return false
+  ): Promise<boolean> | null {
+    // null: not an answer. false: a reply failed and must not start a new turn.
+    if (!threadId || !text.trim()) return null
+    if (imageUrls.length > 0 || skills.length > 0 || fileAttachments.length > 0) return null
 
     const requests = pendingServerRequestsByThreadId.value[threadId] ?? []
     const userInputRequests = requests.filter((request) => request.method === 'item/tool/requestUserInput')
-    if (userInputRequests.length !== 1) return false
+    if (userInputRequests.length !== 1) return null
 
     const [request] = userInputRequests
     const questionIds = readToolRequestUserInputQuestionIds(request)
-    if (questionIds.length !== 1) return false
+    if (questionIds.length !== 1) return null
 
     return respondToPendingServerRequest({
       id: request.id,
@@ -5439,6 +8041,66 @@ export function useDesktopState() {
     })
   }
 
+  function supersedeInterruptedTurn(threadId: string): void {
+    const turnId = interruptedByRestartByThreadId.value[threadId]
+    if (!turnId) return
+    supersededRestartByThreadId[threadId] = turnId
+    delete interruptedByRestartByThreadId.value[threadId]
+  }
+
+  function matchesInterruptedTurn(threadId: string, detail: Awaited<ReturnType<typeof getThreadDetail>>): boolean {
+    if (detail.lastInterruptedTurnId && detail.lastInterruptedTurnId === interruptedByRestartByThreadId.value[threadId]
+      && !detail.inProgress && !detail.activeTurnId) return true
+    if (detail.activeTurnId || Object.keys(detail.turnIndexByTurnId).length) supersedeInterruptedTurn(threadId)
+    return false
+  }
+
+  async function continueInterruptedTurn(text: string, options: Partial<TurnRunConfig> = {}): Promise<boolean> {
+    const threadId = selectedThreadId.value
+    const manualTurnId = selectedManualInterruptedTurnId.value
+    const restartTurnId = selectedInterruptedTurnId.value
+    const turnId = manualTurnId || restartTurnId
+    if (!turnId || isContinuingInterruptedTurn.value || !text.trim() || isUpdatingSpeedMode.value) return false
+    const epoch = runtimeStateEpoch
+    const revision = continuationRevision
+    const canContinue = () => epoch === runtimeStateEpoch && revision === continuationRevision
+      && threadId === selectedThreadId.value
+      && (selectedManualInterruptedTurnId.value === turnId || selectedInterruptedTurnId.value === turnId)
+      && !writerLocks.value[threadId] && getThreadPendingRequests(threadId).length === 0
+      && selectedThreadServerRequests.value.length === 0
+      && !threadGoalMutationRevisionById.has(threadId) && !isRestartingCodexCli.value
+    const runConfig = resolveTurnRunConfig(threadId, options)
+    continuingThreads.value.set(threadId, epoch)
+    try {
+      const verify = async () => {
+        const [detail, goal] = await Promise.all([getThreadDetail(threadId), refreshThreadGoal(threadId, { silent: true })])
+        const manual = manualTurnId === turnId
+        const validManual = manual && !detail.inProgress && !detail.activeTurnId
+          && (detail.runtimeStatus === 'idle' || detail.runtimeStatus === 'interrupted' || detail.runtimeStatus === 'ready')
+        return canContinue() && goal === null && (validManual || matchesInterruptedTurn(threadId, detail))
+      }
+      if (!await verify() || !canContinue()) return false
+      if (!resumedThreadById.value[threadId]) {
+        const resumed = await resumeThread(threadId)
+        if (!canContinue() || resumed.inProgress || resumed.activeTurnId) return false
+        if (!manualTurnId && !resumed.historyExcluded && !matchesInterruptedTurn(threadId, resumed)) return false
+        applyResumedThreadSnapshot(threadId, resumed, runConfig)
+        if (!runConfig.modelId) runConfig.modelId = resumed.model
+        resumedThreadById.value[threadId] = true
+        if (!await verify() || !canContinue() || !resumedThreadById.value[threadId]) return false
+      }
+      return await submitTurn(threadId, text.trim(), [], [], [], runConfig, true)
+    } catch (cause) {
+      if (epoch !== runtimeStateEpoch) return false
+      if (writerLocks.value[threadId] || lockThreadForActiveWriter(threadId, cause)) return false
+      if (revision !== continuationRevision) return false
+      setTurnErrorForThread(threadId, cause instanceof Error ? cause.message : 'Failed to send message')
+      throw cause
+    } finally {
+      if (continuingThreads.value.get(threadId) === epoch) continuingThreads.value.delete(threadId)
+    }
+  }
+
   async function sendMessageToSelectedThread(
     text: string,
     imageUrls: string[] = [],
@@ -5448,7 +8110,7 @@ export function useDesktopState() {
     queueInsertIndex?: number,
     collaborationModeOverride?: CollaborationModeKind,
   ): Promise<void> {
-    return sendMessageToThread(
+    await sendMessageToThread(
       selectedThreadId.value,
       text,
       imageUrls,
@@ -5467,20 +8129,70 @@ export function useDesktopState() {
     threadId: string,
     options: Partial<TurnRunConfig> = {},
   ): TurnRunConfig {
+    const modelId = options.modelId?.trim() ?? readModelIdForThread(threadId)
     const collaborationMode = options.collaborationMode === 'plan'
       ? 'plan'
       : options.collaborationMode === 'default'
         ? 'default'
         : readSelectedCollaborationMode(selectedCollaborationModeByContext.value, threadId)
-    const reasoningEffort = options.reasoningEffort !== undefined
-      ? options.reasoningEffort
-      : threadId === selectedThreadId.value
-        ? selectedReasoningEffort.value
-        : readReasoningEffortForThread(threadId)
+    const reasoningEffort = effortForModel(modelId, options.reasoningEffort ?? readReasoningEffortForThread(threadId))
+    // A queued or delayed send may have explicitly captured inheritance.
+    const tier = 'serviceTier' in options ? options.serviceTier : readServiceTierForThread(threadId)
 
     return {
+      modelId,
       collaborationMode,
       reasoningEffort,
+      serviceTier: serviceTierForModel(modelId, tier),
+      ...(options.permissionOverrides ? { permissionOverrides: options.permissionOverrides } : {}),
+    }
+  }
+
+  function handleTurnStartFailure(threadId: string, cause: unknown, previous: UiThreadRuntimeStatus): void {
+    shouldAutoScrollOnNextAgentEvent = false
+    // A rejected submit never created a running turn. Restore the original
+    // status on ownership conflicts, preserving a real turn that is still live.
+    const running = isThreadRunning(previous) || Boolean(activeTurnIdByThreadId.value[threadId])
+    if (!running && threadId) {
+      setThreadRuntimeStatus(threadId, isActiveWriterError(cause) ? previous : 'error', { preserveLive: true })
+      setTurnActivityForThread(threadId, null)
+    }
+    if (lockThreadForActiveWriter(threadId, cause)) return
+    const message = cause instanceof Error ? cause.message : 'Unknown application error'
+    if (threadId) setTurnErrorForThread(threadId, message)
+    error.value = message
+  }
+
+  async function submitSteer(
+    threadId: string,
+    input: Pick<QueuedMessage, 'text' | 'imageUrls' | 'skills' | 'fileAttachments'>,
+    queueId?: string,
+  ): Promise<boolean> {
+    if (!isThreadRunning(threadRuntimeById.value[threadId]) || writerLocks.value[threadId]
+      || continuingThreads.value.has(threadId) || isUpdatingSpeedMode.value) return false
+    const turnId = activeTurnIdByThreadId.value[threadId]?.trim()
+    if (!turnId || turnId.endsWith(':unknown') || lastSettledTurnByThreadId.get(threadId) === turnId) {
+      setTurnErrorForThread(threadId, t('The current turn is not ready for steering. Try again shortly.'), { transient: true })
+      return false
+    }
+
+    const epoch = runtimeStateEpoch
+    error.value = ''
+    clearTransientTurnErrorForThread(threadId)
+    const optimistic = appendOptimisticUserMessage(threadId, input.text, input.imageUrls, input.skills, input.fileAttachments, turnId)
+    try {
+      await steerThreadTurn(threadId, turnId, { ...input, clientUserMessageId: optimistic.id }, queueId)
+      return epoch === runtimeStateEpoch
+    } catch (cause) {
+      if (epoch !== runtimeStateEpoch) return false
+      removeOptimisticUserMessage(threadId, optimistic.id)
+      if (activeTurnIdByThreadId.value[threadId] !== turnId) return false
+      if (!lockThreadForActiveWriter(threadId, cause)) {
+        const message = cause instanceof Error ? cause.message : t('Failed to message')
+        setTurnErrorForThread(threadId, message, { transient: true })
+        error.value = message
+      }
+      throw cause
     }
   }
 
@@ -5491,81 +8203,87 @@ export function useDesktopState() {
     skills: Array<{ name: string; path: string }> = [],
     fileAttachments: FileAttachment[] = [],
     options: SendMessageToThreadOptions = {},
-  ): Promise<void> {
-    if (isUpdatingSpeedMode.value) return
+  ): Promise<boolean> {
+    if (isUpdatingSpeedMode.value) return false
 
     const targetThreadId = threadId.trim()
     const nextText = text.trim()
-    if (!targetThreadId || (!nextText && imageUrls.length === 0 && fileAttachments.length === 0)) return
-    if (!isModelSelectableForThread(targetThreadId)) {
+    if (writerLocks.value[targetThreadId]) return false
+    if (!targetThreadId || (!nextText && imageUrls.length === 0 && fileAttachments.length === 0)) return false
+    const runConfig = resolveTurnRunConfig(targetThreadId, options)
+    if (findModelOption(runConfig.modelId)?.isSelectable === false) {
       error.value = MODEL_SELECTION_REQUIRED_MESSAGE
       setTurnErrorForThread(targetThreadId, MODEL_SELECTION_REQUIRED_MESSAGE)
-      return
+      return false
     }
-    const runConfig = resolveTurnRunConfig(targetThreadId, options)
     const mode = options.mode ?? 'steer'
 
-    if (await maybeReplyToPendingUserInputRequest(targetThreadId, nextText, imageUrls, skills, fileAttachments)) {
-      return
+    if (continuingThreads.value.has(targetThreadId)) return false
+    const answered = maybeReplyToPendingUserInputRequest(targetThreadId, nextText, imageUrls, skills, fileAttachments)
+    if (answered !== null) return answered
+
+    const isInProgress = isThreadRunning(threadRuntimeById.value[targetThreadId]) || Boolean(compactions.value[targetThreadId])
+    if (isInProgress && mode === 'steer') {
+      return submitSteer(targetThreadId, { text: nextText, imageUrls, skills, fileAttachments })
     }
-
-    const isInProgress = inProgressById.value[targetThreadId] === true
-
-    if (isInProgress && mode === 'queue') {
-      const queue = queuedMessagesByThreadId.value[targetThreadId] ?? []
+    if (isInProgress) {
+      const epoch = runtimeStateEpoch
       const id = `q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-      const nextQueue = [...queue]
-      const insertIndex = typeof options.queueInsertIndex === 'number'
-        ? Math.max(0, Math.min(options.queueInsertIndex, nextQueue.length))
-        : nextQueue.length
-      nextQueue.splice(insertIndex, 0, {
+      const message: QueuedMessage = {
         id,
         text: nextText,
-        imageUrls,
-        skills,
-        fileAttachments,
+        imageUrls: [...imageUrls],
+        skills: skills.map(skill => ({ ...skill })),
+        fileAttachments: fileAttachments.map(file => ({ ...file })),
         collaborationMode: runConfig.collaborationMode,
-      })
-      queuedMessagesByThreadId.value = {
-        ...queuedMessagesByThreadId.value,
-        [targetThreadId]: nextQueue,
+        modelId: runConfig.modelId,
+        reasoningEffort: runConfig.reasoningEffort,
+        serviceTier: runConfig.serviceTier,
+        permissionOverrides: runConfig.permissionOverrides,
       }
-      persistQueueState()
-      return
+      queueErrors.value.delete(targetThreadId)
+      pendingQueueAdds.set(id, targetThreadId)
+      try {
+        await addQueuedThreadMessage(targetThreadId, message, options.queueInsertIndex)
+        if (epoch !== runtimeStateEpoch) return false
+        // SSE may have already echoed and then consumed this message before the ACK.
+        if (pendingQueueAdds.has(id)) {
+          const next = [...(queuedMessagesByThreadId.value[targetThreadId] ?? [])]
+          next.splice(options.queueInsertIndex ?? next.length, 0, message)
+          setThreadQueue(targetThreadId, next)
+        }
+        return true
+      } catch (queueError) {
+        if (epoch !== runtimeStateEpoch) return false
+        if (!pendingQueueAdds.has(id)) return true
+        reportQueueError(targetThreadId, queueError, 'add')
+        throw queueError
+      } finally {
+        pendingQueueAdds.delete(id)
+      }
     }
 
-    if (isInProgress) {
-      shouldAutoScrollOnNextAgentEvent = true
-      void startTurnForThread(
-        targetThreadId,
-        nextText,
-        imageUrls,
-        skills,
-        fileAttachments,
-        runConfig,
-      ).catch((unknownError) => {
-        const errorMessage = unknownError instanceof Error ? unknownError.message : 'Unknown application error'
-        setTurnErrorForThread(targetThreadId, errorMessage)
-        error.value = errorMessage
-      })
-      return
-    }
+    return submitTurn(targetThreadId, nextText, imageUrls, skills, fileAttachments, runConfig)
+  }
 
+  async function submitTurn(
+    targetThreadId: string,
+    nextText: string,
+    imageUrls: string[],
+    skills: Array<{ name: string; path: string }>,
+    fileAttachments: FileAttachment[],
+    runConfig: TurnRunConfig,
+    continuation = false,
+  ): Promise<boolean> {
+    const epoch = runtimeStateEpoch
+    const previousStatus = threadRuntimeById.value[targetThreadId] ?? 'idle'
     error.value = ''
     shouldAutoScrollOnNextAgentEvent = true
-    setTurnActivityForThread(
-      targetThreadId,
-      {
-        label: 'Thinking',
-        details: buildPendingTurnDetails(
-          readModelIdForThread(targetThreadId),
-          runConfig.reasoningEffort,
-          runConfig.collaborationMode,
-        ),
-      },
-    )
-    setTurnErrorForThread(targetThreadId, null)
-    setThreadInProgress(targetThreadId, true)
+    if (!isThreadRunning(previousStatus)) {
+      setTurnActivityForThread(targetThreadId, { label: 'Thinking', details: [], replaceDetails: true })
+      setTurnErrorForThread(targetThreadId, null)
+      setThreadInProgress(targetThreadId, true)
+    }
 
     try {
       await startTurnForThread(
@@ -5575,16 +8293,14 @@ export function useDesktopState() {
         skills,
         fileAttachments,
         runConfig,
+        continuation,
       )
     } catch (unknownError) {
-      shouldAutoScrollOnNextAgentEvent = false
-      setThreadInProgress(targetThreadId, false)
-      setTurnActivityForThread(targetThreadId, null)
-      const errorMessage = unknownError instanceof Error ? unknownError.message : 'Unknown application error'
-      setTurnErrorForThread(targetThreadId, errorMessage)
-      error.value = errorMessage
+      if (continuation && epoch !== runtimeStateEpoch) return false
+      handleTurnStartFailure(targetThreadId, unknownError, previousStatus)
       throw unknownError
     }
+    return !continuation || epoch === runtimeStateEpoch
   }
 
   async function sendMessageToNewThread(
@@ -5595,57 +8311,61 @@ export function useDesktopState() {
     fileAttachments: FileAttachment[] = [],
     options: SendMessageToNewThreadOptions = {},
   ): Promise<string> {
+    validateGoalObjective(options.goalObjective)
     if (isUpdatingSpeedMode.value) return ''
 
     const nextText = text.trim()
     const targetCwd = cwd.trim()
-    const selectedModel = options.modelId === undefined
-      ? readModelIdForThread(NEW_THREAD_COLLABORATION_MODE_CONTEXT).trim()
-      : options.modelId.trim()
     const runConfig = resolveTurnRunConfig(NEW_THREAD_COLLABORATION_MODE_CONTEXT, {
-      reasoningEffort: options.reasoningEffort ?? selectedReasoningEffort.value,
+      ...options,
       collaborationMode: options.collaborationMode ?? selectedCollaborationMode.value,
     })
+    const selectedModel = runConfig.modelId
+    const hasExplicitEffort = explicitEffortContexts.has(NEW_THREAD_COLLABORATION_MODE_CONTEXT)
     const selectedThreadIdAtStart = selectedThreadId.value
     if (!nextText && imageUrls.length === 0 && fileAttachments.length === 0) return ''
-    if (!isModelSelectableForThread(NEW_THREAD_COLLABORATION_MODE_CONTEXT)) {
+    if (findModelOption(selectedModel)?.isSelectable === false) {
       error.value = MODEL_SELECTION_REQUIRED_MESSAGE
       return ''
     }
 
     isSendingMessage.value = true
     error.value = ''
-    setNewThreadActivity({
-      label: 'Starting thread',
-      details: ['Creating conversation'],
-    })
+    setNewThreadActivity({ label: 'Starting thread', details: [] })
     let threadId = ''
 
     try {
+      let startedThread: StartedThread
       try {
-        const startedThread = await startThread(targetCwd || undefined, selectedModel || undefined)
-        threadId = startedThread.threadId
-        setThreadModelId(threadId, startedThread.model)
-        setThreadReasoningEffort(threadId, runConfig.reasoningEffort)
-        setSelectedCollaborationModeForThread(threadId, runConfig.collaborationMode)
+        startedThread = await startThread(targetCwd || undefined, selectedModel || undefined, runConfig.serviceTier)
       } catch (unknownError) {
         if (selectedModel && selectedModel !== MODEL_FALLBACK_ID && isUnsupportedChatGptModelError(unknownError)) {
-          if (selectedThreadId.value === selectedThreadIdAtStart) {
-            await applyFallbackModelSelection(selectedThreadIdAtStart)
+          if (readModelIdForThread(NEW_THREAD_COLLABORATION_MODE_CONTEXT) === selectedModel) {
+            setSelectedModelIdForThread(NEW_THREAD_COLLABORATION_MODE_CONTEXT, MODEL_FALLBACK_ID)
           }
-          const fallbackThread = await startThread(targetCwd || undefined, MODEL_FALLBACK_ID)
-          threadId = fallbackThread.threadId
-          setThreadModelId(threadId, fallbackThread.model)
-          setThreadReasoningEffort(threadId, runConfig.reasoningEffort)
-          setSelectedCollaborationModeForThread(threadId, runConfig.collaborationMode)
+          runConfig.modelId = MODEL_FALLBACK_ID
+          runConfig.serviceTier = serviceTierForModel(MODEL_FALLBACK_ID, runConfig.serviceTier)
+          startedThread = await startThread(targetCwd || undefined, MODEL_FALLBACK_ID, runConfig.serviceTier)
         } else {
           throw unknownError
         }
       }
+      threadId = startedThread.threadId
       if (!threadId) {
         setNewThreadActivity(null)
         return ''
       }
+
+      runConfig.modelId = startedThread.model || runConfig.modelId
+      setThreadModelId(threadId, runConfig.modelId)
+      runConfig.serviceTier = serviceTierForModel(runConfig.modelId, runConfig.serviceTier)
+      observeThreadSpeed(threadId, startedThread.speedMode ?? defaultSpeedMode.value)
+      if (runConfig.serviceTier !== undefined) restoreQueuedServiceTier(threadId, runConfig.serviceTier)
+      const resolvedEffort = effortForModel(runConfig.modelId, runConfig.reasoningEffort)
+      if (hasExplicitEffort && resolvedEffort && resolvedEffort === runConfig.reasoningEffort) explicitEffortContexts.add(threadId)
+      runConfig.reasoningEffort = resolvedEffort
+      setThreadReasoningEffort(threadId, resolvedEffort)
+      setSelectedCollaborationModeForThread(threadId, runConfig.collaborationMode)
 
       insertOptimisticThread(threadId, targetCwd, nextText || '[Image]')
       blockInterruptUntilThreadIsPersisted(threadId)
@@ -5659,48 +8379,42 @@ export function useDesktopState() {
       setNewThreadActivity(null)
       shouldAutoScrollOnNextAgentEvent = true
       setTurnSummaryForThread(threadId, null)
-      setTurnActivityForThread(
-        threadId,
-        {
-          label: 'Thinking',
-          details: buildPendingTurnDetails(
-            readModelIdForThread(threadId),
-            runConfig.reasoningEffort,
-            runConfig.collaborationMode,
-          ),
-        },
-      )
+      setTurnActivityForThread(threadId, { label: 'Thinking', details: [], replaceDetails: true })
       setTurnErrorForThread(threadId, null)
       setThreadInProgress(threadId, true)
       const capturedThreadId = threadId
       const capturedCwd = targetCwd || null
       const capturedPrompt = nextText
-      void startTurnForThread(threadId, nextText, imageUrls, skills, fileAttachments, runConfig)
-        .catch((unknownError) => {
-          shouldAutoScrollOnNextAgentEvent = false
-          setThreadInProgress(threadId, false)
-          setTurnActivityForThread(threadId, null)
-          const errorMessage = unknownError instanceof Error ? unknownError.message : 'Unknown application error'
-          setTurnErrorForThread(threadId, errorMessage)
-          error.value = errorMessage
-        })
-        .finally(() => {
+      const objective = options.goalObjective?.trim()
+      const startTurnPromise = startTurnForThread(threadId, nextText, imageUrls, skills, fileAttachments, runConfig)
+      if (options.awaitTurnStart === true || objective) {
+        try {
+          await startTurnPromise
+          if (objective) {
+            const pending = pendingTurnRequestByThreadId.value[threadId]
+            setThreadGoalBinding(threadId, createGoalBinding(threadId, objective, pending?.turnId || activeTurnIdByThreadId.value[threadId] || null, false))
+            try {
+              await submitGoalCommand(threadId, objective, { expected: null })
+            } catch (cause) {
+              throw new ThreadGoalSubmissionError(threadId, cause)
+            }
+          }
+        } finally {
           isSendingMessage.value = false
-        })
+        }
+      } else {
+        void startTurnPromise
+          .catch((cause) => handleTurnStartFailure(threadId, cause, 'idle'))
+          .finally(() => {
+            isSendingMessage.value = false
+          })
+      }
       void requestThreadTitleGeneration(capturedThreadId, capturedPrompt, capturedCwd)
       return threadId
     } catch (unknownError) {
-      shouldAutoScrollOnNextAgentEvent = false
+      if (unknownError instanceof ThreadGoalSubmissionError) throw unknownError
       setNewThreadActivity(null)
-      if (threadId) {
-        setThreadInProgress(threadId, false)
-        setTurnActivityForThread(threadId, null)
-      }
-      const errorMessage = unknownError instanceof Error ? unknownError.message : 'Unknown application error'
-      if (threadId) {
-        setTurnErrorForThread(threadId, errorMessage)
-      }
-      error.value = errorMessage
+      handleTurnStartFailure(threadId, unknownError, 'idle')
       isSendingMessage.value = false
       throw unknownError
     }
@@ -5712,162 +8426,151 @@ export function useDesktopState() {
     imageUrls: string[] = [],
     skills: Array<{ name: string; path: string }> = [],
     fileAttachments: FileAttachment[] = [],
-    options: Partial<TurnRunConfig> = {},
+    runConfig: TurnRunConfig,
+    continuation = false,
   ): Promise<void> {
-    const runConfig = resolveTurnRunConfig(threadId, options)
-    let reasoningEffort = runConfig.reasoningEffort
-    if (!isModelSelectableForThread(threadId)) {
+    let { modelId, reasoningEffort } = runConfig
+    if (findModelOption(modelId)?.isSelectable === false) {
       throw new Error(MODEL_SELECTION_REQUIRED_MESSAGE)
     }
     const collaborationMode = runConfig.collaborationMode
     const normalizedText = nextText.trim()
-    const normalizedImageUrls = [...imageUrls]
-    if (
-      normalizedImageUrls.length === 0
-      && shouldReuseAttachedImageFromPrompt(normalizedText)
-    ) {
-      const latestAttachedImageUrl = findLatestUserLocalImageUrl(threadId)
-      if (latestAttachedImageUrl) {
-        normalizedImageUrls.push(latestAttachedImageUrl)
-      }
-    }
     const normalizedSkills = skills.map((skill) => ({ name: skill.name, path: skill.path }))
     const normalizedFileAttachments = fileAttachments.map((file) => ({ ...file }))
     const optimisticUserMessage = appendOptimisticUserMessage(
       threadId,
       normalizedText,
-      normalizedImageUrls,
+      imageUrls,
       normalizedSkills,
       normalizedFileAttachments,
     )
 
-    setPendingTurnRequest(threadId, {
+    let pending: PendingTurnRequest = {
+      requestId: optimisticUserMessage.id,
+      modelId,
       text: normalizedText,
-      imageUrls: [...normalizedImageUrls],
+      imageUrls: [...imageUrls],
       skills: normalizedSkills,
       fileAttachments: normalizedFileAttachments,
       effort: reasoningEffort,
       collaborationMode,
+      serviceTier: runConfig.serviceTier,
+      permissionOverrides: runConfig.permissionOverrides,
       fallbackRetried: false,
-    })
+      continuation,
+    }
+    const epoch = runtimeStateEpoch
+    setPendingTurnRequest(threadId, pending)
 
     try {
       if (resumedThreadById.value[threadId] !== true) {
-        setTurnActivityForThread(threadId, {
-          label: 'Restoring thread',
-          details: ['Preparing conversation history'],
-        })
+        setTurnActivityForThread(threadId, { label: 'Restoring thread', details: [] })
         const resumedThread = await resumeThread(threadId)
-        applyResumedThreadSnapshot(threadId, resumedThread)
+        assertThreadWritable(threadId)
+        // Changing the composer while resume is in flight configures a future
+        // turn. Only a missing model may be filled in by the resume response.
+        applyResumedThreadSnapshot(threadId, resumedThread, runConfig)
+        if (!modelId) {
+          modelId = resumedThread.model
+          reasoningEffort = effortForModel(modelId, reasoningEffort)
+        }
+        // Restoring idle history clears the previous turn's pending state.
+        pending = { ...pending, modelId, effort: reasoningEffort }
+        setPendingTurnRequest(threadId, pending)
         resumedThreadById.value = {
           ...resumedThreadById.value,
           [threadId]: true,
         }
-        reasoningEffort = readReasoningEffortForThread(threadId)
         setThreadInProgress(threadId, true)
-        setTurnActivityForThread(threadId, {
-          label: 'Thinking',
-          details: buildPendingTurnDetails(
-            readModelIdForThread(threadId),
-            reasoningEffort,
-            collaborationMode,
-          ),
-        })
+        setTurnActivityForThread(threadId, { label: 'Thinking', details: [], replaceDetails: true })
       }
-      const modelId = readModelIdForThread(threadId)
-
       let startedTurnId = ''
       try {
-        startedTurnId = await startThreadTurn(
-          threadId,
-          nextText,
-          normalizedImageUrls,
-          modelId || undefined,
-          reasoningEffort || undefined,
-          skills.length > 0 ? skills : undefined,
-          fileAttachments,
-          collaborationMode,
-        )
+        startedTurnId = await startPendingTurn(threadId, pending)
       } catch (unknownError) {
-        if (modelId && modelId !== MODEL_FALLBACK_ID && isUnsupportedChatGptModelError(unknownError)) {
-          await applyFallbackModelSelection(threadId)
-          setPendingTurnRequest(threadId, {
-            text: normalizedText,
-            imageUrls: [...normalizedImageUrls],
-            skills: normalizedSkills,
-            fileAttachments: normalizedFileAttachments,
+        if (pendingTurnRequestByThreadId.value[threadId]?.requestId === pending.requestId
+          && !continuation && modelId && modelId !== MODEL_FALLBACK_ID && isUnsupportedChatGptModelError(unknownError)) {
+          reasoningEffort = applyFallbackModelSelection(threadId, modelId, reasoningEffort)
+          setTurnActivityForThread(threadId, { label: 'Thinking', details: [], replaceDetails: true })
+          pending = {
+            ...pending,
+            earlyFailureTurnId: undefined,
+            modelId: MODEL_FALLBACK_ID,
             effort: reasoningEffort,
-            collaborationMode,
             fallbackRetried: true,
-          })
-          startedTurnId = await startThreadTurn(
-            threadId,
-            nextText,
-            normalizedImageUrls,
-            MODEL_FALLBACK_ID,
-            reasoningEffort || undefined,
-            skills.length > 0 ? skills : undefined,
-            fileAttachments,
-            collaborationMode,
-          )
+          }
+          setPendingTurnRequest(threadId, pending)
+          startedTurnId = await startPendingTurn(threadId, pending)
         } else {
           throw unknownError
         }
       }
 
-      if (startedTurnId) {
-        activeTurnIdByThreadId.value = {
-          ...activeTurnIdByThreadId.value,
-          [threadId]: startedTurnId,
-        }
-        maybeUnblockInterruptForActiveTurn(threadId, startedTurnId)
-      }
+      if (epoch !== runtimeStateEpoch) return
+      recordSubmittedTurn(threadId, startedTurnId, pending, optimisticUserMessage)
 
       resumedThreadById.value = {
         ...resumedThreadById.value,
         [threadId]: true,
       }
 
-      pendingThreadMessageRefresh.add(threadId)
-      await syncFromNotifications()
-      scheduleDelayedTurnSync(threadId)
     } catch (unknownError) {
-      removeOptimisticUserMessage(threadId, optimisticUserMessage.id)
+      clearPendingTurnRequest(threadId, pending.requestId)
+      if (!continuation || epoch === runtimeStateEpoch) removeOptimisticUserMessage(threadId, optimisticUserMessage.id)
       throw unknownError
     }
   }
 
-  async function processQueuedMessages(threadId: string): Promise<void> {
-    if (queueProcessingByThreadId.value[threadId] === true) return
-    queueProcessingByThreadId.value = {
-      ...queueProcessingByThreadId.value,
-      [threadId]: true,
-    }
-    try {
-      queuedMessagesByThreadId.value = await getThreadQueueState()
-    } catch {
-      // Backend queue state is optional during transient bridge failures.
-    } finally {
-      queueProcessingByThreadId.value = omitKey(queueProcessingByThreadId.value, threadId)
+  function acknowledgeQueueAdds(threadId: string, queue: QueuedMessage[]): void {
+    if (!pendingQueueAdds.size) return
+    for (const { id } of queue) {
+      if (pendingQueueAdds.get(id) === threadId) pendingQueueAdds.delete(id)
     }
   }
 
-  function scheduleQueueStateRefresh(threadId: string): void {
-    void processQueuedMessages(threadId)
-    if (typeof window === 'undefined') return
-    window.setTimeout(() => {
-      void processQueuedMessages(threadId)
-    }, 650)
+  function setThreadQueue(threadId: string, queue: QueuedMessage[]): void {
+    acknowledgeQueueAdds(threadId, queue)
+    pendingQueueReadChanges?.set(threadId, queue)
+    queuedMessagesByThreadId.value = queue.length
+      ? { ...queuedMessagesByThreadId.value, [threadId]: queue }
+      : omitKey(queuedMessagesByThreadId.value, threadId)
+  }
+
+  async function refreshQueueState(): Promise<void> {
+    hasLoadedPersistedQueueState = true
+    const changes = new Map<string, QueuedMessage[]>()
+    pendingQueueReadChanges = changes
+    try {
+      const queue = await getThreadQueueState()
+      if (pendingQueueReadChanges !== changes) return
+      for (const [threadId, messages] of Object.entries(queue)) acknowledgeQueueAdds(threadId, messages)
+      // Preserve changes received since this read began, including deletions.
+      const next = { ...queue, ...Object.fromEntries(changes) }
+      for (const [threadId, messages] of changes) {
+        if (messages.length === 0) delete next[threadId]
+      }
+      queuedMessagesByThreadId.value = next
+    } catch {
+      // Backend queue state is optional during transient bridge failures.
+    } finally {
+      if (pendingQueueReadChanges === changes) pendingQueueReadChanges = null
+    }
+  }
+
+  function scheduleQueueStateRefresh(): void {
+    pendingQueueRefresh = true
+    scheduleNotificationSync()
   }
 
   async function interruptSelectedThreadTurn(): Promise<void> {
     const threadId = selectedThreadId.value
-    if (!threadId) return
-    if (inProgressById.value[threadId] !== true) return
+    if (!threadId || writerLocks.value[threadId]) return
+    if (!isThreadRunning(threadRuntimeById.value[threadId]) || selectedThreadCompactionPending.value) return
     if (interruptBlockedUntilPersistedByThreadId.value[threadId] === true) return
     let turnId = activeTurnIdByThreadId.value[threadId]
     if (!turnId) {
       const { activeTurnId } = await getThreadDetail(threadId)
+      if (writerLocks.value[threadId] || threadId !== selectedThreadId.value) return
       turnId = activeTurnId
       if (turnId) {
         activeTurnIdByThreadId.value = {
@@ -5883,17 +8586,51 @@ export function useDesktopState() {
     isInterruptingTurn.value = true
     error.value = ''
     try {
+      if (compactions.value[threadId]?.manual) {
+        // Stopping /compact is not an interrupted prompt to resume. Let the
+        // turn's actual outcome settle it; it may have just finished.
+        await interruptThreadTurn(threadId, turnId)
+        return
+      }
+      const goal = threadGoalById.value[threadId]
+      if (goal?.status === 'active') {
+        rememberLocalGoal(threadId, goal, true)
+        try {
+          await updateThreadGoal(threadId, { status: 'paused' })
+        } catch (cause) {
+          if (writerLocks.value[threadId]) return
+          error.value = cause instanceof Error ? cause.message : 'Failed to pause goal'
+        }
+        if (activeTurnIdByThreadId.value[threadId] !== turnId) return
+      }
+      manualInterruptByThreadId.value = {
+        ...manualInterruptByThreadId.value,
+        [threadId]: { turnId, accepted: false, interrupted: false },
+      }
       await interruptThreadTurn(threadId, turnId)
+      const currentInterruption = manualInterruptByThreadId.value[threadId]
+      if (currentInterruption?.turnId !== turnId) return
+      manualInterruptByThreadId.value = {
+        ...manualInterruptByThreadId.value,
+        [threadId]: { ...currentInterruption, accepted: true },
+      }
+      if (activeTurnIdByThreadId.value[threadId] !== turnId) return
+      resumedThreadById.value = { ...resumedThreadById.value, [threadId]: true }
       setThreadInProgress(threadId, false)
       setTurnActivityForThread(threadId, null)
       setTurnErrorForThread(threadId, null)
       if (activeTurnIdByThreadId.value[threadId]) {
         activeTurnIdByThreadId.value = omitKey(activeTurnIdByThreadId.value, threadId)
       }
-      pendingThreadMessageRefresh.add(threadId)
-      pendingThreadsRefresh = true
-      await syncFromNotifications()
+      activeTurnReasoningEffortByThreadId.value = omitKey(activeTurnReasoningEffortByThreadId.value, threadId)
+      activeTurnStartedAtMsByThreadId.value = omitKey(activeTurnStartedAtMsByThreadId.value, threadId)
+      queueTranscriptRefresh(threadId, turnId)
     } catch (unknownError) {
+      if (manualInterruptByThreadId.value[threadId]?.turnId === turnId) {
+        manualInterruptByThreadId.value = omitKey(manualInterruptByThreadId.value, threadId)
+      }
+      if (activeTurnIdByThreadId.value[threadId] !== turnId) return
+      if (lockThreadForActiveWriter(threadId, unknownError)) return
       const errorMessage = unknownError instanceof Error ? unknownError.message : 'Failed to interrupt active turn'
       setTurnErrorForThread(threadId, errorMessage)
       error.value = errorMessage
@@ -5902,33 +8639,45 @@ export function useDesktopState() {
     }
   }
 
+  function truncateThreadHistory(threadId: string, turnId: string): void {
+    threadProgressRevisionById.set(threadId, ++nextThreadProgressRevision)
+    setThreadTokenUsage(threadId, null)
+    const messages = persistedMessagesByThreadId.value[threadId] ?? []
+    const indices = turnIndexByTurnIdByThreadId.value[threadId] ?? {}
+    const cut = indices[turnId] ?? messages.find((message) => message.turnId === turnId)?.turnIndex
+    const prefix = historyBeforeTurn(messages, turnId)
+    setPersistedMessagesForThread(threadId, prefix)
+    if (cut !== undefined) {
+      replaceTurnIndexLookupForThread(threadId, Object.fromEntries(Object.entries(indices).filter(([, index]) => index < cut)))
+    }
+    if (!prefix.length && hasMoreOlderMessagesByThreadId.value[threadId]) {
+      delete loadedMessagesByThreadId.value[threadId]
+    }
+  }
+
   async function rollbackSelectedThread(turnId: string): Promise<boolean> {
     const threadId = selectedThreadId.value
-    if (!threadId) return false
+    if (!threadId || writerLocks.value[threadId]) return false
     if (isRollingBack.value) return false
     if (!turnId.trim()) return false
 
     isRollingBack.value = true
     error.value = ''
     setTurnErrorForThread(threadId, null)
-    setTurnActivityForThread(threadId, {
-      label: 'Restoring thread',
-      details: ['Preparing conversation history'],
-    })
+    setTurnActivityForThread(threadId, { label: 'Restoring thread', details: [] })
     try {
       await ensureThreadResumedForHistoryMutation(threadId)
     } catch (unknownError) {
+      isRollingBack.value = false
+      if (lockThreadForActiveWriter(threadId, unknownError)) return false
       const errorMessage = unknownError instanceof Error ? unknownError.message : 'Failed to restore thread before rollback'
       error.value = errorMessage
       setTurnErrorForThread(threadId, errorMessage)
-      isRollingBack.value = false
       return false
     }
 
     const persisted = persistedMessagesByThreadId.value[threadId] ?? []
-    const matchedMessage = persisted.find((message) => message.turnId === turnId)
-    const turnIndex = typeof matchedMessage?.turnIndex === 'number' ? matchedMessage.turnIndex : -1
-    if (turnIndex < 0) {
+    if (!persisted.some((message) => message.turnId === turnId)) {
       const errorMessage = 'Could not find the selected message in this thread. Reload and try again.'
       error.value = errorMessage
       setTurnErrorForThread(threadId, errorMessage)
@@ -5936,46 +8685,27 @@ export function useDesktopState() {
       isRollingBack.value = false
       return false
     }
-    const maxTurnIndex = persisted.reduce((max, m) => (typeof m.turnIndex === 'number' && m.turnIndex > max ? m.turnIndex : max), -1)
-    if (maxTurnIndex < 0 || turnIndex > maxTurnIndex) {
-      const errorMessage = 'Could not determine how much history to roll back. Reload and try again.'
-      error.value = errorMessage
-      setTurnErrorForThread(threadId, errorMessage)
-      setTurnActivityForThread(threadId, null)
-      isRollingBack.value = false
-      return false
-    }
-    const numTurns = maxTurnIndex - turnIndex + 1
-    if (numTurns < 1) {
-      const errorMessage = 'Could not determine how much history to roll back. Reload and try again.'
-      error.value = errorMessage
-      setTurnErrorForThread(threadId, errorMessage)
-      setTurnActivityForThread(threadId, null)
-      isRollingBack.value = false
-      return false
-    }
-
     try {
-      const threadCwd = selectedThread.value?.cwd?.trim() ?? ''
+      const threadCwd = allThreads.value.find((thread) => thread.id === threadId)?.cwd?.trim() ?? ''
       if (threadCwd) {
         await revertThreadFileChanges(threadId, turnId, threadCwd)
       }
-      const nextMessages = await rollbackThread(threadId, numTurns)
-      setPersistedMessagesForThread(threadId, nextMessages)
+      assertThreadWritable(threadId)
+      await revertThread(threadId, turnId)
+      truncateThreadHistory(threadId, turnId)
       markThreadNeedsResume(threadId)
       setThreadInProgress(threadId, false)
-      setLiveAgentMessagesForThread(threadId, [])
-      clearLiveReasoningForThread(threadId)
-      if (liveCommandsByThreadId.value[threadId]) {
-        liveCommandsByThreadId.value = omitKey(liveCommandsByThreadId.value, threadId)
-      }
+      clearCompletedTurnLiveState(threadId)
       setTurnSummaryForThread(threadId, null)
       setTurnActivityForThread(threadId, null)
       setTurnErrorForThread(threadId, null)
-      pendingThreadsRefresh = true
-      await syncFromNotifications()
+      if (!loadedMessagesByThreadId.value[threadId] && hasMoreOlderMessagesByThreadId.value[threadId]) {
+        await loadMessages(threadId, { force: true, replace: true }).catch(() => {})
+      }
+      await loadThreads().catch(() => {})
       return true
     } catch (unknownError) {
+      if (lockThreadForActiveWriter(threadId, unknownError)) return false
       const errorMessage = unknownError instanceof Error ? unknownError.message : 'Failed to rollback thread'
       error.value = errorMessage
       setTurnErrorForThread(threadId, errorMessage)
@@ -5992,8 +8722,10 @@ export function useDesktopState() {
       const rootsState = await getWorkspaceRootsState()
       const nextLabels = { ...rootsState.labels }
       let changed = false
-      for (const rootPath of rootsState.order) {
-        if (!matchesWorkspaceRootProject(rootPath, projectName)) continue
+      const { roots, recoveredFrom } = resolveWorkspaceProjects(rootsState)
+      if (!roots.has(projectName)) return
+      for (const rootPath of [projectName, recoveredFrom.get(projectName)]) {
+        if (!rootPath) continue
         const trimmed = displayName.trim()
         if (trimmed.length === 0) {
           if (nextLabels[rootPath] !== undefined) {
@@ -6033,24 +8765,32 @@ export function useDesktopState() {
     if (renameProjectTimer !== null) clearTimeout(renameProjectTimer)
     renameProjectTimer = setTimeout(() => {
       renameProjectTimer = null
-      void persistProjectLabelToGlobalState(projectName, displayName)
+      projectOrderSave = projectOrderSave.then(() => persistProjectLabelToGlobalState(projectName, displayName))
     }, 500)
   }
 
   async function removeProject(projectName: string): Promise<void> {
     if (projectName.length === 0) return
 
-    const nextProjectOrder = projectOrder.value.filter((name) => name !== projectName)
+    const removed = loadedThreadListRootsState
+      ? collectWorkspaceRootPathsForProjectRemoval(loadedThreadListRootsState, projectName)
+      : new Set<string>()
+    const paths = projectRootRealPaths.value
+    for (const root of localProjectRoots.value) {
+      if (paths[root] && projectKey(root, paths) === projectKey(projectName, paths)) removed.add(root)
+    }
+    removed.add(projectName)
+    const nextProjectOrder = projectOrder.value.filter((name) => !removed.has(name))
     if (!areStringArraysEqual(projectOrder.value, nextProjectOrder)) {
       projectOrder.value = nextProjectOrder
       saveProjectOrder(projectOrder.value)
     }
 
-    sourceGroups.value = sourceGroups.value.filter((group) => group.projectName !== projectName)
+    // Hiding a workspace changes where the chats appear, not their history.
+    localProjectRoots.value = localProjectRoots.value.filter((root) => !removed.has(root))
 
-    if (projectDisplayNameById.value[projectName] !== undefined) {
-      const nextDisplayNames = { ...projectDisplayNameById.value }
-      delete nextDisplayNames[projectName]
+    if ([...removed].some((root) => projectDisplayNameById.value[root] !== undefined)) {
+      const nextDisplayNames = omitKeys(projectDisplayNameById.value, removed)
       projectDisplayNameById.value = nextDisplayNames
       saveProjectDisplayNames(nextDisplayNames)
     }
@@ -6065,37 +8805,26 @@ export function useDesktopState() {
       setSelectedThreadId(flatThreads[0]?.id ?? '')
     }
 
-    const removedRootPaths = new Set<string>()
-    try {
-      const rootsState = await getWorkspaceRootsState()
-      collectWorkspaceRootPathsForProjectRemoval(rootsState, projectName).forEach((rootPath) => {
-        removedRootPaths.add(rootPath)
-      })
-    } catch {
-      // Keep local-only removal when global state is unavailable.
-    }
-
-    if (removedRootPaths.size > 0) {
+    projectOrderSave = projectOrderSave.then(async () => {
       try {
         const rootsState = await getWorkspaceRootsState()
+        const removedRootPaths = collectWorkspaceRootPathsForProjectRemoval(rootsState, projectName)
+        if (!removedRootPaths.size) return
         const nextOrder = rootsState.order.filter((rootPath) => !removedRootPaths.has(rootPath))
         const nextActive = rootsState.active.filter((rootPath) => !removedRootPaths.has(rootPath))
-        const fallbackActive = nextActive.length === 0 && nextOrder.length > 0
-          ? [nextOrder[0]]
-          : nextActive
+        const fallbackActive = nextOrder.find((root) => rootsState.rootRealPaths?.[root] !== null)
         await setWorkspaceRootsState({
           order: nextOrder,
           labels: omitKeys(rootsState.labels, removedRootPaths),
-          active: fallbackActive,
+          active: rootsState.active.length && !nextActive.length && fallbackActive ? [fallbackActive] : nextActive,
           projectOrder: rootsState.projectOrder.filter((item) => item !== projectName && !removedRootPaths.has(item)),
+          remoteProjects: rootsState.remoteProjects,
         })
-        return
       } catch {
-        // Fall back to order-only persistence if direct removal fails.
+        return
       }
-    }
-
-    await persistProjectOrderToWorkspaceRoots()
+    })
+    await projectOrderSave
   }
 
   async function deleteProjectSessionsByCwd(projectName: string, cwd: string): Promise<void> {
@@ -6120,11 +8849,38 @@ export function useDesktopState() {
   function pinProjectToTop(projectName: string): void {
     const normalizedName = projectName.trim()
     if (!normalizedName) return
+    if (projectRootRealPaths.value[normalizedName] === null) delete projectRootRealPaths.value[normalizedName]
+    localProjectRoots.value = [normalizedName, ...localProjectRoots.value.filter((root) => root !== normalizedName)]
     const nextOrder = [normalizedName, ...projectOrder.value.filter((name) => name !== normalizedName)]
+    saveOrderedProjects(nextOrder)
+  }
+
+  function reorderProjects(visibleOrder: string[]): void {
+    if (new Set(visibleOrder).size !== visibleOrder.length || !visibleOrder.every((name) => configuredProjectRoots.value.includes(name))) return
+    const paths = projectRootRealPaths.value
+    const rootsByKey = new Map<string, string[]>()
+    for (const root of localProjectRoots.value) {
+      if (paths[root] === null) continue
+      const key = projectKey(root, paths)
+      const aliases = rootsByKey.get(key) ?? []
+      aliases.push(root)
+      rootsByKey.set(key, aliases)
+    }
+    const nextRoots = visibleOrder.flatMap((root) => rootsByKey.get(projectKey(root, paths)) ?? [])
+    const moved = new Set(nextRoots)
+    let index = 0
+    const ordered = projectOrder.value.map((name) => moved.has(name) ? nextRoots[index++] : name)
+    localProjectRoots.value = ordered.filter((name) => localProjectRoots.value.includes(name))
+    saveOrderedProjects(ordered)
+  }
+
+  function saveOrderedProjects(nextOrder: string[]): void {
     if (areStringArraysEqual(projectOrder.value, nextOrder)) return
     projectOrder.value = nextOrder
     saveProjectOrder(projectOrder.value)
-    void persistProjectOrderToWorkspaceRoots()
+    sourceGroups.value = orderProjectGroups(sourceGroups.value, nextOrder)
+    applyThreadFlags()
+    projectOrderSave = projectOrderSave.then(persistProjectOrderToWorkspaceRoots)
   }
 
   async function persistProjectOrderToWorkspaceRoots(): Promise<void> {
@@ -6137,225 +8893,254 @@ export function useDesktopState() {
         labels: rootsState.labels,
         active: nextState.active,
         projectOrder: nextState.projectOrder,
+        remoteProjects: rootsState.remoteProjects,
       })
     } catch {
       // Keep local project order when global state persistence is unavailable.
     }
   }
 
-  async function syncThreadStatus(): Promise<void> {
-    if (isPolling.value) return
-    isPolling.value = true
+  function startRealtimeSync(): void {
+    if (typeof window === 'undefined' || stopNotificationStream) return
+    let runtimeId = ''
+    let connected = false
+    let recovery: { epoch: number; pending: boolean } | null = null
 
-    try {
-      await loadThreads()
-
-      if (!selectedThreadId.value) return
-
-      const threadId = selectedThreadId.value
-      const currentVersion = currentThreadVersion(threadId)
-      const loadedVersion = loadedVersionByThreadId.value[threadId] ?? ''
-      const hasVersionChange = currentVersion.length > 0 && currentVersion !== loadedVersion
-      const isInProgress = inProgressById.value[threadId] === true
-
-      if (isInProgress || hasVersionChange) {
-        await loadMessages(threadId, { silent: true })
-      }
-    } catch {
-      // ignore poll failures and keep last known state
-    } finally {
-      isPolling.value = false
-    }
-  }
-
-  async function syncFromNotifications(): Promise<void> {
-    if (isPolling.value) {
-      if (typeof window !== 'undefined' && eventSyncTimer === null) {
-        eventSyncTimer = window.setTimeout(() => {
-          eventSyncTimer = null
-          void syncFromNotifications()
-        }, EVENT_SYNC_DEBOUNCE_MS)
-      }
-      return
-    }
-
-    isPolling.value = true
-
-    const shouldRefreshThreads = pendingThreadsRefresh
-    const threadIdsToRefresh = new Set(pendingThreadMessageRefresh)
-    pendingThreadsRefresh = false
-    pendingThreadMessageRefresh.clear()
-
-    try {
-      if (shouldRefreshThreads) {
-        await loadThreads()
-      }
-
-      const activeThreadId = selectedThreadId.value
-      if (!activeThreadId) return
-
-      const isActiveDirty = threadIdsToRefresh.has(activeThreadId)
-      const isInProgress = inProgressById.value[activeThreadId] === true
-      const currentVersion = currentThreadVersion(activeThreadId)
-      const loadedVersion = loadedVersionByThreadId.value[activeThreadId] ?? ''
-      const hasVersionChange = currentVersion.length > 0 && currentVersion !== loadedVersion
-
-      const shouldRefreshActiveThread =
-        hasVersionChange ||
-        (isInProgress && loadedMessagesByThreadId.value[activeThreadId] !== true) ||
-        (isActiveDirty && loadedMessagesByThreadId.value[activeThreadId] !== true) ||
-        (shouldRefreshThreads && loadedMessagesByThreadId.value[activeThreadId] !== true)
-
-      if (shouldRefreshActiveThread) {
-        await loadMessages(activeThreadId, { silent: true })
-      }
-    } catch {
-      // Keep UI stable on transient event sync failures.
-    } finally {
-      isPolling.value = false
-
-      if (
-        (pendingThreadsRefresh || pendingThreadMessageRefresh.size > 0) &&
-        typeof window !== 'undefined' &&
-        eventSyncTimer === null
-      ) {
-        eventSyncTimer = window.setTimeout(() => {
-          eventSyncTimer = null
-          void syncFromNotifications()
-        }, EVENT_SYNC_DEBOUNCE_MS)
-      }
-    }
-  }
-
-  async function recoverBridgeState(): Promise<void> {
-    await loadPendingServerRequestsFromBridge()
-    pendingThreadsRefresh = !hasLoadedThreads.value
-    if (
-      selectedThreadId.value &&
-      loadedMessagesByThreadId.value[selectedThreadId.value] !== true
-    ) {
-      pendingThreadMessageRefresh.add(selectedThreadId.value)
-    }
-    await syncFromNotifications()
-  }
-
-  function startPolling(): void {
-    if (typeof window === 'undefined') return
-
-    if (stopNotificationStream) return
-    void loadPendingServerRequestsFromBridge()
-    stopNotificationStream = subscribeCodexNotifications((notification) => {
-      if (notification.method === 'ready') {
-        clearAllTransientTurnErrors()
-        void recoverBridgeState()
+    async function recoverBridgeState(): Promise<void> {
+      if (recovery?.epoch === runtimeStateEpoch) {
+        recovery.pending = true
         return
       }
-      if (notification.method === 'codes/appServer/restarted') {
-        if (!isRestartingCodexCli.value) {
-          clearBridgeRuntimeState()
-          void refreshAll({
-            includeSelectedThreadMessages: true,
-            awaitAncillaryRefreshes: true,
-          })
+      const current = { epoch: runtimeStateEpoch, pending: false }
+      recovery = current
+      const active = () => stopNotificationStream && current.epoch === runtimeStateEpoch && !isRestartingCodexCli.value
+      async function refreshAfter(previous: Promise<void> | null | undefined, refresh: () => Promise<void>): Promise<void> {
+        if (previous) await previous.catch(() => {})
+        if (active() && !current.pending) await refresh()
+      }
+      try {
+        do {
+          await Promise.resolve()
+          if (!active()) return
+          current.pending = false
+          const threadId = selectedThreadId.value
+          const agentId = agentThreadId.value
+          pendingThreadsRefresh = false
+          pendingQueueRefresh = false
+          pendingThreadMessageRefresh.clear()
+          for (const id of pendingIdleTurns.value.keys()) clearPendingIdle(id)
+          await Promise.allSettled([
+            loadPendingServerRequestsFromBridge(), refreshQueueState(),
+            refreshAfter(loadThreadsPromise, loadThreads),
+            threadId && refreshAfter(loadMessagePromiseByThreadId.get(threadId), async () => {
+              if (threadId === selectedThreadId.value) await loadMessages(threadId, { silent: true, force: true })
+            }),
+            agentId && refreshAfter(loadMessagePromiseByThreadId.get(agentId), async () => {
+              if (agentId === agentThreadId.value) await refreshAgentTranscript()
+            }),
+          ])
+          if (active() && !current.pending && threadId && threadId === selectedThreadId.value) {
+            await continueActiveGoalOnOpen(threadId)
+          }
+        } while (current.pending)
+      } finally {
+        if (recovery === current) recovery = null
+      }
+    }
+
+    stopNotificationStream = subscribeCodexNotifications((notification) => {
+      if (realtimeBatch.enqueue(notification)) return
+      realtimeBatch.flush()
+      const restarted = notification.method === 'codes/appServer/restarted'
+      const exited = notification.method === 'codes/appServer/exited'
+      if (notification.method === 'ready' || restarted || exited) {
+        const wasConnected = connected
+        const nextRuntimeId = readString(asRecord(notification.params)?.runtimeId)
+        if (restarted && nextRuntimeId && nextRuntimeId === runtimeId) return
+        const changed = restarted || Boolean(nextRuntimeId && runtimeId && nextRuntimeId !== runtimeId)
+        if (nextRuntimeId) runtimeId = nextRuntimeId
+        connected = true
+        if (!wasConnected && !changed && !exited) {
+          // SSE does not replay requests that were already pending before the
+          // stream opened. Restore exactly one startup snapshot; subsequent
+          // reconnects use recoverBridgeState below.
+          void loadPendingServerRequestsFromBridge()
+          return
         }
+        if (isRestartingCodexCli.value) return
+        continuationRevision += 1
+        pauseTurnChanges(selectedThreadId.value)
+        pauseTurnChanges(agentThreadId.value)
+        if (changed) {
+          clearBridgeRuntimeState({ preserveWriterLocks: true })
+          scheduleAncillaryStateRefresh()
+        }
+        clearAllTransientTurnErrors()
+        void recoverBridgeState()
         return
       }
       if (notification.method === 'codes/modelCatalog/changed') {
         void refreshModelPreferences()
         return
       }
+      if (notification.method === 'skills/changed') {
+        void refreshSkills()
+        return
+      }
       applyRealtimeUpdates(notification)
-      queueEventDrivenSync(notification)
     })
   }
 
   async function loadPendingServerRequestsFromBridge(): Promise<void> {
+    const generation = ++pendingRequestSnapshotGeneration
+    pendingRequestSnapshotOverlay.clear()
+    pendingRequestSnapshotInFlight = true
     try {
       const rows = await getPendingServerRequests()
       const normalizedRequests = rows
         .map((row) => normalizeServerRequest(row))
         .filter((request): request is UiServerRequest => request !== null)
-      replacePendingServerRequests(normalizedRequests)
+      if (generation !== pendingRequestSnapshotGeneration) return
+      replacePendingServerRequests(applyPendingRequestSnapshotOverlay(normalizedRequests))
     } catch {
       // Keep UI usable when pending request endpoint is temporarily unavailable.
+    } finally {
+      if (generation === pendingRequestSnapshotGeneration) {
+        pendingRequestSnapshotInFlight = false
+        pendingRequestSnapshotOverlay.clear()
+      }
     }
   }
 
   async function respondToPendingServerRequest(reply: UiServerRequestReply): Promise<boolean> {
+    const findPending = () => Object.values(pendingServerRequestsByThreadId.value)
+      .flat().find((request) => request.id === reply.id)
+    const pending = findPending()
+    if (!pending || (reply.runtimeId && pending.runtimeId !== reply.runtimeId)) return false
+    const scope = pending.threadId
+    if (writerLocks.value[scope]) return false
     try {
       await replyToServerRequest(reply.id, {
         result: reply.result,
         error: reply.error,
+        runtimeId: pending.runtimeId,
       })
-      removePendingServerRequestById(reply.id)
+      // An old HTTP acknowledgement can arrive after a replacement Codex has reused this ID.
+      if (findPending()?.runtimeId === pending.runtimeId) removePendingServerRequestById(reply.id)
       return true
     } catch (unknownError) {
+      if (scope !== GLOBAL_SERVER_REQUEST_SCOPE && lockThreadForActiveWriter(scope, unknownError)) return false
       error.value = unknownError instanceof Error ? unknownError.message : 'Failed to reply to server request'
       return false
     }
   }
 
-  function clearBridgeRuntimeState(options: { clearQueuedMessages?: boolean } = {}): void {
+  function clearBridgeRuntimeState(options: { clearQueuedMessages?: boolean; preserveWriterLocks?: boolean } = {}): void {
+    realtimeBatch.flush()
+    runtimeStateEpoch += 1
+    pendingRequestsRevision += 1
+    pendingRequestSnapshotGeneration += 1
+    pendingRequestSnapshotInFlight = false
+    pendingRequestSnapshotOverlay.clear()
+    pendingServerRequestsByThreadId.value = {}
+    pendingTurnRequestByThreadId.value = {}
+    loadThreadsPromise = null
+    for (const id of turnChanges.keys()) forgetTurnChanges(id)
+    loadMessagePromiseByThreadId.clear()
+    isLoadingThreads.value = false
+    isLoadingMessages.value = false
+    threadContextById.value = {}
+    agentReadFailed.value = false
     pendingThreadsRefresh = false
+    subagentProgress.value.clear()
     pendingThreadMessageRefresh.clear()
+    for (const id of pendingIdleTurns.value.keys()) clearPendingIdle(id)
+    pendingThreadReplacementRefresh.clear()
+    lastSettledTurnByThreadId.clear()
+    completedItemIdsByTurn.clear()
+    unconfirmedImages.clear()
+    earlyCommands.clear()
     pendingTurnStartsById.clear()
     if (eventSyncTimer !== null && typeof window !== 'undefined') {
       window.clearTimeout(eventSyncTimer)
       eventSyncTimer = null
     }
-    if (rateLimitRefreshTimer !== null && typeof window !== 'undefined') {
-      window.clearTimeout(rateLimitRefreshTimer)
-      rateLimitRefreshTimer = null
-    }
-    if (threadListBackgroundTimer !== null && typeof window !== 'undefined') {
-      window.clearTimeout(threadListBackgroundTimer)
-      threadListBackgroundTimer = null
-    }
-    if (typeof window !== 'undefined') {
-      for (const timerId of delayedTurnSyncTimerByThreadId.values()) {
-        window.clearTimeout(timerId)
-      }
-    }
-    delayedTurnSyncTimerByThreadId.clear()
-    activeReasoningItemId = ''
     shouldAutoScrollOnNextAgentEvent = false
     loadedMessagesByThreadId.value = {}
     loadedVersionByThreadId.value = {}
-    hasMoreOlderMessagesByThreadId.value = {}
     loadingOlderMessagesByThreadId.value = {}
     lastMessageLoadAtByThreadId.clear()
-    persistedMessagesByThreadId.value = {}
     optimisticUserMessagesByThreadId.value = {}
     livePlanMessagesByThreadId.value = {}
     liveAgentMessagesByThreadId.value = {}
-    liveReasoningTextByThreadId.value = {}
     liveCommandsByThreadId.value = {}
     liveFileChangeMessagesByThreadId.value = {}
-    turnIndexByTurnIdByThreadId.value = {}
+    liveTurnDiffByThreadId.value = {}
+    liveMessageOrderByThreadId.value = {}
+    nextLiveMessageOrder = 0
+    threadProgressRevisionById.clear()
+    if (!options.preserveWriterLocks) writerLocks.value = {}
+    speedByContext.value = createStringKeyedRecord()
+    resumedThreadById.value = {}
+    compactions.value = {}
+    threadRuntimeById.value = {}
+    interruptedByRestartByThreadId.value = {}
+    manualInterruptByThreadId.value = {}
+    continuingThreads.value.clear()
+    supersededRestartByThreadId = {}
+    nextThreadProgressRevision = 0
     turnActivityByThreadId.value = {}
+    persistentSleepByThreadId.value = {}
     newThreadActivity.value = null
     turnSummaryByThreadId.value = {}
     turnErrorByThreadId.value = {}
     activeTurnIdByThreadId.value = {}
+    activeTurnReasoningEffortByThreadId.value = {}
+    activeTurnStartedAtMsByThreadId.value = {}
+    snapshotReasoningSummaryByThreadId.value = {}
+    reasoningSummaryTextByKey.clear()
+    latestReasoningSummaryByTurn.clear()
+    latestReasoningSummaryIndexByTurn.clear()
+    latestReasoningSummaryItemByTurn.clear()
     interruptBlockedUntilPersistedByThreadId.value = {}
     threadListedByServerById.value = {}
     persistedUserMessageByThreadId.value = {}
-    queueProcessingByThreadId.value = {}
+    pendingQueueRefresh = false
+    pendingQueueReadChanges = null
+    hasLoadedPersistedQueueState = false
+    pendingQueueAdds.clear()
+    queueMutations.value.clear()
+    queueErrors.value.clear()
     if (options.clearQueuedMessages === true) {
       queuedMessagesByThreadId.value = {}
-      persistQueueState()
     }
-    codexRateLimit.value = null
+    rateLimitRefreshPromise = null
+    setCodexRateLimit(null)
     threadTokenUsageByThreadId.value = {}
+    liveTokenUsageThreadIds.clear()
+    threadGoalById.value = {}
+    threadGoalLoadingById.value = {}
+    threadGoalErrorById.value = {}
+    threadGoalBindings.value = loadThreadGoalBindings()
+    turnTimingByTurnIdByThreadId.value = {}
+    threadGoalRevisionById.clear()
+    threadGoalMutationRevisionById.clear()
+    threadGoalReadPromiseById.clear()
+    goalContinuationResumeInFlight.clear()
+    goalResumeByThreadId.clear()
   }
 
-  function stopPolling(): void {
+  function stopRealtimeSync(): void {
+    realtimeBatch.discard()
     if (stopNotificationStream) {
       stopNotificationStream()
       stopNotificationStream = null
     }
 
     clearBridgeRuntimeState({ clearQueuedMessages: true })
+    hasMoreOlderMessagesByThreadId.value = {}
+    persistedMessagesByThreadId.value = {}
+    turnIndexByTurnIdByThreadId.value = {}
   }
 
   const selectedThreadQueuedMessages = computed<QueuedMessage[]>(() => {
@@ -6364,21 +9149,41 @@ export function useDesktopState() {
     return queuedMessagesByThreadId.value[threadId] ?? []
   })
 
-  function removeQueuedMessage(messageId: string): void {
-    const threadId = selectedThreadId.value
-    if (!threadId) return
-    const queue = queuedMessagesByThreadId.value[threadId]
-    if (!queue) return
-    const next = queue.filter((m) => m.id !== messageId)
-    queuedMessagesByThreadId.value = next.length > 0
-      ? { ...queuedMessagesByThreadId.value, [threadId]: next }
-      : omitKey(queuedMessagesByThreadId.value, threadId)
-    persistQueueState()
+  const selectedQueueError = computed(() => queueErrors.value.get(selectedThreadId.value))
+  const selectedQueueBusy = computed(() => queueMutations.value.has(selectedThreadId.value))
+  function dismissQueueError(): void {
+    queueErrors.value.delete(selectedThreadId.value)
   }
 
-  function reorderQueuedMessage(draggedId: string, targetId: string): void {
+  function dropConfirmedQueueItem(threadId: string, messageId: string): void {
+    const current = queuedMessagesByThreadId.value[threadId]
+    if (current?.some(entry => entry.id === messageId)) {
+      setThreadQueue(threadId, current.filter(entry => entry.id !== messageId))
+    }
+  }
+
+  async function removeQueuedMessage(messageId: string, threadId = selectedThreadId.value): Promise<ThreadQueueRemoval | null> {
+    if (!threadId || queueMutations.value.has(threadId) || writerLocks.value[threadId]) return null
+    if (!queuedMessagesByThreadId.value[threadId]?.some(entry => entry.id === messageId)) return null
+    const epoch = runtimeStateEpoch
+    queueMutations.value.add(threadId)
+    queueErrors.value.delete(threadId)
+    try {
+      const removed = await removeQueuedThreadMessage(threadId, messageId)
+      if (epoch !== runtimeStateEpoch) return null
+      dropConfirmedQueueItem(threadId, messageId)
+      return removed
+    } catch (cause) {
+      if (epoch === runtimeStateEpoch) reportQueueError(threadId, cause, 'remove')
+      return null
+    } finally {
+      if (epoch === runtimeStateEpoch) queueMutations.value.delete(threadId)
+    }
+  }
+
+  async function reorderQueuedMessage(draggedId: string, targetId: string): Promise<void> {
     const threadId = selectedThreadId.value
-    if (!threadId) return
+    if (!threadId || selectedQueueBusy.value || writerLocks.value[threadId]) return
     const queue = queuedMessagesByThreadId.value[threadId]
     if (!queue) return
 
@@ -6386,26 +9191,43 @@ export function useDesktopState() {
     const toIndex = queue.findIndex((m) => m.id === targetId)
     if (fromIndex < 0 || toIndex < 0 || fromIndex === toIndex) return
 
-    const next = [...queue]
-    const [moved] = next.splice(fromIndex, 1)
-    next.splice(toIndex, 0, moved)
-    queuedMessagesByThreadId.value = {
-      ...queuedMessagesByThreadId.value,
-      [threadId]: next,
+    const epoch = runtimeStateEpoch
+    queueMutations.value.add(threadId)
+    queueErrors.value.delete(threadId)
+    try {
+      await reorderQueuedThreadMessage(threadId, draggedId, targetId)
+      // Do not apply the same move twice or overwrite a newer SSE snapshot.
+      if (epoch !== runtimeStateEpoch || queuedMessagesByThreadId.value[threadId] !== queue) return
+      const next = [...queue]
+      const [moved] = next.splice(fromIndex, 1)
+      next.splice(toIndex, 0, moved)
+      setThreadQueue(threadId, next)
+    } catch (cause) {
+      if (epoch === runtimeStateEpoch) reportQueueError(threadId, cause, 'reorder')
+    } finally {
+      if (epoch === runtimeStateEpoch) queueMutations.value.delete(threadId)
     }
-    persistQueueState()
   }
 
-  function steerQueuedMessage(messageId: string): void {
+  async function steerQueuedMessage(messageId: string): Promise<void> {
     const threadId = selectedThreadId.value
-    if (!threadId) return
+    if (!threadId || selectedQueueBusy.value) return
     const queue = queuedMessagesByThreadId.value[threadId]
     if (!queue) return
-    const msg = queue.find((m) => m.id === messageId)
+    const msg = queue.find((entry) => entry.id === messageId)
     if (!msg) return
-    removeQueuedMessage(messageId)
-    setSelectedCollaborationMode(msg.collaborationMode)
-    void sendMessageToSelectedThread(msg.text, msg.imageUrls, msg.skills, 'steer', msg.fileAttachments)
+    const epoch = runtimeStateEpoch
+    queueMutations.value.add(threadId)
+    queueErrors.value.delete(threadId)
+    try {
+      const { text, imageUrls, skills, fileAttachments } = msg
+      if (!await submitSteer(threadId, { text, imageUrls, skills, fileAttachments }, messageId)) return
+      dropConfirmedQueueItem(threadId, messageId)
+    } catch (cause) {
+      if (epoch === runtimeStateEpoch && asRecord(cause)?.status === 409) void refreshQueueState()
+    } finally {
+      if (epoch === runtimeStateEpoch) queueMutations.value.delete(threadId)
+    }
   }
 
   function primeSelectedThread(threadId: string): void {
@@ -6414,13 +9236,36 @@ export function useDesktopState() {
 
   return {
     projectGroups,
+    configuredProjectRoots,
+    projectRootRealPaths,
+    loadWorkspaceRootOptionsState,
+    threadSortMode,
+    setThreadSortMode,
+    reorderProjects,
     projectDisplayNameById,
     selectedThread,
     selectedThreadInProgress,
+    selectedThreadCompactionPending,
+    compactSelectedThread,
+    selectedThreadWriterLocked,
+    selectedThreadWriterLockReason,
+    selectedWriterLock,
+    retrySelectedWriterLock,
+    lockThreadForActiveWriter,
+    selectedThreadGoal,
+    selectedThreadGoalDisplay,
+    selectedInterruptedTurnId,
+    selectedManualInterruptedTurnId,
+    isContinuingInterruptedTurn,
+    continueInterruptedTurn,
+    selectedPersistentTurnStatus,
     selectedThreadTokenUsage,
     isSelectedThreadInterruptPending,
     selectedThreadServerRequests,
     selectedLiveOverlay,
+    agentTranscript,
+    inspectAgent,
+    parentOfThread,
     newThreadLiveOverlay,
     codexQuota,
     selectedThreadId,
@@ -6438,6 +9283,7 @@ export function useDesktopState() {
     installedSkills,
     accountRateLimitSnapshots,
     messages,
+    getThreadReply,
     hasMoreOlderMessages,
     isLoadingThreads,
     isThreadListFullyLoaded,
@@ -6458,13 +9304,22 @@ export function useDesktopState() {
     error,
     refreshAll,
     refreshSkills,
+    refreshThreadGoal,
+    ensureThreadGoal,
+    continueActiveGoalOnOpen,
+    submitGoalCommand,
+    updateThreadGoal,
+    clearThreadGoalForThread,
     selectThread,
     loadMessages,
     loadOlderMessages,
     loadMoreThreadHistory,
     insertThreadSummaries,
     ensureThreadMessagesLoaded,
+    ensureThreadSummaryLoaded,
+    reloadThreadMessages,
     archiveThreadById,
+    unarchiveThreadById,
     deleteThreadSessionById,
     renameThreadById,
     forkThreadById,
@@ -6476,11 +9331,18 @@ export function useDesktopState() {
     sendMessageToNewThread,
     interruptSelectedThreadTurn,
     selectedThreadQueuedMessages,
+    selectedQueueError,
+    selectedQueueBusy,
+    dismissQueueError,
     removeQueuedMessage,
     reorderQueuedMessage,
     steerQueuedMessage,
     setSelectedCollaborationMode,
     readModelIdForThread,
+    readReasoningEffortForThread,
+    readSpeedModeForThread,
+    readServiceTierForThread,
+    restoreQueuedServiceTier,
     readModelLabel,
     isModelSelectableForThread,
     setSelectedModelIdForThread,
@@ -6497,8 +9359,8 @@ export function useDesktopState() {
     removeProject,
     deleteProjectSessionsByCwd,
     pinProjectToTop,
-    startPolling,
-    stopPolling,
+    startRealtimeSync,
+    stopRealtimeSync,
     primeSelectedThread,
   }
 }

@@ -1,512 +1,219 @@
 <template>
-  <div v-if="activeChange" class="diff-viewer-backdrop" @click="$emit('close')">
-    <div class="diff-viewer-shell" @click.stop>
-      <aside v-if="!isMobile" class="diff-viewer-sidebar">
-        <div class="diff-viewer-sidebar-header">
-          <p class="diff-viewer-sidebar-title">Changed files</p>
-          <p class="diff-viewer-sidebar-count">{{ formatChangeCountLabel(changes.length) }}</p>
-        </div>
-        <div class="diff-viewer-sidebar-list">
-          <button
-            v-for="change in changes"
-            :key="`diff-viewer:${fileChangeKey(change)}`"
-            type="button"
-            class="diff-viewer-file-button"
-            :data-active="fileChangeKey(change) === fileChangeKey(activeChange)"
-            @click="$emit('select-change', change)"
-          >
-            <span class="file-change-badge" :data-operation="fileChangeOperationTone(change)">
-              {{ fileChangeOperationLabel(change) }}
-            </span>
-            <span class="diff-viewer-file-label">
-              {{ displayPath(change.path) }}
-              <template v-if="change.movedToPath"> &rarr; {{ displayPath(change.movedToPath) }}</template>
-            </span>
-            <span v-if="formatFileChangeDelta(change)" class="diff-viewer-file-delta">{{ formatFileChangeDelta(change) }}</span>
-          </button>
-        </div>
-      </aside>
-
-      <section class="diff-viewer-main">
-        <div class="diff-viewer-toolbar">
-          <div class="diff-viewer-title-wrap">
-            <p class="diff-viewer-title">
-              {{ displayPath(activeChange.path) }}
-              <template v-if="activeChange.movedToPath"> &rarr; {{ displayPath(activeChange.movedToPath) }}</template>
-            </p>
-            <p class="diff-viewer-subtitle">
-              {{ fileChangeOperationLabel(activeChange) }}
-              <span v-if="formatFileChangeDelta(activeChange)"> · {{ formatFileChangeDelta(activeChange) }}</span>
-            </p>
-          </div>
-          <div class="diff-viewer-toolbar-actions">
-            <button
-              v-if="isMobile"
-              type="button"
-              class="diff-viewer-mobile-files-button"
-              @click="$emit('toggle-file-list')"
-            >
-              {{ formatChangeCountLabel(changes.length) }}
-            </button>
-            <button class="diff-viewer-close" type="button" aria-label="Close diff viewer" @click="$emit('close')">
-              <IconCodexX class="icon-svg" />
-            </button>
-          </div>
-        </div>
-
-        <div v-if="!hasDiffViewerContent(activeChange)" class="diff-viewer-empty">
-          <p class="diff-viewer-empty-title">No diff available</p>
-          <p class="diff-viewer-empty-text">This summary was restored from the final answer text, but the thread history does not include patch diff content for this file.</p>
-        </div>
-
-        <div v-else class="diff-viewer-panel">
-          <div class="diff-viewer-meta">
-            <span class="diff-viewer-language">{{ inferDiffViewerLanguage(activeChange) || 'diff' }}</span>
-          </div>
-          <div class="diff-viewer-lines">
-            <div
-              v-for="line in activeDiffViewerLines"
-              :key="line.key"
-              class="diff-viewer-line"
-              :data-kind="line.kind"
-            >
-              <span class="diff-viewer-line-number">{{ line.oldLine ?? '' }}</span>
-              <span class="diff-viewer-line-number">{{ line.newLine ?? '' }}</span>
-              <span class="diff-viewer-line-marker">{{ diffViewerMarker(line) }}</span>
-              <code class="diff-viewer-line-code" v-html="escapeHtml(line.text) || '&nbsp;'"></code>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <Transition name="diff-viewer-sheet">
-        <div
-          v-if="isMobile && isFileListOpen"
-          class="diff-viewer-mobile-sheet-backdrop"
-          @click="$emit('close-file-list')"
+  <FloatingDetailDialog
+    class="diff-viewer-shell"
+    style="--detail-width: clamp(560px, 51vw, 820px)"
+    :aria-label="title"
+    @close="emit('close')"
+  >
+    <header class="diff-header">
+      <div class="diff-title">
+        <IconFileDiff aria-hidden="true" />
+        <h2>{{ title }}</h2>
+        <span v-if="scopeLabel" class="diff-scope">{{ scopeLabel }}</span>
+        <span class="diff-stats">
+          <span class="added">+{{ totals.added }}</span>
+          <span class="removed">-{{ totals.removed }}</span>
+        </span>
+        <button type="button" class="diff-action diff-viewer-close" autofocus :aria-label="t('Close diff viewer')" @click="emit('close')">
+          <IconCodexX />
+        </button>
+      </div>
+      <div class="diff-tools">
+        <label v-if="files.length > 1" class="diff-jump" :data-tooltip="t('Jump to file')">
+          {{ fileCountLabel }}
+          <IconCodexChevronRight />
+          <select :aria-label="t('Jump to file')" @change="onJump">
+            <option disabled selected value="">{{ t('Jump to file') }}</option>
+            <option v-for="(file, index) in files" :key="file.key" :value="index">{{ file.path }}</option>
+          </select>
+        </label>
+        <span v-else>{{ fileCountLabel }}</span>
+        <button
+          type="button"
+          class="diff-action diff-fold"
+          :aria-label="foldLabel"
+          :data-tooltip="foldLabel"
+          @click="toggleAll"
         >
-          <div class="diff-viewer-mobile-sheet" @click.stop>
-            <div class="diff-viewer-mobile-sheet-handle" aria-hidden="true"></div>
-            <div class="diff-viewer-mobile-sheet-header">
-              <p class="diff-viewer-sidebar-title">Changed files</p>
-              <p class="diff-viewer-sidebar-count">{{ formatChangeCountLabel(changes.length) }}</p>
-            </div>
-            <div class="diff-viewer-mobile-sheet-list">
-              <button
-                v-for="change in changes"
-                :key="`diff-viewer-sheet:${fileChangeKey(change)}`"
-                type="button"
-                class="diff-viewer-file-button"
-                :data-active="fileChangeKey(change) === fileChangeKey(activeChange)"
-                @click="$emit('select-change', change)"
-              >
-                <span class="file-change-badge" :data-operation="fileChangeOperationTone(change)">
-                  {{ fileChangeOperationLabel(change) }}
-                </span>
-                <span class="diff-viewer-file-label">
-                  {{ displayPath(change.path) }}
-                  <template v-if="change.movedToPath"> &rarr; {{ displayPath(change.movedToPath) }}</template>
-                </span>
-                <span v-if="formatFileChangeDelta(change)" class="diff-viewer-file-delta">{{ formatFileChangeDelta(change) }}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      </Transition>
+          <IconFold v-if="anyOpen" aria-hidden="true" />
+          <IconArrowsVertical v-else aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          class="diff-action"
+          :aria-label="t('Word wrap')"
+          :data-tooltip="t('Word wrap')"
+          :aria-pressed="wrap"
+          @click="wrap = !wrap"
+        >
+          <IconTextWrap aria-hidden="true" />
+        </button>
+      </div>
+    </header>
+    <div ref="list" class="diff-files" :aria-label="t(preview ? 'Files' : 'Changed files')">
+      <section v-for="(file, index) in files" :key="file.key" class="diff-file">
+        <button
+          type="button"
+          class="diff-viewer-file-button"
+          :aria-expanded="expanded(file)"
+          :data-tooltip="preview ? file.path : t(fileChangeOperationLabel(file.change)) + ' · ' + file.path"
+          @click="expansion.set(file.key, !expanded(file))"
+        >
+          <IconMarkdown v-if="/\.md$/iu.test(file.name)" class="diff-file-icon markdown" aria-hidden="true" />
+          <span v-else-if="/\.tsx?$/iu.test(file.name)" class="diff-file-icon typescript" aria-hidden="true">TS</span>
+          <IconFileCode v-else class="diff-file-icon" aria-hidden="true" />
+          <span class="diff-path" dir="rtl"><bdi dir="ltr"><span>{{ file.directory }}</span>{{ file.name }}</bdi></span>
+          <IconCodexChevronRight class="diff-chevron" />
+          <span class="diff-stats">
+            <span class="added">+{{ file.change.addedLineCount }}</span>
+            <span class="removed">-{{ file.change.removedLineCount }}</span>
+          </span>
+        </button>
+        <ThreadDiffLines v-if="expanded(file)" :change="file.change" :wrap="wrap" @page-change="scrollToFile(index)" />
+      </section>
     </div>
-  </div>
+  </FloatingDetailDialog>
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
-import type { UiFileChange } from '../../types/codex'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { IconArrowsVertical, IconFileCode, IconFileDiff, IconFold, IconMarkdown, IconTextWrap } from '@tabler/icons-vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
-import { escapeHtml } from './threadMarkdownBlocks'
+import { IconCodexChevronRight, IconCodexX } from '../icons/codex'
+import FloatingDetailDialog from './FloatingDetailDialog.vue'
+import ThreadDiffLines from './ThreadDiffLines.vue'
+import { diffFiles } from './threadDiffView'
 import {
-  buildDiffViewerLines,
-  diffViewerMarker,
-  displayFileChangePath,
-  fileChangeKey,
   fileChangeOperationLabel,
-  fileChangeOperationTone,
+  fileChangeSummaryTotals,
   formatFileChangeCountLabel,
-  formatFileChangeDelta,
-  hasDiffViewerContent,
-  inferDiffViewerLanguage,
+  hasDeferredDiff,
+  type TurnFileChangeSummary,
 } from './threadFileChanges'
-import { IconCodexX } from '../icons/codex'
 
 const props = defineProps<{
-  changes: UiFileChange[]
-  activeChange: UiFileChange | null
+  summary: TurnFileChangeSummary
+  initialFileKey?: string
+  scopeLabel: string
   cwd: string
-  isMobile: boolean
-  isFileListOpen: boolean
 }>()
-
-defineEmits<{
-  close: []
-  'toggle-file-list': []
-  'close-file-list': []
-  'select-change': [change: UiFileChange]
-}>()
-
+const emit = defineEmits<{ close: [] }>()
 const { t } = useUiLanguage()
-const activeDiffViewerLines = computed(() => buildDiffViewerLines(props.activeChange))
+const files = computed(() => diffFiles(props.summary.changes, props.cwd))
+const preview = computed(() => props.summary.source === 'preview')
+const title = computed(() => t(preview.value ? 'Preview' : 'Changes'))
+const fileCountLabel = computed(() => {
+  const count = files.value.length
+  if (!preview.value) return formatFileChangeCountLabel(count, t)
+  return count === 1 ? t('1 file') : t('{count} files', { count })
+})
+const totals = computed(() => fileChangeSummaryTotals(props.summary))
+const list = ref<HTMLElement>()
+const wrap = ref(false)
+const expansion = reactive(new Map<string, boolean>())
+const anyOpen = computed(() => files.value.some(expanded))
+const foldLabel = computed(() => t(anyOpen.value ? 'Collapse all diffs' : 'Expand all diffs'))
 
-function formatChangeCountLabel(count: number): string {
-  return formatFileChangeCountLabel(count, t)
+function expanded(file: ReturnType<typeof diffFiles>[number]): boolean {
+  if (expansion.has(file.key)) return expansion.get(file.key)!
+  if (props.initialFileKey) return props.initialFileKey === file.key
+  return files.value.length === 1 || (!hasDeferredDiff(file.change) && file.change.operation !== 'delete')
 }
 
-function displayPath(pathValue: string): string {
-  return displayFileChangePath(pathValue, props.cwd)
+function toggleAll(): void {
+  const next = !anyOpen.value
+  for (const file of files.value) expansion.set(file.key, next)
 }
+
+function onJump(event: Event): void {
+  const select = event.target as HTMLSelectElement
+  const index = Number(select.value)
+  select.value = ''
+  expansion.set(files.value[index].key, true)
+  void nextTick(() => scrollToFile(index))
+}
+
+function scrollToFile(index: number): void {
+  const target = list.value?.children[index]
+  if (target instanceof HTMLElement && list.value) list.value.scrollTop = target.offsetTop
+}
+
+onMounted(() => {
+  if (props.initialFileKey) scrollToFile(files.value.findIndex(file => file.key === props.initialFileKey))
+})
 </script>
 
 <style scoped>
 @reference "tailwindcss";
 
-.diff-viewer-backdrop {
-  @apply fixed inset-0 z-50 bg-black/45 p-3 sm:p-6 flex items-center justify-center;
+.diff-header {
+  @apply shrink-0 px-2 pt-1.5 pb-1;
+  border-bottom: 1px solid var(--codex-border);
 }
 
-.diff-viewer-shell {
-  @apply relative grid h-[min(86vh,900px)] w-[min(94vw,1320px)] grid-cols-1 overflow-hidden border shadow-2xl lg:grid-cols-[320px_minmax(0,1fr)];
-  border-radius: var(--codex-radius-2xl);
-  border-color: var(--codex-border-heavy);
-  background-color: var(--codex-panel-surface);
-  color: var(--codex-text);
-}
-
-.diff-viewer-sidebar {
-  @apply flex min-h-0 flex-col border-b lg:border-b-0 lg:border-r;
-  border-color: var(--codex-border);
-  background-color: var(--codex-surface);
-}
-
-.diff-viewer-sidebar-header {
-  @apply flex items-center justify-between gap-3 border-b px-4 py-4;
-  border-color: var(--codex-border);
-}
-
-.diff-viewer-sidebar-title {
-  @apply m-0 text-sm font-semibold;
-  color: var(--codex-text);
-}
-
-.diff-viewer-sidebar-count {
-  @apply m-0 text-xs font-medium;
+.diff-title, .diff-tools { @apply flex min-w-0 items-center gap-1; }
+.diff-title { @apply min-h-9 gap-2 ps-2; }
+.diff-title h2 { @apply m-0 truncate font-medium; font-size: var(--codex-ui-font-size); }
+.diff-title > svg { @apply size-4 shrink-0; }
+.diff-scope { @apply truncate; color: var(--codex-muted-text); }
+.diff-tools { @apply mt-1 min-h-8; color: var(--codex-muted-text); font-size: 13px; }
+.diff-tools > span { @apply ps-2; }
+.diff-action, .diff-jump {
+  @apply relative inline-flex h-8 cursor-pointer items-center justify-center rounded-lg;
   color: var(--codex-muted-text);
 }
-
-.diff-viewer-sidebar-list {
-  @apply flex min-h-0 flex-col gap-2 overflow-y-auto p-3;
+.diff-jump { @apply min-w-0 gap-1 px-2; }
+.diff-jump select { @apply absolute inset-0 w-full cursor-pointer opacity-0; }
+.diff-jump svg { @apply size-3.5 rotate-90; }
+.diff-action { @apply w-8 shrink-0; }
+.diff-action svg { @apply size-4; }
+.diff-viewer-close, .diff-fold { @apply ms-auto; }
+.diff-viewer-close svg { @apply size-[18px]; }
+.diff-action:hover, .diff-action[aria-pressed='true'], .diff-jump:hover {
+  background: var(--codex-control-hover);
+  color: var(--codex-text);
+}
+.diff-action:focus-visible, .diff-viewer-file-button:focus-visible, .diff-jump:has(:focus-visible) {
+  outline: 2px solid var(--codex-focus-ring);
+  outline-offset: -2px;
 }
 
+.diff-files {
+  @apply relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain pb-3;
+  --diff-file-header: 40px;
+  container-type: inline-size;
+}
+.diff-file + .diff-file { border-top: 1px solid var(--codex-border); }
 .diff-viewer-file-button {
-  @apply flex w-full flex-col items-start gap-2 border border-transparent bg-transparent px-3 py-3 text-left transition;
-  border-radius: var(--codex-radius-lg);
+  @apply sticky top-0 z-10 flex w-full min-w-0 cursor-pointer items-center gap-2 px-4 py-2 text-start;
+  min-height: var(--diff-file-header);
   color: var(--codex-text);
+  background: var(--codex-bg);
 }
-
-.diff-viewer-file-button:hover {
-  border-color: var(--codex-border);
-  background-color: var(--codex-control-hover);
+.diff-viewer-file-button:hover { background: color-mix(in srgb, var(--codex-text) 4%, var(--codex-bg)); }
+.diff-file-icon { @apply size-4 shrink-0; color: var(--codex-muted-text); }
+.diff-file-icon.markdown { color: var(--codex-change-added); }
+.diff-file-icon.typescript {
+  @apply inline-flex items-center justify-center rounded-[4px] text-[9px] font-semibold;
+  color: light-dark(#2260a4, #6dacee);
+  background-color: color-mix(in srgb, currentColor 18%, transparent);
 }
+.diff-path { @apply min-w-0 truncate; text-align: left; }
+.diff-path span { color: var(--codex-muted-text); }
+.diff-chevron { @apply size-3.5 shrink-0; color: var(--codex-muted-text); }
+.diff-viewer-file-button[aria-expanded='true'] .diff-chevron { transform: rotate(90deg); }
+.diff-stats { @apply inline-flex shrink-0 gap-1 tabular-nums leading-none tracking-tight; }
+.diff-viewer-file-button .diff-stats { @apply ms-auto; }
+.added { color: var(--codex-change-added); }
+.removed { color: var(--codex-change-removed); }
 
-.diff-viewer-file-button[data-active='true'] {
-  border-color: var(--codex-border-heavy);
-  background-color: var(--codex-control-bg);
-  box-shadow: inset 2px 0 0 var(--codex-accent);
+@media (hover: hover) {
+  .diff-viewer-file-button:not(:hover, :focus-visible) .diff-chevron { opacity: 0; }
 }
-
-.file-change-badge {
-  @apply inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-normal;
-}
-
-.file-change-badge[data-operation='add'] {
-  background-color: var(--codex-diff-added-bg);
-  color: var(--codex-diff-added);
-}
-
-.file-change-badge[data-operation='update'] {
-  @apply bg-sky-50 text-sky-700;
-}
-
-.file-change-badge[data-operation='delete'] {
-  background-color: var(--codex-diff-removed-bg);
-  color: var(--codex-diff-removed);
-}
-
-.file-change-badge[data-operation='move'] {
-  @apply bg-amber-50 text-amber-700;
-}
-
-.diff-viewer-file-label {
-  @apply font-mono text-[13px];
-  color: var(--codex-text);
-  overflow-wrap: anywhere;
-  word-break: normal;
-}
-
-.diff-viewer-file-delta {
-  @apply inline-flex items-center rounded-full px-2.5 py-1 text-[11px] font-medium;
-  background-color: var(--codex-control-bg);
-  color: var(--codex-muted-text);
-}
-
-.diff-viewer-main {
-  @apply flex min-h-0 flex-col;
-  background-color: var(--codex-panel-surface);
-}
-
-.diff-viewer-toolbar {
-  @apply flex items-start justify-between gap-4 border-b px-5 py-4;
-  border-color: var(--codex-border);
-  background-color: var(--codex-panel-surface);
-}
-
-.diff-viewer-toolbar-actions {
-  @apply flex items-center gap-2 shrink-0;
-}
-
-.diff-viewer-title-wrap {
-  @apply min-w-0;
-}
-
-.diff-viewer-title {
-  @apply m-0 break-all text-base font-semibold;
-  color: var(--codex-text);
-}
-
-.diff-viewer-subtitle {
-  @apply mt-1 mb-0 text-sm;
-  color: var(--codex-muted-text);
-}
-
-.diff-viewer-close {
-  @apply static inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full border;
-  border-color: var(--codex-border);
-  background-color: var(--codex-control-bg);
-  color: var(--codex-text);
-}
-
-.diff-viewer-close:hover {
-  background-color: var(--codex-control-hover);
-}
-
-.diff-viewer-mobile-files-button {
-  @apply inline-flex items-center rounded-full border px-3 py-1.5 text-xs font-medium;
-  border-color: var(--codex-border);
-  background-color: var(--codex-control-bg);
-  color: var(--codex-text);
-}
-
-.diff-viewer-mobile-files-button:hover {
-  background-color: var(--codex-control-hover);
-}
-
-.diff-viewer-empty {
-  @apply flex min-h-0 flex-1 flex-col items-center justify-center px-6 text-center;
-}
-
-.diff-viewer-empty-title {
-  @apply m-0 text-base font-semibold;
-  color: var(--codex-text);
-}
-
-.diff-viewer-empty-text {
-  @apply mt-2 max-w-2xl text-sm leading-relaxed;
-  color: var(--codex-muted-text);
-}
-
-.diff-viewer-panel {
-  @apply flex min-h-0 flex-1 flex-col;
-}
-
-.diff-viewer-meta {
-  @apply border-b px-5 py-2;
-  border-color: var(--codex-border);
-  background-color: var(--codex-file-summary-bg);
-}
-
-.diff-viewer-language {
-  @apply inline-flex items-center rounded-full px-2.5 py-1 text-[11px] font-semibold uppercase tracking-normal;
-  background-color: var(--codex-control-bg);
-  color: var(--codex-muted-text);
-}
-
-.diff-viewer-lines {
-  @apply min-h-0 flex-1 overflow-auto;
-  background-color: var(--codex-file-summary-bg);
-}
-
-.diff-viewer-line {
-  display: grid;
-  grid-template-columns: 4rem 4rem 2rem minmax(0, 1fr);
-  align-items: stretch;
-  min-width: fit-content;
-}
-
-.diff-viewer-line-number {
-  @apply border-r px-3 py-1.5 text-right font-mono text-xs select-none;
-  border-color: var(--codex-file-row-border);
-  color: var(--codex-muted-text);
-}
-
-.diff-viewer-line-marker {
-  @apply border-r px-2 py-1.5 text-center font-mono text-xs select-none;
-  border-color: var(--codex-file-row-border);
-  color: var(--codex-muted-text);
-}
-
-.diff-viewer-line-code {
-  @apply block whitespace-pre px-3 py-1.5 leading-5;
-  color: var(--codex-text);
-  font-family: var(--codex-code-font-family);
-  font-size: var(--codex-code-font-size);
-}
-
-.diff-viewer-line[data-kind='meta'] {
-  background-color: color-mix(in srgb, var(--codex-text) 7%, var(--codex-file-summary-bg));
-}
-
-.diff-viewer-line[data-kind='meta'] .diff-viewer-line-code,
-.diff-viewer-line[data-kind='meta'] .diff-viewer-line-marker {
-  color: var(--codex-link);
-}
-
-.diff-viewer-line[data-kind='hunk'] {
-  background-color: color-mix(in srgb, var(--codex-accent) 12%, var(--codex-file-summary-bg));
-}
-
-.diff-viewer-line[data-kind='hunk'] .diff-viewer-line-code,
-.diff-viewer-line[data-kind='hunk'] .diff-viewer-line-marker {
-  color: var(--codex-link);
-}
-
-.diff-viewer-line[data-kind='add'] {
-  background: var(--codex-diff-added-bg);
-}
-
-.diff-viewer-line[data-kind='add'] .diff-viewer-line-marker,
-.diff-viewer-line[data-kind='add'] .diff-viewer-line-code {
-  color: var(--codex-diff-added);
-}
-
-.diff-viewer-line[data-kind='remove'] {
-  background: var(--codex-diff-removed-bg);
-}
-
-.diff-viewer-line[data-kind='remove'] .diff-viewer-line-marker,
-.diff-viewer-line[data-kind='remove'] .diff-viewer-line-code {
-  color: var(--codex-diff-removed);
-}
-
-.diff-viewer-line[data-kind='context'] {
-  background-color: var(--codex-file-summary-bg);
-}
-
-.diff-viewer-line[data-kind='context'] .diff-viewer-line-code {
-  color: var(--codex-text);
-}
-
-.diff-viewer-mobile-sheet-backdrop {
-  @apply absolute inset-0 z-20 bg-black/35 flex items-end;
-}
-
-.diff-viewer-mobile-sheet {
-  @apply w-full max-h-[70vh] rounded-t-3xl shadow-2xl border-t flex flex-col overflow-hidden;
-  border-color: var(--codex-border);
-  background-color: var(--codex-panel-surface);
-}
-
-.diff-viewer-mobile-sheet-handle {
-  @apply mx-auto mt-3 h-1.5 w-12 rounded-full;
-  background-color: var(--codex-border-heavy);
-}
-
-.diff-viewer-mobile-sheet-header {
-  @apply flex items-center justify-between gap-3 px-4 pt-3 pb-2 border-b;
-  border-color: var(--codex-border);
-}
-
-.diff-viewer-mobile-sheet-list {
-  @apply flex min-h-0 flex-col gap-2 overflow-y-auto px-3 py-3;
-}
-
-.diff-viewer-sheet-enter-active,
-.diff-viewer-sheet-leave-active {
-  @apply transition-opacity duration-200;
-}
-
-.diff-viewer-sheet-enter-active .diff-viewer-mobile-sheet,
-.diff-viewer-sheet-leave-active .diff-viewer-mobile-sheet {
-  transition: transform 200ms ease;
-}
-
-.diff-viewer-sheet-enter-from,
-.diff-viewer-sheet-leave-to {
-  @apply opacity-0;
-}
-
-.diff-viewer-sheet-enter-from .diff-viewer-mobile-sheet,
-.diff-viewer-sheet-leave-to .diff-viewer-mobile-sheet {
-  transform: translateY(100%);
-}
-
-.icon-svg {
-  @apply w-5 h-5;
-}
-
 @media (max-width: 767px) {
-  .diff-viewer-backdrop {
-    @apply p-0 items-stretch;
-  }
-
-  .diff-viewer-shell {
-    @apply h-[100dvh] w-screen rounded-none border-0 shadow-none;
-  }
-
-  .diff-viewer-main {
-    @apply min-w-0;
-  }
-
-  .diff-viewer-toolbar {
-    @apply sticky top-0 z-10 px-3 py-3;
-    background-color: var(--codex-panel-surface);
-  }
-
-  .diff-viewer-title {
-    @apply text-sm leading-5;
-  }
-
-  .diff-viewer-subtitle {
-    @apply text-xs;
-  }
-
-  .diff-viewer-meta {
-    @apply px-3 py-2;
-  }
-
-  .diff-viewer-language {
-    @apply text-[10px];
-  }
-
-  .diff-viewer-line {
-    grid-template-columns: 2.75rem 2.75rem 1.5rem minmax(0, 1fr);
-  }
-
-  .diff-viewer-line-number {
-    @apply px-1.5 py-1 text-[10px];
-  }
-
-  .diff-viewer-line-marker {
-    @apply px-1 py-1 text-[10px];
-  }
-
-  .diff-viewer-line-code {
-    @apply px-2 py-1 text-[11px] leading-5;
-  }
+  .diff-files { --diff-file-header: 44px; }
+  .diff-action { @apply size-10; }
+  .diff-viewer-file-button { @apply gap-1.5 px-3 text-[13px]; }
+  .diff-stats, .diff-scope { font-size: 13px; }
 }
 </style>

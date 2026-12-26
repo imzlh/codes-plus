@@ -3,6 +3,7 @@ body {
   color: var(--codex-text);
   font-family: var(--codex-ui-font-family);
   font-size: var(--codex-ui-font-size);
+  font-weight: var(--codex-ui-font-weight, 400);
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
@@ -86,8 +87,6 @@ samp {
 .desktop-sidebar,
 .mobile-drawer {
   background-color: var(--codex-sidebar-glass-bg);
-  -webkit-backdrop-filter: var(--codex-sidebar-glass-filter);
-  backdrop-filter: var(--codex-sidebar-glass-filter);
   color: var(--codex-text);
   @apply transition-colors;
 }

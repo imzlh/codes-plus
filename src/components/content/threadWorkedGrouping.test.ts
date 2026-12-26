@@ -1,16 +1,26 @@
 import { describe, expect, it } from 'vitest'
-import type { UiMessage } from '../../types/codex'
-import { buildWorkedTurnGroups } from './threadWorkedGrouping'
+import type { UiLiveOverlay, UiMessage } from '../../types/codex'
+import {
+  activityGroupNeedsDisclosure,
+  buildConversationEntries,
+  groupOwnsLiveActivity,
+  liveActivityState,
+} from './threadWorkedGrouping'
+import { publicReasoningSummary } from '../../utils/turnActivity'
 
-function assistantMessage(id: string, text: string, turnId = 'turn-1'): UiMessage {
+function assistantMessage(
+  id: string,
+  text: string,
+  options: { phase?: string; messageType?: string; turnId?: string } = {},
+): UiMessage {
   return {
     id,
     role: 'assistant',
     text,
-    messageType: 'agentMessage',
-    turnId,
+    messageType: options.messageType ?? 'agentMessage',
+    turnId: options.turnId ?? 'turn-1',
     turnIndex: 0,
-    sentAtIso: '2026-06-09T07:55:00.000Z',
+    ...(options.phase ? { phase: options.phase } : {}),
   }
 }
 
@@ -25,7 +35,11 @@ function workedMessage(turnId = 'turn-1'): UiMessage {
   }
 }
 
-function commandMessage(id: string, turnId = 'turn-1'): UiMessage {
+function commandMessage(
+  id: string,
+  turnId = 'turn-1',
+  status: 'inProgress' | 'completed' = 'completed',
+): UiMessage {
   return {
     id,
     role: 'system',
@@ -36,122 +50,635 @@ function commandMessage(id: string, turnId = 'turn-1'): UiMessage {
     commandExecution: {
       command: 'rg -n worked src',
       cwd: '/tmp/project',
-      status: 'completed',
+      status,
       aggregatedOutput: 'src/App.vue:1:worked',
-      exitCode: 0,
+      exitCode: status === 'completed' ? 0 : null,
     },
   }
 }
 
-function fileChangeMessage(id: string, turnId = 'turn-1'): UiMessage {
+function toolMessage(
+  id: string,
+  kind: 'mcp' | 'generic' | 'webSearch' | 'collab',
+  turnId = 'turn-1',
+): UiMessage {
   return {
     id,
     role: 'system',
-    text: '',
-    messageType: 'fileChange',
+    text: 'Tool activity',
+    messageType: kind === 'collab' ? 'collabAgentToolCall' : 'mcpToolCall',
     turnId,
     turnIndex: 0,
-    fileChangeStatus: 'completed',
-    fileChanges: [{
-      path: 'src/App.vue',
-      operation: 'update',
-      movedToPath: null,
-      diff: '@@ -1 +1 @@\n-old\n+new',
-      addedLineCount: 1,
-      removedLineCount: 1,
-    }],
+    toolCall: { kind, name: id, status: 'completed' },
   }
 }
 
-describe('buildWorkedTurnGroups', () => {
-  it('hides process messages from the same turn while keeping the final assistant result visible', () => {
-    const messages: UiMessage[] = [
-      {
-        id: 'user-1',
-        role: 'user',
-        text: 'Implement',
-        messageType: 'userMessage',
-        turnId: 'turn-1',
-        turnIndex: 0,
-      },
-      assistantMessage('assistant-process-before', 'I will inspect the files first.'),
+function userMessage(id: string, turnId: string, text: string): UiMessage {
+  return { id, role: 'user', text, messageType: 'userMessage', turnId, turnIndex: 0 }
+}
+
+function overlay(overrides: Partial<UiLiveOverlay> = {}): UiLiveOverlay {
+  return { activityLabel: 'Thinking', errorText: '', turnId: 'turn-1', ...overrides }
+}
+
+function ids(entries: ReturnType<typeof buildConversationEntries>): string[] {
+  return entries.map((entry) => {
+    if (entry.worked) return entry.worked.id
+    const group = entry.groups[0]!
+    return `${group.kind}:${group.messages[0]!.id}`
+  })
+}
+
+describe('buildConversationEntries', () => {
+  it('keeps a file edit visible without a patch and avoids a redundant disclosure for one file', () => {
+    const edit: UiMessage = {
+      id: 'patch', role: 'system', text: '', messageType: 'fileChange', turnId: 'turn-1', fileChangeStatus: 'inProgress', fileChanges: [],
+    }
+    const changes: UiMessage['fileChanges'] = ['app.ts', 'lib.ts'].map(path => ({
+      path, operation: 'update', diff: '+new', addedLineCount: 1, removedLineCount: 0,
+    }))
+    for (const fileChanges of [[], changes.slice(0, 1), changes]) {
+      const group = buildConversationEntries([{ ...edit, fileChanges }], overlay())[0].groups[0]
+      expect(group.kind).toBe('activity')
+      expect(activityGroupNeedsDisclosure(group)).toBe(fileChanges.length > 1)
+    }
+    for (const fileChangeStatus of ['failed', 'declined'] as const) {
+      const entries = buildConversationEntries([edit, { ...edit, fileChangeStatus }, commandMessage('test')])
+      expect(entries[0].groups[0].messages.map(message => message.id)).toEqual(['patch', 'test'])
+      expect(entries[0].groups[0].messages[0].fileChangeStatus).toBe(fileChangeStatus)
+    }
+  })
+
+  it('creates one chronological Worked activity row for contiguous exploration calls', () => {
+    const entries = buildConversationEntries([
+      userMessage('user', 'turn-1', 'Inspect the project'),
+      commandMessage('command-1'),
+      commandMessage('command-2'),
+      toolMessage('mcp-1', 'mcp'),
+      assistantMessage('final', 'Implemented.', { phase: 'final_answer' }),
       workedMessage(),
-      assistantMessage('assistant-process-after', 'I found the renderer issue.'),
-      commandMessage('cmd-1'),
-      fileChangeMessage('file-change-1'),
-      assistantMessage('assistant-final', 'Implemented and verified.'),
-    ]
-
-    const groups = buildWorkedTurnGroups(messages)
-
-    expect(groups.processMessagesByWorkedId['turn-summary:turn-1']?.map((message) => message.id)).toEqual([
-      'assistant-process-before',
-      'assistant-process-after',
-      'cmd-1',
-      'file-change-1',
     ])
-    expect(Array.from(groups.hiddenProcessIds)).toEqual([
-      'assistant-process-before',
-      'assistant-process-after',
-      'cmd-1',
-      'file-change-1',
+
+    expect(ids(entries)).toEqual(['message:user', 'turn-summary:turn-1', 'message:final'])
+    expect(entries[1]?.groups.map((group) => group.messages.map((message) => message.id))).toEqual([
+      ['command-1', 'command-2', 'mcp-1'],
     ])
-    expect(groups.hiddenProcessIds.has('assistant-final')).toBe(false)
+    expect(entries[1]?.groups.map((group) => group.kind)).toEqual(['activity'])
+    expect(entries[1]?.worked?.id).toBe('turn-summary:turn-1')
   })
 
-  it('does not hide process-looking messages when the turn has no final assistant result', () => {
-    const messages: UiMessage[] = [
+  it('preserves progress boundaries and source order inside the Worked disclosure', () => {
+    const entries = buildConversationEntries([
+      commandMessage('command-before'),
+      assistantMessage('commentary', 'Checked the first path.', { phase: 'commentary' }),
+      toolMessage('search', 'webSearch'),
+      toolMessage('delegation', 'collab'),
+      commandMessage('command-after'),
       workedMessage(),
-      commandMessage('cmd-2'),
-      fileChangeMessage('file-change-2'),
-    ]
-
-    const groups = buildWorkedTurnGroups(messages)
-
-    expect(groups.processMessagesByWorkedId['turn-summary:turn-1']).toBeUndefined()
-    expect(groups.hiddenProcessIds.size).toBe(0)
-  })
-
-  it('does not group messages from a different turn into the worked details', () => {
-    const messages: UiMessage[] = [
-      assistantMessage('assistant-process', 'I will inspect the files first.', 'turn-1'),
-      workedMessage('turn-1'),
-      assistantMessage('assistant-final', 'Implemented and verified.', 'turn-1'),
-      assistantMessage('assistant-other-turn', 'Different turn process.', 'turn-2'),
-      commandMessage('cmd-other-turn', 'turn-2'),
-    ]
-
-    const groups = buildWorkedTurnGroups(messages)
-
-    expect(groups.processMessagesByWorkedId['turn-summary:turn-1']?.map((message) => message.id)).toEqual([
-      'assistant-process',
+      assistantMessage('final', 'Done.', { phase: 'final_answer' }),
     ])
-    expect(groups.hiddenProcessIds.has('assistant-other-turn')).toBe(false)
-    expect(groups.hiddenProcessIds.has('cmd-other-turn')).toBe(false)
+
+    expect(ids(entries)).toEqual(['turn-summary:turn-1', 'message:final'])
+    expect(entries[0]?.groups.map((group) => group.messages.map((message) => message.id))).toEqual([
+      ['command-before'],
+      ['commentary'],
+      ['search'],
+      ['delegation'],
+      ['command-after'],
+    ])
+    expect(entries[0]?.groups.map((group) => group.kind)).toEqual([
+      'activity', 'message', 'activity', 'message', 'activity',
+    ])
   })
 
-  it('keeps non-text assistant outputs visible instead of treating them as the final text result', () => {
-    const messages: UiMessage[] = [
-      assistantMessage('assistant-process', 'I will generate an image.', 'turn-1'),
-      workedMessage('turn-1'),
-      assistantMessage('assistant-final', 'Done.', 'turn-1'),
-      {
-        id: 'image-output',
-        role: 'assistant',
-        text: '',
-        images: ['/codex-local-image?path=%2Ftmp%2Fimage.png'],
-        messageType: 'imageView',
-        turnId: 'turn-1',
-        turnIndex: 0,
+  it('folds commentary even when no tools ran, but never creates an empty disclosure', () => {
+    const commentary = assistantMessage('commentary', 'Checking the options.', { phase: 'commentary' })
+    const final = assistantMessage('final', 'Done.', { phase: 'final_answer' })
+    const active = buildConversationEntries([commentary, final], overlay())
+    const settled = buildConversationEntries([commentary, workedMessage(), final])
+    expect(active[0].streaming).toBe(true)
+    expect(settled[0].streaming).toBe(false)
+    for (const entries of [active, settled]) {
+      expect(ids(entries)).toEqual(['turn-summary:turn-1', 'message:final'])
+      expect(entries[0].groups).toMatchObject([{ collapsible: true, messages: [commentary] }])
+    }
+    expect(ids(buildConversationEntries([workedMessage(), final]))).toEqual(['message:final'])
+  })
+
+  it('keeps a partial answer visible while tools run and then folds it with its own work', () => {
+    const partial = assistantMessage('partial', 'First pass complete.', { phase: 'partial_answer' })
+    const activity = [commandMessage('inspect'), partial, commandMessage('fix')]
+    const live = buildConversationEntries(activity, overlay())
+    expect(ids(live)).toEqual(['activity:inspect', 'message:partial', 'activity:fix'])
+
+    const final = assistantMessage('answer', 'All checks passed.', { phase: 'final_answer' })
+    const settled = buildConversationEntries([...activity, workedMessage(), final])
+    expect(ids(settled)).toEqual(['turn-summary:turn-1', 'message:answer'])
+    expect(settled[0].groups.filter(group => group.collapsible).flatMap(group => group.messages)).toEqual(activity)
+  })
+
+  it('shows progress while running, then folds the entire long process around the tools in order', () => {
+    const prompt = userMessage('ask', 'turn-1', 'Inspect the model.')
+    const progress = Array.from({ length: 13 }, (_, i) => [
+      assistantMessage('note-' + i, 'Checking part ' + i, { phase: 'commentary' }),
+      commandMessage('inspect-' + i),
+    ]).flat()
+    const live = buildConversationEntries([prompt, ...progress], overlay())
+    expect(live.some(entry => entry.worked)).toBe(false)
+    expect(live.flatMap(entry => entry.groups.flatMap(group => group.messages))).toEqual([prompt, ...progress])
+
+    const entries = buildConversationEntries([
+      prompt, ...progress, workedMessage(), assistantMessage('final', 'Done.', { phase: 'final_answer' }),
+    ])
+    expect(ids(entries)).toEqual(['message:ask', 'turn-summary:turn-1', 'message:final'])
+    expect(entries[1].worked?.text).toBe('Worked for 1m 1s')
+    expect(entries[1].groups.filter(group => group.collapsible).flatMap(group => group.messages)).toEqual(progress)
+  })
+
+  it('gives each steering prompt its own process without assigning it the whole turn duration', () => {
+    const items = [
+      userMessage('question', 'turn-1', 'Review the layout'),
+      commandMessage('files'), commandMessage('source'),
+      userMessage('steer', 'turn-1', 'Continue'),
+      toolMessage('docs', 'mcp'), commandMessage('test'),
+      assistantMessage('progress', 'Tests passed.', { phase: 'commentary' }),
+      userMessage('steer-again', 'turn-1', 'Continue'),
+      commandMessage('build'),
+    ]
+    const live = buildConversationEntries(items, overlay())
+    const runs = live.flatMap(entry => entry.groups).filter(group => group.kind === 'activity')
+    expect(runs.map(group => group.messages.map(message => message.id))).toEqual([
+      ['files', 'source'], ['docs', 'test'], ['build'],
+    ])
+    expect(runs.map(group => activityGroupNeedsDisclosure(group))).toEqual([true, true, false])
+    expect(live.some(entry => entry.worked)).toBe(false)
+
+    const final = assistantMessage('answer', 'Done.', { phase: 'final_answer' })
+    const settled = buildConversationEntries([...items, workedMessage(), final])
+    const worked = settled.filter(entry => entry.worked)
+    expect(worked.map(entry => entry.groups.flatMap(group => group.messages.map(message => message.id)))).toEqual([
+      ['files', 'source'], ['docs', 'test', 'progress'], ['build'],
+    ])
+    expect(new Set(worked.map(entry => entry.id)).size).toBe(3)
+    expect(worked.map(entry => entry.worked?.text)).toEqual(['Worked', 'Worked', 'Worked'])
+    const allGroups = settled.flatMap(entry => entry.groups)
+    expect(allGroups.filter(group => !group.collapsible).flatMap(group => group.messages.map(message => message.id)))
+      .toEqual(['question', 'steer', 'steer-again', 'answer'])
+    expect(allGroups.flatMap(group => group.messages)).toEqual([...items, final])
+  })
+
+  it('keeps the correction and the following work together across a late result and an empty steer segment', () => {
+    const first = commandMessage('inspect', 'turn-1', 'inProgress')
+    const items = [
+      userMessage('ask', 'turn-1', 'Fix card layout.'),
+      assistantMessage('intro', 'Checking the cards.'), first,
+      userMessage('clarify', 'turn-1', 'Not that.'),
+      userMessage('correction', 'turn-1', 'Why is the thumbnail squeezed?'),
+      assistantMessage('explain', 'I stretched the image.', { phase: 'commentary' }),
+      commandMessage('fix'), assistantMessage('verify', 'I will verify the ratio.'),
+      commandMessage('check'), commandMessage('inspect'),
+      assistantMessage('result', 'The image is cropped proportionally.'),
+    ]
+    const entries = buildConversationEntries([...items, workedMessage()])
+    expect(entries.map(entry => entry.worked ? 'work' : entry.groups[0].messages[0].id)).toEqual([
+      'ask', 'work', 'clarify', 'correction', 'work', 'result',
+    ])
+    expect(entries[1].groups.flatMap(group => group.messages)).toEqual([items[1], commandMessage('inspect')])
+    expect(entries[4].groups.flatMap(group => group.messages)).toEqual(items.slice(5, 9))
+    expect(entries[4].groups[0].sourceIndex).toBe(5)
+    expect(entries.filter(entry => entry.worked).every(entry => entry.groups.every(group => group.collapsible))).toBe(true)
+  })
+
+  it('keeps an earlier final visible and folds both tool runs only after the steered answer starts', () => {
+    const pending = [
+      commandMessage('before'),
+      assistantMessage('first', 'First result.', { phase: 'final_answer' }),
+      userMessage('steer', 'turn-1', 'Check the other files too'),
+      assistantMessage('progress', 'Checking.', { phase: 'commentary' }),
+      commandMessage('after'),
+    ]
+    expect(buildConversationEntries(pending, overlay()).some(entry => entry.worked)).toBe(false)
+    const partial = assistantMessage('last', 'Both', { messageType: 'agentMessage.live' })
+    expect(buildConversationEntries([...pending, partial], overlay()).some(entry => entry.worked)).toBe(false)
+
+    const final = assistantMessage('last', 'Both checked.', { phase: 'final_answer' })
+    const active = buildConversationEntries([...pending, final], overlay())
+    const settled = buildConversationEntries([...pending, workedMessage(), final])
+    expect(active[0]).toMatchObject({ streaming: true, worked: { text: 'Worked' } })
+    expect(settled[0]).toMatchObject({ streaming: false, worked: { text: 'Worked' } })
+    expect(ids(settled)).toEqual(ids(active))
+    for (const entries of [active, settled]) {
+      expect(entries.filter(entry => entry.worked)).toHaveLength(2)
+      const groups = entries.flatMap(entry => entry.groups)
+      expect(groups.flatMap(group => group.messages)).toEqual([...pending, final])
+      expect(groups.filter(group => group.collapsible).map(group => group.messages[0].id)).toEqual(['before', 'progress', 'after'])
+    }
+  })
+
+  it('exposes source positions and collapsible flags around interleaved persistent items', () => {
+    const plan: UiMessage = {
+      id: 'plan',
+      role: 'assistant',
+      text: 'Plan',
+      messageType: 'plan',
+      turnId: 'turn-1',
+      plan: { steps: [{ step: 'Inspect', status: 'completed' }] },
+    }
+    const generatedImage: UiMessage = {
+      id: 'generated-image',
+      role: 'assistant',
+      text: '',
+      messageType: 'imageView',
+      generatedImage: true,
+      images: ['data:image/png;base64,aGVsbG8='],
+      turnId: 'turn-1',
+    }
+    const entries = buildConversationEntries([
+      commandMessage('command-before'),
+      plan,
+      generatedImage,
+      commandMessage('command-after'),
+      workedMessage(),
+      assistantMessage('final', 'Done.', { phase: 'final_answer' }),
+    ])
+
+    expect(ids(entries)).toEqual(['turn-summary:turn-1', 'message:final'])
+    expect(entries[0]?.groups.map((group) => ({
+      sourceIndex: group.sourceIndex,
+      collapsible: group.collapsible,
+      messages: group.messages.map((message) => message.id),
+    }))).toEqual([
+      { sourceIndex: 0, collapsible: true, messages: ['command-before'] },
+      { sourceIndex: 1, collapsible: false, messages: ['plan'] },
+      { sourceIndex: 2, collapsible: false, messages: ['generated-image'] },
+      { sourceIndex: 3, collapsible: true, messages: ['command-after'] },
+    ])
+  })
+
+  it('keeps inspected images in image groups and generated images as different standalone items', () => {
+    const viewed: UiMessage = {
+      id: 'viewed-image', role: 'assistant', text: '', images: ['/viewed.png'], messageType: 'imageView', turnId: 'turn-1',
+    }
+    const secondViewed: UiMessage = {
+      id: 'second-viewed-image', role: 'assistant', text: '', images: ['/another.png'], messageType: 'imageView', turnId: 'turn-1',
+    }
+    const generated: UiMessage = {
+      id: 'generated-image', role: 'assistant', text: '', images: ['data:image/png;base64,aGVsbG8='],
+      generatedImage: true, messageType: 'imageView', turnId: 'turn-1',
+    }
+    const generatedByTool: UiMessage = {
+      id: 'image-generation', role: 'assistant', text: '', images: ['data:image/png;base64,aGVsbG8='],
+      generatedImage: true, messageType: 'imageGeneration', turnId: 'turn-1',
+    }
+    const entries = buildConversationEntries([viewed, secondViewed, generated, generatedByTool])
+
+    expect(ids(entries)).toEqual(['image:viewed-image', 'message:generated-image', 'message:image-generation'])
+    expect(entries[0]?.groups[0]).toMatchObject({ kind: 'image', messages: [viewed, secondViewed] })
+    expect(entries[1]?.groups[0]).toMatchObject({ kind: 'message', messages: [generated] })
+    expect(entries[2]?.groups[0]).toMatchObject({ kind: 'message', messages: [generatedByTool] })
+    expect(activityGroupNeedsDisclosure(entries[0]!.groups[0]!)).toBe(true)
+  })
+
+  it.each(['completed', 'failed', 'interrupted'] as const)('keeps a %s image call visible at its original position through steering and folding', status => {
+    const start: UiMessage = {
+      ...toolMessage('generate', 'generic'), messageType: 'imageGeneration',
+      toolCall: { kind: 'generic', name: 'Image generation', status: 'inProgress' },
+    }
+    const prompt = userMessage('steer', 'turn-1', 'Keep the lines thin.')
+    const live = overlay({ activityLabel: 'Calling tool' })
+    const active = buildConversationEntries([commandMessage('before'), start, prompt], live)
+    expect(ids(active)).toEqual(['activity:before', 'message:generate', 'message:steer'])
+    expect(activityGroupNeedsDisclosure(active[1].groups[0])).toBe(false)
+    expect(liveActivityState(active, live, false)).toEqual({ groupId: 'message:generate', label: '' })
+    expect(liveActivityState(active, live, true)).toEqual({ groupId: '', label: '' })
+
+    const result: UiMessage = status === 'completed'
+      ? { id: start.id, turnId: start.turnId, role: 'assistant', text: '', messageType: 'imageView', generatedImage: true, images: ['/result.png'] }
+      : { ...start, toolCall: { ...start.toolCall!, status } }
+    const done = buildConversationEntries([start, result], live)
+    expect(liveActivityState(done, live, false)).toEqual({ groupId: '', label: '' })
+    const next = overlay({ activityLabel: 'Checking the result' })
+    expect(liveActivityState(done, next, false).label).toBe('Checking the result')
+    const history = buildConversationEntries([
+      commandMessage('before'), start, prompt, commandMessage('after'), result,
+      workedMessage(), assistantMessage('final', 'Done.', { phase: 'final_answer' }),
+    ])
+    expect(history.flatMap(entry => entry.groups.map(group => [group.id, group.collapsible]))).toEqual([
+      ['activity:before', true], ['message:generate', false], ['message:steer', false], ['activity:after', true], ['message:final', false],
+    ])
+    expect(history[1].groups[0].messages).toEqual([result])
+    expect(history[1].worked).toBeUndefined()
+    expect(history[2].worked).toBeUndefined()
+  })
+
+  it('uses only a terminal phase-less historical reply as the final-answer fallback', () => {
+    const historicalReply = assistantMessage('legacy-final', 'Completed without an explicit phase.')
+    const entries = buildConversationEntries([commandMessage('command'), workedMessage(), historicalReply])
+    expect(ids(entries)).toEqual(['turn-summary:turn-1', 'message:legacy-final'])
+
+    const commentaryOnly = assistantMessage('commentary', 'Still working.', { phase: 'commentary' })
+    const noReply = buildConversationEntries([commandMessage('command'), commentaryOnly])
+    expect(ids(noReply)).toEqual(['activity:command', 'message:commentary'])
+    expect(noReply.every((entry) => !entry.worked)).toBe(true)
+
+    const phaseLessIntermediate = assistantMessage('phase-less-intermediate', 'Looking at the options.')
+    const laterTool = commandMessage('later-command')
+    const final = assistantMessage('actual-final', 'Implemented.', { phase: 'final_answer' })
+    const explicitEntries = buildConversationEntries([phaseLessIntermediate, laterTool, workedMessage(), final])
+    expect(ids(explicitEntries)).toEqual(['turn-summary:turn-1', 'message:actual-final'])
+    expect(explicitEntries[0]?.groups.map((group) => group.messages.map((message) => message.id))).toEqual([
+      ['phase-less-intermediate'], ['later-command'],
+    ])
+  })
+
+  it('synthesizes Worked for an active final answer but not for an interrupted turn', () => {
+    const command = commandMessage('command')
+    const liveFinal = assistantMessage('streaming-final', 'I have finished the change.', {
+      phase: 'final_answer',
+      messageType: 'agentMessage.live',
+    })
+    const active = buildConversationEntries([command, liveFinal], overlay())
+    expect(ids(active)).toEqual(['turn-summary:turn-1', 'message:streaming-final'])
+    expect(active[0]?.worked?.text).toBe('Worked')
+
+    const interrupted = buildConversationEntries([command, liveFinal], overlay({ errorText: 'Interrupted by user' }))
+    expect(ids(interrupted)).toEqual(['activity:command', 'message:streaming-final'])
+    expect(interrupted.every((entry) => !entry.worked)).toBe(true)
+  })
+
+  it('does not reopen an older Worked turn when an active overlay has no turn id', () => {
+    const entries = buildConversationEntries([
+      commandMessage('old-command'),
+      workedMessage(),
+      assistantMessage('old-final', 'Already done.', { phase: 'final_answer' }),
+    ], overlay({ turnId: undefined, activityLabel: 'Thinking' }))
+
+    expect(entries.some((entry) => entry.worked)).toBe(true)
+    expect(entries.find((entry) => entry.worked)?.streaming).toBe(false)
+  })
+
+  it('groups assistant commentary and tools under the streaming disclosure while the final is arriving', () => {
+    const command = commandMessage('command')
+    const commentary = assistantMessage('commentary', 'The implementation is in place.', { phase: 'commentary' })
+    const liveFinal = assistantMessage('streaming-final', 'Now I am verifying it.', {
+      phase: 'final_answer',
+      messageType: 'agentMessage.live',
+    })
+    const active = buildConversationEntries([command, commentary, liveFinal], overlay())
+
+    expect(ids(active)).toEqual(['turn-summary:turn-1', 'message:streaming-final'])
+    expect(active[0]?.groups.map((group) => group.messages.map((message) => message.id))).toEqual([['command'], ['commentary']])
+
+    const progress = commandMessage('streaming-command', 'turn-1', 'inProgress')
+    const overlayState = liveActivityState(
+      buildConversationEntries([progress], overlay({ activityLabel: 'Running command' })),
+      overlay({ activityLabel: 'Running command' }),
+      false,
+    )
+    expect(overlayState).toEqual({ groupId: 'activity:streaming-command', label: '' })
+  })
+
+  it('keeps collaboration delegation as a separate folded action', () => {
+    const entries = buildConversationEntries([
+      commandMessage('command-before'),
+      toolMessage('delegation', 'collab'),
+      commandMessage('command-after'),
+      workedMessage(),
+      assistantMessage('final', 'Done.', { phase: 'final_answer' }),
+    ])
+
+    expect(ids(entries)).toEqual(['turn-summary:turn-1', 'message:final'])
+    expect(entries[0]?.groups.map((group) => group.messages.map((message) => message.id))).toEqual([
+      ['command-before'],
+      ['delegation'],
+      ['command-after'],
+    ])
+    expect(entries[0]?.groups.map((group) => group.kind)).toEqual(['activity', 'message', 'activity'])
+    expect(entries[0]?.groups.map((group) => group.collapsible)).toEqual([true, true, true])
+  })
+
+  it('keeps a delegation row persistent when it splits two folded tool runs', () => {
+    const entries = buildConversationEntries([
+      commandMessage('before'),
+      toolMessage('delegation', 'collab'),
+      commandMessage('after'),
+      workedMessage(),
+      assistantMessage('final', 'Done.', { phase: 'final_answer' }),
+    ])
+    const worked = entries.find((entry) => entry.worked)
+    expect(worked?.groups.map((group) => ({ kind: group.kind, collapsible: group.collapsible }))).toEqual([
+      { kind: 'activity', collapsible: true },
+      { kind: 'message', collapsible: true },
+      { kind: 'activity', collapsible: true },
+    ])
+  })
+
+  it('keeps child lifecycle activity persistent while folding its parent action', () => {
+    const lifecycle: UiMessage = {
+      id: 'delegation-lifecycle',
+      role: 'system',
+      text: 'Agent started working',
+      messageType: 'subAgentActivity',
+      turnId: 'turn-1',
+      toolCall: {
+        kind: 'collab', name: 'Agent started working', status: 'completed',
+        subAgentActivity: { agentThreadId: 'agent-1', kind: 'started', displayName: 'Agent 1' },
       },
-    ]
-
-    const groups = buildWorkedTurnGroups(messages)
-
-    expect(groups.processMessagesByWorkedId['turn-summary:turn-1']?.map((message) => message.id)).toEqual([
-      'assistant-process',
+    }
+    const entries = buildConversationEntries([
+      toolMessage('delegation-action', 'collab'),
+      lifecycle,
+      workedMessage(),
+      assistantMessage('final', 'Done.', { phase: 'final_answer' }),
     ])
-    expect(groups.hiddenProcessIds.has('assistant-final')).toBe(false)
-    expect(groups.hiddenProcessIds.has('image-output')).toBe(false)
+    const worked = entries.find((entry) => entry.worked)
+    expect(worked?.groups.map((group) => group.collapsible)).toEqual([true])
+    expect(entries.find((entry) => entry.groups[0]?.messages[0]?.id === lifecycle.id)?.worked).toBeUndefined()
+  })
+
+  it('renders older messages and grouping by turn without merging different turns', () => {
+    const entries = buildConversationEntries([
+      commandMessage('old-command', 'turn-1'),
+      workedMessage('turn-1'),
+      assistantMessage('old-final', 'Done.', { phase: 'final_answer', turnId: 'turn-1' }),
+      commandMessage('new-command', 'turn-2'),
+      workedMessage('turn-2'),
+      assistantMessage('new-final', 'Done again.', { phase: 'final_answer', turnId: 'turn-2' }),
+    ])
+
+    expect(ids(entries)).toEqual(['turn-summary:turn-1', 'message:old-final', 'turn-summary:turn-2', 'message:new-final'])
+    expect(entries[0]?.groups[0]?.messages.map((message) => message.id)).toEqual(['old-command'])
+    expect(entries[2]?.groups[0]?.messages.map((message) => message.id)).toEqual(['new-command'])
+  })
+
+  it('updates repeated calls at their first position without collapsing distinct calls', () => {
+    const entries = buildConversationEntries([
+      toolMessage('wait-1', 'collab'),
+      toolMessage('wait-2', 'collab'),
+      toolMessage('wait-1', 'collab'),
+    ])
+
+    expect(ids(entries)).toEqual(['message:wait-1', 'message:wait-2'])
+  })
+
+  it('keeps a late MCP failure between commentaries and apart from the next tool group, live and in Worked', () => {
+    const before = assistantMessage('before', 'Checking what is available.', { phase: 'commentary' })
+    const after = assistantMessage('after', 'Now testing it.', { phase: 'commentary' })
+    const start = toolMessage('inspect', 'mcp')
+    start.toolCall!.status = 'inProgress'
+    const failed = toolMessage('inspect', 'mcp')
+    failed.toolCall!.status = 'failed'
+    failed.toolCall!.output = 'Unavailable'
+    const calls = [toolMessage('test', 'generic'), commandMessage('verify')]
+    const input = [before, start, after, ...calls, failed]
+    const live = buildConversationEntries(input, overlay())
+    const final = assistantMessage('final', 'Finished.', { phase: 'final_answer' })
+    const history = buildConversationEntries([...input, workedMessage(), final])
+
+    expect(live.map(entry => entry.groups[0].messages)).toEqual([[before], [failed], [after], calls])
+    expect(live.map(entry => activityGroupNeedsDisclosure(entry.groups[0]))).toEqual([false, false, false, true])
+    expect(ids(history)).toEqual(['turn-summary:turn-1', 'message:final'])
+    expect(history[0].groups.map(group => [group.collapsible, group.messages])).toEqual([
+      [true, [before]], [true, [failed]], [true, [after]], [true, calls],
+    ])
+  })
+
+  it('keeps repeated item IDs distinct across turns, including history with only a turn index', () => {
+    const old = toolMessage('probe', 'mcp', 'turn-1')
+    const current = toolMessage('probe', 'mcp', 'turn-2')
+    current.toolCall!.status = 'inProgress'
+    const items = [old, current, { ...old, turnId: undefined, turnIndex: 2 }, { ...old, turnId: undefined, turnIndex: 3 }]
+    expect(buildConversationEntries(items).map(entry => entry.groups[0].messages)).toEqual(items.map(item => [item]))
+  })
+
+  it('does not shimmer an older same-ID group when the current turn is active', () => {
+    const old = commandMessage('same-id', 'turn-old')
+    const current = commandMessage('same-id', 'turn-current', 'inProgress')
+    const live = overlay({ turnId: 'turn-current', activityLabel: 'Running command' })
+    const entries = buildConversationEntries([old, current], live)
+    const state = liveActivityState(entries, live, false)
+
+    expect(state).toEqual({ groupId: 'activity:same-id', label: '' })
+    expect(groupOwnsLiveActivity(entries[0].groups[0], state, live)).toBe(false)
+    expect(groupOwnsLiveActivity(entries[1].groups[0], state, live)).toBe(true)
+  })
+})
+
+describe('liveActivityState', () => {
+  it('shows compaction independently of an earlier tool or final message in the same turn', () => {
+    const live = overlay({ activityLabel: 'Compacting context' })
+    for (const last of [commandMessage('build', 'turn-1', 'inProgress'), assistantMessage('final', 'Done.', { phase: 'final_answer' })]) {
+      const entries = buildConversationEntries([last], live)
+      expect(liveActivityState(entries, live, false)).toEqual({ groupId: '', label: 'Compacting context' })
+      expect(liveActivityState(entries, { ...live, errorText: 'Interrupted' }, false)).toEqual({ groupId: '', label: '' })
+    }
+  })
+
+  it('does not flash generic progress after a compacted item or hide a new summary', () => {
+    const entries = buildConversationEntries([{
+      id: 'compact', turnId: 'turn-1', role: 'system', messageType: 'contextCompaction', text: 'Context compacted',
+      toolCall: { kind: 'contextCompaction', name: 'Context compacted', status: 'completed' },
+    }])
+    expect(liveActivityState(entries, overlay(), false)).toEqual({ groupId: '', label: '' })
+    const followUp = overlay({ activityLabel: 'Working', activityDetails: ['Reading the file'] })
+    expect(liveActivityState(entries, followUp, false)).toEqual({ groupId: '', label: 'Reading the file' })
+  })
+
+  it('does not allow config or internal metadata to replace public progress', () => {
+    const entries = buildConversationEntries([userMessage('user', 'turn-1', 'Inspect this')])
+    for (const activityLabel of ['Thinking', 'Checking the current tool group', 'Model rerouted']) {
+      const live = overlay({ activityLabel, activityDetails: ['Model: gpt-5.5', 'Speed: Standard'] })
+      expect(liveActivityState(entries, live, false)).toEqual({ groupId: '', label: activityLabel })
+    }
+    const plan = overlay({ activityLabel: 'Planning', activityDetails: ['Inspect the composer'] })
+    expect(liveActivityState(entries, plan, false)).toEqual({ groupId: '', label: 'Inspect the composer' })
+  })
+
+  it('uses public activity detail when an external active turn has no turn id', () => {
+    const final = assistantMessage('final', 'Previous answer.', { phase: 'final_answer' })
+    const live: UiLiveOverlay = { activityLabel: 'Working', activityDetails: ['Checking grouped activity'], errorText: '' }
+    expect(liveActivityState(buildConversationEntries([final]), live, false))
+      .toEqual({ groupId: '', label: 'Checking grouped activity' })
+  })
+  it('keeps a running activity silent when it owns the live heading', () => {
+    const live = overlay({ activityLabel: 'Running command' })
+    const entries = buildConversationEntries([commandMessage('command', 'turn-1', 'inProgress')], live)
+    expect(liveActivityState(entries, live, false)).toEqual({ groupId: 'activity:command', label: '' })
+  })
+
+  it('keeps the public progress label separate from finished tool summaries', () => {
+    const live = overlay({ activityLabel: 'Checking the activity disclosure layout' })
+    const entries = buildConversationEntries([commandMessage('command'), toolMessage('docs', 'mcp')], live)
+    expect(liveActivityState(entries, live, false)).toEqual({
+      groupId: '',
+      label: 'Checking the activity disclosure layout',
+    })
+    for (const activityLabel of ['Planning', 'Working']) {
+      const progress = overlay({ activityLabel, activityDetails: ['Reviewing keyboard focus'] })
+      expect(liveActivityState(entries, progress, false)).toEqual({ groupId: '', label: 'Reviewing keyboard focus' })
+    }
+  })
+
+  it('leaves the most recent completed command directly accessible before and after a steer', () => {
+    const command = commandMessage('command')
+    const steer = userMessage('follow-up', 'turn-1', 'Also check the shortcuts')
+    for (const messages of [[command], [command, steer, commandMessage('follow-up-command')]]) {
+      const entries = buildConversationEntries(messages)
+      const last = entries.at(-1)!.groups[0]!
+      for (const activityLabel of ['Running command', 'Thinking', 'Working']) {
+        const state = liveActivityState(entries, overlay({ activityLabel }), false)
+        expect(state).toEqual({ groupId: '', label: 'Thinking' })
+        expect(activityGroupNeedsDisclosure(last)).toBe(false)
+      }
+    }
+  })
+
+  it('keeps the actual command live across prompts and drops its stale status on completion', () => {
+    const live = overlay({ activityLabel: 'Running command' })
+    const prompts = [userMessage('first', 'turn-1', 'Continue'), userMessage('second', 'turn-1', 'Continue')]
+    const busy = buildConversationEntries([commandMessage('build', 'turn-1', 'inProgress'), ...prompts], live)
+    expect(activityGroupNeedsDisclosure(busy[0]!.groups[0]!)).toBe(false)
+    expect(liveActivityState(busy, live, false)).toEqual({ groupId: 'activity:build', label: '' })
+    const done = buildConversationEntries([commandMessage('build'), ...prompts], live)
+    expect(liveActivityState(done, live, false)).toEqual({ groupId: '', label: 'Thinking' })
+    expect(liveActivityState(done, overlay({ activityLabel: 'Verifying test results' }), false))
+      .toEqual({ groupId: '', label: 'Verifying test results' })
+  })
+
+  it('lets a tool that starts after reasoning own the live header', () => {
+    const entries = buildConversationEntries([commandMessage('command', 'turn-1', 'inProgress')])
+    // A late reasoning delta must not hide the active operation's summary.
+    expect(liveActivityState(entries, overlay({ activityLabel: 'Inspecting the next path' }), false))
+      .toEqual({ groupId: 'activity:command', label: '' })
+    expect(liveActivityState(entries, overlay({ activityLabel: 'Running command', activityDetails: ['rg -n disclosure src'] }), false))
+      .toEqual({ groupId: 'activity:command', label: '' })
+  })
+
+  it('keeps reasoning after an older turn separate from that turn’s activity group', () => {
+    const entries = buildConversationEntries([commandMessage('old-command', 'old-turn')])
+    expect(liveActivityState(entries, overlay({ activityLabel: 'Checking the current turn' }), false))
+      .toEqual({ groupId: '', label: 'Checking the current turn' })
+  })
+
+  it('shows a separate label only when the live turn has no activity entry yet', () => {
+    const live = overlay({ activityLabel: 'Planning' })
+    expect(liveActivityState(buildConversationEntries([]), live, false)).toEqual({ groupId: '', label: 'Planning' })
+  })
+
+  it('does not revive a completed turn or shimmers while waiting for approval', () => {
+    const final = assistantMessage('final', 'Done.', { phase: 'final_answer' })
+    expect(liveActivityState(buildConversationEntries([final]), overlay({ activityLabel: 'Thinking' }), false))
+      .toEqual({ groupId: '', label: '' })
+    expect(liveActivityState(buildConversationEntries([]), overlay({ activityLabel: 'Thinking', errorText: 'Interrupted' }), false))
+      .toEqual({ groupId: '', label: '' })
+    expect(liveActivityState(buildConversationEntries([]), overlay({ activityLabel: 'Thinking' }), true))
+      .toEqual({ groupId: '', label: '' })
+  })
+})
+
+describe('publicReasoningSummary', () => {
+  it('strips markdown presentation without exposing private reasoning text', () => {
+    expect(publicReasoningSummary('**Checking grouped activity**\n\n- private details')).toBe('Checking grouped activity')
+    expect(publicReasoningSummary('```private\nnot shown\n```')).toBe('')
   })
 })

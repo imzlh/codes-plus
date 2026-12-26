@@ -1,3 +1,7 @@
+import { normalizeFileUrlToPath } from '../../utils/imageUrls'
+
+export { normalizeFileUrlToPath, toRenderableImageUrl } from '../../utils/imageUrls'
+
 export type ParsedFileReference = {
   path: string
   line: number | null
@@ -38,20 +42,6 @@ export function getBasename(pathValue: string): string {
 
 export function normalizePathSeparators(pathValue: string): string {
   return pathValue.replace(/\\/gu, '/')
-}
-
-export function normalizeFileUrlToPath(pathValue: string): string {
-  if (!pathValue.startsWith('file://')) return pathValue
-  let stripped = pathValue.replace(/^file:\/\//u, '')
-  try {
-    stripped = decodeURIComponent(stripped)
-  } catch {
-    return stripped
-  }
-  if (/^\/[A-Za-z]:\//u.test(stripped)) {
-    stripped = stripped.slice(1)
-  }
-  return stripped
 }
 
 export function inferHomeFromCwd(cwd: string): string {
@@ -180,32 +170,6 @@ export function parseMarkdownLinkToken(value: string): MarkdownLinkToken | null 
   const target = trimLinkWrappers(targetRaw).core.trim()
   if (!target) return null
   return { label, target }
-}
-
-export function toRenderableImageUrl(value: string): string {
-  const normalized = value.trim()
-  if (!normalized) return ''
-  if (
-    normalized.startsWith('data:') ||
-    normalized.startsWith('blob:') ||
-    normalized.startsWith('http://') ||
-    normalized.startsWith('https://') ||
-    normalized.startsWith('/codex-local-image?')
-  ) {
-    return normalized
-  }
-
-  if (normalized.startsWith('file://')) {
-    return `/codex-local-image?path=${encodeURIComponent(normalized)}`
-  }
-
-  const looksLikeUnixAbsolute = normalized.startsWith('/')
-  const looksLikeWindowsAbsolute = /^[A-Za-z]:[\\/]/u.test(normalized)
-  if (looksLikeUnixAbsolute || looksLikeWindowsAbsolute) {
-    return `/codex-local-image?path=${encodeURIComponent(normalized)}`
-  }
-
-  return normalized
 }
 
 export function toBrowseUrl(pathValue: string, cwd: string): string {

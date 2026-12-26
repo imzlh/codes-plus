@@ -1,5 +1,5 @@
 <template>
-  <Teleport to="body">
+  <OverlayTransition kind="layer">
     <div v-if="visible" class="sdm-overlay" @click.self="$emit('close')">
       <div class="sdm-panel">
         <div class="sdm-header">
@@ -86,12 +86,13 @@
         </div>
       </div>
     </div>
-  </Teleport>
+  </OverlayTransition>
 </template>
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
+import OverlayTransition from '../ui/OverlayTransition.vue'
 import { IconCodexX } from '../icons/codex'
 
 export type HubSkill = {
@@ -114,6 +115,7 @@ const props = defineProps<{
   visible: boolean
   isInstalling?: boolean
   isUninstalling?: boolean
+  isToggling?: boolean
   isTrying?: boolean
 }>()
 
@@ -132,7 +134,7 @@ const isLoadingReadme = ref(false)
 const { t } = useUiLanguage()
 
 const effectiveEnabled = computed(() => localEnabled.value ?? props.skill.enabled ?? true)
-const isActing = computed(() => (props.isInstalling === true) || (props.isUninstalling === true))
+const isActing = computed(() => (props.isInstalling === true) || (props.isUninstalling === true) || (props.isToggling === true))
 const effectiveDescription = computed(() => localDescription.value || props.skill.description)
 const skillDirPath = computed(() => {
   const p = props.skill.path
@@ -194,6 +196,10 @@ watch(() => props.visible, (v) => {
   }
 })
 
+watch(() => props.skill.enabled, (enabled) => {
+  if (typeof enabled === 'boolean') localEnabled.value = enabled
+})
+
 function onInstall(): void {
   emit('install', props.skill)
 }
@@ -203,8 +209,8 @@ function onUninstall(): void {
 }
 
 function onToggleEnabled(): void {
+  if (isActing.value) return
   const next = !effectiveEnabled.value
-  localEnabled.value = next
   emit('toggle-enabled', props.skill, next)
 }
 

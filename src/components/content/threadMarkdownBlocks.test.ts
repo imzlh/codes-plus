@@ -191,10 +191,31 @@ describe('thread markdown block parsing', () => {
     })
 
     expect(html).toContain('href="/browse/src/App.vue"')
-    expect(html).toContain('title="src/App.vue"')
+    expect(html).toContain('data-tooltip="src/App.vue"')
+    expect(html).toMatch(/data-code-copy="true" aria-label="([^"]+)" data-tooltip="\1"/u)
+    expect(html).not.toContain(' title=')
     expect(html).toContain('&lt;unsafe&gt;')
     expect(html).toContain(`<span data-language="ts">${escapeHtml('const value = "<tag>"')}</span>`)
     expect(html).not.toContain('<unsafe>')
+  })
+
+  it('keeps authored link descriptions as escaped tooltip text without rewriting code', () => {
+    const html = renderMarkdownBlocksAsHtml([
+      '- [file](src/App.vue "Read & edit")',
+      '- [docs](https://example.com/ "A &quot;quote&quot; <tag>")',
+      '- [plain](https://example.com/a?x=1&y=2)',
+      '- `title="literal"`',
+    ].join('\n'), {
+      getInlineSegments: parseInlineSegments,
+      toBrowseUrl: (pathValue) => '/browse/' + pathValue,
+      renderHighlightedCodeAsHtml: (_language, value) => escapeHtml(value),
+    })
+
+    expect(html).toContain('data-tooltip="Read &amp; edit"')
+    expect(html).toContain('data-tooltip="A &quot;quote&quot; &lt;tag&gt;"')
+    expect(html).toContain('data-tooltip="https://example.com/a?x=1&amp;y=2"')
+    expect(html).toContain('<code class="message-inline-code">title=&quot;literal&quot;</code>')
+    expect(html).not.toContain(' title=')
   })
 
   it('renders list-nested code blocks with shared markup for every language', () => {

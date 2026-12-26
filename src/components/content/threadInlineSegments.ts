@@ -13,8 +13,8 @@ export type InlineSegment =
   | { kind: 'strikethrough'; value: string }
   | { kind: 'code'; value: string }
   | { kind: 'math'; value: string; displayMode: boolean }
-  | { kind: 'url'; value: string; href: string }
-  | { kind: 'file'; value: string; path: string; displayPath: string; downloadName: string }
+  | { kind: 'url'; value: string; href: string; title?: string }
+  | { kind: 'file'; value: string; path: string; displayPath: string; downloadName: string; title?: string }
 
 function splitPlainTextByLinks(text: string): InlineSegment[] {
   const segments: InlineSegment[] = []

@@ -1,6 +1,6 @@
 <template>
   <template v-for="(segment, segmentIndex) in segments" :key="`segment-${segmentIndex}`">
-    <span v-if="segment.kind === 'text'">{{ segment.value }}</span>
+    <span v-if="segment.kind === 'text'" v-stream-text="segment.value" />
     <strong v-else-if="segment.kind === 'bold'" class="message-bold-text">{{ segment.value }}</strong>
     <em v-else-if="segment.kind === 'italic'" class="message-italic-text">{{ segment.value }}</em>
     <s v-else-if="segment.kind === 'strikethrough'" class="message-strikethrough-text">{{ segment.value }}</s>
@@ -10,7 +10,7 @@
       :href="toBrowseUrl(segment.path)"
       target="_blank"
       rel="noopener noreferrer"
-      :title="segment.path"
+      :data-tooltip="segment.title || segment.path"
     >
       {{ segment.displayPath }}
     </a>
@@ -20,7 +20,7 @@
       :href="segment.href"
       target="_blank"
       rel="noopener noreferrer"
-      :title="segment.href"
+      :data-tooltip="segment.title || segment.href"
     >
       {{ segment.value }}
     </a>
@@ -35,6 +35,7 @@
 </template>
 
 <script setup lang="ts">
+import type { DirectiveBinding } from 'vue'
 import type { InlineSegment } from './threadInlineSegments'
 import { renderMathToHtml } from './threadMath'
 
@@ -42,6 +43,39 @@ defineProps<{
   segments: InlineSegment[]
   toBrowseUrl: (pathValue: string) => string
 }>()
+
+// Replacing the entire span on each delta makes the browser lay out long
+// paragraphs from scratch. Keep completed Text nodes and the user's selection
+// intact. Adjacent Text nodes share the same inline flow, with no extra breaks.
+const chunkSize = 1024
+function renderText(span: HTMLSpanElement, { value, oldValue }: DirectiveBinding<string>): void {
+  if (value === oldValue) return
+  let tail: Text | null = null
+  let text = value
+  if (oldValue && value.startsWith(oldValue) && span.lastChild instanceof Text) {
+    tail = span.lastChild
+    text = value.slice(oldValue.length - tail.length)
+  } else {
+    span.replaceChildren()
+  }
+
+  // Only segment the unfinished suffix when it crosses a chunk boundary.
+  const breaks = text.length > chunkSize && typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter().segment(text) : null
+  for (let start = 0; start < text.length;) {
+    const cluster = breaks?.containing(start + chunkSize - 1)
+    const end = cluster ? cluster.index + cluster.segment.length : text.length
+    if (tail) {
+      if (end > tail.length) tail.appendData(text.slice(tail.length, end))
+      tail = null
+    } else {
+      span.append(text.slice(start, end))
+    }
+    start = end
+  }
+}
+
+const vStreamText = { beforeMount: renderText, beforeUpdate: renderText }
 </script>
 
 <style scoped>

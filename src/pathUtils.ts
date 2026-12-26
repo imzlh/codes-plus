@@ -17,6 +17,10 @@ export function normalizePathForUi(value: string): string {
   return stripWindowsDevicePathPrefix(value)
 }
 
+export function encodeBrowsePath(value: string): string {
+  return value.split('/').map(encodeURIComponent).join('/')
+}
+
 function isWindowsLikePath(value: string): boolean {
   return /^[a-z]:[\\/]/iu.test(value) || value.startsWith('\\\\')
 }

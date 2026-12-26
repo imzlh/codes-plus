@@ -1,85 +1,190 @@
-import type { UiMessage } from '../../types/codex'
+import type { UiLiveOverlay, UiMessage } from '../../types/codex'
+import { activityTurnKey, findFinalAnswerIndex, isGroupableActivity, isImageGeneration, isProcessTranscript, isViewedImage, transcriptItemKey } from '../../utils/turnActivity'
+import { showMessageInThread } from './threadPlanUtils'
 
-export type WorkedTurnGroups = {
-  processMessagesByWorkedId: Record<string, UiMessage[]>
-  hiddenProcessIds: Set<string>
+export type WorkedActivityGroup = {
+  id: string
+  kind: 'activity' | 'image' | 'message'
+  messages: UiMessage[]
+  /** Position of the first source message within its turn. */
+  sourceIndex: number
+  /** Whether the component may hide this unit behind Worked. */
+  collapsible: boolean
 }
 
-function turnKey(message: UiMessage): string {
-  const turnId = message.turnId?.trim() ?? ''
-  if (turnId) return `id:${turnId}`
-  return typeof message.turnIndex === 'number' ? `index:${message.turnIndex}` : ''
+/** Before a final answer, each group is an inline transcript entry. */
+export type ConversationEntry = {
+  id: string
+  worked?: UiMessage
+  /** The current turn has started streaming its answer but hasn't settled. */
+  streaming?: boolean
+  groups: WorkedActivityGroup[]
 }
 
-function isWorkedMessage(message: UiMessage): boolean {
-  return message.messageType === 'worked'
+export type LiveActivityState = {
+  groupId: string
+  label: string
 }
 
-function isLiveAssistantMessage(message: UiMessage): boolean {
-  return message.role === 'assistant' && message.messageType === 'agentMessage.live'
+/** Disclosure ids are local to a turn. Only the active turn owns its shimmer and progress. */
+export function groupOwnsLiveActivity(group: WorkedActivityGroup, state: LiveActivityState, live: UiLiveOverlay | null): boolean {
+  const turnId = live?.turnId?.trim()
+  return !!turnId && group.id === state.groupId && group.messages[0]?.turnId?.trim() === turnId
 }
 
-function isFinalAssistantCandidate(message: UiMessage): boolean {
-  return message.role === 'assistant'
-    && !isWorkedMessage(message)
-    && !isLiveAssistantMessage(message)
-    && message.text.trim().length > 0
+const genericActivityLabels = new Set([
+  'Thinking',
+  'Working',
+  'Running command',
+  'Applying changes',
+  'Running MCP tool',
+  'Calling tool',
+  'Searching the web',
+])
+
+export function isActivityInProgress(message: UiMessage): boolean {
+  return message.commandExecution?.status === 'inProgress'
+    || message.fileChangeStatus === 'inProgress'
+    || message.toolCall?.status === 'inProgress'
 }
 
-function isWorkedProcessCandidate(message: UiMessage): boolean {
-  if (message.role === 'system') {
-    return message.messageType === 'commandExecution'
-      || message.messageType === 'fileChange'
-  }
-
-  return message.role === 'assistant'
-    && !isWorkedMessage(message)
-    && !isLiveAssistantMessage(message)
-    && message.text.trim().length > 0
+export function activityGroupNeedsDisclosure(group: WorkedActivityGroup): boolean {
+  if (group.kind !== 'activity') return group.kind === 'image'
+  if (group.messages.length > 1) return true
+  const item = group.messages[0]
+  if (item?.messageType === 'fileChange') return (item.fileChanges?.length ?? 0) > 1
+  // A command has its own disclosure. Keep that same button and its output
+  // mounted from item/started through steering and item/completed.
+  return !!item && !item.commandExecution && isActivityInProgress(item)
 }
 
-function findFinalAssistant(messages: UiMessage[]): UiMessage | null {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index]
-    if (isFinalAssistantCandidate(message)) return message
-  }
-  return null
-}
-
-export function buildWorkedTurnGroups(messages: UiMessage[]): WorkedTurnGroups {
-  const messagesByTurn = new Map<string, UiMessage[]>()
-  for (const message of messages) {
-    const key = turnKey(message)
-    if (!key) continue
-    const rows = messagesByTurn.get(key)
-    if (rows) rows.push(message)
-    else messagesByTurn.set(key, [message])
-  }
-
-  const processMessagesByWorkedId: Record<string, UiMessage[]> = {}
-  const hiddenProcessIds = new Set<string>()
-
-  for (const message of messages) {
-    if (!isWorkedMessage(message)) continue
-    const key = turnKey(message)
-    if (!key) continue
-
-    const turnMessages = messagesByTurn.get(key) ?? []
-    const finalAssistant = findFinalAssistant(turnMessages)
-    if (!finalAssistant) continue
-
-    const processMessages = turnMessages.filter((turnMessage) =>
-      turnMessage.id !== message.id
-      && turnMessage.id !== finalAssistant.id
-      && isWorkedProcessCandidate(turnMessage),
-    )
-    if (processMessages.length === 0) continue
-
-    processMessagesByWorkedId[message.id] = processMessages
-    for (const processMessage of processMessages) {
-      hiddenProcessIds.add(processMessage.id)
+/** Standalone events split a run. Use the first call rather than its changing size as the key. */
+function groupActivities(messages: readonly UiMessage[]): WorkedActivityGroup[] {
+  const groups: WorkedActivityGroup[] = []
+  for (const [sourceIndex, message] of messages.entries()) {
+    const kind = isViewedImage(message) ? 'image' : isGroupableActivity(message) ? 'activity' : 'message'
+    const previous = groups.at(-1)
+    if (kind !== 'message' && previous?.kind === kind) {
+      previous.messages.push(message)
+    } else {
+      groups.push({
+        id: kind + ':' + message.id,
+        kind,
+        messages: [message],
+        sourceIndex,
+        collapsible: false,
+      })
     }
   }
+  return groups
+}
 
-  return { processMessagesByWorkedId, hiddenProcessIds }
+/** A steering prompt belongs outside both disclosures, even within one turn. */
+function appendWorkedSegments(entries: ConversationEntry[], groups: WorkedActivityGroup[], marker: UiMessage, streaming: boolean): void {
+  const steered = groups.some((group, index) => index > 0 && group.messages[0].role === 'user')
+  for (let index = 0; index < groups.length;) {
+    const group = groups[index]
+    if (!group.collapsible) {
+      entries.push({ id: group.id, groups: [group] })
+      index++
+      continue
+    }
+    // Keep a generated image, plan or subagent row between two process runs
+    // in place. Only the collapsible runs belong to the button's controls.
+    let end = index + 1
+    let last = index
+    while (end < groups.length && groups[end].messages[0].role !== 'user') {
+      if (groups[end].collapsible) last = end
+      end++
+    }
+    const id = end === groups.length ? marker.id : marker.id + ':segment:' + group.messages[0].id
+    // The app-server only times a whole turn, not the individual prompts.
+    const worked = steered ? { ...marker, id, text: 'Worked' } : marker
+    entries.push({ id, worked, streaming, groups: groups.slice(index, last + 1) })
+    index = last + 1
+  }
+}
+
+/** Group before pagination: a long run is one selectable row, even without a Worked marker. */
+export function buildConversationEntries(messages: readonly UiMessage[], live?: UiLiveOverlay | null): ConversationEntry[] {
+  const entries: ConversationEntry[] = []
+  // A replayed completion updates the original call in place. Moving it to
+  // the end would group it with calls after a later message or steer.
+  const ordered = new Map<string, UiMessage>()
+  for (const message of messages) ordered.set(transcriptItemKey(message), message)
+  const source = [...ordered.values()].filter(showMessageInThread)
+  for (let start = 0; start < source.length;) {
+    const key = activityTurnKey(source[start])
+    let end = start + 1
+    while (end < source.length && activityTurnKey(source[end]) === key) end++
+    const turn = source.slice(start, end)
+    start = end
+    const marker = turn.find((message) => message.messageType === 'worked')
+    const items = turn.filter((message) => message.messageType !== 'worked')
+    // An active thread may still only have the *previous* turn in its history.
+    // A missing turn ID must not make that history live or unfold older work.
+    const streaming = !!live?.turnId?.trim() && !live.errorText
+      && live.turnId.trim() === turn[0].turnId?.trim() && end === source.length
+    const answer = findFinalAnswerIndex(items)
+    // Lack of a marker in a completed snapshot can mean cancellation. Only a
+    // confirmed live final may synthesize one before turn/completed arrives.
+    const groups = groupActivities(items)
+    const canFold = !!key && answer > 0 && (!!marker || (streaming && items[answer].phase === 'final_answer'))
+    if (!canFold) {
+      for (const group of groups) entries.push({ id: group.id, groups: [group] })
+      continue
+    }
+    for (const group of groups) {
+      group.collapsible = group.sourceIndex < answer && isProcessTranscript(group.messages[0])
+    }
+    appendWorkedSegments(entries, groups, marker ?? {
+      id: 'turn-summary:' + (turn[0].turnId || key),
+      role: 'system' as const, text: 'Worked', messageType: 'worked', turnId: turn[0].turnId, turnIndex: turn[0].turnIndex,
+    }, streaming)
+  }
+  return entries
+}
+
+/** Exactly one heading owns the live indicator; never shimmer an older turn. */
+export function liveActivityState(entries: readonly ConversationEntry[], live: UiLiveOverlay | null, waiting: boolean): LiveActivityState {
+  const idle = { groupId: '', label: '' }
+  if (!live || live.errorText || waiting) return idle
+  // Only these sources carry user-facing progress in details. Raw commands,
+  // hook metadata and configuration are not progress labels.
+  const status = live.activityLabel.trim()
+  // Compaction has no transcript row until it succeeds; keep its progress
+  // visible even if the previous tool or reply still belongs to this turn.
+  if (status === 'Compacting context') return { groupId: '', label: status }
+  const detail = status === 'Working' || status === 'Planning' || status === 'Running MCP tool'
+    ? live.activityDetails?.at(-1)?.trim()
+    : ''
+  // Steering appends user prompts while the previous tool may still be
+  // executing. Prompts split the transcript but don't replace that activity.
+  const turnId = live.turnId?.trim()
+  for (let index = entries.length - 1; turnId && index >= 0; index--) {
+    const group = entries[index].groups.at(-1)
+    const last = group?.messages.at(-1)
+    if (last?.turnId !== turnId) break
+    if (last.role === 'user') continue
+    if (last.phase === 'final_answer' || status === 'Writing response') return idle
+    // The generation row carries progress itself and stays above its result.
+    // Never replace it with a generic tool heading or a second Thinking row.
+    if (group && isImageGeneration(last)) {
+      if (isActivityInProgress(last)) return { groupId: group.id, label: '' }
+      if (!detail && genericActivityLabels.has(status)) return idle
+    }
+    // A manual compaction has no final answer. Don't briefly show Thinking
+    // between the completed item and the turn's idle notification.
+    if (last.toolCall?.kind === 'contextCompaction' && last.toolCall.status === 'completed'
+      && !detail && genericActivityLabels.has(status)) return idle
+    if (group?.kind === 'activity') {
+      if (group.messages.some(isActivityInProgress)) return { groupId: group.id, label: '' }
+      // item/completed can leave a stale tool label until the next event.
+      // Keep finished summaries intact and show new progress on its own line.
+      if (status === 'Working' && detail) return { groupId: '', label: detail }
+      if (genericActivityLabels.has(status)) return { groupId: '', label: 'Thinking' }
+    }
+    break
+  }
+  return { groupId: '', label: detail || status || 'Thinking' }
 }

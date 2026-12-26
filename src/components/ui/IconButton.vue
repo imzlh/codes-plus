@@ -5,7 +5,7 @@
     :type="type"
     :aria-label="label"
     :aria-pressed="pressed === undefined ? undefined : pressed"
-    :title="title ?? label"
+    :data-tooltip="title ?? label"
     :disabled="disabled"
     @click="$emit('click', $event)"
   >

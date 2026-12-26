@@ -4,21 +4,22 @@
 
 ## 分卷
 
-- [CLI 与运行时](./cli-runtime.md)：本地启动、局域网访问、dev 脚本、转写后端和打包安装。
+- [CLI 与运行时](./cli-runtime.md)：从源码构建、本地启动、局域网访问、开发服务、转写后端和后台续跑。
 - [本地 Skills](./skills.md)：Skills Hub、composer skill picker、本地 `SKILL.md` 读取和用户 skill 卸载保护。
 - [线程、Git 与工作树](./threads-git.md)：线程加载、项目、新线程、队列、Git/worktree、changed files、回滚和 review。
 - [模型与账号](./providers-accounts.md)：Codex 账号、模型列表、per-thread 模型选择和配额。
-- [通用 UI 回归](./ui-regressions.md)：布局、主题、Markdown、Plan 卡片、附件、本地浏览和 composer。
+- [通用 UI 回归](./ui-regressions.md)：布局、主题、消息折叠、工具和子智能体、图片生成、输入框、目标和设置。
 
 ## 章节索引
 
 ### CLI 与运行时
 
+- [从源码构建](./cli-runtime.md#从源码构建)
 - [本地 CLI 启动](./cli-runtime.md#本地-cli-启动)
 - [局域网访问与密码](./cli-runtime.md#局域网访问与密码)
 - [Dev 脚本](./cli-runtime.md#dev-脚本)
 - [语音转写后端](./cli-runtime.md#语音转写后端)
-- [打包安装](./cli-runtime.md#打包安装)
+- [Bun CLI 重启时保留回合](./cli-runtime.md#bun-cli-重启时保留回合)
 
 ### 本地 Skills
 
@@ -30,9 +31,14 @@
 ### 线程、Git 与工作树
 
 - [线程列表与打开](./threads-git.md#线程列表与打开)
+- [外部 TUI 会话增量](./threads-git.md#外部-tui-会话增量)
 - [新线程与项目选择](./threads-git.md#新线程与项目选择)
 - [消息队列与停止](./threads-git.md#消息队列与停止)
+- [排队图文与多标签页](./threads-git.md#排队图文与多标签页)
+- [限速与重连](./threads-git.md#限速与重连)
+- [大补丁按需读取](./threads-git.md#大补丁按需读取)
 - [Git 分支与 Worktree](./threads-git.md#git-分支与-worktree)
+- [回合变更与撤销](./threads-git.md#回合变更与撤销)
 - [回滚与 Review](./threads-git.md#回滚与-review)
 - [线程菜单](./threads-git.md#线程菜单)
 
@@ -46,8 +52,16 @@
 ### 通用 UI 回归
 
 - [布局与主题](./ui-regressions.md#布局与主题)
+- [悬浮提示](./ui-regressions.md#悬浮提示)
+- [侧栏视图和更多菜单](./ui-regressions.md#侧栏视图和更多菜单)
+- [消息与工具组](./ui-regressions.md#消息与工具组)
+- [会话详情与子智能体浮窗](./ui-regressions.md#会话详情与子智能体浮窗)
 - [Markdown 与代码块](./ui-regressions.md#markdown-与代码块)
 - [Plan 卡片](./ui-regressions.md#plan-卡片)
 - [图片、文件和本地浏览](./ui-regressions.md#图片文件和本地浏览)
+- [图片生成](./ui-regressions.md#图片生成)
 - [Composer 交互](./ui-regressions.md#composer-交互)
-- [不应出现的入口](./ui-regressions.md#不应出现的入口)
+- [手动压缩上下文](./ui-regressions.md#手动压缩上下文)
+- [目标输入与权限确认](./ui-regressions.md#目标输入与权限确认)
+- [目标预算与继续](./ui-regressions.md#目标预算与继续)
+- [Codex Desktop 设置与工作区入口](./ui-regressions.md#codex-desktop-设置与工作区入口)

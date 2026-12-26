@@ -91,11 +91,25 @@ describe('thread plan utilities', () => {
       messageType: 'plan.live',
       plan: { steps: [{ step: 'Dock only', status: 'inProgress' }], presentation: 'dock' },
     }))).toBe(false)
-    expect(showMessageInThread(planMessage({ messageType: 'agentMessage' }))).toBe(true)
+    expect(showMessageInThread(planMessage({ messageType: 'agentMessage', text: 'assistant output' }))).toBe(true)
+    expect(showMessageInThread(planMessage({ messageType: 'agentMessage', text: '' }))).toBe(false)
+    expect(showMessageInThread(planMessage({ messageType: 'agentMessage', text: '', images: ['/tmp/image.png'] }))).toBe(true)
+    expect(showMessageInThread(planMessage({ messageType: 'reasoning', text: 'internal chain' }))).toBe(false)
+    expect(showMessageInThread(planMessage({ messageType: 'reasoning.live', text: 'live internal chain' }))).toBe(false)
     expect(showImplementPlanButton(planMessage())).toBe(true)
     expect(showImplementPlanButton(planMessage({ messageType: 'plan.live' }))).toBe(false)
     expect(showImplementPlanButton(planMessage({ role: 'user' }))).toBe(false)
     expect(showImplementPlanButton(planMessage({ turnId: '' }))).toBe(false)
+  })
+
+  it.each(['inProgress', 'completed'] as const)('keeps a %s sleep timer out of the transcript', (status) => {
+    const sleep = planMessage({
+      role: 'system', messageType: 'sleep', text: 'Sleep',
+      toolCall: { kind: 'generic', name: 'Sleep', status },
+      sleep: { startedAtMs: 1000, durationMs: 10000, completedAtMs: status === 'completed' ? 11000 : null },
+    })
+    expect(showMessageInThread(sleep)).toBe(false)
+    expect(showMessageInThread({ ...sleep, messageType: 'dynamicToolCall' })).toBe(true)
   })
 
   it('builds copy text and status markers', () => {

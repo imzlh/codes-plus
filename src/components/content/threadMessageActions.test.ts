@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { UiMessage } from '../../types/codex'
+import { transcriptItemKey } from '../../utils/turnActivity'
 import {
   buildCopyableMessageContent,
   buildCopyableMessageContentByAnchorId,
@@ -14,6 +15,10 @@ function message(options: Partial<UiMessage> = {}): UiMessage {
     text: '',
     ...options,
   }
+}
+
+function actionKey(options: Partial<UiMessage> = {}): string {
+  return transcriptItemKey(message(options))
 }
 
 describe('thread message action utilities', () => {
@@ -56,12 +61,15 @@ describe('thread message action utilities', () => {
     const byAnchor = buildCopyableResponseContentByAnchorId(
       messages,
       (candidate) => candidate.role === 'assistant' && candidate.messageType !== 'worked',
-      { a2: 'Modified files:\n- Edited: src/App.vue', missing: 'Detached file change' },
+      {
+        [actionKey({ id: 'a2', turnIndex: 0 })]: 'Modified files:\n- Edited: src/App.vue',
+        missing: 'Detached file change',
+      },
     )
 
     expect(byAnchor).toEqual({
-      a2: 'First\n\nSecond\n\nModified files:\n- Edited: src/App.vue',
-      solo: 'Solo',
+      [actionKey({ id: 'a2', turnIndex: 0 })]: 'First\n\nSecond\n\nModified files:\n- Edited: src/App.vue',
+      [actionKey({ id: 'solo' })]: 'Solo',
       missing: 'Detached file change',
     })
   })
@@ -79,10 +87,10 @@ describe('thread message action utilities', () => {
     ]
 
     expect(buildCopyableMessageContentByAnchorId(messages, {
-      'assistant-anchor': 'Assistant answer',
+      [actionKey({ id: 'assistant-anchor' })]: 'Assistant answer',
     })).toEqual({
-      'assistant-anchor': 'Assistant answer',
-      'user-1': 'User prompt',
+      [actionKey({ id: 'assistant-anchor' })]: 'Assistant answer',
+      [actionKey({ id: 'user-1' })]: 'User prompt',
     })
   })
 
@@ -99,8 +107,62 @@ describe('thread message action utilities', () => {
       messages,
       (candidate) => candidate.role === 'assistant' && candidate.messageType !== 'worked',
     )).toEqual({
-      a2: 0,
-      a3: 2,
+      [actionKey({ id: 'a2', turnIndex: 0 })]: 0,
+      [actionKey({ id: 'a3', turnIndex: 2 })]: 2,
+    })
+  })
+
+  it('keeps copy and fork anchors separate when later turns reuse an assistant item id', () => {
+    const messages = [
+      message({ id: 'reused', turnId: 'turn-a', turnIndex: 4, text: 'Earlier answer' }),
+      message({ id: 'reused', turnId: 'turn-b', turnIndex: 9, text: 'Current answer' }),
+    ]
+    const firstKey = actionKey({ id: 'reused', turnId: 'turn-a', turnIndex: 4 })
+    const secondKey = actionKey({ id: 'reused', turnId: 'turn-b', turnIndex: 9 })
+
+    expect(firstKey).not.toBe(secondKey)
+    expect(buildCopyableResponseContentByAnchorId(messages, () => true)).toEqual({
+      [firstKey]: 'Earlier answer',
+      [secondKey]: 'Current answer',
+    })
+    expect(buildForkableTurnIndexByAnchorId(messages, () => true)).toEqual({
+      [firstKey]: 4,
+      [secondKey]: 9,
+    })
+  })
+
+  it('groups response parts by turn identity even when a page changes absolute indices', () => {
+    const messages = [
+      message({ id: 'part-a', turnId: 'turn-a', turnIndex: 4, text: 'First part' }),
+      message({ id: 'part-b', turnId: 'turn-a', turnIndex: 6, text: 'Last part' }),
+      message({ id: 'part-b', turnId: 'turn-b', turnIndex: 6, text: 'Another turn' }),
+    ]
+    expect(buildCopyableResponseContentByAnchorId(messages, () => true)).toEqual({
+      [actionKey({ id: 'part-b', turnId: 'turn-a' })]: 'First part\n\nLast part',
+      [actionKey({ id: 'part-b', turnId: 'turn-b' })]: 'Another turn',
+    })
+    expect(buildForkableTurnIndexByAnchorId(messages, () => true)).toEqual({
+      [actionKey({ id: 'part-b', turnId: 'turn-a' })]: 6,
+      [actionKey({ id: 'part-b', turnId: 'turn-b' })]: 6,
+    })
+  })
+
+  it('keeps repeated user ids and per-turn file summaries attached to the selected response', () => {
+    const messages = [
+      message({ id: 'user', role: 'user', turnId: 'turn-a', text: 'Earlier question' }),
+      message({ id: 'answer', turnId: 'turn-a', turnIndex: 4, text: 'Earlier answer' }),
+      message({ id: 'user', role: 'user', turnId: 'turn-b', text: 'Current question' }),
+      message({ id: 'answer', turnId: 'turn-b', turnIndex: 9, text: 'Current answer' }),
+    ]
+    const responseContent = buildCopyableResponseContentByAnchorId(messages, candidate => candidate.role === 'assistant', {
+      [actionKey({ id: 'answer', turnId: 'turn-a' })]: 'Modified files: first.txt',
+      [actionKey({ id: 'answer', turnId: 'turn-b' })]: 'Modified files: second.txt',
+    })
+    expect(buildCopyableMessageContentByAnchorId(messages, responseContent)).toEqual({
+      [actionKey({ id: 'user', turnId: 'turn-a' })]: 'Earlier question',
+      [actionKey({ id: 'answer', turnId: 'turn-a' })]: 'Earlier answer\n\nModified files: first.txt',
+      [actionKey({ id: 'user', turnId: 'turn-b' })]: 'Current question',
+      [actionKey({ id: 'answer', turnId: 'turn-b' })]: 'Current answer\n\nModified files: second.txt',
     })
   })
 })

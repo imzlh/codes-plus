@@ -36,6 +36,7 @@
       :skill="detailSkill"
       :visible="isDetailOpen"
       :is-uninstalling="isDetailUninstalling"
+      :is-toggling="isDetailToggling"
       :is-trying="props.tryInFlightKey === skillTryKey(detailSkill)"
       @close="isDetailOpen = false"
       @uninstall="handleUninstall"
@@ -47,6 +48,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { rpcCall } from '../../api/codexRpcClient'
 import { IconCodexChevronRight } from '../icons/codex'
 import SkillCard from './SkillCard.vue'
 import SkillDetailModal, { type HubSkill } from './SkillDetailModal.vue'
@@ -64,6 +66,7 @@ const detailSkill = ref<HubSkill>(EMPTY_SKILL)
 const toast = ref<{ text: string; type: 'success' | 'error' } | null>(null)
 const actionSkillKey = ref('')
 const isUninstallActionInFlight = ref(false)
+const toggleSkillKeyInFlight = ref('')
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 const { t } = useUiLanguage()
 
@@ -81,6 +84,7 @@ const currentDetailSkillKey = computed(() => skillKey(detailSkill.value))
 const isDetailUninstalling = computed(() =>
   isUninstallActionInFlight.value && actionSkillKey.value === currentDetailSkillKey.value,
 )
+const isDetailToggling = computed(() => toggleSkillKeyInFlight.value === currentDetailSkillKey.value)
 const filteredInstalled = computed(() => installedSkills.value)
 
 function showToast(text: string, type: 'success' | 'error' = 'success'): void {
@@ -90,7 +94,22 @@ function showToast(text: string, type: 'success' | 'error' = 'success'): void {
 }
 
 function applySkillsPayload(payload: SkillsHubPayload): void {
-  installedSkills.value = payload.installed ?? []
+  const nextSkills = payload.installed ?? []
+  installedSkills.value = nextSkills
+  if (isDetailOpen.value) {
+    const refreshedDetail = nextSkills.find((skill) => skillKey(skill) === currentDetailSkillKey.value)
+    if (refreshedDetail) detailSkill.value = refreshedDetail
+  }
+}
+
+function applySkillEnabled(skill: HubSkill, enabled: boolean): void {
+  const targetKey = skillKey(skill)
+  installedSkills.value = installedSkills.value.map((candidate) =>
+    skillKey(candidate) === targetKey ? { ...candidate, enabled } : candidate,
+  )
+  if (skillKey(detailSkill.value) === targetKey) {
+    detailSkill.value = { ...detailSkill.value, enabled }
+  }
 }
 
 async function fetchSkills(): Promise<void> {
@@ -136,17 +155,20 @@ async function handleUninstall(skill: HubSkill): Promise<void> {
 }
 
 async function handleToggleEnabled(skill: HubSkill, enabled: boolean): Promise<void> {
+  const targetKey = skillKey(skill)
+  if (toggleSkillKeyInFlight.value) return
+  toggleSkillKeyInFlight.value = targetKey
   try {
-    const resp = await fetch('/codex-api/rpc', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ method: 'skills/config/write', params: { path: skill.path, enabled } }),
-    })
-    if (!resp.ok) throw new Error('Failed to update skill')
-    showToast(`${skill.displayName || skill.name} skill ${enabled ? 'enabled' : 'disabled'}`)
-    await fetchSkills()
+    const result = await rpcCall<{ effectiveEnabled: boolean }>('skills/config/write', { path: skill.path, enabled })
+    const effectiveEnabled = result?.effectiveEnabled
+    if (typeof effectiveEnabled !== 'boolean') throw new Error('Codex returned an invalid skill state')
+    applySkillEnabled(skill, effectiveEnabled)
+    showToast(`${skill.displayName || skill.name} skill ${effectiveEnabled ? 'enabled' : 'disabled'}`)
+    emit('skills-changed')
   } catch (e) {
     showToast(e instanceof Error ? e.message : 'Failed to update skill', 'error')
+  } finally {
+    if (toggleSkillKeyInFlight.value === targetKey) toggleSkillKeyInFlight.value = ''
   }
 }
 

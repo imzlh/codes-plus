@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { createHash, randomBytes } from 'node:crypto'
-import { mkdtemp, readFile, readdir, rename, rm, mkdir, stat, cp, lstat, readlink, symlink } from 'node:fs/promises'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { mkdtemp, readFile, readdir, rename, rm, mkdir, stat, cp, lstat, readlink, symlink, open } from 'node:fs/promises'
 import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { request as httpRequest } from 'node:http'
@@ -8,10 +8,24 @@ import { request as httpsRequest } from 'node:https'
 import { homedir } from 'node:os'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 import { createInterface } from 'node:readline'
 import { writeFile } from 'node:fs/promises'
-import { handleAccountRoutes } from './accountRoutes.js'
+import { handleAccountRoutes, type AccountChange } from './accountRoutes.js'
+import { AutomationScheduler, handleAutomationRoutes, removeAutomationsForThreadIds } from './automationRoutes.js'
+import { handleThreadPermissionsRoutes } from './threadPermissionsRoutes.js'
+import { undoTurnFiles } from './undoTurnFiles.js'
 import { buildAppServerArgs } from './appServerRuntimeConfig.js'
+import { RuntimeTurns } from './runtimeTurns.js'
+import { watchExternalThreadEvents } from './externalThreadEvents.js'
+import { createSseNotificationBatch } from './sseNotificationBatch.js'
+import { createSseSnapshotEncoder, projectBrowserNotification } from './sseNotificationProjection.js'
+import { DeferredDiffStore } from './deferredDiffStore.js'
+import { projectDiffNotification, projectDiffPage } from './deferredDiffProjection.js'
+import { projectThreadToolItems, ToolNotificationPreview } from './toolOutputProjection.js'
+import { ThreadHistoryReader } from './threadHistory.js'
+import { getWorkspaceRootRealPaths } from './workspaceRoots.js'
 import {
   createCodexUpstreamIdentityHeaders,
   resolveCodexTuiRuntime,
@@ -22,13 +36,19 @@ import { openTerminalAtDirectory } from './openTerminal.js'
 import { handleReviewRoutes } from './reviewGit.js'
 import { handleSkillsRoutes } from './skillsRoutes.js'
 import { TelegramThreadBridge } from './telegramThreadBridge.js'
+import { searchThreadSummaries } from './threadSearch.js'
 import { getSpawnInvocation } from '../utils/commandInvocation.js'
+import {
+  activeToolDescription, CODEX_RESTART_BUSY_MESSAGE, endsContextCompaction,
+  getCodeSAppServerKeeperKey, getCodeSAppServerSocketPath, supportsAppServerKeeper,
+} from './codexAppServerKeeper.js'
 import {
   resolveCodexCommand,
   resolveRipgrepCommand,
 } from '../commandResolution.js'
-import type { CollaborationModeKind, ReasoningEffort } from '../types/codex.js'
+import type { CollaborationModeKind, ReasoningEffort, StoredQueuedMessage, UiThreadTokenUsage, UiTokenUsageBreakdown } from '../types/codex.js'
 import { normalizeReasoningEffort } from '../reasoningEffort.js'
+import { normalizeQueuedPermissionOverrides } from '../queuedPermissions.js'
 import { isAbsoluteLikePath } from '../pathUtils.js'
 import {
   ENV_KEYS,
@@ -57,10 +77,21 @@ type JsonRpcResponse = {
   params?: unknown
 }
 
-type RpcProxyRequest = {
-  method: string
-  params?: unknown
+export type BridgeRpcResponse =
+  | { status: 200; body: { result: unknown } }
+  | { status: 400 | 409 | 502; code: number; body: { error: string } }
+
+class InvalidRpcParams extends Error {
+  readonly code = -32602
 }
+
+const LEGACY_RPC_ROUTES = new Map([
+  ['POST /codex-api/app-server/restart', 'codes/appServer/restart'],
+  ['POST /codex-api/server-requests/respond', 'codes/serverRequests/respond'],
+  ['GET /codex-api/server-requests/pending', 'codes/serverRequests/pending'],
+  ['GET /codex-api/meta/methods', 'codes/meta/methods'],
+  ['GET /codex-api/meta/notifications', 'codes/meta/notifications'],
+])
 
 type RpcExecutor = {
   rpc: (method: string, params: unknown) => Promise<unknown>
@@ -92,6 +123,8 @@ type PendingServerRequest = {
   method: string
   params: unknown
   receivedAtIso: string
+  runtimeId?: string
+  requiredHumanApproval?: boolean
 }
 
 type ChatgptAuthTokensRefreshParams = {
@@ -103,19 +136,6 @@ type ChatgptAuthTokensRefreshResponse = {
   accessToken: string
   chatgptAccountId: string
   chatgptPlanType: string | null
-}
-
-type ThreadSearchDocument = {
-  id: string
-  title: string
-  preview: string
-  thread: Record<string, unknown>
-  messageText: string
-  searchableText: string
-}
-
-type ThreadSearchIndex = {
-  docsById: Map<string, ThreadSearchDocument>
 }
 
 type ThreadSessionDeletionTarget = {
@@ -137,10 +157,8 @@ type ProviderModelsResponse = {
 const PROVIDER_MODELS_FETCH_TIMEOUT_MS = 5_000
 
 const THREAD_RESPONSE_TURN_LIMIT = 10
-const THREAD_TURN_PAGE_READ_CACHE_TTL_MS = 30_000
-const THREAD_METHODS_WITH_TURNS = new Set(['thread/read', 'thread/resume', 'thread/fork', 'thread/rollback'])
+const THREAD_METHODS_WITH_TURNS = new Set(['thread/read', 'thread/resume', 'thread/fork', 'thread/revert'])
 const THREAD_METHODS_WITH_THREAD_SNAPSHOT = new Set([...THREAD_METHODS_WITH_TURNS, 'thread/start'])
-const THREAD_SEARCH_FULL_TEXT_THREAD_LIMIT = 100
 const PROJECTLESS_THREAD_DIRECTORY_MAX_ATTEMPTS = 100
 const PROJECTLESS_THREAD_SLUG_MAX_LENGTH = 80
 const DEFAULT_API_PERF_MS_THRESHOLD = 300
@@ -167,25 +185,39 @@ type SessionRecoveredSkillInput = {
   path: string
 }
 
-type SessionSkillInputCacheEntry = {
+type SessionSkillInputCacheEntry = SessionLogRecovery & {
   size: number
   mtimeMs: number
-  skillsByTurnId: Map<string, SessionRecoveredSkillInput[]>
-  lastTurnContext: SessionRecoveredTurnContext | null
+  parsedSize: number
 }
 
 export type SessionRecoveredTurnContext = {
+  turnId: string
   model: string
   effort: ReasoningEffort
 }
 
-type SessionLogRecovery = {
+export type SessionTurnLifecycle = {
+  turnId: string
+  state: 'running' | 'completed' | 'failed' | 'aborted'
+  atMs: number | null
+  startedAtMs: number | null
+  completedAtMs: number | null
+}
+
+export type SessionLogRecovery = {
   skillsByTurnId: Map<string, SessionRecoveredSkillInput[]>
   lastTurnContext: SessionRecoveredTurnContext | null
+  tokenUsage?: Pick<UiThreadTokenUsage, 'total' | 'last' | 'modelContextWindow'> | null
+  currentTurnId: string
+  lifecycleByTurnId: Map<string, SessionTurnLifecycle>
 }
 
 const SESSION_SKILL_INPUT_CACHE_LIMIT = 64
+const EXTERNAL_ACTIVE_TURN_STALE_MS = 6 * 60 * 60 * 1000
+const SESSION_RUNTIME_TAIL_BYTES = 4 * 1024 * 1024
 const sessionSkillInputCache = new Map<string, SessionSkillInputCacheEntry>()
+const sessionRuntimeCache = new Map<string, { size: number; mtimeMs: number; threadId: string; currentTurnId: string; lifecycleByTurnId: Map<string, SessionTurnLifecycle> }>()
 
 function parseSessionSkillText(value: string): SessionRecoveredSkillInput | null {
   const trimmed = value.trim()
@@ -196,10 +228,39 @@ function parseSessionSkillText(value: string): SessionRecoveredSkillInput | null
   return { name, path }
 }
 
-export function buildSessionLogRecovery(sessionLogRaw: string): SessionLogRecovery {
-  let currentTurnId = ''
+function readSessionTimestampMs(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value > 10_000_000_000 ? value : value * 1000
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const numeric = Number(value)
+    if (Number.isFinite(numeric)) return numeric > 10_000_000_000 ? numeric : numeric * 1000
+    const parsed = Date.parse(value)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return null
+}
+
+function isTokenCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function readSessionTokenBreakdown(value: unknown): UiTokenUsageBreakdown | null {
+  const usage = asRecord(value)
+  if (!usage) return null
+  const { total_tokens: totalTokens, input_tokens: inputTokens, cached_input_tokens: cachedInputTokens,
+    output_tokens: outputTokens, reasoning_output_tokens: reasoningOutputTokens } = usage
+  if (!isTokenCount(totalTokens) || !isTokenCount(inputTokens) || !isTokenCount(cachedInputTokens)
+    || !isTokenCount(outputTokens) || !isTokenCount(reasoningOutputTokens)) return null
+  return { totalTokens, inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens }
+}
+
+export function buildSessionLogRecovery(sessionLogRaw: string, initialTurnId = '', threadId = ''): SessionLogRecovery {
+  let currentTurnId = initialTurnId.trim()
   const skillsByTurnId = new Map<string, SessionRecoveredSkillInput[]>()
   let lastTurnContext: SessionRecoveredTurnContext | null = null
+  let tokenUsage: SessionLogRecovery['tokenUsage']
+  const lifecycleByTurnId = new Map<string, SessionTurnLifecycle>()
 
   for (const line of sessionLogRaw.split('\n')) {
     if (!line.trim()) continue
@@ -210,26 +271,74 @@ export function buildSessionLogRecovery(sessionLogRaw: string): SessionLogRecove
       continue
     }
 
+    if (!row || typeof row !== 'object') continue
+    const payloadRecord = asRecord(row.payload)
+    if (threadId) {
+      if (row.type === 'session_meta' && payloadRecord?.id && payloadRecord.id !== threadId) {
+        currentTurnId = ''
+        lifecycleByTurnId.clear()
+        break
+      }
+      if ((row.thread_id != null && row.thread_id !== threadId)
+        || (payloadRecord?.thread_id != null && payloadRecord.thread_id !== threadId)) continue
+    }
     if (row.type === 'turn_context') {
-      const payloadRecord = asRecord(row.payload)
       currentTurnId = readNonEmptyString(payloadRecord?.turn_id) || currentTurnId
       const settings = asRecord(asRecord(payloadRecord?.collaboration_mode)?.settings)
       lastTurnContext = {
+        turnId: currentTurnId,
         model: readNonEmptyString(payloadRecord?.model),
         effort: normalizeReasoningEffort(payloadRecord?.effort ?? settings?.reasoning_effort),
       }
       continue
     }
     if (row.type === 'event_msg') {
-      const payloadRecord = asRecord(row.payload)
-      if (payloadRecord?.type === 'task_started') {
-        currentTurnId = readNonEmptyString(payloadRecord.turn_id) || currentTurnId
+      const eventType = readNonEmptyString(payloadRecord?.type)
+      const eventTurnId = readNonEmptyString(payloadRecord?.turn_id)
+      if (eventType === 'token_count') {
+        const info = asRecord(payloadRecord?.info)
+        const modelContextWindow = info?.model_context_window
+        if (!info || !isTokenCount(modelContextWindow) || modelContextWindow === 0) continue
+        const total = readSessionTokenBreakdown(info.total_token_usage)
+        const last = readSessionTokenBreakdown(info.last_token_usage)
+        if (total && last) tokenUsage = { total, last, modelContextWindow }
+      } else if (eventType === 'thread_rolled_back') {
+        tokenUsage = null
+        currentTurnId = ''
+        lifecycleByTurnId.clear()
+      } else if (eventType === 'task_started' || eventType === 'turn_started') {
+        currentTurnId = eventTurnId
+        if (currentTurnId) {
+          lifecycleByTurnId.set(currentTurnId, {
+            turnId: currentTurnId,
+            state: 'running',
+            atMs: readSessionTimestampMs(row.timestamp) ?? readSessionTimestampMs(payloadRecord?.started_at),
+            startedAtMs: readSessionTimestampMs(payloadRecord?.started_at) ?? readSessionTimestampMs(row.timestamp),
+            completedAtMs: null,
+          })
+        }
+      } else if (eventType === 'task_complete' || eventType === 'task_completed' || eventType === 'turn_complete'
+        || eventType === 'task_failed' || eventType === 'turn_failed' || eventType === 'turn_aborted') {
+        if (eventTurnId) {
+          // A large rollout may put the start outside the tail. A late event
+          // for an older turn must never displace a known newer start.
+          currentTurnId ||= eventTurnId
+          const previous = lifecycleByTurnId.get(eventTurnId)
+          // Codex stores model failures as task_complete with an error object.
+          const failed = eventType === 'task_failed' || eventType === 'turn_failed' || payloadRecord?.error != null
+          lifecycleByTurnId.set(eventTurnId, {
+            turnId: eventTurnId,
+            state: eventType === 'turn_aborted' ? 'aborted' : failed ? 'failed' : 'completed',
+            atMs: readSessionTimestampMs(row.timestamp) ?? readSessionTimestampMs(payloadRecord?.completed_at),
+            startedAtMs: previous?.startedAtMs ?? readSessionTimestampMs(payloadRecord?.started_at),
+            completedAtMs: readSessionTimestampMs(payloadRecord?.completed_at) ?? readSessionTimestampMs(row.timestamp),
+          })
+        }
       }
       continue
     }
 
     if (row.type !== 'response_item' || !currentTurnId) continue
-    const payloadRecord = asRecord(row.payload)
     if (payloadRecord?.type !== 'message' || payloadRecord.role !== 'user') continue
     const content = Array.isArray(payloadRecord.content) ? payloadRecord.content : []
 
@@ -249,6 +358,9 @@ export function buildSessionLogRecovery(sessionLogRaw: string): SessionLogRecove
   return {
     skillsByTurnId,
     lastTurnContext: lastTurnContext?.effort ? lastTurnContext : null,
+    tokenUsage,
+    currentTurnId,
+    lifecycleByTurnId,
   }
 }
 
@@ -259,14 +371,62 @@ async function readCachedSessionLogRecovery(sessionPath: string): Promise<Sessio
     return {
       skillsByTurnId: cached.skillsByTurnId,
       lastTurnContext: cached.lastTurnContext,
+      tokenUsage: cached.tokenUsage,
+      currentTurnId: cached.currentTurnId,
+      lifecycleByTurnId: cached.lifecycleByTurnId,
     }
   }
 
-  const sessionLogRaw = await readFile(sessionPath, 'utf8')
-  const recovery = buildSessionLogRecovery(sessionLogRaw)
+  let recovery: SessionLogRecovery
+  if (cached && sessionStat.size >= cached.size) {
+    // The rollout log is append-only. Re-read only a small overlap so a JSON
+    // line split across two writes is parsed on the next poll. Duplicate
+    // lifecycle/skill records are harmless because maps are keyed by ID/path.
+    const overlap = Math.min(cached.size, 16 * 1024)
+    const start = Math.max(0, cached.size - overlap)
+    const handle = await open(sessionPath, 'r')
+    try {
+      const buffer = Buffer.alloc(Math.max(0, sessionStat.size - start))
+      await handle.read(buffer, 0, buffer.length, start)
+      recovery = buildSessionLogRecovery(buffer.toString('utf8'), cached.currentTurnId)
+      for (const [turnId, skills] of cached.skillsByTurnId) {
+        const existing = recovery.skillsByTurnId.get(turnId) ?? []
+        for (const skill of skills) {
+          if (!existing.some((item) => item.path === skill.path)) existing.push(skill)
+        }
+        if (existing.length > 0) recovery.skillsByTurnId.set(turnId, existing)
+      }
+      for (const [turnId, lifecycle] of cached.lifecycleByTurnId) {
+        if (!recovery.lifecycleByTurnId.has(turnId)) recovery.lifecycleByTurnId.set(turnId, lifecycle)
+      }
+      if (!recovery.lastTurnContext) recovery.lastTurnContext = cached.lastTurnContext
+      if (recovery.tokenUsage === undefined) recovery.tokenUsage = cached.tokenUsage
+    } finally {
+      await handle.close()
+    }
+  } else {
+    // A cold history request must not materialize an arbitrarily large
+    // rollout just to recover the small set of recent skill/runtime markers.
+    // The tail contains the current turn context in normal rollouts; discard
+    // a partial first line when the bounded read starts mid-record.
+    const start = Math.max(0, sessionStat.size - SESSION_RUNTIME_TAIL_BYTES)
+    const handle = await open(sessionPath, 'r')
+    let raw = ''
+    try {
+      const buffer = Buffer.alloc(sessionStat.size - start)
+      await handle.read(buffer, 0, buffer.length, start)
+      raw = buffer.toString('utf8')
+    } finally {
+      await handle.close()
+    }
+    const firstNewline = raw.indexOf('\n')
+    if (start > 0 && firstNewline >= 0) raw = raw.slice(firstNewline + 1)
+    recovery = buildSessionLogRecovery(raw)
+  }
   sessionSkillInputCache.set(sessionPath, {
     size: sessionStat.size,
     mtimeMs: sessionStat.mtimeMs,
+    parsedSize: sessionStat.size,
     ...recovery,
   })
   if (sessionSkillInputCache.size > SESSION_SKILL_INPUT_CACHE_LIMIT) {
@@ -274,6 +434,231 @@ async function readCachedSessionLogRecovery(sessionPath: string): Promise<Sessio
     if (oldestKey) sessionSkillInputCache.delete(oldestKey)
   }
   return recovery
+}
+
+/**
+ * App-server marks threads owned by another client as `notLoaded`. The
+ * persisted rollout log still contains a reliable task lifecycle, so use it
+ * as a bounded supplement when the newest task has started without a terminal
+ * event. This deliberately does not revive old tasks or override an explicit
+ * terminal app-server status.
+ */
+export function recoverSessionRuntimeState(
+  thread: unknown,
+  recovery: SessionLogRecovery,
+  nowMs = Date.now(),
+): { turnId: string; startedAtMs: number | null } | null {
+  const record = asRecord(thread)
+  const turnId = recovery.currentTurnId.trim()
+  if (!record || !turnId) return null
+  const lifecycle = recovery.lifecycleByTurnId.get(turnId)
+  if (!lifecycle || lifecycle.state !== 'running') return null
+  if (lifecycle.atMs !== null && nowMs - lifecycle.atMs > EXTERNAL_ACTIVE_TURN_STALE_MS) return null
+
+  const statusRecord = asRecord(record.status)
+  const statusType = readNonEmptyString(statusRecord?.type) || readNonEmptyString(record.status)
+  if (['completed', 'complete', 'failed', 'aborted', 'interrupted', 'idle', 'systemerror'].includes(statusType.toLowerCase())) return null
+  const explicitActiveTurnId = readNonEmptyString(record.activeTurnId) || readNonEmptyString(record.active_turn_id)
+  if (explicitActiveTurnId && explicitActiveTurnId !== turnId) return null
+
+  const turns = Array.isArray(record.turns) ? record.turns : []
+  if (turns.length > 0) {
+    const matchingTurn = turns.find((turn) => readNonEmptyString(asRecord(turn)?.id) === turnId)
+    if (matchingTurn) {
+      const matchingRecord = asRecord(matchingTurn)
+      const turnStatus = readNonEmptyString(matchingRecord?.status).toLowerCase()
+      const completedAt = matchingRecord?.completedAt ?? matchingRecord?.completed_at
+      if (['completed', 'complete', 'failed', 'aborted'].includes(turnStatus)) return null
+      if (turnStatus === 'interrupted' && completedAt != null && String(completedAt).trim() !== '') return null
+    } else {
+      // A TUI-owned turn can be present in the rollout before app-server
+      // includes it in `thread.turns`. Do not treat an incomplete history
+      // snapshot as evidence that the rollout's currently running turn ended.
+      // An explicit different active turn is still a real conflict.
+      const anotherActiveTurn = turns.some((turn) => {
+        const candidate = asRecord(turn)
+        const status = readNonEmptyString(candidate?.status).toLowerCase()
+        return ['inprogress', 'running', 'active'].includes(status)
+      })
+      if (anotherActiveTurn) return null
+    }
+  }
+  return { turnId, startedAtMs: lifecycle.startedAtMs }
+}
+
+export type SessionRecoveredActiveTurn = {
+  turnId: string
+  reasoningEffort: ReasoningEffort | ''
+  startedAtMs: number | null
+}
+
+/**
+ * Resolve metadata for the turn that is actually running. A rollout's most
+ * recent turn_context is only authoritative when its turn_id matches the
+ * active turn; this prevents a completed TUI turn's effort from leaking into
+ * a newer run. App-server's thread-level reasoningEffort is used only after
+ * an active turn has been identified.
+ */
+export function recoverSessionActiveTurnMetadata(
+  thread: unknown,
+  recovery: SessionLogRecovery,
+  externalRuntime: { turnId: string; startedAtMs: number | null } | null = null,
+): SessionRecoveredActiveTurn | null {
+  const record = asRecord(thread)
+  if (!record) return null
+
+  const statusRecord = asRecord(record.status)
+  const statusType = readNonEmptyString(statusRecord?.type) || readNonEmptyString(record.status)
+  const isActive = record.inProgress === true
+    || ['active', 'running', 'inprogress'].includes(statusType.toLowerCase())
+  const turns = Array.isArray(record.turns) ? record.turns : []
+  let activeTurn: Record<string, unknown> | null = null
+  for (let index = turns.length - 1; index >= 0; index -= 1) {
+    const candidate = asRecord(turns[index])
+    if (!candidate) continue
+    const turnStatus = readNonEmptyString(candidate.status).toLowerCase()
+    if (['inprogress', 'running', 'active'].includes(turnStatus)) {
+      activeTurn = candidate
+      break
+    }
+  }
+
+  const explicitTurnId = readNonEmptyString(record.activeTurnId) || readNonEmptyString(record.active_turn_id)
+  const activeTurnId = externalRuntime?.turnId
+    || readNonEmptyString(activeTurn?.id)
+    || (isActive ? explicitTurnId : '')
+  if (!activeTurnId) return null
+
+  const matchingTurn = activeTurn && readNonEmptyString(activeTurn.id) === activeTurnId
+    ? activeTurn
+    : turns.map(asRecord).find((turn) => readNonEmptyString(turn?.id) === activeTurnId) ?? null
+  const matchingContext = recovery.lastTurnContext?.turnId === activeTurnId
+    ? recovery.lastTurnContext
+    : null
+  const settings = asRecord(asRecord(matchingTurn?.collaborationMode)?.settings)
+  const reasoningEffort = matchingContext?.effort
+    || readNonEmptyString(matchingTurn?.reasoningEffort)
+    || readNonEmptyString(matchingTurn?.effort)
+    || readNonEmptyString(settings?.reasoning_effort)
+    || readNonEmptyString(record.reasoningEffort)
+    || readNonEmptyString(record.reasoning_effort)
+    || ''
+  const startedAtMs = externalRuntime?.startedAtMs
+    ?? readSessionTimestampMs(matchingTurn?.startedAt ?? matchingTurn?.started_at)
+
+  return { turnId: activeTurnId, reasoningEffort, startedAtMs }
+}
+
+async function readSessionRuntimeRecovery(sessionPath: string, threadId: string): Promise<SessionLogRecovery> {
+  const sessionStat = await stat(sessionPath)
+  const cached = sessionRuntimeCache.get(sessionPath)
+  if (cached && cached.threadId === threadId && cached.size === sessionStat.size && cached.mtimeMs === sessionStat.mtimeMs) {
+    return { skillsByTurnId: new Map(), lastTurnContext: null, currentTurnId: cached.currentTurnId, lifecycleByTurnId: cached.lifecycleByTurnId }
+  }
+  const start = Math.max(0, sessionStat.size - SESSION_RUNTIME_TAIL_BYTES)
+  const handle = await open(sessionPath, 'r')
+  let raw = ''
+  try {
+    const buffer = Buffer.alloc(sessionStat.size - start)
+    await handle.read(buffer, 0, buffer.length, start)
+    raw = buffer.toString('utf8')
+  } finally {
+    await handle.close()
+  }
+  // The tail may begin in the middle of a JSON line; discard that partial row.
+  const firstNewline = raw.indexOf('\n')
+  if (start > 0 && firstNewline >= 0) raw = raw.slice(firstNewline + 1)
+  const recovery = buildSessionLogRecovery(raw, '', threadId)
+  sessionRuntimeCache.set(sessionPath, { size: sessionStat.size, mtimeMs: sessionStat.mtimeMs, threadId, currentTurnId: recovery.currentTurnId, lifecycleByTurnId: recovery.lifecycleByTurnId })
+  if (sessionRuntimeCache.size > SESSION_SKILL_INPUT_CACHE_LIMIT) {
+    const oldestKey = sessionRuntimeCache.keys().next().value
+    if (oldestKey) sessionRuntimeCache.delete(oldestKey)
+  }
+  return recovery
+}
+
+function externalRuntimePatch(thread: Record<string, unknown>, runtime: { turnId: string }) {
+  // The marker in the rollout says a turn is live but carries no activeFlags.
+  // Keep the server's waitingOnApproval/waitingOnUserInput when available.
+  const status = asRecord(thread.status)
+  return { inProgress: true, status: status?.type === 'active' ? status : { type: 'active', activeFlags: [] }, activeTurnId: runtime.turnId }
+}
+
+export function resolveSessionRuntime(
+  thread: Record<string, unknown>,
+  recovery: SessionLogRecovery,
+  runtimeTurns: Pick<RuntimeTurns, 'hasExited'>,
+) {
+  const turnId = recovery.currentTurnId
+  const state = recovery.lifecycleByTurnId.get(turnId)?.state
+  const last = Array.isArray(thread.turns) ? asRecord(thread.turns.at(-1)) : null
+  const status = asRecord(thread.status)?.type
+  if (turnId && (state === 'running' || (state === 'aborted' && last))
+    && (status === 'notLoaded' || (status === 'idle' && last))
+    && !thread.inProgress && !thread.activeTurnId && !thread.active_turn_id
+    && (!last || (last.id === turnId && last.status === 'interrupted'))
+    && runtimeTurns.hasExited(readNonEmptyString(thread.id), turnId)) {
+    return { runtime: null, patch: last ? { interruptedByRestartTurnId: turnId } : null }
+  }
+  const runtime = recoverSessionRuntimeState(thread, recovery)
+  return { runtime, patch: runtime ? externalRuntimePatch(thread, runtime) : null }
+}
+
+async function mergeSessionRuntimeOnly(result: unknown, runtimeTurns: RuntimeTurns): Promise<unknown> {
+  const record = asRecord(result)
+  const thread = asRecord(record?.thread)
+  const sessionPath = readNonEmptyString(thread?.path)
+  if (!record || !thread || !sessionPath || !isAbsolute(sessionPath)) return result
+  try {
+    const recovery = await readSessionRuntimeRecovery(sessionPath, readNonEmptyString(thread.id))
+    const resolved = resolveSessionRuntime(thread, recovery, runtimeTurns)
+    const active = resolved.runtime ? recoverSessionActiveTurnMetadata(thread, recovery, resolved.runtime) : null
+    return {
+      ...record,
+      thread: {
+        ...thread,
+        ...(resolved.patch ?? {}),
+        ...(active ? {
+          activeTurnReasoningEffort: active.reasoningEffort,
+          activeTurnStartedAtMs: active.startedAtMs,
+        } : {}),
+      },
+    }
+  } catch {
+    return result
+  }
+}
+
+async function mergeSessionRuntimeIntoThreadListResult(result: unknown, runtimeTurns: RuntimeTurns): Promise<unknown> {
+  const record = asRecord(result)
+  const data = Array.isArray(record?.data) ? record.data : null
+  if (!record || !data) return result
+  let changed = false
+  const nextData = await Promise.all(data.map(async (value) => {
+    const thread = asRecord(value)
+    const sessionPath = readNonEmptyString(thread?.path)
+    if (!thread || !readNonEmptyString(thread.id) || !sessionPath || !isAbsolute(sessionPath)) return value
+    try {
+      const recovery = await readSessionRuntimeRecovery(sessionPath, readNonEmptyString(thread.id))
+      const { patch } = resolveSessionRuntime(thread, recovery, runtimeTurns)
+      if (patch) {
+        changed = true
+        return { ...thread, ...patch }
+      }
+      // thread/list has no turns. Keep notLoaded as the ownership signal;
+      // the separate outcome is for the sidebar only, never a reason to resume.
+      if (asRecord(thread.status)?.type !== 'notLoaded' || thread.turnStatus != null
+        || thread.inProgress || thread.activeTurnId || thread.active_turn_id
+        || !Array.isArray(thread.turns) || thread.turns.length !== 0) return value
+      const state = recovery.lifecycleByTurnId.get(recovery.currentTurnId)?.state
+      if (!state || state === 'running') return value
+      changed = true
+      return { ...thread, turnStatus: state === 'aborted' ? 'interrupted' : state }
+    } catch {
+      return value
+    }
+  }))
+  return changed ? { ...record, data: nextData } : result
 }
 
 function mergeSessionSkillInputsIntoTurnsFromMap(
@@ -350,30 +735,56 @@ export function mergeSessionSkillInputsIntoTurns(turns: unknown[], sessionLogRaw
 
 async function mergeSessionSkillInputsIntoThreadResult(
   result: unknown,
-  includeLastTurnContext = false,
+  runtimeTurns: RuntimeTurns,
+  options: { includeLastTurnContext?: boolean; includeTokenUsage?: boolean } = {},
 ): Promise<unknown> {
   const record = asRecord(result)
   const thread = asRecord(record?.thread)
   const turns = Array.isArray(thread?.turns) ? thread.turns : null
   const sessionPath = readNonEmptyString(thread?.path)
-  if (!record || !thread || !sessionPath || !isAbsolute(sessionPath)) {
-    return result
+  if (!record || !thread) return result
+  let recovery: SessionLogRecovery = {
+    skillsByTurnId: new Map(),
+    lastTurnContext: null,
+    currentTurnId: '',
+    lifecycleByTurnId: new Map(),
+  }
+  try {
+    if (sessionPath && isAbsolute(sessionPath)) recovery = await readCachedSessionLogRecovery(sessionPath)
+  } catch {
+    // App-server thread metadata remains usable when the rollout file is
+    // unavailable (for example, migrated or remote sessions).
   }
 
   try {
-    const recovery = await readCachedSessionLogRecovery(sessionPath)
     const mergedTurns = turns && turns.length > 0
       ? mergeSessionSkillInputsIntoTurnsFromMap(turns, recovery.skillsByTurnId)
       : turns
-    const recoveredEffort = includeLastTurnContext ? recovery.lastTurnContext?.effort : ''
-    if (mergedTurns === turns && !recoveredEffort) return result
+    const { runtime: externalRuntime, patch: runtimePatch } = resolveSessionRuntime(thread, recovery, runtimeTurns)
+    const activeTurn = recoverSessionActiveTurnMetadata(thread, recovery, externalRuntime)
+    const activeTurnPatch = activeTurn
+      ? {
+          activeTurnReasoningEffort: activeTurn.reasoningEffort,
+          activeTurnStartedAtMs: activeTurn.startedAtMs,
+        }
+      : null
+    const recoveredEffort = options.includeLastTurnContext ? recovery.lastTurnContext?.effort : ''
+    let tokenUsage: unknown
+    if (options.includeTokenUsage && record.tokenUsage === undefined) {
+      if (thread.tokenUsage !== undefined) tokenUsage = thread.tokenUsage
+      else if (turns?.length || recovery.tokenUsage === null) tokenUsage = recovery.tokenUsage
+    }
+    if (mergedTurns === turns && !recoveredEffort && !runtimePatch && !activeTurnPatch && tokenUsage === undefined) return result
     return {
       ...record,
       thread: {
         ...thread,
         ...(mergedTurns ? { turns: mergedTurns } : {}),
+        ...(runtimePatch ?? {}),
+        ...(activeTurnPatch ?? {}),
       },
       ...(recoveredEffort ? { reasoningEffort: recoveredEffort } : {}),
+      ...(tokenUsage !== undefined ? { tokenUsage } : {}),
     }
   } catch {
     return result
@@ -381,6 +792,9 @@ async function mergeSessionSkillInputsIntoThreadResult(
 }
 
 const API_PERF_LOGGING_ENABLED = readBooleanEnvConfig(ENV_KEYS.apiPerfLogging, false)
+const SSE_PENDING_FRAME_LIMIT = 256
+const SSE_PENDING_BYTES_LIMIT = 512 * 1024
+const SSE_PENDING_MEDIA_LIMIT = 8
 const API_PERF_MS_THRESHOLD = readNumberEnvConfig(ENV_KEYS.apiPerfMsThreshold, DEFAULT_API_PERF_MS_THRESHOLD)
 const API_PERF_BODY_MB_THRESHOLD = readNumberEnvConfig(ENV_KEYS.apiPerfBodyMbThreshold, DEFAULT_API_PERF_BODY_MB_THRESHOLD)
 
@@ -486,6 +900,8 @@ function extensionFromMimeType(mimeType: string): string {
   if (normalized === 'image/jpeg') return '.jpg'
   if (normalized === 'image/webp') return '.webp'
   if (normalized === 'image/gif') return '.gif'
+  if (normalized === 'image/avif') return '.avif'
+  if (normalized === 'image/bmp') return '.bmp'
   if (normalized === 'image/svg+xml') return '.svg'
   if (normalized === 'application/pdf') return '.pdf'
   return ''
@@ -508,11 +924,13 @@ function toAttachmentLinkTarget(block: Record<string, unknown>, fallback: string
   return `attachment://${candidate}`
 }
 
-async function persistInlineDataUrlToLocalFile(dataUrl: string, baseName: string): Promise<string | null> {
+async function persistInlineDataUrlToLocalFile(dataUrl: string, prefix: 'generated-image' | 'inline-image' | 'inline-file'): Promise<string | null> {
   const trimmed = dataUrl.trim()
   const match = /^data:([^;,]*)(;base64)?,(.*)$/isu.exec(trimmed)
   if (!match) return null
   const mimeType = (match[1] ?? '').trim().toLowerCase()
+  const ext = extensionFromMimeType(mimeType)
+  if (prefix !== 'inline-file' && (!mimeType.startsWith('image/') || !ext)) return null
   const encodedPayload = match[3] ?? ''
   let bytes: Buffer
   try {
@@ -525,15 +943,18 @@ async function persistInlineDataUrlToLocalFile(dataUrl: string, baseName: string
   if (bytes.length === 0) return null
 
   const hash = createHash('sha1').update(bytes).digest('hex')
-  const ext = extensionFromMimeType(mimeType)
   const mediaDir = join(tmpdir(), 'codes-inline-media')
   await mkdir(mediaDir, { recursive: true })
-  const fileName = `${baseName}-${hash}${ext}`
+  const fileName = `${prefix}-${hash}${ext}`
   const filePath = join(mediaDir, fileName)
+  if (await stat(filePath).catch(() => null)) return filePath
+  const temporary = filePath + '.' + randomUUID()
   try {
-    await stat(filePath)
-  } catch {
-    await writeFile(filePath, bytes)
+    await writeFile(temporary, bytes, { flag: 'wx', mode: 0o600 })
+    await rename(temporary, filePath)
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => {})
+    throw error
   }
   return filePath
 }
@@ -564,22 +985,53 @@ function isPotentialInlineImageField(fieldName: string | undefined): boolean {
 
 async function sanitizeInlineImageString(
   value: string,
-  context: InlinePayloadSanitizeContext,
+  fieldName?: string,
 ): Promise<{ value: string; changed: boolean }> {
-  if (!isPotentialInlineImageField(context.fieldName)) {
+  if (!isPotentialInlineImageField(fieldName)) {
     return { value, changed: false }
   }
 
   const dataUrl = normalizeBase64ImageDataUrl(value, 'image/*')
   if (!dataUrl) return { value, changed: false }
 
-  const localUrl = await persistInlineDataUrlToLocalFile(
-    dataUrl,
-    `inline-image-${context.turnId}-${context.itemId}-${context.fieldName}-${String(context.blockIndex)}`,
-  )
+  const localUrl = await persistInlineDataUrlToLocalFile(dataUrl, 'inline-image')
   if (!localUrl) return { value, changed: false }
 
   return { value: toLocalImageProxyUrl(localUrl), changed: true }
+}
+
+const GENERATED_IMAGE_FIELDS = ['result', 'b64_json', 'image', 'url', 'image_url']
+
+async function externalizeGeneratedImage(
+  record: Record<string, unknown>,
+  preview = false,
+): Promise<Record<string, unknown>> {
+  const mimeType = asNonEmptyString(record.mime_type) ?? asNonEmptyString(record.mimeType) ?? 'image/*'
+  let output: Record<string, unknown> | undefined
+  let primary: string | undefined
+  let path: string | undefined
+  // A generated image can have several aliases. Prefer the actual result over
+  // an accompanying preview URL, and only discard data we have saved.
+  for (const key of GENERATED_IMAGE_FIELDS) {
+    const raw = record[key]
+    if (typeof raw !== 'string') continue
+    const dataUrl = normalizeBase64ImageDataUrl(raw, mimeType)
+    if (!dataUrl) continue
+    const saved = dataUrl === primary ? path : await persistInlineDataUrlToLocalFile(dataUrl, 'generated-image').catch(() => null)
+    if (!saved) continue
+    if (!output) {
+      primary = dataUrl
+      path = saved
+      output = preview ? { ...record } : { ...record, type: 'imageView', generatedImage: true, path }
+    }
+    if (saved !== path || key === 'url' || key === 'image_url' || (preview && key === 'result')) {
+      output[key] = toLocalImageProxyUrl(saved)
+    } else {
+      delete output[key]
+    }
+  }
+  if (preview && output && path && !output.result) output.result = toLocalImageProxyUrl(path)
+  return output ?? record
 }
 
 async function sanitizeInlineUserContentBlock(
@@ -592,7 +1044,7 @@ async function sanitizeInlineUserContentBlock(
   const type = asNonEmptyString(record.type) ?? ''
   const imageUrl = asNonEmptyString(record.url) ?? asNonEmptyString(record.image_url)
   if (imageUrl && isInlineDataUrl(imageUrl)) {
-    const localUrl = await persistInlineDataUrlToLocalFile(imageUrl, `inline-image-${context.turnId}-${context.itemId}-${String(context.blockIndex)}`)
+    const localUrl = await persistInlineDataUrlToLocalFile(imageUrl, 'inline-image')
     if (localUrl) {
       const nextRecord = { ...record }
       if (typeof record.url === 'string') {
@@ -606,31 +1058,7 @@ async function sanitizeInlineUserContentBlock(
         type: 'image',
       }
     }
-    const target = toAttachmentLinkTarget(record, `inline-image/${context.turnId}/${context.itemId}/${String(context.blockIndex)}`)
-    return {
-      type: 'text',
-      text: `Image attachment: ${target}`,
-    }
-  }
-
-  if (type === 'imageGeneration' || type === 'image_generation') {
-    const rawResult = asNonEmptyString(record.result)
-      ?? asNonEmptyString(record.b64_json)
-      ?? asNonEmptyString(record.image)
-    const mimeType = asNonEmptyString(record.mime_type)
-      ?? asNonEmptyString(record.mimeType)
-      ?? 'image/png'
-    const dataUrl = rawResult ? normalizeBase64ImageDataUrl(rawResult, mimeType) : null
-    if (dataUrl) {
-      const localUrl = await persistInlineDataUrlToLocalFile(dataUrl, `generated-image-${context.turnId}-${context.itemId}`)
-      if (localUrl) {
-        return {
-          ...record,
-          type: 'imageView',
-          path: localUrl,
-        }
-      }
-    }
+    return block
   }
 
   const inlineFileData = asNonEmptyString(record.file_data)
@@ -639,7 +1067,7 @@ async function sanitizeInlineUserContentBlock(
   if ((type.includes('file') || type === 'input_file' || type === 'file') && inlineFileData) {
     const mimeType = asNonEmptyString(record.mime_type) ?? 'application/octet-stream'
     const fileDataUrl = `data:${mimeType};base64,${inlineFileData}`
-    const localUrl = await persistInlineDataUrlToLocalFile(fileDataUrl, `inline-file-${context.turnId}-${context.itemId}-${String(context.blockIndex)}`)
+    const localUrl = await persistInlineDataUrlToLocalFile(fileDataUrl, 'inline-file')
     if (localUrl) {
       return {
         type: 'text',
@@ -660,13 +1088,19 @@ async function sanitizeInlinePayloadDeep(
   value: unknown,
   context: InlinePayloadSanitizeContext,
 ): Promise<{ value: unknown; changed: boolean }> {
+  const record = asRecord(value)
+  if (record?.type === 'imageGeneration' || record?.type === 'image_generation') {
+    const image = await externalizeGeneratedImage(record)
+    return { value: image, changed: image !== value }
+  }
+
   const maybeBlock = await sanitizeInlineUserContentBlock(value, context)
   if (maybeBlock !== value) {
     return { value: maybeBlock, changed: true }
   }
 
   if (typeof value === 'string') {
-    return sanitizeInlineImageString(value, context)
+    return sanitizeInlineImageString(value, context.fieldName)
   }
 
   if (Array.isArray(value)) {
@@ -685,7 +1119,6 @@ async function sanitizeInlinePayloadDeep(
     return changed ? { value: nextArray, changed: true } : { value, changed: false }
   }
 
-  const record = asRecord(value)
   if (!record) return { value, changed: false }
 
   let changed = false
@@ -702,6 +1135,88 @@ async function sanitizeInlinePayloadDeep(
   }
 
   return changed ? { value: nextRecord, changed: true } : { value, changed: false }
+}
+
+function isInlineImage(value: unknown): boolean {
+  if (typeof value !== 'string') return false
+  const text = value.trimStart()
+  if (/^data:image\//iu.test(text)) return true
+  // Check only the signature before admitting a bare base64 image. The full
+  // validation and conversion are shared across browser subscriptions.
+  return text.length >= 32 && !!inferImageMimeTypeFromBase64(text.slice(0, 64))
+}
+
+function hasInlineMedia(notification: BridgeNotification): boolean {
+  if (notification.method !== 'item/started' && notification.method !== 'item/completed') return false
+  const item = asRecord(asRecord(notification.params)?.item)
+  if (item?.type === 'imageGeneration' || item?.type === 'image_generation') {
+    return GENERATED_IMAGE_FIELDS.some(key => isInlineImage(item[key]))
+  }
+  return item?.type === 'userMessage' && (
+    (Array.isArray(item.images) && item.images.some(isInlineImage))
+    || (Array.isArray(item.content) && item.content.some(value => {
+      const block = asRecord(value)
+      return isInlineImage(block?.url) || isInlineImage(block?.image_url)
+    }))
+  )
+}
+
+async function externalizeLiveMedia(event: BridgeNotification): Promise<BridgeNotification> {
+  const params = asRecord(event.params)!
+  const item = asRecord(params.item)!
+  const next = item.type === 'userMessage'
+    ? (await sanitizeInlinePayloadDeep(item, {
+      turnId: readNonEmptyString(params.turnId), itemId: readNonEmptyString(item.id), blockIndex: 0,
+    })).value
+    : await externalizeGeneratedImage(item, event.method === 'item/started')
+  return next === item ? event : { ...event, params: { ...params, item: next } }
+}
+
+const PRIVATE_TURN_ITEM_TYPES = new Set([
+  'rawResponse', 'rawResponseItem', 'rawReasoning', 'raw_response', 'raw_response_item', 'raw_reasoning', 'agent_reasoning',
+])
+
+function hiddenTurnItem(item: Record<string, unknown>): boolean {
+  if (item.hidden === true || PRIVATE_TURN_ITEM_TYPES.has(readNonEmptyString(item.type))) return true
+  if (item.type !== 'agentMessage') return false
+  const display = asRecord(item.moderation)?.display ?? item.display
+  return display != null && asRecord(display)?.mode !== 'show'
+}
+
+function withoutPrivateFields(item: Record<string, unknown>): Record<string, unknown> {
+  let visible: Record<string, unknown> | undefined
+  for (const key of PRIVATE_TURN_ITEM_TYPES) {
+    if (!Object.hasOwn(item, key)) continue
+    visible ??= { ...item }
+    delete visible[key]
+  }
+  return visible ?? item
+}
+
+function publicHistoryItem(item: Record<string, unknown>): Record<string, unknown> {
+  if (item.type === 'reasoning') {
+    const summary = Array.isArray(item.summary) ? item.summary.filter(line => typeof line === 'string' && line.trim()) : []
+    const progress: Record<string, unknown> = { type: 'reasoning', id: readNonEmptyString(item.id), summary }
+    for (const key of ['startedAtMs', 'completedAtMs']) {
+      if (item[key] === null || typeof item[key] === 'number') progress[key] = item[key]
+    }
+    return progress
+  }
+  const visible = withoutPrivateFields(item)
+  if (item.type !== 'userMessage' || !Array.isArray(item.content)) return visible
+  const content = []
+  let changed = false
+  for (const value of item.content) {
+    const block = asRecord(value)
+    if (block && (block.type === 'reasoning' || hiddenTurnItem(block))) {
+      changed = true
+      continue
+    }
+    const next = block ? withoutPrivateFields(block) : value
+    changed ||= next !== value
+    content.push(next)
+  }
+  return changed ? { ...visible, content } : visible
 }
 
 export async function sanitizeThreadTurnsInlinePayloads(method: string, result: unknown): Promise<unknown> {
@@ -725,6 +1240,7 @@ export async function sanitizeThreadTurnsInlinePayloads(method: string, result: 
     }
 
     let itemChanged = false
+    let hiddenTailId = ''
     const nextItems: unknown[] = []
     for (let itemIndex = 0; itemIndex < items.length; itemIndex += 1) {
       const item = items[itemIndex]
@@ -734,16 +1250,18 @@ export async function sanitizeThreadTurnsInlinePayloads(method: string, result: 
         nextItems.push(item)
         continue
       }
-      const sanitizedItem = await sanitizeInlinePayloadDeep(item, {
+      if (hiddenTurnItem(itemRecord)) {
+        itemChanged = true
+        if (itemIndex === items.length - 1) hiddenTailId = readNonEmptyString(itemRecord.id)
+        continue
+      }
+      const visible = publicHistoryItem(itemRecord)
+      const sanitizedItem = await sanitizeInlinePayloadDeep(visible, {
         turnId,
         itemId,
         blockIndex: itemIndex + turnIndex,
       })
-      if (!sanitizedItem.changed) {
-        nextItems.push(item)
-        continue
-      }
-      itemChanged = true
+      itemChanged ||= visible !== item || sanitizedItem.changed
       nextItems.push(sanitizedItem.value)
     }
 
@@ -755,6 +1273,7 @@ export async function sanitizeThreadTurnsInlinePayloads(method: string, result: 
     nextTurns.push({
       ...turnRecord,
       items: nextItems,
+      ...(hiddenTailId ? { lastItemId: hiddenTailId } : {}),
     })
   }
 
@@ -766,6 +1285,81 @@ export async function sanitizeThreadTurnsInlinePayloads(method: string, result: 
       turns: nextTurns,
     },
   }
+}
+
+const PUBLIC_TURN_ITEM_FIELDS: Record<string, string[]> = {
+  agentMessage: ['text', 'phase'],
+  userMessage: ['clientId'],
+  plan: ['text'],
+  commandExecution: ['command', 'cwd', 'processId', 'commandActions', 'aggregatedOutput', 'exitCode', 'durationMs'],
+  fileChange: ['changes'],
+  turnDiff: ['diff', 'fileChanges'],
+  mcpToolCall: ['server', 'tool', 'arguments', 'result', 'error', 'durationMs'],
+  dynamicToolCall: ['namespace', 'tool', 'arguments', 'contentItems', 'success', 'durationMs'],
+  functionCallOutput: ['namespace', 'name', 'output'],
+  collabAgentToolCall: ['tool', 'senderThreadId', 'receiverThreadIds', 'prompt', 'agentsStates', 'model'],
+  subAgentActivity: ['kind', 'agentThreadId', 'agentPath', 'model', 'reasoningEffort'],
+  webSearch: ['query', 'action'],
+  imageView: ['path', 'generatedImage'],
+  imageGeneration: [...GENERATED_IMAGE_FIELDS, 'mimeType', 'mime_type', 'savedPath', 'fileId', 'failure', 'revisedPrompt'],
+  enteredReviewMode: ['review'],
+  exitedReviewMode: ['review'],
+  contextCompaction: [],
+  hookPrompt: ['fragments'],
+  sleep: ['durationMs'],
+}
+const PUBLIC_TURN_ITEM_METADATA = [
+  'id', 'type', 'status', 'startedAtMs', 'completedAtMs', 'startedAt', 'completedAt', 'createdAt', 'timestamp',
+  'outputDeferred', 'imagesDeferred',
+]
+const PUBLIC_USER_INPUT_FIELDS: Record<string, string[]> = {
+  text: ['text'],
+  image: ['url', 'fileId', 'detail', 'name'],
+  input_image: ['image_url', 'url', 'detail', 'name'],
+  localImage: ['path', 'detail'],
+  local_image: ['path', 'detail'],
+  audio: ['url', 'fileId'],
+  localAudio: ['path'],
+  skill: ['name', 'path'],
+  mention: ['name', 'path'],
+}
+
+function publicUserInput(value: unknown): Record<string, string>[] {
+  const block = asRecord(value)
+  const type = block?.type
+  if (!block || typeof type !== 'string' || block.hidden === true || !Object.hasOwn(PUBLIC_USER_INPUT_FIELDS, type)) return []
+  const result: Record<string, string> = { type }
+  for (const field of PUBLIC_USER_INPUT_FIELDS[type]) {
+    if (typeof block[field] === 'string') result[field] = block[field]
+  }
+  return [result]
+}
+
+function publicTurnItems(items: Record<string, unknown>[], turnId: string): Record<string, unknown>[] {
+  const visible = []
+  for (const item of items) {
+    const type = item.type
+    if (typeof type !== 'string' || !Object.hasOwn(PUBLIC_TURN_ITEM_FIELDS, type) || hiddenTurnItem(item)) continue
+    const next: Record<string, unknown> = {}
+    for (const field of [...PUBLIC_TURN_ITEM_METADATA, ...PUBLIC_TURN_ITEM_FIELDS[type]]) {
+      if (item[field] !== undefined) next[field] = item[field]
+    }
+    if (type === 'imageGeneration') {
+      const ref = asRecord(item.imageRef)
+      if (ref?.turnId === turnId && ref.itemId === item.id && ref.index === 0) {
+        next.imageRef = { turnId, itemId: item.id, index: 0 }
+      }
+    }
+    if (type === 'userMessage') {
+      next.content = Array.isArray(item.content) ? item.content.flatMap(publicUserInput) : []
+      for (const field of ['images', 'localImages', 'local_images']) {
+        const images = item[field]
+        if (Array.isArray(images)) next[field] = images.filter(image => typeof image === 'string')
+      }
+    }
+    visible.push(next)
+  }
+  return visible
 }
 
 function trimThreadTurnsInRpcResult(method: string, result: unknown): unknown {
@@ -1141,44 +1735,6 @@ async function readProviderBackedModelIds(appServer: AppServerProcess): Promise<
     })
     return { data: [], providerId, source: 'provider' }
   }
-}
-
-function extractThreadMessageText(threadReadPayload: unknown): string {
-  const payload = asRecord(threadReadPayload)
-  const thread = asRecord(payload?.thread)
-  const turns = Array.isArray(thread?.turns) ? thread.turns : []
-  const parts: string[] = []
-
-  for (const turn of turns) {
-    const turnRecord = asRecord(turn)
-    const items = Array.isArray(turnRecord?.items) ? turnRecord.items : []
-    for (const item of items) {
-      const itemRecord = asRecord(item)
-      const type = typeof itemRecord?.type === 'string' ? itemRecord.type : ''
-      if (type === 'agentMessage' && typeof itemRecord?.text === 'string' && itemRecord.text.trim().length > 0) {
-        parts.push(itemRecord.text.trim())
-        continue
-      }
-      if (type === 'userMessage') {
-        const content = Array.isArray(itemRecord?.content) ? itemRecord.content : []
-        for (const block of content) {
-          const blockRecord = asRecord(block)
-          if (blockRecord?.type === 'text' && typeof blockRecord.text === 'string' && blockRecord.text.trim().length > 0) {
-            parts.push(blockRecord.text.trim())
-          }
-        }
-        continue
-      }
-      if (type === 'commandExecution') {
-        const command = typeof itemRecord?.command === 'string' ? itemRecord.command.trim() : ''
-        const output = typeof itemRecord?.aggregatedOutput === 'string' ? itemRecord.aggregatedOutput.trim() : ''
-        if (command) parts.push(command)
-        if (output) parts.push(output)
-      }
-    }
-  }
-
-  return parts.join('\n').trim()
 }
 
 function readNonEmptyString(value: unknown): string {
@@ -2094,16 +2650,6 @@ function mergeSessionCommandsIntoTurns(turns: unknown[], sessionLogRaw: string):
   })
 }
 
-function isExactPhraseMatch(query: string, doc: ThreadSearchDocument): boolean {
-  const q = query.trim().toLowerCase()
-  if (!q) return false
-  return (
-    doc.title.toLowerCase().includes(q) ||
-    doc.preview.toLowerCase().includes(q) ||
-    doc.messageText.toLowerCase().includes(q)
-  )
-}
-
 function scoreFileCandidate(path: string, query: string): number {
   if (!query) return 0
   const lowerPath = path.toLowerCase()
@@ -2913,14 +3459,17 @@ async function writePinnedThreadIds(threadIds: string[]): Promise<void> {
 }
 
 const THREAD_QUEUE_STATE_KEY = 'thread-queue-state'
+const CLAIMED_QUEUE_IDS_KEY = 'codes-claimed-queue-ids'
+const CLAIMED_QUEUE_IDS_LIMIT = 512
 
-type StoredQueuedMessage = {
-  id: string
-  text: string
-  imageUrls: string[]
-  skills: Array<{ name: string; path: string }>
-  fileAttachments: Array<{ label: string; path: string; fsPath: string }>
-  collaborationMode: 'default' | 'plan'
+class QueueConflict extends Error {}
+
+// A lost reply is not a refusal: the detached worker may already have
+// accepted this turn. Replaying it as a new turn would submit the same input twice.
+class TurnReceiptLost extends Error {}
+
+function queueEntryKey(threadId: string, queueId: string): string {
+  return JSON.stringify([threadId, queueId])
 }
 
 type ThreadQueueState = Record<string, StoredQueuedMessage[]>
@@ -2928,11 +3477,35 @@ type ThreadQueueState = Record<string, StoredQueuedMessage[]>
 type BackendQueuedTurn = {
   threadId: string
   message: StoredQueuedMessage
+  index: number
+  nextId?: string
 }
 
 type ThreadQueueStateUpdate<T> = {
   nextState: ThreadQueueState
   result: T
+}
+
+type ThreadQueueChangedListener = (threadId: string, queue: StoredQueuedMessage[]) => void
+const threadQueueChangedListeners = new Set<ThreadQueueChangedListener>()
+
+function subscribeThreadQueueChanges(listener: ThreadQueueChangedListener): () => void {
+  threadQueueChangedListeners.add(listener)
+  return () => threadQueueChangedListeners.delete(listener)
+}
+
+function emitThreadQueueChanged(threadId: string, queue: StoredQueuedMessage[]): void {
+  // Queue snapshots are sent after the state file has been committed. Clone the
+  // shallow message records so one listener cannot mutate another listener's
+  // view while the SSE fan-out is running.
+  const snapshot = queue.map((message) => ({ ...message }))
+  for (const listener of threadQueueChangedListeners) {
+    try {
+      listener(threadId, snapshot)
+    } catch {
+      // A disconnected browser must never make a queue write fail.
+    }
+  }
 }
 
 type ResolvedCollaborationModeSettings = {
@@ -2970,12 +3543,17 @@ function normalizeStoredQueuedMessage(value: unknown): StoredQueuedMessage | nul
     })
   }
 
+  const permissionOverrides = normalizeQueuedPermissionOverrides(record.permissionOverrides)
   return {
     id,
     text: typeof record.text === 'string' ? record.text : '',
     imageUrls: normalizeStringArray(record.imageUrls),
     skills: normalizeNamedPathItems(record.skills),
     fileAttachments: normalizeFileAttachments(record.fileAttachments),
+    ...(typeof record.modelId === 'string' ? { modelId: record.modelId.trim() } : {}),
+    ...(typeof record.reasoningEffort === 'string' ? { reasoningEffort: normalizeReasoningEffort(record.reasoningEffort) } : {}),
+    ...(record.serviceTier === 'fast' || record.serviceTier === null ? { serviceTier: record.serviceTier } : {}),
+    ...(permissionOverrides ? { permissionOverrides } : {}),
     collaborationMode: record.collaborationMode === 'plan' ? 'plan' : 'default',
   }
 }
@@ -2984,13 +3562,16 @@ function normalizeThreadQueueState(value: unknown): ThreadQueueState {
   const record = asRecord(value)
   if (!record) return {}
 
-  const state: ThreadQueueState = {}
+  const state: ThreadQueueState = Object.create(null)
   for (const [threadId, rawMessages] of Object.entries(record)) {
     const normalizedThreadId = threadId.trim()
     if (!normalizedThreadId || !Array.isArray(rawMessages)) continue
+    const ids = new Set<string>()
     const messages = rawMessages.flatMap((item) => {
       const message = normalizeStoredQueuedMessage(item)
-      return message ? [message] : []
+      if (!message || ids.has(message.id)) return []
+      ids.add(message.id)
+      return [message]
     })
     if (messages.length > 0) {
       state[normalizedThreadId] = messages
@@ -2999,67 +3580,74 @@ function normalizeThreadQueueState(value: unknown): ThreadQueueState {
   return state
 }
 
-let threadQueueMutationChain: Promise<unknown> = Promise.resolve()
+// Pins, workspace order, titles and queued turns share one JSON file. Queue
+// their entire read/modify/write cycles so saving one cannot erase another.
+let globalStateMutation: Promise<unknown> = Promise.resolve()
 
-async function readThreadQueueState(): Promise<ThreadQueueState> {
-  const statePath = getCodexGlobalStatePath()
-  try {
-    const raw = await readFile(statePath, 'utf8')
-    const payload = asRecord(JSON.parse(raw)) ?? {}
-    return normalizeThreadQueueState(payload[THREAD_QUEUE_STATE_KEY])
-  } catch {
-    return {}
-  }
-}
-
-async function writeThreadQueueStateUnlocked(nextState: ThreadQueueState): Promise<void> {
-  const statePath = getCodexGlobalStatePath()
-  let payload: Record<string, unknown> = {}
-  try {
-    const raw = await readFile(statePath, 'utf8')
-    payload = asRecord(JSON.parse(raw)) ?? {}
-  } catch {
-    payload = {}
-  }
-  const normalized = normalizeThreadQueueState(nextState)
-  if (Object.keys(normalized).length > 0) {
-    payload[THREAD_QUEUE_STATE_KEY] = normalized
-  } else {
-    delete payload[THREAD_QUEUE_STATE_KEY]
-  }
-  await writeFile(statePath, JSON.stringify(payload), 'utf8')
-}
-
-async function withThreadQueueStateUpdate<T>(
-  update: (state: ThreadQueueState) => ThreadQueueStateUpdate<T> | Promise<ThreadQueueStateUpdate<T>>,
-): Promise<T> {
-  const run = threadQueueMutationChain.then(async () => {
-    const currentState = await readThreadQueueState()
-    const { nextState, result } = await update(currentState)
-    await writeThreadQueueStateUnlocked(nextState)
-    return result
-  })
-  threadQueueMutationChain = run.catch(() => {})
+function queueGlobalStateMutation<T>(mutation: () => Promise<T>): Promise<T> {
+  const run = globalStateMutation.then(mutation)
+  globalStateMutation = run.catch(() => {})
   return run
 }
 
-async function writeThreadQueueState(nextState: ThreadQueueState): Promise<void> {
-  await withThreadQueueStateUpdate(() => ({
-    nextState: normalizeThreadQueueState(nextState),
-    result: undefined,
-  }))
+async function readQueuePayload(): Promise<Record<string, unknown>> {
+  try {
+    const raw = await readFile(getCodexGlobalStatePath(), 'utf8')
+    return asRecord(JSON.parse(raw)) ?? {}
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return {}
+    throw error
+  }
 }
 
-async function appendThreadQueuedMessage(threadId: string, message: StoredQueuedMessage): Promise<void> {
+async function readThreadQueueState(): Promise<ThreadQueueState> {
+  // Also serialize reads: a concurrent write truncates the file before filling it.
+  return queueGlobalStateMutation(async () => normalizeThreadQueueState((await readQueuePayload())[THREAD_QUEUE_STATE_KEY]))
+}
+
+async function withThreadQueueStateUpdate<T>(
+  update: (state: ThreadQueueState, claimed: Set<string>) => ThreadQueueStateUpdate<T>,
+): Promise<T> {
+  return queueGlobalStateMutation(async () => {
+    const payload = await readQueuePayload()
+    const currentState = normalizeThreadQueueState(payload[THREAD_QUEUE_STATE_KEY])
+    const ids = payload[CLAIMED_QUEUE_IDS_KEY]
+    const claimed = new Set<string>(Array.isArray(ids) ? ids.filter(id => typeof id === 'string') : [])
+    const { nextState, result } = update(currentState, claimed)
+    if (nextState === currentState) return result
+    const normalizedNextState = normalizeThreadQueueState(nextState)
+    // Receipts also cover explicit removals. A delayed add retry can arrive
+    // after another tab has removed the item, even across a bridge restart.
+    if (claimed.size) payload[CLAIMED_QUEUE_IDS_KEY] = [...claimed].slice(-CLAIMED_QUEUE_IDS_LIMIT)
+    else delete payload[CLAIMED_QUEUE_IDS_KEY]
+    if (Object.keys(normalizedNextState).length) payload[THREAD_QUEUE_STATE_KEY] = normalizedNextState
+    else delete payload[THREAD_QUEUE_STATE_KEY]
+    await writeFile(getCodexGlobalStatePath(), JSON.stringify(payload), 'utf8')
+    // Mutations replace just the queues they touch. Unrelated conversations
+    // need neither a full serialization for comparison nor a new SSE snapshot.
+    for (const threadId of new Set([...Object.keys(currentState), ...Object.keys(normalizedNextState)])) {
+      if (currentState[threadId] !== nextState[threadId]) emitThreadQueueChanged(threadId, normalizedNextState[threadId] ?? [])
+    }
+    return result
+  })
+}
+
+async function appendThreadQueuedMessage(threadId: string, message: StoredQueuedMessage, index?: number): Promise<void> {
   const normalizedThreadId = threadId.trim()
   if (!normalizedThreadId) throw new Error('threadId is required')
-  await withThreadQueueStateUpdate((state) => ({
-    nextState: {
-      ...state,
-      [normalizedThreadId]: [...(state[normalizedThreadId] ?? []), message],
-    },
-    result: undefined,
-  }))
+  await withThreadQueueStateUpdate((state, claimed) => {
+    if (claimed.has(queueEntryKey(normalizedThreadId, message.id))) throw new QueueConflict('Message is no longer queued')
+    const queue = [...(state[normalizedThreadId] ?? [])]
+    const existing = queue.find(item => item.id === message.id)
+    if (existing) {
+      if (!isDeepStrictEqual(existing, message)) throw new QueueConflict('Queue ID is already in use')
+      return { nextState: state, result: undefined }
+    }
+    // Omitted on ordinary sends: always append to the latest server queue,
+    // even if another tab submitted an item while this request was in flight.
+    queue.splice(index ?? queue.length, 0, message)
+    return { nextState: { ...state, [normalizedThreadId]: queue }, result: undefined }
+  })
 }
 
 function normalizeCollaborationModeReasoningEffort(value: ReasoningEffort | '' | null | undefined): ReasoningEffort | null {
@@ -3466,6 +4054,16 @@ async function listThreadIdsByExactCwd(
   return threadIds
 }
 
+async function startProjectAutomationThread(appServer: RpcExecutor, cwd: string): Promise<string> {
+  const normalizedCwd = cwd.trim()
+  if (!normalizedCwd) throw new Error('Project automation cwd is required')
+  const response = asRecord(await appServer.rpc('thread/start', { cwd: normalizedCwd, persistExtendedHistory: true }))
+  const thread = asRecord(response?.thread)
+  const threadId = readNonEmptyString(thread?.id) || readNonEmptyString(response?.threadId)
+  if (!threadId) throw new Error('thread/start did not return a project automation thread id')
+  return threadId
+}
+
 async function removeThreadIdsFromSessionIndex(threadIds: Set<string>): Promise<void> {
   if (threadIds.size === 0) return
 
@@ -3517,11 +4115,12 @@ async function removeThreadIdsFromLogsDatabase(threadIds: Set<string>): Promise<
 async function cleanupDeletedThreadMetadata(threadIds: Set<string>): Promise<void> {
   if (threadIds.size === 0) return
 
-  const titleCache = await readThreadTitleCache()
-  await writeThreadTitleCache(removeThreadIdsFromThreadTitleCache(titleCache, threadIds))
-
-  const pinnedThreadIds = await readPinnedThreadIds()
-  await writePinnedThreadIds(pinnedThreadIds.filter((threadId) => !threadIds.has(threadId)))
+  await queueGlobalStateMutation(async () => {
+    const titleCache = await readThreadTitleCache()
+    await writeThreadTitleCache(removeThreadIdsFromThreadTitleCache(titleCache, threadIds))
+    const pinnedThreadIds = await readPinnedThreadIds()
+    await writePinnedThreadIds(pinnedThreadIds.filter((threadId) => !threadIds.has(threadId)))
+  })
 
   await withThreadQueueStateUpdate((state) => {
     const nextState = { ...state }
@@ -3532,6 +4131,7 @@ async function cleanupDeletedThreadMetadata(threadIds: Set<string>): Promise<voi
   })
 
   await removeThreadIdsFromSessionIndex(threadIds)
+  await removeAutomationsForThreadIds(threadIds)
 }
 
 async function deleteResolvedThreadSessions(targets: ThreadSessionDeletionTarget[]): Promise<DeletedThreadSessionsResult> {
@@ -3619,17 +4219,6 @@ async function writeWorkspaceRootsState(nextState: WorkspaceRootsState): Promise
   await writeFile(statePath, JSON.stringify(payload), 'utf8')
 }
 
-let workspaceRootsMutation: Promise<void> = Promise.resolve()
-
-function queueWorkspaceRootsMutation<T>(mutation: () => Promise<T>): Promise<T> {
-  const run = workspaceRootsMutation.catch(() => undefined).then(mutation)
-  workspaceRootsMutation = run.then(
-    () => undefined,
-    () => undefined,
-  )
-  return run
-}
-
 function prependUniqueString(value: string, items: string[]): string[] {
   return [value, ...items.filter((item) => item !== value)]
 }
@@ -3637,7 +4226,7 @@ function prependUniqueString(value: string, items: string[]): string[] {
 async function updateWorkspaceRootsState(
   updater: (existingState: WorkspaceRootsState) => WorkspaceRootsState,
 ): Promise<void> {
-  await queueWorkspaceRootsMutation(async () => {
+  await queueGlobalStateMutation(async () => {
     const existingState = await readWorkspaceRootsState()
     await writeWorkspaceRootsState(updater(existingState))
   })
@@ -3923,6 +4512,18 @@ async function proxyTranscribe(
 }
 
 const STREAM_EVENT_BUFFER_LIMIT = 400
+const THREAD_RUNTIME_CACHE_LIMIT = 32
+const CAPTURED_ITEM_LIMIT = 160
+const STREAM_EVENT_BYTES_LIMIT = 1024 * 1024
+const CAPTURED_ITEM_BYTES_LIMIT = 128 * 1024
+const KEEPER_ACTIVE_TURN_LIMIT = 64
+const KEEPER_ACTIVE_TOOL_LIMIT = 32
+const KEEPER_TEXT_BYTES = 64 * 1024
+const KEEPER_TEXT_SEGMENTS = 64
+
+function keeperId(value: unknown): string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 128 && !value.includes('\u0000') ? value : ''
+}
 
 type StreamEventFrame = {
   method: string
@@ -3930,35 +4531,197 @@ type StreamEventFrame = {
   atIso: string
 }
 
+type HandoffDelta = {
+  threadId: string; turnId: string; itemId: string; phase?: string; delta: string
+}
+
+// A queue drain or RPC can attach the new Web process to a running keeper
+// before EventSource connects. Keep only the unfinished public text from
+// those inherited turns until the first successful SSE handshake.
+class KeeperTextHandoff {
+  private readonly turns = new Map<string, string>()
+  private readonly segments: Array<{ params: HandoffDelta; bytes: number; atIso: string }> = []
+  private bytes = 0
+
+  attach(active: ReadonlyMap<string, string>): void {
+    for (const [id, turn] of this.turns) if (active.get(id) !== turn) this.forget(id)
+    for (const [id, turn] of active) this.turns.set(id, turn)
+  }
+
+  forget(threadId: string, itemId?: string): void {
+    if (!itemId) this.turns.delete(threadId)
+    for (let i = this.segments.length - 1; i >= 0; i--) {
+      const { params, bytes } = this.segments[i]
+      if (params.threadId !== threadId || (itemId && params.itemId !== itemId)) continue
+      this.bytes -= bytes
+      this.segments.splice(i, 1)
+    }
+  }
+
+  observe(threadId: string, method: string, raw: unknown): void {
+    const inherited = this.turns.get(threadId)
+    if (!inherited) return
+    const params = asRecord(raw)
+    const turnId = keeperId(params?.turnId ?? params?.turn_id ?? asRecord(params?.turn)?.id)
+    if (method === 'thread/closed' || method === 'thread/deleted' || method === 'thread/reverted'
+      || (method === 'turn/started' && turnId && turnId !== inherited)
+      || (method === 'turn/completed' && turnId === inherited)) {
+      this.forget(threadId)
+      return
+    }
+    if (turnId !== inherited) return
+    if (method === 'item/completed') {
+      const itemId = keeperId(asRecord(params?.item)?.id)
+      if (itemId) this.forget(threadId, itemId)
+      return
+    }
+    if (method !== 'item/agentMessage/delta') return
+    const itemId = keeperId(params?.itemId)
+    const phase = keeperId(params?.phase)
+    const delta = params?.delta
+    if (!itemId || typeof delta !== 'string' || !delta) return
+    const bytes = Buffer.byteLength(delta)
+    const previous = this.segments.at(-1)
+    const append = previous && previous.params.threadId === threadId && previous.params.turnId === turnId
+      && previous.params.itemId === itemId && previous.params.phase === (phase || undefined)
+    // Drop an overflowing turn as a unit. Replaying a truncated suffix would
+    // silently glue it to the prefix already shown in the browser.
+    if (this.bytes + bytes > KEEPER_TEXT_BYTES || (!append && this.segments.length >= KEEPER_TEXT_SEGMENTS)) {
+      this.forget(threadId)
+      return
+    }
+    this.bytes += bytes
+    if (append) {
+      previous.bytes += bytes
+      previous.params.delta += delta
+    } else {
+      this.segments.push({ bytes, atIso: new Date().toISOString(), params: { threadId, turnId, itemId, ...(phase ? { phase } : {}), delta } })
+    }
+  }
+
+  snapshot(): StreamEventFrame[] {
+    return this.segments.map(({ params, atIso }) => ({ method: 'item/agentMessage/delta', params: { ...params }, atIso }))
+  }
+}
+
 type CapturedItem = {
-  id: string
-  type: string
   turnId: string
   data: Record<string, unknown>
   completed: boolean
 }
 
+function rememberThreadValue<T>(map: Map<string, T>, key: string, value: T, limit = THREAD_RUNTIME_CACHE_LIMIT): void {
+  map.delete(key)
+  map.set(key, value)
+  if (map.size > limit) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
+  }
+}
+
 const MERGEABLE_ITEM_TYPES = new Set([
+  'contextCompaction',
+  'imageGeneration',
   'commandExecution',
   'fileChange',
+  'mcpToolCall',
+  'dynamicToolCall',
+  'collabAgentToolCall',
 ])
 
+// thread/items/list can trail item/started until a command exits. Overlay only
+// the currently running turn, never historical or reverted turns. A persisted
+// result (including outputDeferred) is authoritative once it has settled.
+export function mergeActiveToolItems(
+  result: unknown,
+  activeTurnId: string | undefined,
+  captured: Iterable<CapturedItem> | undefined,
+): unknown {
+  if (!activeTurnId || !captured) return result
+  const page = asRecord(result)
+  const thread = asRecord(page?.thread)
+  const turns = Array.isArray(thread?.turns) ? thread.turns : null
+  const current = asRecord(turns?.at(-1))
+  if (!page || !thread || !turns || current?.id !== activeTurnId || current.status !== 'inProgress'
+    || (thread.activeTurnId && thread.activeTurnId !== activeTurnId) || !Array.isArray(current.items)) return result
+
+  const sequence = [...captured].filter(item => item.turnId === activeTurnId)
+  if (!sequence.some(item => MERGEABLE_ITEM_TYPES.has(readNonEmptyString(item.data.type)))) return result
+  const items = current.items
+  const positions = new Map(items.map((item, index) => [asRecord(item)?.id, index]))
+  const additions = new Map<number, unknown[]>()
+  let updated: unknown[] | undefined
+  let anchor = items.length
+  // Walk start order backwards. Persisted commentary and steering messages
+  // anchor untimed calls, but their ID-only markers must never become rows.
+  for (let i = sequence.length - 1; i >= 0; i--) {
+    const { data, completed } = sequence[i]
+    const index = positions.get(data.id)
+    if (index !== undefined) anchor = Math.min(anchor, index)
+    if (!MERGEABLE_ITEM_TYPES.has(readNonEmptyString(data.type))) continue
+    if (index !== undefined) {
+      const snapshot = asRecord(items[index])
+      if (completed && snapshot?.status === 'inProgress' && snapshot.type === data.type) {
+        updated ??= items.slice()
+        updated[index] = { ...snapshot, ...data }
+      }
+      continue
+    }
+    if (typeof data.startedAtMs === 'number') {
+      while (anchor > 0) {
+        const time = asRecord(items[anchor - 1])?.startedAtMs
+        if (typeof time !== 'number' || time <= data.startedAtMs) break
+        anchor--
+      }
+    }
+    const group = additions.get(anchor) ?? []
+    group.push(data)
+    additions.set(anchor, group)
+  }
+  if (!updated && !additions.size) return result
+  const merged: unknown[] = []
+  for (let i = 0; i <= items.length; i++) {
+    const group = additions.get(i)
+    if (group) merged.push(...group.reverse())
+    if (i < items.length) merged.push((updated ?? items)[i])
+  }
+  const nextTurns = [...turns.slice(0, -1), { ...current, items: merged }]
+  return { ...page, thread: { ...thread, turns: nextTurns } }
+}
+
+type ExternalThreadListener = {
+  activity: Parameters<typeof watchExternalThreadEvents>[1]
+  itemsChanged?: Parameters<typeof watchExternalThreadEvents>[3]
+}
+
 class AppServerProcess {
+  readonly runtimeTurns = new RuntimeTurns(getCodexHomeDir())
+  private readonly externalThreadListeners = new Set<ExternalThreadListener>()
+  private stopExternalThreadEvents: (() => void) | null = null
   private process: ChildProcessWithoutNullStreams | null = null
+  private upstreamProcessPid: number | null = null
+  private usesKeeper = false
+  private keeperFailure: Error | null = null
+  private nextKeeperSequence = 1
+  private restarting: Promise<void> | null = null
+  private runtimeId: string = randomUUID()
+  private keeperRuntimeId = ''
   private clientInfo: CodexClientInfo | null = null
   private upstreamUserAgent: string | null = null
   private initialized = false
   private initializePromise: Promise<void> | null = null
   private readBuffer = ''
   private nextId = 1
-  private stopping = false
-  private readonly pending = new Map<number, { resolve: (value: unknown) => void; reject: (reason?: unknown) => void }>()
+  private readonly pending = new Map<number, { method: string; resolve: (value: unknown) => void; reject: (reason?: unknown) => void }>()
+  private readonly keeperAcks = new Map<number, { resolve: () => void; reject: (error: Error) => void }>()
   private readonly notificationListeners = new Set<(value: { method: string; params: unknown }) => void>()
   private readonly pendingServerRequests = new Map<number, PendingServerRequest>()
-  private readonly streamEventsByThreadId = new Map<string, StreamEventFrame[]>()
+  private readonly activeTurns = new Map<string, string>()
+  private keeperTextHandoff: KeeperTextHandoff | null = new KeeperTextHandoff()
+  private readonly streamEventsByThreadId = new Map<string, { frames: Array<{ frame: StreamEventFrame; bytes: number }>; bytes: number }>()
   private readonly lastThreadReadSnapshotByThreadId = new Map<string, unknown>()
-  private readonly threadTurnPageReadCacheByThreadId = new Map<string, { result: unknown; expiresAt: number }>()
-  private readonly threadTurnPageReadPromiseByThreadId = new Map<string, Promise<unknown>>()
+  private readonly toolNotificationPreview = new ToolNotificationPreview()
+  private readonly historyReader = new ThreadHistoryReader((method, params) => this.rpc(method, params))
   private readonly capturedItemsByThreadId = new Map<string, Map<string, CapturedItem>>()
   private readonly liveStateCache = new Map<string, { data: unknown; turnCount: number; sessionSize: number }>()
   private chatgptAuthRefreshPromise: Promise<ChatgptAuthTokensRefreshResponse> | null = null
@@ -3979,19 +4742,40 @@ class AppServerProcess {
   private start(): void {
     if (this.process) return
 
-    this.stopping = false
     const runtime = this.getCodexRuntime()
     const config = this.buildAppServerConfig()
-    const invocation = getSpawnInvocation(runtime.command, config.args)
+    const useKeeper = supportsAppServerKeeper()
+    const keeperConfig = {
+      socketPath: getCodeSAppServerSocketPath(),
+      codexCommand: runtime.command,
+      appServerArgs: config.args,
+      clientInfo: runtime.clientInfo,
+      keeperKey: getCodeSAppServerKeeperKey({
+        codexCommand: runtime.command,
+        appServerArgs: config.args,
+        clientInfo: runtime.clientInfo,
+      }),
+    }
+    const invocation = useKeeper
+      ? { command: process.execPath, args: [
+          fileURLToPath(new URL('./codexAppServerKeeper.ts', import.meta.url)),
+          '--proxy',
+          JSON.stringify(keeperConfig),
+        ] }
+      : getSpawnInvocation(runtime.command, config.args)
     const spawnEnv = Object.keys(config.env).length > 0
       ? { ...process.env, ...config.env }
       : undefined
     const proc = spawn(invocation.command, invocation.args, { stdio: ['pipe', 'pipe', 'pipe'], ...(spawnEnv ? { env: spawnEnv } : {}) })
     this.process = proc
+    this.usesKeeper = useKeeper
+    this.keeperFailure = null
+    this.upstreamProcessPid = null
     this.clientInfo = runtime.clientInfo
 
     proc.stdout.setEncoding('utf8')
     proc.stdout.on('data', (chunk: string) => {
+      if (this.process !== proc) return
       this.readBuffer += chunk
 
       let lineEnd = this.readBuffer.indexOf('\n')
@@ -4012,25 +4796,48 @@ class AppServerProcess {
       // JSON-RPC errors are forwarded through responses.
     })
 
-    proc.on('exit', () => {
-      if (this.process !== proc) {
-        return
-      }
+    const onExit = (failure: Error) => {
+      if (this.process !== proc) return
+      const wasInitialized = this.initialized
+      this.resetProcess(failure)
+      if (wasInitialized && !this.restarting) this.emitNotification({ method: 'codes/appServer/exited', params: { runtimeId: this.runtimeId } })
+    }
+    proc.once('error', onExit)
+    proc.once(useKeeper ? 'close' : 'exit', () => onExit(this.keeperFailure ?? new Error('codex app-server exited unexpectedly')))
+    proc.stdin.on('error', onExit)
+  }
 
-      const failure = new Error(this.stopping ? 'codex app-server stopped' : 'codex app-server exited unexpectedly')
-      for (const request of this.pending.values()) {
-        request.reject(failure)
-      }
+  getRuntimeId(): string {
+    return this.runtimeId
+  }
 
-      this.pending.clear()
-      this.pendingServerRequests.clear()
-      this.process = null
-      this.clientInfo = null
-      this.upstreamUserAgent = null
-      this.initialized = false
-      this.initializePromise = null
-      this.readBuffer = ''
-    })
+  pendingKeeperText(): StreamEventFrame[] {
+    return this.keeperTextHandoff?.snapshot() ?? []
+  }
+
+  markStreamReady(runtimeId: string): void {
+    if (runtimeId === this.runtimeId) this.keeperTextHandoff = null
+  }
+
+  onExternalThreadActivity(activity: ExternalThreadListener['activity'], itemsChanged?: ExternalThreadListener['itemsChanged']): () => void {
+    const listener = { activity, itemsChanged }
+    this.externalThreadListeners.add(listener)
+    this.stopExternalThreadEvents ??= watchExternalThreadEvents(
+      getCodexHomeDir(),
+      (method, params) => {
+        for (const notify of this.externalThreadListeners) notify.activity(method, params)
+      },
+      (threadId, turnId) => this.runtimeTurns.isTracked(threadId, turnId),
+      (threadId, turnId) => {
+        for (const notify of this.externalThreadListeners) notify.itemsChanged?.(threadId, turnId)
+      },
+    )
+    return () => {
+      this.externalThreadListeners.delete(listener)
+      if (this.externalThreadListeners.size > 0) return
+      this.stopExternalThreadEvents?.()
+      this.stopExternalThreadEvents = null
+    }
   }
 
   private sendLine(payload: Record<string, unknown>): void {
@@ -4041,6 +4848,26 @@ class AppServerProcess {
     this.process.stdin.write(`${JSON.stringify(payload)}\n`)
   }
 
+  private sendKeeperCommand(command: 'reply' | 'restart', payload: Record<string, unknown> = {}): Promise<void> {
+    const seq = this.nextKeeperSequence++
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.keeperAcks.delete(seq)
+        reject(new Error('CodeS app-server keeper did not acknowledge the request'))
+      }, 8000)
+      timer.unref()
+      this.keeperAcks.set(seq, {
+        resolve: () => { clearTimeout(timer); resolve() },
+        reject: (error) => { clearTimeout(timer); reject(error) },
+      })
+      try { this.sendLine({ ...payload, codesKeeper: command, seq }) } catch (error) {
+        clearTimeout(timer)
+        this.keeperAcks.delete(seq)
+        reject(error)
+      }
+    })
+  }
+
   private handleLine(line: string): void {
     let message: JsonRpcResponse
     try {
@@ -4049,14 +4876,77 @@ class AppServerProcess {
       return
     }
 
-    if (typeof message.id === 'number' && this.pending.has(message.id)) {
+    const keeperFrame = asRecord(message)
+    if (this.usesKeeper && keeperFrame?.codesKeeper === 'ready') {
+      const nextRuntimeId = readNonEmptyString(keeperFrame.runtimeId)
+      if (nextRuntimeId && this.keeperRuntimeId && nextRuntimeId !== this.keeperRuntimeId) {
+        this.pendingServerRequests.clear()
+        this.activeTurns.clear()
+        this.clearRuntimeCaches()
+        if (!this.restarting) this.emitNotification({ method: 'codes/appServer/restarted', params: { runtimeId: nextRuntimeId } })
+      }
+      if (nextRuntimeId) {
+        this.keeperRuntimeId = nextRuntimeId
+        this.runtimeId = nextRuntimeId
+      }
+      const upstreamPid = keeperFrame.codexPid
+      if (typeof upstreamPid === 'number' && Number.isSafeInteger(upstreamPid) && upstreamPid > 0) {
+        this.upstreamProcessPid = upstreamPid
+      }
+      if (Array.isArray(keeperFrame.activeTurns)) {
+        this.activeTurns.clear()
+        for (const active of keeperFrame.activeTurns.slice(-KEEPER_ACTIVE_TURN_LIMIT)) {
+          const row = asRecord(active)
+          const threadId = keeperId(row?.threadId)
+          const turnId = keeperId(row?.turnId)
+          if (threadId && turnId) this.activeTurns.set(threadId, turnId)
+        }
+      } else {
+        this.activeTurns.clear()
+      }
+      this.keeperTextHandoff?.attach(this.activeTurns)
+      if (Array.isArray(keeperFrame.activeTools)) {
+        let restored = 0
+        for (const active of keeperFrame.activeTools.slice(0, KEEPER_ACTIVE_TOOL_LIMIT)) {
+          const row = asRecord(active)
+          const threadId = keeperId(row?.threadId)
+          const turnId = keeperId(row?.turnId)
+          const item = activeToolDescription(row?.item)
+          if (!threadId || !turnId || !item || this.activeTurns.get(threadId) !== turnId) continue
+          const existing = this.capturedItemsByThreadId.get(threadId)?.get(String(item.id))
+          if (existing?.turnId === turnId) continue
+          this.captureItemFromNotification({
+            method: 'item/started',
+            params: { threadId, turnId, item },
+          }, threadId)
+          restored += 1
+          if (restored >= KEEPER_ACTIVE_TOOL_LIMIT) break
+        }
+      }
+      return
+    }
+
+    if (this.usesKeeper && keeperFrame?.codesKeeper === 'exited') {
+      this.keeperFailure = new Error(readNonEmptyString(keeperFrame.error) || 'Codex app-server keeper disconnected')
+      return
+    }
+
+    if (this.usesKeeper && keeperFrame?.codesKeeper === 'ack' && typeof keeperFrame.seq === 'number') {
+      const request = this.keeperAcks.get(keeperFrame.seq)
+      this.keeperAcks.delete(keeperFrame.seq)
+      if (typeof keeperFrame.error === 'string') request?.reject(new Error(keeperFrame.error))
+      else request?.resolve()
+      return
+    }
+
+    if (typeof message.id === 'number' && typeof message.method !== 'string' && this.pending.has(message.id)) {
       const pendingRequest = this.pending.get(message.id)
       this.pending.delete(message.id)
 
       if (!pendingRequest) return
 
       if (message.error) {
-        pendingRequest.reject(new Error(message.error.message))
+        pendingRequest.reject(Object.assign(new Error(message.error.message), { code: message.error.code }))
       } else {
         pendingRequest.resolve(message.result)
       }
@@ -4077,12 +4967,35 @@ class AppServerProcess {
   }
 
   private emitNotification(notification: { method: string; params: unknown }): void {
-    this.recordStreamEvent(notification)
-    this.captureItemFromNotification(notification)
+    if (notification.method === 'serverRequest/resolved' || notification.method === 'server/request/resolved') {
+      const params = asRecord(notification.params)
+      const id = params?.requestId ?? params?.id
+      if (typeof id === 'number') this.pendingServerRequests.delete(id)
+    }
     const nThreadId = this.extractThreadIdFromParams(notification.params)
+    const projected = this.toolNotificationPreview.project(notification, nThreadId)
+    if (!projected) return
+    notification = projected
+    this.recordStreamEvent(notification, nThreadId)
     if (nThreadId) {
+      this.keeperTextHandoff?.observe(nThreadId, notification.method, notification.params)
+      this.captureItemFromNotification(notification, nThreadId)
+      if (notification.method === 'thread/reverted') this.clearThreadHistoryCache(nThreadId)
+      if (notification.method === 'turn/started' || notification.method === 'turn/completed') {
+        const turnId = readNonEmptyString(asRecord(asRecord(notification.params)?.turn)?.id)
+        if (notification.method === 'turn/started') {
+          if (turnId && this.activeTurns.get(nThreadId) !== turnId) this.capturedItemsByThreadId.delete(nThreadId)
+          if (turnId) this.activeTurns.set(nThreadId, turnId)
+          this.runtimeTurns.start(nThreadId, turnId, this.upstreamProcessPid ?? this.process?.pid)
+        } else {
+          if (this.activeTurns.get(nThreadId) === turnId) {
+            this.activeTurns.delete(nThreadId)
+            this.capturedItemsByThreadId.delete(nThreadId)
+          }
+          this.runtimeTurns.finish(nThreadId, turnId)
+        }
+      }
       this.invalidateLiveStateCache(nThreadId)
-      this.threadTurnPageReadCacheByThreadId.delete(nThreadId)
     }
     for (const listener of this.notificationListeners) {
       listener(notification)
@@ -4110,68 +5023,64 @@ class AppServerProcess {
     return ''
   }
 
-  private recordStreamEvent(notification: { method: string; params: unknown }): void {
-    const threadId = this.extractThreadIdFromParams(notification.params)
+  private recordStreamEvent(notification: { method: string; params: unknown }, threadId: string): void {
     if (!threadId) return
+    const bytes = Buffer.byteLength(JSON.stringify(notification))
+    if (bytes > STREAM_EVENT_BYTES_LIMIT) return
     const frame: StreamEventFrame = {
       method: notification.method,
       params: notification.params,
       atIso: new Date().toISOString(),
     }
-    let buffer = this.streamEventsByThreadId.get(threadId)
-    if (!buffer) {
-      buffer = []
-      this.streamEventsByThreadId.set(threadId, buffer)
+    const buffer = this.streamEventsByThreadId.get(threadId) ?? { frames: [], bytes: 0 }
+    buffer.frames.push({ frame, bytes })
+    buffer.bytes += bytes
+    while (buffer.frames.length > STREAM_EVENT_BUFFER_LIMIT || buffer.bytes > STREAM_EVENT_BYTES_LIMIT) {
+      buffer.bytes -= buffer.frames.shift()?.bytes ?? 0
     }
-    buffer.push(frame)
-    if (buffer.length > STREAM_EVENT_BUFFER_LIMIT) {
-      buffer.splice(0, buffer.length - STREAM_EVENT_BUFFER_LIMIT)
-    }
+    rememberThreadValue(this.streamEventsByThreadId, threadId, buffer)
   }
 
   getStreamEvents(threadId: string, limit: number): StreamEventFrame[] {
     const buffer = this.streamEventsByThreadId.get(threadId)
-    if (!buffer || buffer.length === 0) return []
-    return buffer.slice(-limit)
+    return buffer?.frames.slice(-limit).map(({ frame }) => frame) ?? []
   }
 
   storeThreadReadSnapshot(threadId: string, snapshot: unknown): void {
-    this.lastThreadReadSnapshotByThreadId.set(threadId, snapshot)
-    this.threadTurnPageReadCacheByThreadId.delete(threadId)
+    if (Buffer.byteLength(JSON.stringify(snapshot) ?? '') <= STREAM_EVENT_BYTES_LIMIT) {
+      rememberThreadValue(this.lastThreadReadSnapshotByThreadId, threadId, snapshot)
+    } else {
+      this.lastThreadReadSnapshotByThreadId.delete(threadId)
+    }
   }
 
   getLastThreadReadSnapshot(threadId: string): unknown | null {
     return this.lastThreadReadSnapshotByThreadId.get(threadId) ?? null
   }
 
-  async readThreadForTurnPage(threadId: string): Promise<unknown> {
-    const now = Date.now()
-    const cached = this.threadTurnPageReadCacheByThreadId.get(threadId)
-    if (cached && cached.expiresAt > now) return cached.result
-    if (cached) this.threadTurnPageReadCacheByThreadId.delete(threadId)
-
-    const pending = this.threadTurnPageReadPromiseByThreadId.get(threadId)
-    if (pending) return pending
-
-    const promise = this.rpc('thread/read', {
-      threadId,
-      includeTurns: true,
-    }).then((result) => {
-      this.threadTurnPageReadCacheByThreadId.set(threadId, {
-        result,
-        expiresAt: Date.now() + THREAD_TURN_PAGE_READ_CACHE_TTL_MS,
-      })
-      return result
-    }).finally(() => {
-      this.threadTurnPageReadPromiseByThreadId.delete(threadId)
+  async readThreadTurnPage(threadId: string, limit: number, beforeTurnId = '', mode: 'review' | 'read' | '' = ''): Promise<unknown> {
+    const page = await this.historyReader.readPage(threadId, limit, beforeTurnId, mode === 'review')
+    const recovered = await mergeSessionRuntimeOnly(page, this.runtimeTurns)
+    const withSkills = await mergeSessionSkillInputsIntoThreadResult(recovered, this.runtimeTurns, {
+      includeTokenUsage: !beforeTurnId && !mode,
     })
+    const visible = beforeTurnId || mode === 'review' ? withSkills : this.withActiveToolItems(threadId, withSkills)
+    return projectThreadToolItems(visible)
+  }
 
-    this.threadTurnPageReadPromiseByThreadId.set(threadId, promise)
-    return promise
+  async readThreadItems(threadId: string, turnId: string, itemIds: string[], deferImages = true): Promise<unknown> {
+    if (!threadId || !turnId || itemIds.length === 0) return { threadId, data: [] }
+    return this.historyReader.readItems(threadId, turnId, itemIds.filter(Boolean), deferImages)
+  }
+
+  readThreadTurnChanges(threadId: string, turnId: string, afterItemId: string, refreshItemIds: string[]) {
+    return this.historyReader.readTurnChanges(threadId, turnId, afterItemId, refreshItemIds)
   }
 
   cacheLiveState(threadId: string, data: unknown, turnCount: number, sessionSize: number): void {
-    this.liveStateCache.set(threadId, { data, turnCount, sessionSize })
+    if (Buffer.byteLength(JSON.stringify(data) ?? '') <= STREAM_EVENT_BYTES_LIMIT) {
+      rememberThreadValue(this.liveStateCache, threadId, { data, turnCount, sessionSize })
+    }
   }
 
   getCachedLiveState(threadId: string, turnCount: number, sessionSize: number): unknown | null {
@@ -4185,131 +5094,113 @@ class AppServerProcess {
     this.liveStateCache.delete(threadId)
   }
 
-  clearDeletedThreadState(threadId: string): void {
+  clearThreadHistoryCache(threadId: string): void {
+    this.keeperTextHandoff?.forget(threadId)
     this.lastThreadReadSnapshotByThreadId.delete(threadId)
-    this.threadTurnPageReadCacheByThreadId.delete(threadId)
-    this.threadTurnPageReadPromiseByThreadId.delete(threadId)
+    this.historyReader.invalidate(threadId)
+    this.toolNotificationPreview.clear(threadId)
     this.capturedItemsByThreadId.delete(threadId)
     this.liveStateCache.delete(threadId)
     this.streamEventsByThreadId.delete(threadId)
   }
 
-  private captureItemFromNotification(notification: { method: string; params: unknown }): void {
-    if (notification.method !== 'item/started' && notification.method !== 'item/completed') return
-
+  private captureItemFromNotification(notification: { method: string; params: unknown }, threadId: string): void {
     const params = asRecord(notification.params)
     if (!params) return
-    const item = asRecord(params.item)
+    if (endsContextCompaction(notification.method, params)) {
+      const items = this.capturedItemsByThreadId.get(threadId)
+      if (!items) return
+      const turnId = params.turnId ?? params.turn_id ?? asRecord(params.turn)?.id
+      for (const [id, captured] of items) {
+        if (turnId && turnId !== captured.turnId) continue
+        if (captured.data.type === 'contextCompaction'
+          || (captured.data.type === 'imageGeneration' && notification.method !== 'thread/compacted')) items.delete(id)
+      }
+      return
+    }
+    if (notification.method !== 'item/started' && notification.method !== 'item/completed') return
+    const rawItem = asRecord(params.item)
+    const isCompleted = notification.method === 'item/completed'
+    const isGeneration = rawItem?.type === 'imageGeneration' || rawItem?.type === 'image_generation'
+      || (rawItem?.type === 'imageView' && rawItem.generatedImage === true)
+    const markerOnly = isGeneration || rawItem?.type === 'contextCompaction'
+    const item = markerOnly && !isCompleted
+      ? activeToolDescription(rawItem, params.startedAtMs) : rawItem
     if (!item) return
-    const itemType = typeof item.type === 'string' ? item.type : ''
-    if (!MERGEABLE_ITEM_TYPES.has(itemType)) return
+    const itemType = isGeneration ? 'imageGeneration' : typeof item.type === 'string' ? item.type : ''
+    const anchorOnly = itemType === 'agentMessage' || itemType === 'userMessage'
+    if (!anchorOnly && !MERGEABLE_ITEM_TYPES.has(itemType)) return
 
     const itemId = typeof item.id === 'string' ? item.id : ''
-    if (!itemId) return
-
-    const threadId = this.extractThreadIdFromParams(params)
-    if (!threadId) return
+    if (!itemId || (anchorOnly && itemId.length > 256)) return
 
     const turnId =
       (typeof params.turnId === 'string' ? params.turnId : '') ||
       (typeof params.turn_id === 'string' ? params.turn_id : '')
-    if (!turnId) return
+    if (!turnId || this.activeTurns.get(threadId) !== turnId) return
 
-    let threadItems = this.capturedItemsByThreadId.get(threadId)
-    if (!threadItems) {
-      threadItems = new Map()
-      this.capturedItemsByThreadId.set(threadId, threadItems)
-    }
-
-    const isCompleted = notification.method === 'item/completed'
-    const existing = threadItems.get(itemId)
-
-    if (existing && existing.completed && !isCompleted) return
-
-    threadItems.set(itemId, {
-      id: itemId,
-      type: itemType,
-      turnId,
-      data: item as Record<string, unknown>,
-      completed: isCompleted,
-    })
-  }
-
-  mergeItemsIntoTurns(threadId: string, turns: unknown[]): unknown[] {
-    const capturedMap = this.capturedItemsByThreadId.get(threadId)
-    if (!capturedMap || capturedMap.size === 0) return turns
-
-    const itemsByTurnId = new Map<string, CapturedItem[]>()
-    for (const captured of capturedMap.values()) {
-      let group = itemsByTurnId.get(captured.turnId)
-      if (!group) {
-        group = []
-        itemsByTurnId.set(captured.turnId, group)
-      }
-      group.push(captured)
-    }
-
-    return turns.map((turn) => {
-      const turnRecord = asRecord(turn)
-      if (!turnRecord) return turn
-      const turnId = typeof turnRecord.id === 'string' ? turnRecord.id : ''
-      if (!turnId) return turn
-
-      const captured = itemsByTurnId.get(turnId)
-      if (!captured || captured.length === 0) return turn
-
-      const existingItems = Array.isArray(turnRecord.items) ? (turnRecord.items as Record<string, unknown>[]) : []
-      const existingIds = new Set(existingItems.map((it) => (typeof it.id === 'string' ? it.id : '')).filter(Boolean))
-
-      const newItems = captured
-        .filter((c) => !existingIds.has(c.id))
-        .map((c) => c.data)
-
-      if (newItems.length === 0) return turn
-
-      return {
-        ...turnRecord,
-        items: [...existingItems, ...newItems],
-      }
-    })
-  }
-
-  private sendServerRequestReply(requestId: number, reply: ServerRequestReply): void {
-    if (reply.error) {
-      this.sendLine({
-        jsonrpc: '2.0',
-        id: requestId,
-        error: reply.error,
-      })
+    if (isCompleted && markerOnly) {
+      this.capturedItemsByThreadId.get(threadId)?.delete(itemId)
       return
     }
+    const threadItems = this.capturedItemsByThreadId.get(threadId) ?? new Map<string, CapturedItem>()
+    const existing = threadItems.get(itemId)
+    if (existing && existing.completed && !isCompleted) return
+    // Keep only the identity of messages: text and uploads belong to history.
+    const data = anchorOnly ? { type: itemType, id: itemId } : item
+    if (!anchorOnly && Buffer.byteLength(JSON.stringify(data)) > CAPTURED_ITEM_BYTES_LIMIT) {
+      if (isCompleted) threadItems.delete(itemId)
+      return
+    }
+    const captured = { turnId, data, completed: isCompleted }
+    // Updating a Map entry preserves the position of its first item/started.
+    if (existing) threadItems.set(itemId, captured)
+    else rememberThreadValue(threadItems, itemId, captured, CAPTURED_ITEM_LIMIT)
+    rememberThreadValue(this.capturedItemsByThreadId, threadId, threadItems)
+  }
 
-    this.sendLine({
+  withActiveToolItems(threadId: string, page: unknown): unknown {
+    return mergeActiveToolItems(page, this.activeTurns.get(threadId), this.capturedItemsByThreadId.get(threadId)?.values())
+  }
+
+  private async sendServerRequestReply(requestId: number, reply: ServerRequestReply): Promise<void> {
+    const response = {
       jsonrpc: '2.0',
       id: requestId,
-      result: reply.result ?? {},
+      ...(reply.error ? { error: reply.error } : { result: reply.result ?? {} }),
+    }
+    if (this.usesKeeper) {
+      await this.sendKeeperCommand('reply', { reply: response })
+      return
+    }
+    const proc = this.process
+    if (!proc) throw new Error('codex app-server is not running')
+    await new Promise<void>((resolve, reject) => {
+      proc.stdin.write(JSON.stringify(response) + '\n', (error) => error ? reject(error) : resolve())
     })
   }
 
-  private resolvePendingServerRequest(requestId: number, reply: ServerRequestReply): void {
-    const pendingRequest = this.pendingServerRequests.get(requestId)
-    if (!pendingRequest) {
-      throw new Error(`No pending server request found for id ${String(requestId)}`)
+  private async resolvePendingServerRequest(requestId: number, reply: ServerRequestReply): Promise<void> {
+    const request = this.pendingServerRequests.get(requestId)
+    if (!request) throw new Error('No pending server request found for id ' + String(requestId))
+    const params = asRecord(request.params)
+    const offered = params?.availableDecisions
+    if (params?.kind === 'humanCommand' || Array.isArray(offered)) {
+      const decision = asRecord(reply.result)?.decision
+      const humanDecision = decision === 'accept' || decision === 'decline' || decision === 'cancel'
+      if (decision === undefined || (params?.kind === 'humanCommand' && !humanDecision)
+        || (Array.isArray(offered) && !offered.some((offer) => isDeepStrictEqual(offer, decision)))) {
+        throw new InvalidRpcParams('Codex did not offer that decision for this approval.')
+      }
     }
-    this.pendingServerRequests.delete(requestId)
-
-    this.sendServerRequestReply(requestId, reply)
-    const requestParams = asRecord(pendingRequest.params)
-    const threadId =
-      typeof requestParams?.threadId === 'string' && requestParams.threadId.length > 0
-        ? requestParams.threadId
-        : ''
+    await this.sendServerRequestReply(requestId, reply)
+    if (this.pendingServerRequests.get(requestId) !== request) return
     this.emitNotification({
       method: 'server/request/resolved',
       params: {
         id: requestId,
-        method: pendingRequest.method,
-        threadId,
+        method: request.method,
+        threadId: this.extractThreadIdFromParams(request.params),
         mode: 'manual',
         resolvedAtIso: new Date().toISOString(),
       },
@@ -4326,31 +5217,30 @@ class AppServerProcess {
   }
 
   private async handleChatgptAuthTokensRefreshRequest(requestId: number, params: unknown): Promise<void> {
+    const proc = this.process
     const requestParams = asRecord(params)
     const previousAccountId = readNonEmptyString(requestParams?.previousAccountId ?? requestParams?.previous_account_id)
+    let reply: ServerRequestReply
     try {
       const result = await this.refreshChatgptAuthTokens({
         reason: readNonEmptyString(requestParams?.reason) || undefined,
         previousAccountId: previousAccountId || undefined,
       })
-      this.sendServerRequestReply(requestId, { result })
-      this.emitNotification({
-        method: 'server/request/resolved',
-        params: {
-          id: requestId,
-          method: 'account/chatgptAuthTokens/refresh',
-          mode: 'automatic',
-          resolvedAtIso: new Date().toISOString(),
-        },
-      })
+      reply = { result }
     } catch (error) {
-      this.sendServerRequestReply(requestId, {
+      reply = {
         error: {
           code: -32001,
           message: getErrorMessage(error, 'Failed to refresh ChatGPT auth tokens'),
         },
-      })
+      }
     }
+    if (this.process !== proc) return
+    try { await this.sendServerRequestReply(requestId, reply) } catch { return }
+    this.emitNotification({
+      method: 'server/request/resolved',
+      params: { id: requestId, method: 'account/chatgptAuthTokens/refresh', mode: 'automatic', resolvedAtIso: new Date().toISOString() },
+    })
   }
 
   private handleServerRequest(requestId: number, method: string, params: unknown): void {
@@ -4364,6 +5254,10 @@ class AppServerProcess {
       method,
       params,
       receivedAtIso: new Date().toISOString(),
+      runtimeId: this.runtimeId,
+      ...(method === 'item/commandExecution/requestApproval' && asRecord(params)?.kind === 'humanCommand'
+        ? { requiredHumanApproval: true }
+        : {}),
     }
     this.pendingServerRequests.set(requestId, pendingRequest)
 
@@ -4374,11 +5268,11 @@ class AppServerProcess {
   }
 
   private async call(method: string, params: unknown): Promise<unknown> {
-    this.start()
+    if (!this.process) throw new Error('codex app-server is not running')
     const id = this.nextId++
 
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject })
+      this.pending.set(id, { method, resolve, reject })
 
       this.sendLine({
         jsonrpc: '2.0',
@@ -4400,12 +5294,15 @@ class AppServerProcess {
     if (!this.clientInfo) {
       throw new Error('Codex app-server client info is unavailable')
     }
+    const proc = this.process
     this.initializePromise = this.call('initialize', {
       clientInfo: this.clientInfo,
       capabilities: {
         experimentalApi: true,
+        requiredHumanApproval: true,
       },
     }).then((result) => {
+      if (this.process !== proc) throw new Error('codex app-server stopped')
       this.upstreamUserAgent = readNonEmptyString(asRecord(result)?.userAgent) || null
       this.sendLine({
         jsonrpc: '2.0',
@@ -4413,27 +5310,72 @@ class AppServerProcess {
       })
       this.initialized = true
     }).finally(() => {
-      this.initializePromise = null
+      if (this.process === proc) this.initializePromise = null
     })
 
     await this.initializePromise
   }
 
   async rpc(method: string, params: unknown): Promise<unknown> {
-    await this.ensureInitialized()
+    await this.initializeForRecovery()
+    if (this.restarting) await this.restarting
     return this.call(method, params)
   }
 
   async getUpstreamUserAgent(): Promise<string> {
-    await this.ensureInitialized()
+    await this.initializeForRecovery()
     const headers = createCodexUpstreamIdentityHeaders(this.upstreamUserAgent ?? '')
     return headers['User-Agent']
   }
 
-  async restart(): Promise<void> {
-    this.dispose()
-    this.clearRuntimeCaches()
+  async initializeForRecovery(): Promise<void> {
+    while (this.restarting) await this.restarting
     await this.ensureInitialized()
+  }
+
+  private assertIdle(): void {
+    if (this.activeTurns.size > 0 || this.pendingServerRequests.size > 0 || this.pending.size > 0
+      || this.keeperAcks.size > 0 || this.chatgptAuthRefreshPromise) {
+      throw new Error(CODEX_RESTART_BUSY_MESSAGE)
+    }
+  }
+
+  async assertCanRestart(): Promise<void> {
+    if (this.restarting) throw new Error(CODEX_RESTART_BUSY_MESSAGE)
+    await this.ensureInitialized()
+    if (this.restarting) throw new Error(CODEX_RESTART_BUSY_MESSAGE)
+    this.assertIdle()
+  }
+
+  private async stopIdleRuntime(): Promise<void> {
+    this.assertIdle()
+    if (this.usesKeeper && this.process) await this.sendKeeperCommand('restart')
+    this.dispose()
+  }
+
+  async restart(changeAuth?: () => Promise<void>, change?: AccountChange): Promise<void> {
+    if (this.restarting) throw new Error(CODEX_RESTART_BUSY_MESSAGE)
+    this.restarting = (async () => {
+      await this.ensureInitialized()
+      await this.stopIdleRuntime()
+      try {
+        await changeAuth?.()
+        try {
+          await this.ensureInitialized()
+          await change?.validate({ rpc: (method, params) => this.call(method, params) })
+        } catch (error) {
+          if (change) {
+            await this.stopIdleRuntime()
+            await change.rollback()
+            await this.ensureInitialized()
+          }
+          throw error
+        }
+      } finally {
+        if (this.initialized) this.emitNotification({ method: 'codes/appServer/restarted', params: { restartedAtIso: new Date().toISOString(), runtimeId: this.runtimeId } })
+      }
+    })().finally(() => { this.restarting = null })
+    return this.restarting
   }
 
   onNotification(listener: (value: { method: string; params: unknown }) => void): () => void {
@@ -4444,16 +5386,19 @@ class AppServerProcess {
   }
 
   async respondToServerRequest(payload: unknown): Promise<void> {
-    await this.ensureInitialized()
+    await this.initializeForRecovery()
 
     const body = asRecord(payload)
     if (!body) {
-      throw new Error('Invalid response payload: expected object')
+      throw new InvalidRpcParams('Invalid response payload: expected object')
     }
 
     const id = body.id
     if (typeof id !== 'number' || !Number.isInteger(id)) {
-      throw new Error('Invalid response payload: "id" must be an integer')
+      throw new InvalidRpcParams('Invalid response payload: "id" must be an integer')
+    }
+    if (body.runtimeId !== undefined && body.runtimeId !== this.runtimeId) {
+      throw new Error('This approval belongs to an earlier Codex runtime.')
     }
 
     const rawError = asRecord(body.error)
@@ -4464,48 +5409,62 @@ class AppServerProcess {
       const code = typeof rawError.code === 'number' && Number.isFinite(rawError.code)
         ? Math.trunc(rawError.code)
         : -32000
-      this.resolvePendingServerRequest(id, { error: { code, message } })
+      await this.resolvePendingServerRequest(id, { error: { code, message } })
       return
     }
 
     if (!('result' in body)) {
-      throw new Error('Invalid response payload: expected "result" or "error"')
+      throw new InvalidRpcParams('Invalid response payload: expected "result" or "error"')
     }
 
-    this.resolvePendingServerRequest(id, { result: body.result })
+    await this.resolvePendingServerRequest(id, { result: body.result })
   }
 
-  listPendingServerRequests(): PendingServerRequest[] {
+  async listPendingServerRequests(): Promise<PendingServerRequest[]> {
+    await this.initializeForRecovery()
     return Array.from(this.pendingServerRequests.values())
   }
 
   private clearRuntimeCaches(): void {
+    if (this.keeperTextHandoff) this.keeperTextHandoff = new KeeperTextHandoff()
     this.streamEventsByThreadId.clear()
     this.lastThreadReadSnapshotByThreadId.clear()
-    this.threadTurnPageReadCacheByThreadId.clear()
-    this.threadTurnPageReadPromiseByThreadId.clear()
+    this.toolNotificationPreview.clear()
     this.capturedItemsByThreadId.clear()
     this.liveStateCache.clear()
+    this.historyReader.invalidate()
   }
 
-  dispose(): void {
-    if (!this.process) return
-
-    const proc = this.process
-    this.stopping = true
+  private resetProcess(failure: Error): void {
+    if (!this.usesKeeper) this.runtimeId = randomUUID()
     this.process = null
+    this.upstreamProcessPid = null
     this.clientInfo = null
     this.upstreamUserAgent = null
     this.initialized = false
     this.initializePromise = null
     this.readBuffer = ''
 
-    const failure = new Error('codex app-server stopped')
+    for (const ack of this.keeperAcks.values()) ack.reject(failure)
+    this.keeperAcks.clear()
     for (const request of this.pending.values()) {
-      request.reject(failure)
+      request.reject(request.method === 'turn/start' || request.method === 'turn/steer'
+        ? new TurnReceiptLost(failure.message, { cause: failure })
+        : failure)
     }
     this.pending.clear()
-    this.pendingServerRequests.clear()
+    if (!this.usesKeeper) {
+      this.pendingServerRequests.clear()
+      this.activeTurns.clear()
+      this.clearRuntimeCaches()
+    }
+  }
+
+  dispose(): void {
+    if (!this.process) return
+
+    const proc = this.process
+    this.resetProcess(new Error('codex app-server stopped'))
 
     try {
       proc.stdin.end()
@@ -4520,7 +5479,7 @@ class AppServerProcess {
     }
 
     const forceKillTimer = setTimeout(() => {
-      if (!proc.killed) {
+      if (proc.exitCode === null && proc.signalCode === null) {
         try {
           proc.kill('SIGKILL')
         } catch {
@@ -4533,35 +5492,61 @@ class AppServerProcess {
 }
 
 export class BackendQueueProcessor {
-  private readonly processingThreadIds = new Set<string>()
-  private readonly queueDrainTimersByThreadId = new Map<string, ReturnType<typeof setTimeout>>()
-  private readonly queueDrainDueAtByThreadId = new Map<string, number>()
+  private readonly drains = new Map<string, { pending: boolean; cancelled: boolean }>()
+  private readonly steering = new Map<string, { pending: boolean; cancelled: boolean }>()
+  private readonly timers = new Map<string, { timer: ReturnType<typeof setTimeout>; dueAt: number }>()
+  private readonly waiting = new Set<string>()
+  private readonly waitingForExternal = new Set<string>()
+  private stopExternalActivity: (() => void) | null = null
   private readonly unsubscribe: () => void
+  private readonly unsubscribeQueue: () => void
+  private disposed = false
 
   constructor(private readonly appServer: AppServerProcess) {
+    this.unsubscribeQueue = subscribeThreadQueueChanges((threadId, queue) => {
+      if (!queue.length) this.clearWait(threadId)
+    })
     this.unsubscribe = appServer.onNotification((notification) => {
-      if (!isTurnCompletedNotification(notification)) return
+      if (notification.method === 'codes/appServer/restarted') {
+        void this.scheduleAllQueuedThreads(1000)
+        return
+      }
+      if (notification.method === 'codes/appServer/exited') {
+        for (const threadId of this.waiting) {
+          if (!this.drains.has(threadId)) this.scheduleThreadQueueDrain(threadId, 1000)
+        }
+        return
+      }
+      if (!isTurnCompletedNotification(notification) && notification.method !== 'thread/status/changed') return
       const threadId = extractThreadIdFromNotificationParams(notification.params)
-      if (!threadId) return
-      void this.processThreadQueue(threadId)
+      if (notification.method === 'thread/status/changed') {
+        if (!this.waiting.has(threadId) && !this.steering.has(threadId)) return
+        const status = asRecord(notification.params)?.status
+        if (isThreadRecordInProgress({ status })) return
+      }
+      this.scheduleThreadQueueDrain(threadId)
     })
     void this.scheduleAllQueuedThreads(1000)
   }
 
   dispose(): void {
+    this.disposed = true
     this.unsubscribe()
-    for (const timer of this.queueDrainTimersByThreadId.values()) {
-      clearTimeout(timer)
-    }
-    this.queueDrainTimersByThreadId.clear()
-    this.queueDrainDueAtByThreadId.clear()
-    this.processingThreadIds.clear()
+    this.unsubscribeQueue()
+    this.stopExternalActivity?.()
+    this.stopExternalActivity = null
+    for (const { timer } of this.timers.values()) clearTimeout(timer)
+    this.timers.clear()
+    this.waiting.clear()
+    this.waitingForExternal.clear()
   }
 
   async scheduleAllQueuedThreads(delayMs = 0): Promise<void> {
     try {
+      const recovering = delayMs ? new Set(this.drains.keys()) : null
       const state = await readThreadQueueState()
       for (const threadId of Object.keys(state)) {
+        if (recovering && (recovering.has(threadId) || this.drains.has(threadId))) continue
         this.scheduleThreadQueueDrain(threadId, delayMs)
       }
     } catch {
@@ -4569,63 +5554,162 @@ export class BackendQueueProcessor {
     }
   }
 
-  scheduleThreadQueueDrain(threadId: string, delayMs = 5000): void {
-    if (!threadId) return
-    const normalizedDelayMs = Math.max(0, delayMs)
-    const nextDueAt = Date.now() + normalizedDelayMs
-    const existingDueAt = this.queueDrainDueAtByThreadId.get(threadId)
-    const existingTimer = this.queueDrainTimersByThreadId.get(threadId)
-    if (existingTimer) {
-      if (existingDueAt !== undefined && existingDueAt <= nextDueAt) return
-      clearTimeout(existingTimer)
-      this.queueDrainTimersByThreadId.delete(threadId)
-      this.queueDrainDueAtByThreadId.delete(threadId)
+  scheduleThreadQueueDrain(threadId: string, delayMs = 0, retry = false): void {
+    if (!threadId || this.disposed) return
+    const steer = this.steering.get(threadId)
+    if (steer) {
+      steer.pending = true
+      return
     }
+    const dueAt = Date.now() + Math.max(0, delayMs)
+    const existing = this.timers.get(threadId)
+    if (existing && existing.dueAt <= dueAt) return
+    if (existing) clearTimeout(existing.timer)
     const timer = setTimeout(() => {
-      this.queueDrainTimersByThreadId.delete(threadId)
-      this.queueDrainDueAtByThreadId.delete(threadId)
-      void this.processThreadQueue(threadId)
-    }, normalizedDelayMs)
+      this.timers.delete(threadId)
+      if (retry) void this.processThreadQueue(threadId, true)
+      else void this.processThreadQueue(threadId)
+    }, delayMs)
     timer.unref?.()
-    this.queueDrainTimersByThreadId.set(threadId, timer)
-    this.queueDrainDueAtByThreadId.set(threadId, nextDueAt)
+    this.timers.set(threadId, { timer, dueAt })
+  }
+
+  private clearWait(threadId: string): void {
+    const scheduled = this.timers.get(threadId)
+    if (scheduled) clearTimeout(scheduled.timer)
+    this.timers.delete(threadId)
+    this.waiting.delete(threadId)
+    if (this.waitingForExternal.delete(threadId) && !this.waitingForExternal.size) {
+      this.stopExternalActivity?.()
+      this.stopExternalActivity = null
+    }
   }
 
   cancelThread(threadId: string): void {
-    const timer = this.queueDrainTimersByThreadId.get(threadId)
-    if (timer) clearTimeout(timer)
-    this.queueDrainTimersByThreadId.delete(threadId)
-    this.queueDrainDueAtByThreadId.delete(threadId)
-    this.processingThreadIds.delete(threadId)
+    this.clearWait(threadId)
+    const drain = this.drains.get(threadId)
+    if (drain) drain.cancelled = true
+    const steer = this.steering.get(threadId)
+    if (steer) steer.cancelled = true
   }
 
-  async processThreadQueue(threadId: string): Promise<void> {
-    if (this.processingThreadIds.has(threadId)) return
-    this.processingThreadIds.add(threadId)
+  async addQueuedMessage(params: unknown): Promise<{ ok: true }> {
+    const body = asRecord(params)
+    const threadId = readNonEmptyString(body?.threadId).trim()
+    const message = normalizeStoredQueuedMessage(body?.message)
+    const index = body?.index
+    if (!threadId || !message || !(message.text.trim() || message.imageUrls.length || message.fileAttachments.length)) {
+      throw new InvalidRpcParams('Expected threadId and a non-empty message with an id')
+    }
+    if (index !== undefined && (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0)) {
+      throw new InvalidRpcParams('Expected a non-negative queue index')
+    }
+    if (this.disposed) throw new QueueConflict('Queue cancelled')
+    await appendThreadQueuedMessage(threadId, message, index)
+    this.scheduleThreadQueueDrain(threadId)
+    return { ok: true }
+  }
+
+  async reorderQueuedMessage(params: unknown): Promise<{ ok: true }> {
+    const body = asRecord(params)
+    const threadId = readNonEmptyString(body?.threadId).trim()
+    const queueId = readNonEmptyString(body?.queueId).trim()
+    const targetId = readNonEmptyString(body?.targetId).trim()
+    if (!threadId || !queueId || !targetId) throw new InvalidRpcParams('Expected threadId, queueId and targetId')
+    if (this.disposed) throw new QueueConflict('Queue cancelled')
+    await withThreadQueueStateUpdate((state) => {
+      const queue = [...(state[threadId] ?? [])]
+      const from = queue.findIndex(item => item.id === queueId)
+      const to = queue.findIndex(item => item.id === targetId)
+      if (from < 0 || to < 0) throw new QueueConflict('Message is no longer queued')
+      if (from === to) return { nextState: state, result: undefined }
+      const [moved] = queue.splice(from, 1)
+      queue.splice(to, 0, moved)
+      return { nextState: { ...state, [threadId]: queue }, result: undefined }
+    })
+    return { ok: true }
+  }
+
+  async removeQueuedMessage(params: unknown): Promise<{ message: StoredQueuedMessage; index: number }> {
+    const body = asRecord(params)
+    const threadId = readNonEmptyString(body?.threadId).trim()
+    const queueId = readNonEmptyString(body?.queueId).trim()
+    if (!threadId || !queueId) throw new InvalidRpcParams('Expected threadId and queueId')
+    if (this.disposed) throw new QueueConflict('Queue cancelled')
+    // Deletion, moving back to the composer, steering and draining compete for
+    // the same stored item. Return its contents only after the claim commits.
+    const turn = await this.claimQueuedTurn(threadId, queueId)
+    if (!turn) throw new QueueConflict('Message is no longer queued')
+    return { message: turn.message, index: turn.index }
+  }
+
+  async steerQueuedMessage(params: unknown): Promise<unknown> {
+    const body = asRecord(params)
+    const threadId = readNonEmptyString(body?.threadId).trim()
+    const queueId = readNonEmptyString(body?.queueId).trim()
+    const expectedTurnId = readNonEmptyString(body?.expectedTurnId).trim()
+    const clientUserMessageId = readNonEmptyString(body?.clientUserMessageId).trim()
+    const input = body?.input
+    if (!threadId || !queueId || !expectedTurnId || !Array.isArray(input) || !input.length) {
+      throw new InvalidRpcParams('Expected threadId, queueId, expectedTurnId and non-empty input')
+    }
+    if (this.disposed || this.steering.has(threadId)) throw new QueueConflict('Queued steer already in progress')
+    // Claiming the last queued message clears its timer. Preserve an earlier
+    // completion edge in case Codex rejects the steer and we restore it.
+    const steer = { pending: this.timers.has(threadId) || this.drains.has(threadId), cancelled: false }
+    this.steering.set(threadId, steer)
     try {
-      const canStart = await this.canStartQueuedTurn(threadId)
-      if (!canStart) {
-        if (await this.hasQueuedTurns(threadId)) {
-          this.scheduleThreadQueueDrain(threadId)
+      const turn = await this.claimQueuedTurn(threadId, queueId)
+      if (!turn) throw new QueueConflict('Message is no longer queued')
+      try {
+        if (steer.cancelled || this.disposed) throw new QueueConflict('Queue cancelled')
+        return await this.appServer.rpc('turn/steer', {
+          threadId, expectedTurnId, input,
+          ...(clientUserMessageId ? { clientUserMessageId } : {}),
+        })
+      } catch (error) {
+        if (!steer.cancelled && !(error instanceof TurnReceiptLost)) {
+          await this.restoreQueuedTurn(turn)
+          if (!this.disposed) this.waiting.add(threadId)
         }
-        return
+        throw error
       }
-      const next = await this.popNextQueuedTurn(threadId)
+    } finally {
+      this.steering.delete(threadId)
+      if (steer.pending && !steer.cancelled) this.scheduleThreadQueueDrain(threadId)
+    }
+  }
+
+  async processThreadQueue(threadId: string, retry = false): Promise<void> {
+    if (!threadId || this.disposed) return
+    const running = this.steering.get(threadId) ?? this.drains.get(threadId)
+    if (running) {
+      running.pending = true
+      return
+    }
+    const drain = { pending: false, cancelled: false }
+    this.drains.set(threadId, drain)
+    this.clearWait(threadId)
+    try {
+      if (!(await this.hasQueuedTurns(threadId)) || drain.cancelled || this.disposed) return
+      this.waiting.add(threadId)
+      if (!(await this.canStartQueuedTurn(threadId)) || drain.cancelled || this.disposed) return
+      this.clearWait(threadId)
+      const next = await this.claimQueuedTurn(threadId)
       if (!next) return
       try {
-        await this.startQueuedTurn(next)
-        if (await this.hasQueuedTurns(threadId)) {
-          this.scheduleThreadQueueDrain(threadId)
-        }
-      } catch {
-        await this.restoreQueuedTurn(next)
-        this.scheduleThreadQueueDrain(threadId)
+        await this.startQueuedTurn(next, drain)
+      } catch (error) {
+        if (error instanceof TurnReceiptLost) return
+        if (!drain.cancelled) await this.restoreQueuedTurn(next)
+        throw error
       }
+      if (await this.hasQueuedTurns(threadId) && !drain.cancelled && !this.disposed) this.waiting.add(threadId)
     } catch {
-      // Queue processing is best-effort. Keep the bridge alive if app-server is unavailable.
-      this.scheduleThreadQueueDrain(threadId)
+      if (!retry && !drain.cancelled) this.scheduleThreadQueueDrain(threadId, 1000, true)
     } finally {
-      this.processingThreadIds.delete(threadId)
+      this.drains.delete(threadId)
+      if (drain.pending && !drain.cancelled) this.scheduleThreadQueueDrain(threadId)
     }
   }
 
@@ -4636,46 +5720,54 @@ export class BackendQueueProcessor {
   }
 
   private async canStartQueuedTurn(threadId: string): Promise<boolean> {
-    const response = asRecord(await this.appServer.rpc('thread/read', { threadId, includeTurns: true }))
+    const response = asRecord(await this.appServer.rpc('thread/read', { threadId, includeTurns: false }))
     const thread = asRecord(response?.thread)
-    if (!thread) return false
-
+    if (!thread) throw new Error('Missing queued thread state')
+    if (this.disposed || this.drains.get(threadId)?.cancelled) return false
+    if (!this.waiting.has(threadId) || isThreadRecordInProgress(thread)) return false
     const status = asRecord(thread.status)
-    const statusType = readNonEmptyString(status?.type)
-    if (statusType === 'inProgress' || statusType === 'running' || statusType === 'active') return false
-
-    const turns = Array.isArray(thread.turns) ? thread.turns : []
-    return !turns.some((turn) => readNonEmptyString(asRecord(turn)?.status) === 'inProgress')
+    const statusType = readNonEmptyString(status?.type) || readNonEmptyString(thread.status)
+    if (statusType !== 'notLoaded' || !isAbsolute(readNonEmptyString(thread.path))) return true
+    this.waitingForExternal.add(threadId)
+    this.stopExternalActivity ??= this.appServer.onExternalThreadActivity((_method, activity) => {
+      if (activity.status.type !== 'active' && this.waitingForExternal.has(activity.threadId)) {
+        this.scheduleThreadQueueDrain(activity.threadId)
+      }
+    })
+    const result = asRecord(await mergeSessionRuntimeOnly(response, this.appServer.runtimeTurns))
+    return !isThreadRecordInProgress(asRecord(result?.thread))
   }
 
-  private async popNextQueuedTurn(threadId: string): Promise<BackendQueuedTurn | null> {
-    return withThreadQueueStateUpdate((state) => {
-      const queue = state[threadId]
-      if (!queue || queue.length === 0) {
+  private async claimQueuedTurn(threadId: string, queueId?: string): Promise<BackendQueuedTurn | null> {
+    return withThreadQueueStateUpdate((state, claimed) => {
+      // A drain can finish its busy probe just as a user starts steering.
+      // Keep its completion edge until we know whether to restore the head.
+      const steer = this.steering.get(threadId)
+      if (!queueId && steer) {
+        steer.pending = true
         return { nextState: state, result: null }
       }
-
-      const [message, ...rest] = queue
-      const nextState = { ...state }
-      if (rest.length > 0) {
-        nextState[threadId] = rest
-      } else {
-        delete nextState[threadId]
+      const queue = state[threadId]
+      if (!Array.isArray(queue) || !queue.length) return { nextState: state, result: null }
+      const index = queueId ? queue.findIndex(message => message.id === queueId) : 0
+      if (index < 0) return { nextState: state, result: null }
+      const rest = [...queue]
+      const [message] = rest.splice(index, 1)
+      claimed.add(queueEntryKey(threadId, message.id))
+      return {
+        nextState: { ...state, [threadId]: rest },
+        result: { threadId, message, index, nextId: rest[index]?.id },
       }
-      return { nextState, result: { threadId, message } }
     })
   }
 
   private async restoreQueuedTurn(turn: BackendQueuedTurn): Promise<void> {
-    await withThreadQueueStateUpdate((state) => {
-      const queue = state[turn.threadId] ?? []
-      return {
-        nextState: {
-          ...state,
-          [turn.threadId]: [turn.message, ...queue],
-        },
-        result: undefined,
-      }
+    await withThreadQueueStateUpdate((state, claimed) => {
+      const queue = [...(state[turn.threadId] ?? [])]
+      const next = queue.findIndex(message => message.id === turn.nextId)
+      queue.splice(next < 0 ? turn.index : next, 0, turn.message)
+      claimed.delete(queueEntryKey(turn.threadId, turn.message.id))
+      return { nextState: { ...state, [turn.threadId]: queue }, result: undefined }
     })
   }
 
@@ -4755,31 +5847,47 @@ export class BackendQueueProcessor {
     const params: Record<string, unknown> = {
       threadId: turn.threadId,
       input,
+      ...turn.message.permissionOverrides,
     }
     if (dedupedFileAttachments.length > 0) {
       params.attachments = dedupedFileAttachments.map((f) => ({ label: f.label, path: f.path, fsPath: f.fsPath }))
     }
 
-    try {
-      const settings = await this.resolveCollaborationModeSettings(turn.message.collaborationMode)
-      params.collaborationMode = {
-        mode: turn.message.collaborationMode,
-        settings: {
-          model: settings.model,
-          reasoning_effort: settings.reasoningEffort,
-          developer_instructions: null,
-        },
-      }
-    } catch {
-      // Older app-server versions still accept a plain turn/start without collaborationMode.
+    // A queued composer request keeps its submitted model and effort. Automated
+    // messages have no composer selection and use the current configuration.
+    const { modelId, reasoningEffort, collaborationMode, serviceTier } = turn.message
+    const settings = modelId
+      ? { model: modelId, reasoningEffort: reasoningEffort || null }
+      : await this.resolveCollaborationModeSettings(collaborationMode)
+    const effort = reasoningEffort === undefined ? settings.reasoningEffort : reasoningEffort || null
+    if (modelId) params.model = modelId
+    if (serviceTier !== undefined) params.serviceTier = serviceTier
+    if (effort) params.effort = effort
+    params.collaborationMode = {
+      mode: collaborationMode,
+      settings: {
+        model: settings.model,
+        reasoning_effort: effort,
+        developer_instructions: null,
+      },
     }
 
     return params
   }
 
-  private async startQueuedTurn(turn: BackendQueuedTurn): Promise<void> {
-    await this.appServer.rpc('thread/resume', { threadId: turn.threadId })
-    await this.appServer.rpc('turn/start', await this.buildQueuedTurnParams(turn))
+  private async startQueuedTurn(turn: BackendQueuedTurn, drain: { cancelled: boolean }): Promise<void> {
+    if (drain.cancelled || this.disposed) throw new Error('Queue cancelled')
+    await this.appServer.rpc('thread/resume', {
+      threadId: turn.threadId,
+      persistExtendedHistory: true,
+      // Queue draining only needs the live thread state. The browser loads the
+      // visible history through the turn-page endpoint and must not receive a
+      // second full rollout log as part of resume.
+      excludeTurns: true,
+    })
+    const params = await this.buildQueuedTurnParams(turn)
+    if (drain.cancelled || this.disposed) throw new Error('Queue cancelled')
+    await this.appServer.rpc('turn/start', params)
   }
 }
 
@@ -4901,8 +6009,11 @@ class MethodCatalog {
   }
 }
 
-type CodexBridgeMiddleware = ((req: IncomingMessage, res: ServerResponse, next: () => void) => Promise<void>) & {
+export type CodexBridgeMiddleware = ((req: IncomingMessage, res: ServerResponse, next: () => void) => Promise<void>) & {
+  dispatchRpc: (payload: unknown) => Promise<BridgeRpcResponse>
   dispose: () => void
+  closeEventStreams: () => void
+  getRuntimeId: () => string
   subscribeNotifications: (listener: (value: { method: string; params: unknown; atIso: string }) => void) => () => void
 }
 
@@ -4915,13 +6026,17 @@ type BridgeNotification = {
 type SharedBridgeState = {
   version: string
   appServer: AppServerProcess
+  deferredDiffs: DeferredDiffStore
   methodCatalog: MethodCatalog
   telegramBridge: TelegramThreadBridge
   backendQueueProcessor: BackendQueueProcessor
+  activeBridgeCount: number
 }
 
 const SHARED_BRIDGE_KEY = '__codexRemoteSharedBridge__'
-const SHARED_BRIDGE_VERSION = 'experimental-api-v2'
+// Bump when the in-memory bridge session shape changes so a dev server
+// hot-reload disposes any stale session.
+const SHARED_BRIDGE_VERSION = 'experimental-api-v10-turn-changes'
 
 function getSharedBridgeState(): SharedBridgeState {
   const globalScope = globalThis as typeof globalThis & {
@@ -4929,21 +6044,17 @@ function getSharedBridgeState(): SharedBridgeState {
   }
 
   const existing = globalScope[SHARED_BRIDGE_KEY]
-  if (existing) {
-    if (existing.version === SHARED_BRIDGE_VERSION) {
-      return existing
-    }
-    existing.appServer.dispose()
-    existing.backendQueueProcessor?.dispose()
-  }
+  if (existing?.version === SHARED_BRIDGE_VERSION && existing.activeBridgeCount > 0) return existing
 
   const appServer = new AppServerProcess()
   const backendQueueProcessor = new BackendQueueProcessor(appServer)
   const created: SharedBridgeState = {
     version: SHARED_BRIDGE_VERSION,
     appServer,
+    deferredDiffs: new DeferredDiffStore(),
     methodCatalog: new MethodCatalog(),
     backendQueueProcessor,
+    activeBridgeCount: 0,
     telegramBridge: new TelegramThreadBridge(appServer, {
       onChatSeen: (chatId) => {
         void rememberTelegramChatId(chatId).catch(() => {})
@@ -4954,90 +6065,49 @@ function getSharedBridgeState(): SharedBridgeState {
   return created
 }
 
-async function loadAllThreadsForSearch(appServer: AppServerProcess): Promise<ThreadSearchDocument[]> {
-  const threads: Array<{ id: string; title: string; preview: string; thread: Record<string, unknown> }> = []
-  let cursor: string | null = null
-
-  do {
-    const response = asRecord(await appServer.rpc('thread/list', {
-      archived: false,
-      limit: 100,
-      sortKey: 'updated_at',
-      modelProviders: [],
-      cursor,
-    }))
-    const data = Array.isArray(response?.data) ? response.data : []
-    for (const row of data) {
-      const record = asRecord(row)
-      if (!record) continue
-      const id = typeof record?.id === 'string' ? record.id : ''
-      if (!id) continue
-      const title = typeof record?.name === 'string' && record.name.trim().length > 0
-        ? record.name.trim()
-        : (typeof record?.preview === 'string' && record.preview.trim().length > 0 ? record.preview.trim() : 'Untitled thread')
-      const preview = typeof record?.preview === 'string' ? record.preview : ''
-      threads.push({ id, title, preview, thread: record })
+export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
+  const sharedState = getSharedBridgeState()
+  const { appServer, methodCatalog, telegramBridge, backendQueueProcessor, deferredDiffs } = sharedState
+  sharedState.activeBridgeCount += 1
+  let disposed = false
+  const bridgeNotificationListeners = new Set<(value: BridgeNotification) => void>()
+  const diffProjections = new WeakMap<BridgeNotification, BridgeNotification>()
+  const mediaProjections = new WeakMap<BridgeNotification, Promise<BridgeNotification>>()
+  const eventStreams = new Set<() => void>()
+  let eventStreamsClosed = false
+  let stopExternalThreadEvents: (() => void) | null = null
+  const threadSettingsCache = new Map<string, unknown>()
+  const unsubscribeThreadQueueChanges = subscribeThreadQueueChanges((threadId, queue) => {
+    emitBridgeNotification('thread/queue/changed', { threadId, queue })
+  })
+  const unsubscribeAppServer = appServer.onNotification((notification: { method: string; params: unknown }) => {
+    emitBridgeNotification(notification.method, notification.params)
+    if (notification.method === 'codes/appServer/exited' || notification.method === 'codes/appServer/restarted') threadSettingsCache.clear()
+    if (!notification.method.startsWith('thread/')) return
+    const params = asRecord(notification.params)
+    const threadId = readNonEmptyString(params?.threadId)
+    if (!threadId) return
+    if (notification.method === 'thread/deleted') deferredDiffs.clear(threadId)
+    if (notification.method === 'thread/closed' || notification.method === 'thread/deleted'
+      || (notification.method === 'thread/status/changed' && asRecord(params?.status)?.type === 'notLoaded')) {
+      threadSettingsCache.delete(threadId)
+      return
     }
-    cursor = typeof response?.nextCursor === 'string' && response.nextCursor.length > 0 ? response.nextCursor : null
-  } while (cursor)
-
-  const docs: ThreadSearchDocument[] = threads.map((thread) => {
-    const searchableText = [thread.title, thread.preview].filter(Boolean).join('\n')
-    return {
-      id: thread.id,
-      title: thread.title,
-      preview: thread.preview,
-      thread: thread.thread,
-      messageText: '',
-      searchableText,
-    } satisfies ThreadSearchDocument
+    if (notification.method !== 'thread/settings/updated') return
+    const settings = asRecord(params?.threadSettings)
+    if (settings) threadSettingsCache.set(threadId, settings)
   })
 
-  const docsById = new Map<string, ThreadSearchDocument>(docs.map((doc) => [doc.id, doc]))
-  const fullTextThreads = threads.slice(0, THREAD_SEARCH_FULL_TEXT_THREAD_LIMIT)
-  const concurrency = 4
-  for (let offset = 0; offset < fullTextThreads.length; offset += concurrency) {
-    const batch = fullTextThreads.slice(offset, offset + concurrency)
-    const loaded = await Promise.all(batch.map(async (thread) => {
-      try {
-        const readResponse = await appServer.rpc('thread/read', {
-          threadId: thread.id,
-          includeTurns: true,
-        })
-        const messageText = extractThreadMessageText(readResponse)
-        const searchableText = [thread.title, thread.preview, messageText].filter(Boolean).join('\n')
-        return [thread.id, {
-          id: thread.id,
-          title: thread.title,
-          preview: thread.preview,
-          thread: docsById.get(thread.id)?.thread ?? thread.thread,
-          messageText,
-          searchableText,
-        } satisfies ThreadSearchDocument] as const
-      } catch {
-        return null
-      }
-    }))
-    for (const row of loaded) {
-      if (!row) continue
-      docsById.set(row[0], row[1])
+  // Each browser owns an SSE delta history, but they can share the cost of
+  // parsing a large patch. Internal subscribers still get the original event.
+  function deferNotificationDiffs(notification: BridgeNotification): BridgeNotification {
+    let projected = diffProjections.get(notification)
+    if (!projected) {
+      projected = projectDiffNotification(notification, deferredDiffs)
+      diffProjections.set(notification, projected)
     }
+    return projected
   }
-
-  return Array.from(docsById.values())
-}
-
-async function buildThreadSearchIndex(appServer: AppServerProcess): Promise<ThreadSearchIndex> {
-  const docs = await loadAllThreadsForSearch(appServer)
-  const docsById = new Map<string, ThreadSearchDocument>(docs.map((doc) => [doc.id, doc]))
-  return { docsById }
-}
-
-export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
-  const { appServer, methodCatalog, telegramBridge, backendQueueProcessor } = getSharedBridgeState()
-  let threadSearchIndex: ThreadSearchIndex | null = null
-  let threadSearchIndexPromise: Promise<ThreadSearchIndex> | null = null
-  const bridgeNotificationListeners = new Set<(value: BridgeNotification) => void>()
 
   function emitBridgeNotification(method: string, params: unknown): void {
     const notification: BridgeNotification = {
@@ -5050,42 +6120,200 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
     }
   }
 
+  function ensureExternalThreadEvents(): void {
+    stopExternalThreadEvents ??= appServer.onExternalThreadActivity(emitBridgeNotification, (threadId, turnId) => {
+      emitBridgeNotification('codes/thread/itemsChanged', { threadId, turnId })
+    })
+  }
+
+  function stopExternalThreadEventsIfUnused(): void {
+    if (eventStreams.size > 0 || !stopExternalThreadEvents) return
+    stopExternalThreadEvents()
+    stopExternalThreadEvents = null
+  }
+
+  const automationScheduler = new AutomationScheduler({
+    readJsonBody,
+    enqueueThreadMessage: appendThreadQueuedMessage,
+    scheduleThreadQueueDrain: (threadId, delayMs) => backendQueueProcessor.scheduleThreadQueueDrain(threadId, delayMs),
+    startProjectAutomationThread: (cwd) => startProjectAutomationThread(appServer, cwd),
+    emitNotification: emitBridgeNotification,
+  })
+
   const stopModelCatalogWatcher = watchModelCatalogConfigFile((configPath) => {
     emitBridgeNotification('codes/modelCatalog/changed', { configPath })
   })
 
-  async function getThreadSearchIndex(): Promise<ThreadSearchIndex> {
-    if (threadSearchIndex) return threadSearchIndex
-    if (!threadSearchIndexPromise) {
-      threadSearchIndexPromise = buildThreadSearchIndex(appServer)
-        .then((index) => {
-          threadSearchIndex = index
-          return index
-        })
-        .finally(() => {
-          threadSearchIndexPromise = null
-        })
-    }
-    return threadSearchIndexPromise
-  }
-
   function clearDeletedThreadRuntimeState(threadIds: string[]): void {
     if (threadIds.length === 0) return
-    threadSearchIndex = null
-    threadSearchIndexPromise = null
     for (const threadId of threadIds) {
-      appServer.clearDeletedThreadState(threadId)
+      threadSettingsCache.delete(threadId)
+      deferredDiffs.clear(threadId)
+      appServer.clearThreadHistoryCache(threadId)
       backendQueueProcessor.cancelThread(threadId)
     }
   }
   void readTelegramBridgeConfig()
     .then((config) => {
-      if (!config.botToken) return
+      if (disposed || !config.botToken) return
       telegramBridge.configureToken(config.botToken)
       telegramBridge.configureAllowedUserIds(config.allowedUserIds)
       telegramBridge.start()
     })
     .catch(() => {})
+
+  async function invokeRpc(method: string, params: unknown): Promise<unknown> {
+    switch (method) {
+      case 'codes/appServer/restart':
+        await appServer.restart()
+        threadSettingsCache.clear()
+        methodCatalog.clear()
+        return { ok: true, restartedAtIso: new Date().toISOString() }
+      case 'codes/serverRequests/respond':
+        await appServer.respondToServerRequest(params)
+        return { ok: true }
+      case 'codes/serverRequests/pending':
+        return { data: await appServer.listPendingServerRequests() }
+      case 'codes/diff/read':
+        try {
+          return deferredDiffs.read(params)
+        } catch (error) {
+          if (error instanceof RangeError) throw new InvalidRpcParams(error.message)
+          throw error
+        }
+      case 'codes/queue/add':
+        return backendQueueProcessor.addQueuedMessage(params)
+      case 'codes/queue/reorder':
+        return backendQueueProcessor.reorderQueuedMessage(params)
+      case 'codes/queue/remove':
+        return backendQueueProcessor.removeQueuedMessage(params)
+      case 'codes/queue/steer':
+        return backendQueueProcessor.steerQueuedMessage(params)
+      case 'codes/meta/methods':
+        return { data: await methodCatalog.listMethods() }
+      case 'codes/meta/notifications':
+        return { data: await methodCatalog.listNotificationMethods() }
+      case 'generate-thread-title':
+        return { title: '' }
+      case 'account/rateLimits/read':
+        if (!(await hasUsableCodexAuth())) return null
+        break
+      case 'thread/undo-turn-files':
+        return undoTurnFiles(appServer, params)
+      case 'codes/thread/turnChanges': {
+        const { threadId, turnId, afterItemId = '', refreshItemIds = [] } = asRecord(params) ?? {}
+        if (typeof threadId !== 'string' || !threadId.trim() || threadId.trim() !== threadId
+          || typeof turnId !== 'string' || !turnId.trim() || turnId.trim() !== turnId) {
+          throw new InvalidRpcParams('Expected threadId and turnId')
+        }
+        if (typeof afterItemId !== 'string' || afterItemId.trim() !== afterItemId) {
+          throw new InvalidRpcParams('Expected a string afterItemId')
+        }
+        if (!Array.isArray(refreshItemIds) || refreshItemIds.length > 100
+          || !refreshItemIds.every(id => typeof id === 'string' && id.length && id.trim() === id)) {
+          throw new InvalidRpcParams('Expected up to 100 non-empty refreshItemIds')
+        }
+        const { items, lastItemId } = await appServer.readThreadTurnChanges(threadId, turnId, afterItemId, refreshItemIds)
+        const turn = { id: turnId, items: publicTurnItems(items, turnId) }
+        const page = { thread: { id: threadId, turns: [turn] } }
+        const sanitized = await sanitizeThreadTurnsInlinePayloads('thread/read', projectThreadToolItems(page))
+        const projected = projectDiffPage(sanitized, deferredDiffs) as typeof page
+        return { threadId, turnId, items: projected.thread.turns[0].items, lastItemId }
+      }
+      case 'thread/images/read': {
+        const result = await appServer.rpc(method, params ?? null)
+        const image = asRecord(result)
+        const field = typeof image?.url === 'string' ? 'url' : 'result'
+        const value = image?.[field]
+        if (typeof value !== 'string' || !isInlineImage(value)) return result
+        const local = await sanitizeInlineImageString(value, field).catch(() => null)
+        return local?.changed ? { ...image, [field]: local.value } : result
+      }
+      case 'thread/items/read': {
+        const body = asRecord(params)
+        const threadId = readNonEmptyString(body?.threadId)
+        const turnId = readNonEmptyString(body?.turnId)
+        const itemIds = Array.isArray(body?.itemIds)
+          ? body.itemIds.filter((value): value is string => typeof value === 'string')
+          : []
+        return appServer.readThreadItems(threadId, turnId, itemIds, body?.deferImages !== false)
+      }
+      case 'thread/turn-page':
+      case 'thread/read': {
+        const body = asRecord(params)
+        if (method === 'thread/read' && body?.includeTurns !== true) break
+        const threadId = readNonEmptyString(body?.threadId)
+        if (!threadId) throw new InvalidRpcParams('Missing threadId')
+        const page = method === 'thread/read'
+          ? await appServer.readThreadTurnPage(threadId, THREAD_RESPONSE_TURN_LIMIT, '', 'read')
+          : await appServer.readThreadTurnPage(
+            threadId,
+            typeof body?.limit === 'number' ? body.limit : THREAD_RESPONSE_TURN_LIMIT,
+            readNonEmptyString(body?.beforeTurnId),
+            body?.mode === 'review' ? 'review' : '',
+          )
+        const sanitized = await sanitizeThreadTurnsInlinePayloads('thread/read', page)
+        appServer.storeThreadReadSnapshot(threadId, sanitized)
+        return method === 'thread/turn-page' && body?.deferDiff === true
+          ? projectDiffPage(sanitized, deferredDiffs) : sanitized
+      }
+    }
+
+    let rpcResult: unknown
+    try {
+      rpcResult = await callRpcWithArchiveRecovery(appServer, method, params ?? null)
+      if (method === 'thread/delete') {
+        const threadId = readNonEmptyString(asRecord(params)?.threadId)
+        if (threadId) deferredDiffs.clear(threadId)
+      }
+    } catch (error) {
+      if (method === 'account/rateLimits/read' && isUnauthenticatedRateLimitError(error)) return null
+      if (method === 'thread/read' && isEmptyThreadReadError(error)) {
+        const threadId = readNonEmptyString(asRecord(params)?.threadId).trim()
+        const snapshot = threadId ? appServer.getLastThreadReadSnapshot(threadId) : null
+        if (snapshot) return snapshot
+      }
+      throw error
+    }
+    const trimmedResult = trimThreadTurnsInRpcResult(method, rpcResult)
+    const sanitizedResult = await sanitizeThreadTurnsInlinePayloads(method, trimmedResult)
+    const result = (THREAD_METHODS_WITH_TURNS.has(method) && method !== 'thread/resume' && method !== 'thread/fork')
+      ? await mergeSessionSkillInputsIntoThreadResult(sanitizedResult, appServer.runtimeTurns)
+      : method === 'thread/list'
+        ? await mergeSessionRuntimeIntoThreadListResult(sanitizedResult, appServer.runtimeTurns)
+        : sanitizedResult
+
+    if (THREAD_METHODS_WITH_THREAD_SNAPSHOT.has(method)) {
+      const threadId = asRecord(asRecord(result)?.thread)?.id
+      if (typeof threadId === 'string' && threadId) appServer.storeThreadReadSnapshot(threadId, result)
+    }
+    return result
+  }
+
+  async function dispatchRpc(payload: unknown): Promise<BridgeRpcResponse> {
+    const body = asRecord(payload)
+    if (!body || typeof body.method !== 'string' || !body.method) {
+      return { status: 400, code: -32600, body: { error: 'Invalid body: expected { method, params? }' } }
+    }
+    const { method, params } = body
+    try {
+      return { status: 200, body: { result: await invokeRpc(method, params) } }
+    } catch (error) {
+      const code = asRecord(error)?.code
+      const busy = method === 'codes/appServer/restart' && error instanceof Error && error.message === CODEX_RESTART_BUSY_MESSAGE
+      const status = busy || error instanceof QueueConflict || method === 'thread/undo-turn-files' ? 409 : error instanceof InvalidRpcParams ? 400 : 502
+      let fallback = 'Unknown bridge error'
+      if (method === 'thread/undo-turn-files') fallback = '无法安全撤销此回合。'
+      if (method === 'thread/turn-page') fallback = 'Failed to load thread turn page'
+      if (method === 'thread/items/read') fallback = 'Failed to load thread items'
+      if (method === 'thread/read' && asRecord(params)?.includeTurns === true) fallback = 'Failed to load thread'
+      return {
+        status,
+        code: typeof code === 'number' && Number.isInteger(code) ? code : -32000,
+        body: { error: getErrorMessage(error, fallback) },
+      }
+    }
+  }
 
   const middleware = async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
     const requestStartNs = process.hrtime.bigint()
@@ -5137,11 +6365,192 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
 
       const url = new URL(req.url, 'http://localhost')
 
-      if (await handleAccountRoutes(req, res, url, { appServer })) {
+      if (req.method === 'GET' && url.pathname === '/codex-api/events') {
+        if (eventStreamsClosed) {
+          setJson(res, 503, { error: 'CodeS is shutting down' })
+          return
+        }
+        res.statusCode = 200
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
+        res.setHeader('Cache-Control', 'no-cache, no-transform')
+        res.setHeader('Connection', 'keep-alive')
+        res.setHeader('X-Accel-Buffering', 'no')
+        const pending: { frame: string; bytes: number }[] = []
+        let pendingBytes = 0
+        let blocked = false
+        let readyDrained = false
+        let closed = false
+
+        function writeFrame(frame: string): void {
+          // Backpressure still accepts this frame. Queue only subsequent frames.
+          if (res.write(frame) !== false || closed) return
+          blocked = true
+          res.once('drain', flushSse)
+        }
+
+        function flushSse(): void {
+          if (closed || res.writableEnded || res.destroyed) return
+          if (!readyDrained) {
+            readyDrained = true
+            appServer.markStreamReady(runtimeId)
+          }
+          blocked = false
+          while (!blocked && pending.length > 0) {
+            const entry = pending.shift()!
+            pendingBytes -= entry.bytes
+            writeFrame(entry.frame)
+          }
+        }
+
+        function writeSse(frame: string): void {
+          if (closed || res.writableEnded || res.destroyed) return
+          if (readyDrained && !blocked) {
+            writeFrame(frame)
+            return
+          }
+          const bytes = Buffer.byteLength(frame)
+          if (pending.length >= SSE_PENDING_FRAME_LIMIT || pendingBytes + bytes > SSE_PENDING_BYTES_LIMIT) {
+            endStream()
+            return
+          }
+          pending.push({ frame, bytes })
+          pendingBytes += bytes
+        }
+        const batch = createSseNotificationBatch((notification) => writeSse(`data: ${JSON.stringify(notification)}\n\n`))
+        const encode = url.searchParams.get('projection') === '1' ? createSseSnapshotEncoder() : null
+        const deferDiff = url.searchParams.get('deferDiff') === '1'
+        // Only an asynchronous image write holds up delivery. Keep snapshot
+        // revisions and deltas in source order, even if later writes win.
+        const waiting: { event: BridgeNotification | Promise<BridgeNotification>; bytes: number }[] = []
+        let waitingBytes = 0
+        let waitingMedia = 0
+        function deliver(event: BridgeNotification): void {
+          const projected = encode!(event)
+          if (projected) batch.enqueue(projected)
+        }
+        async function flushMedia(): Promise<void> {
+          while (waiting.length) {
+            const { event, bytes } = waiting[0]
+            const next = event instanceof Promise ? await event : event
+            if (closed) return
+            waiting.shift()
+            if (event instanceof Promise) waitingMedia--
+            waitingBytes -= bytes
+            deliver(next)
+          }
+        }
+        // Snapshot synchronously with subscription. A concurrent handshake gets
+        // the same prefix; anything newer arrives through its own listener.
+        const handoff = appServer.pendingKeeperText()
+        const handoffRuntime = appServer.getRuntimeId()
+        const unsubscribe = middleware.subscribeNotifications((notification) => {
+          if (!encode) return batch.enqueue(notification)
+          const event = projectBrowserNotification(deferDiff ? deferNotificationDiffs(notification) : notification)
+          if (!event) return
+          const media = hasInlineMedia(event)
+          if (!media && !waiting.length) return deliver(event)
+          const bytes = media ? 0 : Buffer.byteLength(JSON.stringify(event))
+          if (waiting.length >= SSE_PENDING_FRAME_LIMIT || waitingBytes + bytes > SSE_PENDING_BYTES_LIMIT
+            || (media && waitingMedia >= SSE_PENDING_MEDIA_LIMIT)) return endStream()
+          if (media) {
+            let pendingImage = mediaProjections.get(event)
+            if (!pendingImage) {
+              pendingImage = externalizeLiveMedia(event).catch(() => event)
+              mediaProjections.set(event, pendingImage)
+            }
+            waitingMedia++
+            waiting.push({ event: pendingImage, bytes })
+          } else {
+            waitingBytes += bytes
+            waiting.push({ event, bytes })
+          }
+          if (waiting.length === 1) void flushMedia().catch(endStream)
+        })
+        const heartbeat = setInterval(() => {
+          batch.flush()
+          writeSse('event: heartbeat\ndata: {}\n\n')
+        }, 20000)
+        heartbeat.unref()
+        function close(): void {
+          if (closed) return
+          closed = true
+          pending.length = 0
+          waiting.length = 0
+          pendingBytes = 0
+          eventStreams.delete(endStream)
+          res.off('drain', flushSse)
+          res.off('close', close)
+          res.off('error', close)
+          res.off('finish', close)
+          clearInterval(heartbeat)
+          batch.close()
+          unsubscribe()
+          stopExternalThreadEventsIfUnused()
+        }
+        function endStream(): void {
+          if (closed) return
+          if (readyDrained && !blocked) batch.flush()
+          close()
+          try {
+            if (res.writableEnded || res.destroyed) return
+            if (blocked) res.destroy()
+            else res.end()
+          } catch {
+            // The client may have disconnected while the stream was closing.
+          }
+        }
+        res.once('close', close)
+        res.once('error', close)
+        res.once('finish', close)
+        eventStreams.add(endStream)
+        ensureExternalThreadEvents()
+        // Attach after subscribing so offline notifications queue behind READY.
+        try {
+          if (supportsAppServerKeeper()) await appServer.initializeForRecovery()
+        } catch (error) {
+          close()
+          if (!res.writableEnded && !res.destroyed) setJson(res, 503, { error: getErrorMessage(error, 'Codex runtime unavailable') })
+          return
+        }
+        if (closed || res.writableEnded || res.destroyed) return
+        batch.flush()
+        if (closed) return
+        const runtimeId = appServer.getRuntimeId()
+        if (handoff.length && handoffRuntime === runtimeId) {
+          const liveCount = pending.length
+          for (const event of handoff) batch.enqueue(event)
+          batch.flush()
+          if (closed) return
+          if (liveCount) pending.unshift(...pending.splice(liveCount))
+        }
+        writeFrame(`event: ready\ndata: ${JSON.stringify({ ok: true, runtimeId })}\n\n`)
+        if (closed) return
+        if (!blocked) flushSse()
+        return
+      }
+
+      if (await handleAccountRoutes(req, res, url, { appServer, emitNotification: emitBridgeNotification })) {
         return
       }
 
       if (await handleSkillsRoutes(req, res, url, { appServer, readJsonBody })) {
+        return
+      }
+
+      if (await handleAutomationRoutes(req, res, url, {
+        readJsonBody,
+        enqueueThreadMessage: appendThreadQueuedMessage,
+        scheduleThreadQueueDrain: (threadId, delayMs) => backendQueueProcessor.scheduleThreadQueueDrain(threadId, delayMs),
+        startProjectAutomationThread: (cwd) => startProjectAutomationThread(appServer, cwd),
+        emitNotification: emitBridgeNotification,
+      })) {
+        return
+      }
+
+      if (await handleThreadPermissionsRoutes(req, res, url, {
+        rpc: (method, params) => appServer.rpc(method, params),
+        getThreadSettings: (threadId) => threadSettingsCache.get(threadId),
+      })) {
         return
       }
 
@@ -5157,13 +6566,12 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         return
       }
 
-      if (req.method === 'POST' && url.pathname === '/codex-api/app-server/restart') {
-        await appServer.restart()
-        methodCatalog.clear()
-        void backendQueueProcessor.scheduleAllQueuedThreads(1000)
-        const restartedAtIso = new Date().toISOString()
-        emitBridgeNotification('codes/appServer/restarted', { restartedAtIso })
-        setJson(res, 200, { ok: true, restartedAtIso })
+      const legacyMethod = LEGACY_RPC_ROUTES.get(requestMethod + ' ' + url.pathname)
+      if (legacyMethod) {
+        const params = legacyMethod === 'codes/serverRequests/respond' ? await readJsonBody(req) : undefined
+        const reply = await dispatchRpc({ method: legacyMethod, params })
+        const legacyStatus = legacyMethod === 'codes/serverRequests/respond' && reply.status === 400 ? 502 : reply.status
+        setJson(res, legacyStatus, reply.status === 200 ? reply.body.result : reply.body)
         return
       }
 
@@ -5174,62 +6582,13 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
 
       if (req.method === 'POST' && url.pathname === '/codex-api/rpc') {
         const payload = await readJsonBody(req)
-        const body = asRecord(payload) as RpcProxyRequest | null
-        if (payload !== null && payload !== undefined) {
+        if (payload != null && API_PERF_LOGGING_ENABLED) {
           requestBodyBytes = Buffer.byteLength(JSON.stringify(payload), 'utf8')
         }
-        rpcMethod = body?.method && typeof body.method === 'string' ? body.method : null
-
-	        if (!body || typeof body.method !== 'string' || body.method.length === 0) {
-	          setJson(res, 400, { error: 'Invalid body: expected { method, params? }' })
-	          return
-	        }
-
-	        if (body.method === 'generate-thread-title') {
-	          setJson(res, 200, { result: { title: '' } })
-	          return
-	        }
-
-	        if (body.method === 'account/rateLimits/read' && !(await hasUsableCodexAuth())) {
-	          setJson(res, 200, { result: null })
-	          return
-	        }
-
-        let rpcResult: unknown
-        try {
-          rpcResult = await callRpcWithArchiveRecovery(appServer, body.method, body.params ?? null)
-        } catch (error) {
-	          if (body.method === 'account/rateLimits/read' && isUnauthenticatedRateLimitError(error)) {
-	            setJson(res, 200, { result: null })
-	            return
-	          }
-	          if (body.method === 'thread/read' && isEmptyThreadReadError(error)) {
-	            const params = asRecord(body.params)
-	            const threadId = typeof params?.threadId === 'string' ? params.threadId.trim() : ''
-	            const snapshot = threadId ? appServer.getLastThreadReadSnapshot(threadId) : null
-	            if (snapshot) {
-	              setJson(res, 200, { result: snapshot })
-	              return
-	            }
-	          }
-	          throw error
-	        }
-        const trimmedResult = trimThreadTurnsInRpcResult(body.method, rpcResult)
-        const sanitizedResult = await sanitizeThreadTurnsInlinePayloads(body.method, trimmedResult)
-        const result = THREAD_METHODS_WITH_TURNS.has(body.method)
-          ? await mergeSessionSkillInputsIntoThreadResult(sanitizedResult, body.method === 'thread/resume')
-          : sanitizedResult
-
-	        if (THREAD_METHODS_WITH_THREAD_SNAPSHOT.has(body.method)) {
-	          const rpcRecord = asRecord(result)
-	          const rpcThread = asRecord(rpcRecord?.thread)
-	          const rpcThreadId = typeof rpcThread?.id === 'string' ? rpcThread.id : ''
-          if (rpcThreadId) {
-            appServer.storeThreadReadSnapshot(rpcThreadId, result)
-          }
-        }
-
-        setJson(res, 200, { result })
+        const method = asRecord(payload)?.method
+        rpcMethod = typeof method === 'string' ? method : null
+        const reply = await dispatchRpc(payload)
+        setJson(res, reply.status, reply.body)
         return
       }
 
@@ -5271,6 +6630,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         try {
           const threadId = url.searchParams.get('threadId')?.trim() ?? ''
           const beforeTurnId = url.searchParams.get('beforeTurnId')?.trim() ?? ''
+          const mode = url.searchParams.get('mode') === 'review' ? 'review' : ''
           const limitRaw = url.searchParams.get('limit')?.trim() ?? String(THREAD_RESPONSE_TURN_LIMIT)
           const limit = Math.max(1, Math.min(50, Number.parseInt(limitRaw, 10) || THREAD_RESPONSE_TURN_LIMIT))
           if (!threadId) {
@@ -5278,50 +6638,14 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
             return
           }
 
-          const threadReadResult = await appServer.readThreadForTurnPage(threadId)
-          const record = asRecord(threadReadResult)
-          const thread = asRecord(record?.thread)
-          if (!record || !thread) {
-            setJson(res, 502, { error: 'thread/read returned an invalid thread response' })
-            return
-          }
-
-          const turns = Array.isArray(thread.turns) ? thread.turns : []
-          const beforeIndex = beforeTurnId
-            ? turns.findIndex((turn) => asRecord(turn)?.id === beforeTurnId)
-            : turns.length
-          if (beforeTurnId && beforeIndex < 0) {
-            setJson(res, 200, {
-              result: {
-                ...record,
-                thread: {
-                  ...thread,
-                  turns: [],
-                },
-              },
-              startTurnIndex: 0,
-              hasMoreOlder: false,
-            })
-            return
-          }
-
-          const endIndex = beforeIndex
-          const startIndex = Math.max(0, endIndex - limit)
-          const pageTurns = turns.slice(startIndex, endIndex)
-          const pagedResult = {
-            ...record,
-            thread: {
-              ...thread,
-              turns: pageTurns,
-            },
-          }
-          const sanitized = await sanitizeThreadTurnsInlinePayloads('thread/read', pagedResult)
-          const result = await mergeSessionSkillInputsIntoThreadResult(sanitized)
+          const pagedResult = await appServer.readThreadTurnPage(threadId, limit, beforeTurnId, mode)
+          const result = await sanitizeThreadTurnsInlinePayloads('thread/read', pagedResult)
+          appServer.storeThreadReadSnapshot(threadId, result)
 
           setJson(res, 200, {
             result,
-            startTurnIndex: startIndex,
-            hasMoreOlder: startIndex > 0,
+            startTurnIndex: asRecord(result)?.threadTurnStartIndex ?? 0,
+            hasMoreOlder: asRecord(result)?.hasMoreOlder === true,
           })
         } catch (error) {
           setJson(res, 500, { error: getErrorMessage(error, 'Failed to load earlier thread messages') })
@@ -5385,7 +6709,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
           const sanitized = await sanitizeThreadTurnsInlinePayloads('thread/read', threadReadResult)
           appServer.storeThreadReadSnapshot(threadId, sanitized)
 
-          const record = asRecord(sanitized)
+          const record = asRecord(appServer.withActiveToolItems(threadId, sanitized))
           const thread = asRecord(record?.thread)
           const rawTurns = Array.isArray(thread?.turns) ? thread.turns : []
 
@@ -5404,7 +6728,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
             return
           }
 
-          let turns = appServer.mergeItemsIntoTurns(threadId, rawTurns)
+          let turns = rawTurns
 
           if (sessionPath && isAbsolute(sessionPath) && sessionSize > 0) {
             try {
@@ -5436,10 +6760,9 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         } catch (error) {
           const snapshot = appServer.getLastThreadReadSnapshot(threadId)
           if (snapshot) {
-            const record = asRecord(snapshot)
+            const record = asRecord(appServer.withActiveToolItems(threadId, snapshot))
             const thread = asRecord(record?.thread)
-            const rawTurns = Array.isArray(thread?.turns) ? thread.turns : []
-            const turns = appServer.mergeItemsIntoTurns(threadId, rawTurns)
+            const turns = Array.isArray(thread?.turns) ? thread.turns : []
             setJson(res, 200, {
               threadId,
               conversationState: { turns },
@@ -5466,7 +6789,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         return
       }
 
-      if (req.method === 'POST' && url.pathname === '/codex-api/thread/rollback-files') {
+      if (req.method === 'POST' && url.pathname === '/codex-api/thread/revert-files') {
         try {
           const body = asRecord(await readJsonBody(req))
           const threadId = readNonEmptyString(body?.threadId)
@@ -5546,30 +6869,6 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         return
       }
 
-      if (req.method === 'POST' && url.pathname === '/codex-api/server-requests/respond') {
-        const payload = await readJsonBody(req)
-        await appServer.respondToServerRequest(payload)
-        setJson(res, 200, { ok: true })
-        return
-      }
-
-      if (req.method === 'GET' && url.pathname === '/codex-api/server-requests/pending') {
-        setJson(res, 200, { data: appServer.listPendingServerRequests() })
-        return
-      }
-
-      if (req.method === 'GET' && url.pathname === '/codex-api/meta/methods') {
-        const methods = await methodCatalog.listMethods()
-        setJson(res, 200, { data: methods })
-        return
-      }
-
-      if (req.method === 'GET' && url.pathname === '/codex-api/meta/notifications') {
-        const methods = await methodCatalog.listNotificationMethods()
-        setJson(res, 200, { data: methods })
-        return
-      }
-
       if (req.method === 'GET' && url.pathname === '/codex-api/provider-models') {
         const data = await readProviderBackedModelIds(appServer)
         setJson(res, 200, data)
@@ -5578,11 +6877,17 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
 
       if (req.method === 'GET' && url.pathname === '/codex-api/workspace-roots-state') {
         const state = await readWorkspaceRootsState()
-        setJson(res, 200, { data: state })
+        const rootRealPaths = await getWorkspaceRootRealPaths(state)
+        setJson(res, 200, { data: { ...state, rootRealPaths } })
         return
       }
 
-      if (req.method === 'GET' && url.pathname === '/codex-api/thread-queue-state') {
+      if (url.pathname === '/codex-api/thread-queue-state') {
+        if (req.method !== 'GET') {
+          res.setHeader('Allow', 'GET')
+          setJson(res, 405, { error: 'Queue snapshots are read-only' })
+          return
+        }
         const state = await readThreadQueueState()
         setJson(res, 200, { data: state })
         return
@@ -6086,19 +7391,6 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         return
       }
 
-      if (req.method === 'PUT' && url.pathname === '/codex-api/thread-queue-state') {
-        const payload = await readJsonBody(req)
-        const record = asRecord(payload)
-        if (!record) {
-          setJson(res, 400, { error: 'Invalid body: expected object' })
-          return
-        }
-        await writeThreadQueueState(normalizeThreadQueueState(record))
-        void backendQueueProcessor.scheduleAllQueuedThreads()
-        setJson(res, 200, { ok: true })
-        return
-      }
-
       if (req.method === 'POST' && url.pathname === '/codex-api/project-root') {
         const payload = asRecord(await readJsonBody(req))
         const rawPath = typeof payload?.path === 'string' ? payload.path.trim() : ''
@@ -6337,27 +7629,13 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
 
       if (req.method === 'POST' && url.pathname === '/codex-api/thread-search') {
         const payload = asRecord(await readJsonBody(req))
-        const query = typeof payload?.query === 'string' ? payload.query.trim() : ''
-        const limitRaw = typeof payload?.limit === 'number' ? payload.limit : 200
-        const limit = Math.max(1, Math.min(1000, Math.floor(limitRaw)))
-        if (!query) {
-          setJson(res, 200, { data: { threadIds: [], indexedThreadCount: 0 } })
-          return
-        }
-
-        const index = await getThreadSearchIndex()
-        const matchedDocs = Array.from(index.docsById.entries())
-          .filter(([, doc]) => isExactPhraseMatch(query, doc))
-          .slice(0, limit)
-        const matchedIds = matchedDocs.map(([id]) => id)
-
-        setJson(res, 200, {
-          data: {
-            threadIds: matchedIds,
-            threads: matchedDocs.map(([, doc]) => doc.thread),
-            indexedThreadCount: index.docsById.size,
-          },
-        })
+        const data = await searchThreadSummaries(
+          (method, params) => appServer.rpc(method, params),
+          readMergedThreadTitleCache,
+          readNonEmptyString(payload?.query),
+          typeof payload?.limit === 'number' ? payload.limit : 100,
+        )
+        setJson(res, 200, { data })
         return
       }
 
@@ -6369,9 +7647,11 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
           setJson(res, 400, { error: 'Missing id' })
           return
         }
-        const cache = await readThreadTitleCache()
-        const next = title ? updateThreadTitleCache(cache, id, title) : removeFromThreadTitleCache(cache, id)
-        await writeThreadTitleCache(next)
+        await queueGlobalStateMutation(async () => {
+          const cache = await readThreadTitleCache()
+          const next = title ? updateThreadTitleCache(cache, id, title) : removeFromThreadTitleCache(cache, id)
+          await writeThreadTitleCache(next)
+        })
         setJson(res, 200, { ok: true })
         return
       }
@@ -6379,7 +7659,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
       if (req.method === 'PUT' && url.pathname === '/codex-api/thread-pins') {
         const payload = asRecord(await readJsonBody(req))
         const threadIds = normalizePinnedThreadIds(payload?.threadIds)
-        await writePinnedThreadIds(threadIds)
+        await queueGlobalStateMutation(() => writePinnedThreadIds(threadIds))
         setJson(res, 200, { ok: true })
         return
       }
@@ -6391,27 +7671,36 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
     }
   }
 
+  middleware.dispatchRpc = dispatchRpc
   middleware.dispose = () => {
-    threadSearchIndex = null
+    if (disposed) return
+    disposed = true
+    automationScheduler.dispose()
     stopModelCatalogWatcher()
+    unsubscribeAppServer()
+    unsubscribeThreadQueueChanges()
+    stopExternalThreadEvents?.()
+    stopExternalThreadEvents = null
+    middleware.closeEventStreams()
     bridgeNotificationListeners.clear()
+    sharedState.activeBridgeCount -= 1
+    if (sharedState.activeBridgeCount > 0) return
+    deferredDiffs.clear()
     telegramBridge.stop()
     backendQueueProcessor.dispose()
     appServer.dispose()
   }
+  middleware.closeEventStreams = () => {
+    eventStreamsClosed = true
+    for (const endStream of eventStreams) endStream()
+  }
+  middleware.getRuntimeId = () => appServer.getRuntimeId()
   middleware.subscribeNotifications = (
     listener: (value: BridgeNotification) => void,
   ) => {
     bridgeNotificationListeners.add(listener)
-    const unsubscribeAppServer = appServer.onNotification((notification: { method: string; params: unknown }) => {
-      listener({
-        ...notification,
-        atIso: new Date().toISOString(),
-      })
-    })
     return () => {
       bridgeNotificationListeners.delete(listener)
-      unsubscribeAppServer()
     }
   }
 

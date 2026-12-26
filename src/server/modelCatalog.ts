@@ -10,6 +10,7 @@ import {
   isKnownReasoningEffort,
   KNOWN_REASONING_EFFORTS,
   normalizeReasoningEffort,
+  resolveDefaultReasoningEffort,
 } from '../reasoningEffort.js'
 
 export type ModelCatalogConfigModel = {
@@ -172,6 +173,7 @@ export function buildEffectiveModelCatalog(input: ModelCatalogBuildInput): UiMod
       source: existing?.source ?? 'custom',
       isHidden,
       isSelectable: !isHidden,
+      ...(existing?.supportsFastMode !== undefined ? { supportsFastMode: existing.supportsFastMode } : {}),
       reasoningEfforts,
       defaultReasoningEffort,
     })
@@ -366,22 +368,19 @@ function normalizeCodexModelOption(value: unknown): UiModelOption | null {
   if (!id) return null
 
   const reasoningEfforts: ReasoningEffort[] = []
-  const supportedEfforts = Array.isArray(record?.supportedReasoningEfforts)
-    ? record.supportedReasoningEfforts
-    : []
-  for (const rawOption of supportedEfforts) {
+  const supportedEfforts = record?.supportedReasoningEfforts
+  for (const rawOption of Array.isArray(supportedEfforts) ? supportedEfforts : []) {
     const option = asRecord(rawOption)
     const effort = normalizeReasoningEffort(option?.reasoningEffort ?? rawOption)
     if (effort && !reasoningEfforts.includes(effort)) reasoningEfforts.push(effort)
   }
 
   const defaultReasoningEffort = normalizeReasoningEffort(record?.defaultReasoningEffort)
-  if (defaultReasoningEffort && !reasoningEfforts.includes(defaultReasoningEffort)) {
-    reasoningEfforts.push(defaultReasoningEffort)
+  // An explicit list, even an empty one, describes the available slider stops.
+  // A default by itself is only evidence of support when no list was supplied.
+  if (!Array.isArray(supportedEfforts)) {
+    reasoningEfforts.push(...(defaultReasoningEffort ? [defaultReasoningEffort] : DEFAULT_MODEL_REASONING_EFFORTS))
   }
-  const effectiveReasoningEfforts = reasoningEfforts.length > 0
-    ? reasoningEfforts
-    : [...DEFAULT_MODEL_REASONING_EFFORTS]
   const isHidden = record?.hidden === true
 
   return {
@@ -390,10 +389,11 @@ function normalizeCodexModelOption(value: unknown): UiModelOption | null {
     source: 'codex',
     isHidden,
     isSelectable: !isHidden,
-    reasoningEfforts: effectiveReasoningEfforts,
-    defaultReasoningEffort: defaultReasoningEffort && effectiveReasoningEfforts.includes(defaultReasoningEffort)
-      ? defaultReasoningEffort
-      : effectiveReasoningEfforts.includes('medium') ? 'medium' : effectiveReasoningEfforts[0] ?? 'medium',
+    ...(Array.isArray(record?.serviceTiers)
+      ? { supportsFastMode: record.serviceTiers.some((tier) => asRecord(tier)?.id === 'fast') }
+      : {}),
+    reasoningEfforts,
+    defaultReasoningEffort: resolveDefaultReasoningEffort(reasoningEfforts, defaultReasoningEffort),
   }
 }
 
@@ -413,9 +413,7 @@ function readEffectiveReasoningEfforts(
 ): ReasoningEffort[] {
   const configured = configModel.reasoningEfforts
   if (configured && configured.length > 0) return configured
-  const discovered = existing?.reasoningEfforts.length
-    ? existing.reasoningEfforts
-    : DEFAULT_MODEL_REASONING_EFFORTS
+  const discovered = existing?.reasoningEfforts ?? DEFAULT_MODEL_REASONING_EFFORTS
   if (configModel.defaultReasoningEffort && !discovered.includes(configModel.defaultReasoningEffort)) {
     return [configModel.defaultReasoningEffort, ...discovered]
   }
@@ -430,10 +428,7 @@ function readEffectiveDefaultReasoningEffort(
   if (configModel.defaultReasoningEffort && reasoningEfforts.includes(configModel.defaultReasoningEffort)) {
     return configModel.defaultReasoningEffort
   }
-  if (existing?.defaultReasoningEffort && reasoningEfforts.includes(existing.defaultReasoningEffort)) {
-    return existing.defaultReasoningEffort
-  }
-  return reasoningEfforts.includes('medium') ? 'medium' : reasoningEfforts[0] ?? 'medium'
+  return resolveDefaultReasoningEffort(reasoningEfforts, existing?.defaultReasoningEffort)
 }
 
 function buildIdsByLabel(optionsById: Map<string, UiModelOption>): Map<string, string | null> {

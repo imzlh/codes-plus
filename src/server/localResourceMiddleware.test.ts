@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { encodeBrowsePath } from '../pathUtils.js'
 import { createLocalResourceMiddleware } from './localResourceMiddleware'
 
 let tempDir = ''
@@ -115,12 +116,20 @@ describe('createLocalResourceMiddleware', () => {
     }
   })
 
-  it('serves browsed local file content', async () => {
-    const filePath = join(tempDir, 'note.txt')
+  it('keeps reserved characters in directory listing links for browsing and editing', async () => {
+    const folder = join(tempDir, 'project #1?')
+    await mkdir(folder)
+    const filePath = join(folder, 'note #2?100%.txt')
     await writeFile(filePath, 'hello from browse', 'utf8')
     const { baseUrl, close } = await createHarness()
     try {
-      const response = await fetch(`${baseUrl}/codex-local-browse${encodeURI(filePath)}`)
+      const listing = await fetch(`${baseUrl}/codex-local-browse${encodeBrowsePath(folder)}?newProjectName=Example`)
+      const html = await listing.text()
+      const browseHref = html.match(/class="file-link" href="([^"]+)"/u)?.[1]
+      const editHref = html.match(/href="([^"]+)" title="Edit"/u)?.[1]
+      expect(browseHref).toContain('/project%20%231%3F/note%20%232%3F100%25.txt?newProjectName=Example')
+      expect(editHref).toBe(browseHref?.replace('codex-local-browse', 'codex-local-edit'))
+      const response = await fetch(`${baseUrl}${browseHref}`)
 
       expect(response.status).toBe(200)
       expect(response.headers.get('content-type')).toBe('text/plain; charset=utf-8')
@@ -135,7 +144,7 @@ describe('createLocalResourceMiddleware', () => {
     await writeFile(filePath, 'before', 'utf8')
     const { baseUrl, close } = await createHarness()
     try {
-      const response = await fetch(`${baseUrl}/codex-local-edit${encodeURI(filePath)}`, {
+      const response = await fetch(`${baseUrl}/codex-local-edit${encodeBrowsePath(filePath)}`, {
         method: 'PUT',
         body: 'after',
       })

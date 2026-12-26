@@ -1,6 +1,7 @@
-import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { CHAT_WIDTH_PRESETS, WHISPER_LANGUAGES } from '../app/appConfig'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { CHAT_WIDTH_PRESETS, KEEP_SCREEN_AWAKE_KEY, RESTORE_LAST_CHAT_KEY, SHOW_CONTEXT_WINDOW_USAGE_KEY, WHISPER_LANGUAGES } from '../app/appConfig'
 import {
+  loadBoolPref,
   loadChatWidthPref,
   loadCodeBlockScrollbarsPref,
   loadDarkModePref,
@@ -9,10 +10,10 @@ import {
   loadDictationEnabledPref,
   loadDictationLanguagePref,
   loadInProgressSendModePref,
-  loadLiveReasoningTextPref,
   loadSendWithEnterPref,
   loadTextAnimationsPref,
   normalizeToWhisperLanguage,
+  saveBoolPref,
   saveChatWidthPref,
   saveCodeBlockScrollbarsPref,
   saveDarkModePref,
@@ -21,7 +22,6 @@ import {
   saveDictationEnabledPref,
   saveDictationLanguagePref,
   saveInProgressSendModePref,
-  saveLiveReasoningTextPref,
   saveSendWithEnterPref,
   saveTextAnimationsPref,
 } from '../app/preferences'
@@ -37,10 +37,15 @@ export function usePreferences() {
   const sendWithEnter = ref(loadSendWithEnterPref())
   const inProgressSendMode = ref<InProgressSendMode>(loadInProgressSendModePref())
   const darkMode = ref<DarkModePreference>(loadDarkModePref())
+  const restoreLastChat = ref(loadBoolPref(RESTORE_LAST_CHAT_KEY, false))
+  const showContextWindowUsage = ref(loadBoolPref(SHOW_CONTEXT_WINDOW_USAGE_KEY, true))
+  const keepScreenAwake = ref(loadBoolPref(KEEP_SCREEN_AWAKE_KEY, false))
+  watch(restoreLastChat, value => saveBoolPref(RESTORE_LAST_CHAT_KEY, value))
+  watch(showContextWindowUsage, value => saveBoolPref(SHOW_CONTEXT_WINDOW_USAGE_KEY, value))
+  watch(keepScreenAwake, value => saveBoolPref(KEEP_SCREEN_AWAKE_KEY, value))
   const chatWidth = ref<ChatWidthMode>(loadChatWidthPref())
   const codeBlockScrollbarsEnabled = ref(loadCodeBlockScrollbarsPref())
   const textAnimationsEnabled = ref(loadTextAnimationsPref())
-  const liveReasoningTextEnabled = ref(loadLiveReasoningTextPref())
   const dictationEnabled = ref(loadDictationEnabledPref())
   const dictationClickToToggle = ref(loadDictationClickToTogglePref())
   const dictationAutoSend = ref(loadDictationAutoSendPref())
@@ -60,11 +65,9 @@ export function usePreferences() {
     saveInProgressSendModePref(inProgressSendMode.value)
   }
 
-  function cycleDarkMode(): void {
-    const order: DarkModePreference[] = ['system', 'light', 'dark']
-    const idx = order.indexOf(darkMode.value)
-    darkMode.value = order[(idx + 1) % order.length]
-    saveDarkModePref(darkMode.value)
+  function setDarkMode(mode: DarkModePreference): void {
+    darkMode.value = mode
+    saveDarkModePref(mode)
     applyDarkMode()
   }
 
@@ -83,11 +86,6 @@ export function usePreferences() {
   function toggleTextAnimations(): void {
     textAnimationsEnabled.value = !textAnimationsEnabled.value
     saveTextAnimationsPref(textAnimationsEnabled.value)
-  }
-
-  function toggleLiveReasoningText(): void {
-    liveReasoningTextEnabled.value = !liveReasoningTextEnabled.value
-    saveLiveReasoningTextPref(liveReasoningTextEnabled.value)
   }
 
   function toggleDictationEnabled(): void {
@@ -177,10 +175,12 @@ export function usePreferences() {
     sendWithEnter,
     inProgressSendMode,
     darkMode,
+    restoreLastChat,
+    showContextWindowUsage,
+    keepScreenAwake,
     chatWidth,
     codeBlockScrollbarsEnabled,
     textAnimationsEnabled,
-    liveReasoningTextEnabled,
     dictationEnabled,
     dictationClickToToggle,
     dictationAutoSend,
@@ -189,11 +189,10 @@ export function usePreferences() {
     dictationLanguageOptions,
     toggleSendWithEnter,
     cycleInProgressSendMode,
-    cycleDarkMode,
+    setDarkMode,
     cycleChatWidth,
     toggleCodeBlockScrollbars,
     toggleTextAnimations,
-    toggleLiveReasoningText,
     toggleDictationEnabled,
     toggleDictationClickToToggle,
     toggleDictationAutoSend,

@@ -1,38 +1,23 @@
 <template>
-  <section class="sidebar-root">
+  <section class="sidebar-root" :class="{ 'is-activity-view': isActivityView }">
     <div v-if="!isSidebarCollapsed" class="sidebar-nav-sticky">
-      <SidebarThreadControls
-        class="sidebar-thread-controls-host"
-        :is-sidebar-collapsed="isSidebarCollapsed"
-        :show-new-thread-button="false"
-        @toggle-sidebar="$emit('set-sidebar-collapsed', !isSidebarCollapsed)"
-        @start-new-thread="$emit('start-new-thread-toolbar')"
+      <SidebarPrimaryNav
+        :groups="groups"
+        :is-home-active="isHomeActive"
+        :is-plugins-active="isPluginsActive"
+        :is-skills-active="isSkillsActive"
+        :is-search-visible="isSearchVisible"
+        :is-activity-view="isActivityView"
+        @collapse-sidebar="$emit('set-sidebar-collapsed', true)"
+        @start-new-thread-toolbar="$emit('start-new-thread-toolbar')"
+        @add-project="$emit('add-project')"
+        @navigate-plugins="$emit('navigate-plugins')"
+        @navigate-skills="$emit('navigate-skills')"
+        @toggle-search="toggleSidebarSearch"
+        @toggle-activity-view="toggleActivityView"
+        @open-automations="openAutomations"
+        @open-archived="threadTreeRef?.openArchivedThreadsDialog()"
       />
-
-      <SidebarMenuRow
-        class="sidebar-primary-link"
-        as="button"
-        type="button"
-        @click="$emit('start-new-thread-toolbar')"
-      >
-        <template #left>
-          <IconCodexCompose class="sidebar-primary-link-icon" aria-hidden="true" />
-        </template>
-        <span class="sidebar-primary-link-title">{{ t('New conversation') }}</span>
-      </SidebarMenuRow>
-
-      <SidebarMenuRow
-        class="sidebar-primary-link"
-        :class="{ 'is-active': isSearchVisible }"
-        as="button"
-        type="button"
-        @click="toggleSidebarSearch"
-      >
-        <template #left>
-          <IconCodexSearch class="sidebar-primary-link-icon" aria-hidden="true" />
-        </template>
-        <span class="sidebar-primary-link-title">{{ t('Search') }}</span>
-      </SidebarMenuRow>
 
       <div v-if="isSearchVisible" class="sidebar-search-bar">
         <IconCodexSearch class="sidebar-search-bar-icon" />
@@ -57,14 +42,26 @@
       </div>
     </div>
 
-    <div class="sidebar-scrollable">
+    <div ref="scrollable" class="sidebar-scrollable">
       <SidebarThreadTree
         v-if="!isSidebarCollapsed"
+        ref="threadTreeRef"
+        :is-activity-view="isActivityView"
         :groups="groups"
+        :configured-project-roots="configuredProjectRoots"
+        :project-root-real-paths="projectRootRealPaths"
+        :thread-sort-mode="threadSortMode"
+        @set-thread-sort-mode="$emit('set-thread-sort-mode', $event)"
+        @reorder-projects="$emit('reorder-projects', $event)"
         :project-display-name-by-id="projectDisplayNameById"
         :project-git-repo-by-name="projectGitRepoByName"
         :project-cwd-by-name="projectCwdByName"
         :selected-thread-id="selectedThreadId"
+        :get-thread-reply="getThreadReply"
+        :pinned-threads="pinnedThreads"
+        :ensure-thread-summary-loaded="ensureThreadSummaryLoaded"
+        :archive-thread="archiveThread"
+        :perform-thread-action="performThreadAction"
         :is-loading="isLoadingThreads"
         :is-thread-list-fully-loaded="isThreadListFullyLoaded"
         :has-more-thread-history="hasMoreThreadHistory"
@@ -72,148 +69,105 @@
         :search-query="searchQuery"
         :search-matched-thread-ids="searchMatchedThreadIds"
         @select="$emit('select-thread', $event)"
-        @archive="$emit('archive-thread', $event)"
+        @add-project="$emit('add-project')"
         @start-new-thread="$emit('start-new-thread', $event)"
         @rename-project="$emit('rename-project', $event)"
         @browse-project-files="$emit('browse-project-files', $event)"
         @request-project-git-status="$emit('request-project-git-status', $event)"
         @create-project-worktree="$emit('create-project-worktree', $event)"
-        @rename-thread="$emit('rename-thread', $event)"
         @fork-thread="$emit('fork-thread', $event)"
-        @delete-thread="$emit('delete-thread', $event)"
+        @manage-thread-automations="$emit('manage-thread-automations', $event)"
+        @manage-project-automations="$emit('manage-project-automations', $event)"
         @hide-project="$emit('hide-project', $event)"
         @delete-project="$emit('delete-project', $event)"
         @load-more-thread-history="$emit('load-more-thread-history')"
         @export-thread="$emit('export-thread', $event)"
         @start-new-chat="$emit('start-new-thread-toolbar')"
+        @refresh-thread-list="$emit('refresh-thread-list')"
       />
     </div>
 
     <div
       v-if="!isSidebarCollapsed"
       class="sidebar-settings-area"
-      @click="onSettingsAreaClick"
     >
-      <Transition name="settings-panel">
-        <div
-          v-if="isSettingsOpen"
-          ref="settingsPanelRef"
-          class="sidebar-settings-panel"
-          @click.stop
-        >
-          <div class="sidebar-settings-account-section">
-            <div class="sidebar-settings-account-header">
-              <div class="sidebar-settings-account-header-main">
-                <button
-                  class="sidebar-settings-account-collapse"
-                  type="button"
-                  :aria-expanded="!isAccountsSectionCollapsed"
-                  :title="isAccountsSectionCollapsed ? t('Expand accounts') : t('Collapse accounts')"
-                  @click="$emit('toggle-accounts-section')"
-                >
-                  <span class="sidebar-settings-account-collapse-icon">{{ isAccountsSectionCollapsed ? '▸' : '▾' }}</span>
-                </button>
-                <span class="sidebar-settings-account-title">{{ t('Accounts') }}</span>
-                <span class="sidebar-settings-account-count">{{ accounts.length }}</span>
-              </div>
-              <button
-                class="sidebar-settings-account-refresh"
-                type="button"
-                :disabled="isAccountOperationBusy"
-                @click="$emit('refresh-accounts')"
-              >
-                {{ isRefreshingAccounts ? t('Reloading…') : t('Reload') }}
-              </button>
-            </div>
-            <template v-if="!isAccountsSectionCollapsed">
-              <div v-if="accountActionError" class="sidebar-settings-account-error">
-                <span>{{ accountActionError }}</span>
-              </div>
-              <div class="sidebar-settings-account-login">
-                <button
-                  class="sidebar-settings-account-login-button"
-                  type="button"
-                  :disabled="isAccountOperationBusy"
-                  @click="$emit('start-codex-login')"
-                >
-                  {{ isStartingCodexLogin ? t('Starting login…') : t('Login') }}
-                </button>
-                <a
-                  v-if="codexLoginUrl"
-                  class="sidebar-settings-account-login-link"
-                  :href="codexLoginUrl"
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  {{ t('Open login URL') }}
-                </a>
-              </div>
-              <p v-if="accounts.length === 0" class="sidebar-settings-account-empty">
-                {{ t('Click Login, or run `codex login`, then click reload.') }}
-              </p>
-              <div v-else class="sidebar-settings-account-list">
-                <article
-                  v-for="account in accounts"
-                  :key="account.accountId"
-                  class="sidebar-settings-account-item"
-                  :class="{
-                    'is-active': account.isActive,
-                    'is-unavailable': isAccountUnavailable(account),
-                    'is-confirming-remove': isRemoveConfirmationActive(account),
-                    'is-remove-visible': isRemoveVisible(account),
-                  }"
-                  :title="buildAccountTitle(account, t)"
-                  @mouseenter="$emit('account-pointer-enter', account.accountId)"
-                  @mouseleave="$emit('account-pointer-leave', account.accountId)"
-                >
-                  <div class="sidebar-settings-account-main">
-                    <p class="sidebar-settings-account-email">{{ account.email || t('Account') }}</p>
-                    <p class="sidebar-settings-account-meta">
-                      {{ formatAccountMeta(account, t) }}
-                    </p>
-                    <p class="sidebar-settings-account-quota">
-                      {{ formatAccountQuota(account, t) }}
-                    </p>
-                    <p class="sidebar-settings-account-id">
-                      Workspace {{ shortAccountId(account.accountId) }}
-                    </p>
+      <OverlayTransition kind="layer">
+          <div
+            v-if="isSettingsOpen"
+            class="settings-modal-layer"
+            role="presentation"
+            @click.self="$emit('update:isSettingsOpen', false)"
+          >
+            <div
+              ref="settingsPanelRef"
+              class="settings-workspace"
+              role="dialog"
+              aria-modal="true"
+              :aria-label="t('Settings')"
+              tabindex="-1"
+              @keydown="onSettingsPanelKeydown"
+              @click.stop
+            >
+              <div class="settings-workspace-body">
+                <nav class="settings-workspace-nav" :aria-label="t('Settings sections')" @keydown="onSettingsNavKeydown">
+                  <button class="settings-workspace-back" type="button" @click="$emit('update:isSettingsOpen', false)">
+                    <IconCodexArrowLeft aria-hidden="true" />
+                    {{ t('Back to app') }}
+                  </button>
+                  <label class="settings-search">
+                    <IconCodexSearch aria-hidden="true" />
+                    <input
+                      v-model="settingsQuery"
+                      type="search"
+                      :aria-label="t('Search settings')"
+                      :placeholder="t('Search')"
+                      @keydown.enter="selectFirstSection"
+                    />
+                  </label>
+                  <div class="settings-nav-items">
+                    <template v-for="(section, index) in visibleSections" :key="section.id">
+                      <p v-if="section.group && (index === 0 || visibleSections[index - 1]?.group !== section.group)" class="settings-nav-group">
+                        {{ t(section.group) }}
+                      </p>
+                      <button
+                        class="settings-workspace-nav-item"
+                        :class="{ 'is-active': activeSettingsSection === section.id }"
+                        :aria-current="activeSettingsSection === section.id ? 'location' : undefined"
+                        type="button"
+                        @click="scrollSettingsTo(section.id)"
+                      >
+                        <component :is="section.icon" aria-hidden="true" />
+                        {{ t(section.label) }}
+                      </button>
+                    </template>
+                    <p v-if="!visibleSections.length" class="settings-search-empty" role="status">{{ t('No results') }}</p>
                   </div>
-                  <div class="sidebar-settings-account-actions">
-                    <button
-                      class="sidebar-settings-account-switch"
-                      type="button"
-                      :disabled="isAccountActionDisabled(account) || account.isActive || isAccountUnavailable(account)"
-                      @click="$emit('switch-account', account.accountId)"
-                    >
-                      {{ getAccountSwitchLabel(account) }}
-                    </button>
-                    <button
-                      class="sidebar-settings-account-remove"
-                      :class="{
-                        'is-visible': isRemoveVisible(account),
-                        'is-confirming': isRemoveConfirmationActive(account),
-                      }"
-                      type="button"
-                      :disabled="isAccountActionDisabled(account)"
-                      @click="$emit('remove-account', account.accountId)"
-                    >
-                      {{ getAccountRemoveLabel(account) }}
-                    </button>
-                  </div>
-                </article>
-              </div>
-            </template>
-          </div>
-          <div class="sidebar-settings-model-catalog">
+                </nav>
+                <div class="settings-workspace-content">
+                  <div class="sidebar-settings-panel">
+          <section v-if="activeSettingsSection === 'settings-account-section'" id="settings-account-section" class="sidebar-settings-section sidebar-settings-account-section" aria-labelledby="settings-account-heading">
+            <h3 id="settings-account-heading" class="settings-section-heading" tabindex="-1">{{ t('Account') }}</h3>
+            <slot name="account" />
+          </section>
+          <section v-if="activeSettingsSection === 'settings-automations-section'" id="settings-automations-section" class="sidebar-settings-section" aria-labelledby="settings-automations-heading">
+            <h3 id="settings-automations-heading" class="settings-section-heading" tabindex="-1">{{ t('Automations') }}</h3>
+            <AutomationsPanel
+              :thread-id="automationThreadId"
+              :cwd="automationCwd"
+              :initial-scope="automationScope"
+            />
+          </section>
+          <section v-if="activeSettingsSection === 'settings-model-section'" id="settings-model-section" class="sidebar-settings-section sidebar-settings-model-catalog" aria-labelledby="settings-model-heading">
+            <h3 id="settings-model-heading" class="settings-section-heading" tabindex="-1">{{ t('Models') }}</h3>
             <button
-              class="sidebar-settings-account-header sidebar-settings-model-catalog-toggle"
+              class="settings-group-header sidebar-settings-model-catalog-toggle"
               type="button"
               :aria-expanded="isModelCatalogOpen"
               @click="isModelCatalogOpen = !isModelCatalogOpen"
             >
-              <span class="sidebar-settings-account-header-main">
-                <span class="sidebar-settings-account-collapse-icon">{{ isModelCatalogOpen ? '▾' : '▸' }}</span>
-                <span class="sidebar-settings-account-title">{{ t('Model catalog') }}</span>
+              <span class="settings-group-main">
+                <span class="settings-group-disclosure">{{ isModelCatalogOpen ? '▾' : '▸' }}</span>
+                <span class="settings-group-title">{{ t('Model catalog') }}</span>
               </span>
               <span class="sidebar-settings-value">{{ modelCatalogStatusText }}</span>
             </button>
@@ -228,7 +182,7 @@
                   @input="$emit('update:modelCatalogConfigText', ($event.target as HTMLTextAreaElement).value)"
                 />
               </label>
-              <div v-if="modelCatalogConfigPath" class="sidebar-settings-model-catalog-path" :title="modelCatalogConfigPath">
+              <div v-if="modelCatalogConfigPath" class="sidebar-settings-model-catalog-path" :data-tooltip="modelCatalogConfigPath">
                 {{ modelCatalogConfigPath }}
               </div>
               <div v-if="modelCatalogConfigError" class="sidebar-settings-telegram-error">
@@ -261,83 +215,130 @@
                 </div>
               </div>
             </div>
-          </div>
-          <div class="sidebar-settings-codex-cli">
-            <div class="sidebar-settings-account-header">
-              <span class="sidebar-settings-account-title">{{ t('Codex CLI') }}</span>
-              <button
-                class="sidebar-settings-codex-cli-restart"
-                :class="{ 'is-confirming': isCodexCliRestartConfirming }"
-                type="button"
-                :disabled="isRestartingCodexCli"
-                @click="$emit('restart-codex-cli')"
+          </section>
+          <section v-if="activeSettingsSection === 'settings-general-section'" id="settings-general-section" class="sidebar-settings-section" aria-labelledby="settings-general-heading">
+            <h3 id="settings-general-heading" class="settings-section-heading" tabindex="-1">{{ t('General') }}</h3>
+            <p class="settings-section-description">{{ t('Set your app language and other preferences') }}</p>
+            <ExecutionSettingsPanel :cwd="automationCwd" />
+            <h4 class="settings-group-label">{{ t('General') }}</h4>
+            <label class="sidebar-settings-row sidebar-settings-row--select">
+              <span class="sidebar-settings-label">
+                {{ t('App language') }}
+                <small>{{ t('Choose the language for menus and controls') }}</small>
+              </span>
+              <select
+                class="sidebar-settings-language-select"
+                :aria-label="t('App language')"
+                :value="uiLanguage"
+                @change="$emit('set-ui-language', ($event.target as HTMLSelectElement).value as UiLanguagePreference)"
               >
-                {{ isRestartingCodexCli ? t('Restarting…') : isCodexCliRestartConfirming ? t('Confirm restart') : t('Restart Codex CLI') }}
-              </button>
+                <option value="auto">{{ t('Auto-detect') }}</option>
+                <option v-for="option in uiLanguageOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+              </select>
+            </label>
+            <label class="sidebar-settings-row sidebar-settings-row--select">
+              <span class="sidebar-settings-label">
+                {{ t('Startup screen') }}
+                <small>{{ t('Choose what opens when you start the app') }}</small>
+              </span>
+              <select
+                class="sidebar-settings-language-select"
+                :aria-label="t('Startup screen')"
+                :value="restoreLastChat ? 'last' : 'new'"
+                @change="$emit('update:restoreLastChat', ($event.target as HTMLSelectElement).value === 'last')"
+              >
+                <option value="new">{{ t('New chat') }}</option>
+                <option value="last">{{ t('Last opened chat') }}</option>
+              </select>
+            </label>
+            <div class="sidebar-settings-row sidebar-settings-row--switch">
+              <span class="sidebar-settings-label">
+                {{ t('Show context usage') }}
+                <small>{{ t('See how close the current chat is to its context limit') }}</small>
+              </span>
+              <CodexSwitch
+                :checked="showContextWindowUsage"
+                :ariaLabel="t('Show context usage')"
+                @update:checked="$emit('update:showContextWindowUsage', $event)"
+              />
             </div>
-            <div
-              v-if="codexCliRestartError || codexCliRestartMessage"
-              class="sidebar-settings-codex-cli-message"
-              :data-state="codexCliRestartError ? 'error' : isCodexCliRestartConfirming ? 'warning' : 'success'"
-            >
-              {{ t(codexCliRestartError || codexCliRestartMessage) }}
+            <div class="sidebar-settings-row sidebar-settings-row--switch">
+              <span class="sidebar-settings-label">
+                {{ t('Keep screen awake while running') }}
+                <small v-if="!screenWakeLockSupported">{{ t('Screen wake lock is unavailable in this browser.') }}</small>
+                <small v-else-if="screenWakeLockUnavailable" role="status">{{ t('The browser could not keep the screen awake.') }}</small>
+                <small v-else>{{ t('Ask the browser to keep the screen awake while tasks run and the app is visible') }}</small>
+              </span>
+              <CodexSwitch
+                :checked="screenWakeLockSupported && keepScreenAwake"
+                :disabled="!screenWakeLockSupported"
+                :ariaLabel="t('Keep screen awake while running')"
+                @update:checked="$emit('update:keepScreenAwake', $event)"
+              />
             </div>
-          </div>
-          <div class="sidebar-settings-row sidebar-settings-row--switch" :title="settingsHelp.sendWithEnter">
-            <span class="sidebar-settings-label">{{ t('Require ⌘ + enter to send') }}</span>
-            <CodexSwitch
-              :checked="!sendWithEnter"
-              :ariaLabel="t('Require ⌘ + enter to send')"
-              @update:checked="$emit('toggle-send-with-enter')"
-            />
-          </div>
-          <button class="sidebar-settings-row" type="button" :title="settingsHelp.inProgressSendMode" @click="$emit('cycle-in-progress-send-mode')">
-            <span class="sidebar-settings-label">{{ t('When busy, send as') }}</span>
-            <span class="sidebar-settings-value">{{ inProgressSendMode === 'steer' ? t('Steer') : t('Queue') }}</span>
-          </button>
-          <button class="sidebar-settings-row" type="button" :title="settingsHelp.appearance" @click="$emit('cycle-dark-mode')">
-            <span class="sidebar-settings-label">{{ t('Appearance') }}</span>
-            <span class="sidebar-settings-value">{{ darkMode === 'system' ? t('System') : darkMode === 'dark' ? t('Dark') : t('Light') }}</span>
-          </button>
-          <div class="sidebar-settings-row sidebar-settings-row--select" :title="t('Choose the interface language for the app.')">
-            <span class="sidebar-settings-label">{{ t('UI language') }}</span>
-            <select
-              class="sidebar-settings-language-select"
-              :value="uiLanguage"
-              @change="$emit('set-ui-language', ($event.target as HTMLSelectElement).value as UiLanguage)"
-            >
-              <option v-for="option in uiLanguageOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
-            </select>
-          </div>
-          <button class="sidebar-settings-row" type="button" :title="settingsHelp.chatWidth" @click="$emit('cycle-chat-width')">
-            <span class="sidebar-settings-label">{{ t('Chat width') }}</span>
-            <span class="sidebar-settings-value">{{ chatWidthLabel }}</span>
-          </button>
-          <div class="sidebar-settings-row sidebar-settings-row--switch" :title="settingsHelp.codeBlockScrollbars">
-            <span class="sidebar-settings-label">{{ t('Code block scrollbars') }}</span>
-            <CodexSwitch
-              :checked="codeBlockScrollbarsEnabled"
-              :ariaLabel="t('Code block scrollbars')"
-              @update:checked="$emit('toggle-code-block-scrollbars')"
-            />
-          </div>
-          <div class="sidebar-settings-row sidebar-settings-row--switch" :title="settingsHelp.textAnimations">
-            <span class="sidebar-settings-label">{{ t('Text shimmer animations') }}</span>
-            <CodexSwitch
-              :checked="textAnimationsEnabled"
-              :ariaLabel="t('Text shimmer animations')"
-              @update:checked="$emit('toggle-text-animations')"
-            />
-          </div>
-          <div class="sidebar-settings-row sidebar-settings-row--switch" :title="settingsHelp.liveReasoningText">
-            <span class="sidebar-settings-label">{{ t('Live reasoning summary') }}</span>
-            <CodexSwitch
-              :checked="liveReasoningTextEnabled"
-              :ariaLabel="t('Live reasoning summary')"
-              @update:checked="$emit('toggle-live-reasoning-text')"
-            />
-          </div>
-          <div class="sidebar-settings-row sidebar-settings-row--switch" :title="settingsHelp.dictationEnabled">
+          </section>
+          <section v-if="activeSettingsSection === 'settings-appearance-section'" id="settings-appearance-section" class="sidebar-settings-section" aria-labelledby="settings-appearance-heading">
+            <h3 id="settings-appearance-heading" class="settings-section-heading" tabindex="-1">{{ t('Appearance') }}</h3>
+            <label class="sidebar-settings-row sidebar-settings-row--select">
+              <span class="sidebar-settings-label">{{ t('Theme') }}<small>{{ settingsHelp.appearance }}</small></span>
+              <select class="sidebar-settings-language-select" :aria-label="t('Theme')" :value="darkMode" @change="$emit('set-dark-mode', ($event.target as HTMLSelectElement).value as DarkModePreference)">
+                <option value="system">{{ t('System') }}</option>
+                <option value="light">{{ t('Light') }}</option>
+                <option value="dark">{{ t('Dark') }}</option>
+              </select>
+            </label>
+            <button class="sidebar-settings-row" type="button" @click="$emit('cycle-chat-width')">
+              <span class="sidebar-settings-label">{{ t('Chat width') }}<small>{{ settingsHelp.chatWidth }}</small></span>
+              <span class="sidebar-settings-value">{{ chatWidthLabel }}</span>
+            </button>
+            <div class="sidebar-settings-row sidebar-settings-row--switch">
+              <span class="sidebar-settings-label">{{ t('Code block scrollbars') }}<small>{{ settingsHelp.codeBlockScrollbars }}</small></span>
+              <CodexSwitch :checked="codeBlockScrollbarsEnabled" :ariaLabel="t('Code block scrollbars')" @update:checked="$emit('toggle-code-block-scrollbars')" />
+            </div>
+            <div class="sidebar-settings-row sidebar-settings-row--switch">
+              <span class="sidebar-settings-label">{{ t('Text shimmer animations') }}<small>{{ settingsHelp.textAnimations }}</small></span>
+              <CodexSwitch :checked="textAnimationsEnabled" :ariaLabel="t('Text shimmer animations')" @update:checked="$emit('toggle-text-animations')" />
+            </div>
+          </section>
+          <section v-if="activeSettingsSection === 'settings-configuration-section'" id="settings-configuration-section" class="sidebar-settings-section" aria-labelledby="settings-configuration-heading">
+            <h3 id="settings-configuration-heading" class="settings-section-heading" tabindex="-1">{{ t('Configuration') }}</h3>
+            <WebSearchSettings :cwd="automationCwd" />
+            <div class="sidebar-settings-codex-cli">
+              <div class="settings-group-header">
+                <span class="settings-group-title">{{ t('Codex CLI') }}</span>
+                <button
+                  class="sidebar-settings-codex-cli-restart"
+                  :class="{ 'is-confirming': isCodexCliRestartConfirming }"
+                  type="button"
+                  :disabled="isRestartingCodexCli"
+                  @click="$emit('restart-codex-cli')"
+                >
+                  {{ isRestartingCodexCli ? t('Restarting…') : isCodexCliRestartConfirming ? t('Confirm restart') : t('Restart Codex CLI') }}
+                </button>
+              </div>
+              <div
+                v-if="codexCliRestartError || codexCliRestartMessage"
+                class="sidebar-settings-codex-cli-message"
+                :data-state="codexCliRestartError ? 'error' : isCodexCliRestartConfirming ? 'warning' : 'success'"
+              >
+                {{ t(codexCliRestartError || codexCliRestartMessage) }}
+              </div>
+            </div>
+          </section>
+          <section v-if="activeSettingsSection === 'settings-personalization-section'" id="settings-personalization-section" class="sidebar-settings-section" aria-labelledby="settings-personalization-heading">
+            <h3 id="settings-personalization-heading" class="settings-section-heading" tabindex="-1">{{ t('Personalization') }}</h3>
+            <div class="sidebar-settings-row sidebar-settings-row--switch">
+              <span class="sidebar-settings-label">{{ t('Require ⌘ + enter to send') }}</span>
+              <CodexSwitch :checked="!sendWithEnter" :ariaLabel="t('Require ⌘ + enter to send')" @update:checked="$emit('toggle-send-with-enter')" />
+            </div>
+            <button class="sidebar-settings-row" type="button" @click="$emit('cycle-in-progress-send-mode')">
+              <span class="sidebar-settings-label">{{ t('When busy, send as') }}<small>{{ settingsHelp.inProgressSendMode }}</small></span>
+              <span class="sidebar-settings-value">{{ inProgressSendMode === 'steer' ? t('Steer') : t('Queue') }}</span>
+            </button>
+          </section>
+          <section v-if="activeSettingsSection === 'settings-voice-section'" id="settings-voice-section" class="sidebar-settings-section" aria-labelledby="settings-voice-heading">
+            <h3 id="settings-voice-heading" class="settings-section-heading" tabindex="-1">{{ t('Voice & input') }}</h3>
+          <div class="sidebar-settings-row sidebar-settings-row--switch" :data-tooltip="settingsHelp.dictationEnabled">
             <span class="sidebar-settings-label">{{ t('Voice input') }}</span>
             <CodexSwitch
               :checked="dictationEnabled"
@@ -345,7 +346,7 @@
               @update:checked="$emit('toggle-dictation-enabled')"
             />
           </div>
-          <div class="sidebar-settings-row sidebar-settings-row--switch" :title="settingsHelp.dictationClickToToggle">
+          <div class="sidebar-settings-row sidebar-settings-row--switch" :data-tooltip="settingsHelp.dictationClickToToggle">
             <span class="sidebar-settings-label">{{ t('Click to toggle dictation') }}</span>
             <CodexSwitch
               :checked="dictationClickToToggle"
@@ -353,7 +354,7 @@
               @update:checked="$emit('toggle-dictation-click-to-toggle')"
             />
           </div>
-          <div class="sidebar-settings-row sidebar-settings-row--switch" :title="settingsHelp.dictationAutoSend">
+          <div class="sidebar-settings-row sidebar-settings-row--switch" :data-tooltip="settingsHelp.dictationAutoSend">
             <span class="sidebar-settings-label">{{ t('Auto send dictation') }}</span>
             <CodexSwitch
               :checked="dictationAutoSend"
@@ -361,7 +362,7 @@
               @update:checked="$emit('toggle-dictation-auto-send')"
             />
           </div>
-          <div class="sidebar-settings-row sidebar-settings-row--select" :title="settingsHelp.dictationLanguage">
+          <div class="sidebar-settings-row sidebar-settings-row--select" :data-tooltip="settingsHelp.dictationLanguage">
             <span class="sidebar-settings-label">{{ t('Dictation language') }}</span>
             <ComposerDropdown
               class="sidebar-settings-language-dropdown"
@@ -374,6 +375,18 @@
               @update:model-value="$emit('update:dictationLanguage', $event)"
             />
           </div>
+          </section>
+          <section v-if="activeSettingsSection === 'settings-mcp-section'" id="settings-mcp-section" class="sidebar-settings-section" aria-labelledby="settings-mcp-heading">
+            <h3 id="settings-mcp-heading" class="settings-section-heading" tabindex="-1">{{ t('MCP') }}</h3>
+            <McpServersPanel />
+          </section>
+          <section v-if="activeSettingsSection === 'settings-experimental-section'" id="settings-experimental-section" class="sidebar-settings-section" aria-labelledby="settings-experimental-heading">
+            <h3 id="settings-experimental-heading" class="settings-section-heading" tabindex="-1">{{ t('Experimental') }}</h3>
+            <ExperimentalFeaturesPanel />
+          </section>
+          <section v-if="activeSettingsSection === 'settings-integrations-section'" id="settings-integrations-section" class="sidebar-settings-section" aria-labelledby="settings-integrations-heading">
+            <h3 id="settings-integrations-heading" class="settings-section-heading" tabindex="-1">{{ t('Apps and Telegram') }}</h3>
+          <AppsSettingsPanel />
           <button class="sidebar-settings-row" type="button" aria-live="polite" @click="$emit('update:isTelegramConfigOpen', !isTelegramConfigOpen)">
             <span class="sidebar-settings-label">{{ t('Telegram') }}</span>
             <span class="sidebar-settings-value">{{ telegramStatusText }}</span>
@@ -419,11 +432,13 @@
               </button>
             </div>
           </div>
+          </section>
           <div
             v-if="showThreadContextBadge"
+            v-show="activeSettingsSection === 'settings-general-section'"
             class="sidebar-settings-row sidebar-settings-context-row"
             :data-state="threadContextBadgeState"
-            :title="threadContextTooltip"
+            :data-tooltip="threadContextTooltip"
           >
             <span class="sidebar-settings-label">{{ t('Context') }}</span>
             <span class="sidebar-settings-context-value" :data-state="threadContextBadgeState">
@@ -431,18 +446,21 @@
               <span class="sidebar-settings-context-meta">{{ threadContextSecondaryText }}</span>
             </span>
           </div>
-          <div class="sidebar-settings-rate-limits">
-            <RateLimitStatus :snapshots="accountRateLimitSnapshots" />
-          </div>
-          <div class="sidebar-settings-build-label" :aria-label="t('Worktree name and version')">
+          <div v-show="activeSettingsSection === 'settings-general-section'" class="sidebar-settings-build-label" :aria-label="t('Worktree name and version')">
             WT {{ worktreeName }} · v{{ appVersion }}
           </div>
-        </div>
-      </Transition>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+      </OverlayTransition>
       <button
         ref="settingsButtonRef"
         class="sidebar-settings-button"
         type="button"
+        aria-haspopup="dialog"
+        :aria-expanded="isSettingsOpen"
         @click.stop="$emit('update:isSettingsOpen', !isSettingsOpen)"
       >
         <IconCodexSettingsCog class="sidebar-settings-icon" />
@@ -453,39 +471,65 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, defineAsyncComponent, nextTick, ref, watch } from 'vue'
+import { loadBoolPref, saveBoolPref } from '../../app/preferences'
 import type { buildSettingsHelp } from '../../app/appConfig'
 import type { DarkModePreference, InProgressSendMode } from '../../app/appTypes'
-import type { UiLanguage } from '../../composables/useUiLanguage'
+import type { UiLanguage, UiLanguagePreference } from '../../composables/useUiLanguage'
 import { useUiLanguage } from '../../composables/useUiLanguage'
-import type { UiAccountEntry, UiModelOption, UiProjectGroup, UiRateLimitSnapshot } from '../../types/codex'
-import {
-  buildAccountTitle,
-  formatAccountMeta,
-  formatAccountQuota,
-  isAccountUnavailable,
-  shortAccountId,
-} from '../../app/accountDisplay'
+import OverlayTransition from '../ui/OverlayTransition.vue'
+import type { UiModelOption, UiProjectGroup } from '../../types/codex'
+import type { ThreadSortMode } from '../../utils/threadOrder'
 import ComposerDropdown from '../content/ComposerDropdown.vue'
-import RateLimitStatus from '../content/RateLimitStatus.vue'
 import {
-  IconCodexCompose,
+  IconCodexArrowLeft,
+  IconCodexAvatar,
+  IconCodexAppWindow,
+  IconCodexClock,
+  IconCodexCodex,
+  IconCodexFlask,
+  IconCodexFace,
+  IconCodexKeyboard,
+  IconCodexMcp,
   IconCodexSearch,
   IconCodexSettingsCog,
+  IconCodexShieldCode,
+  IconCodexSun,
   IconCodexX,
 } from '../icons/codex'
 import CodexSwitch from '../ui/CodexSwitch.vue'
-import SidebarMenuRow from './SidebarMenuRow.vue'
-import SidebarThreadControls from './SidebarThreadControls.vue'
-import SidebarThreadTree from './SidebarThreadTree.vue'
+import SidebarPrimaryNav from './SidebarPrimaryNav.vue'
+import SidebarThreadTree, { type ThreadAction, type ThreadActionHandler } from './SidebarThreadTree.vue'
+import type { usePinnedThreads } from './pinnedThreadUtils'
+
+const AppsSettingsPanel = defineAsyncComponent(() => import('../content/AppsSettingsPanel.vue'))
+const AutomationsPanel = defineAsyncComponent(() => import('../content/AutomationsPanel.vue'))
+const ExecutionSettingsPanel = defineAsyncComponent(() => import('../content/ExecutionSettingsPanel.vue'))
+const ExperimentalFeaturesPanel = defineAsyncComponent(() => import('../content/ExperimentalFeaturesPanel.vue'))
+const McpServersPanel = defineAsyncComponent(() => import('../content/McpServersPanel.vue'))
+const WebSearchSettings = defineAsyncComponent(() => import('../content/WebSearchSettings.vue'))
 
 const props = defineProps<{
   isSidebarCollapsed: boolean
   groups: UiProjectGroup[]
+  configuredProjectRoots: string[]
+  projectRootRealPaths: Record<string, string | null>
+  threadSortMode: ThreadSortMode
   projectDisplayNameById: Record<string, string>
   projectGitRepoByName: Record<string, boolean>
   projectCwdByName: Record<string, string>
   selectedThreadId: string
+  getThreadReply: (threadId: string) => string
+  pinnedThreads: ReturnType<typeof usePinnedThreads>
+  ensureThreadSummaryLoaded: (id: string) => Promise<boolean>
+  archiveThread: (id: string) => Promise<boolean>
+  performThreadAction: ThreadActionHandler
+  isHomeActive?: boolean
+  isPluginsActive?: boolean
+  automationThreadId: string
+  automationCwd: string
+  automationScope?: 'thread' | 'project'
+  isSkillsActive?: boolean
   isLoadingThreads: boolean
   isThreadListFullyLoaded: boolean
   hasMoreThreadHistory: boolean
@@ -494,28 +538,20 @@ const props = defineProps<{
   isSearchVisible: boolean
   searchMatchedThreadIds: string[] | null
   isSettingsOpen: boolean
-  accounts: UiAccountEntry[]
-  isAccountsSectionCollapsed: boolean
-  isRefreshingAccounts: boolean
-  isSwitchingAccounts: boolean
-  isStartingCodexLogin: boolean
-  isCompletingCodexLogin: boolean
-  isAccountSwitchBlocked: boolean
-  removingAccountId: string
-  confirmingRemoveAccountId: string
-  hoveredAccountId: string
-  accountActionError: string
-  codexLoginUrl: string
   settingsHelp: ReturnType<typeof buildSettingsHelp>
   sendWithEnter: boolean
   inProgressSendMode: InProgressSendMode
   darkMode: DarkModePreference
-  uiLanguage: UiLanguage
+  uiLanguage: UiLanguagePreference
+  restoreLastChat: boolean
+  showContextWindowUsage: boolean
+  keepScreenAwake: boolean
+  screenWakeLockSupported: boolean
+  screenWakeLockUnavailable: boolean
   uiLanguageOptions: Array<{ value: UiLanguage; label: string }>
   chatWidthLabel: string
   codeBlockScrollbarsEnabled: boolean
   textAnimationsEnabled: boolean
-  liveReasoningTextEnabled: boolean
   dictationEnabled: boolean
   dictationClickToToggle: boolean
   dictationAutoSend: boolean
@@ -541,46 +577,45 @@ const props = defineProps<{
   threadContextTooltip: string
   threadContextPrimaryText: string
   threadContextSecondaryText: string
-  accountRateLimitSnapshots: UiRateLimitSnapshot[]
   worktreeName: string
   appVersion: string
 }>()
 
 const emit = defineEmits<{
+  'set-thread-sort-mode': [mode: ThreadSortMode]
+  'reorder-projects': [names: string[]]
   'set-sidebar-collapsed': [value: boolean]
   'start-new-thread-toolbar': []
+  'add-project': []
+  'navigate-plugins': []
   'update:searchQuery': [value: string]
   'update:isSearchVisible': [value: boolean]
   'select-thread': [threadId: string]
-  'archive-thread': [threadId: string]
   'start-new-thread': [projectName: string]
   'rename-project': [payload: { projectName: string; displayName: string }]
   'browse-project-files': [projectName: string]
   'request-project-git-status': [projectName: string]
   'create-project-worktree': [projectName: string]
-  'rename-thread': [payload: { threadId: string; title: string }]
   'fork-thread': [threadId: string]
-  'delete-thread': [threadId: string]
+  'manage-thread-automations': [payload: { threadId: string; cwd: string }]
+  'manage-project-automations': [payload: { projectName: string; cwd: string }]
+  'navigate-skills': []
   'hide-project': [projectName: string]
   'delete-project': [projectName: string]
   'load-more-thread-history': []
   'export-thread': [threadId: string]
+  'refresh-thread-list': []
   'update:isSettingsOpen': [value: boolean]
-  'toggle-accounts-section': []
-  'refresh-accounts': []
-  'start-codex-login': []
-  'account-pointer-enter': [accountId: string]
-  'account-pointer-leave': [accountId: string]
-  'switch-account': [accountId: string]
-  'remove-account': [accountId: string]
   'toggle-send-with-enter': []
   'cycle-in-progress-send-mode': []
-  'cycle-dark-mode': []
-  'set-ui-language': [value: UiLanguage]
+  'set-dark-mode': [mode: DarkModePreference]
+  'set-ui-language': [value: UiLanguagePreference]
+  'update:restoreLastChat': [value: boolean]
+  'update:showContextWindowUsage': [value: boolean]
+  'update:keepScreenAwake': [value: boolean]
   'cycle-chat-width': []
   'toggle-code-block-scrollbars': []
   'toggle-text-animations': []
-  'toggle-live-reasoning-text': []
   'toggle-dictation-enabled': []
   'toggle-dictation-click-to-toggle': []
   'toggle-dictation-auto-send': []
@@ -595,30 +630,62 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useUiLanguage()
+const activityPreference = 'codes.sidebar.activity.v1'
+const isActivityView = ref(loadBoolPref(activityPreference, false))
+const scrollable = ref<HTMLElement | null>(null)
+let projectScrollTop = 0
+
+function toggleActivityView(): void {
+  isActivityView.value = !isActivityView.value
+}
+
+watch(isActivityView, async (active) => {
+  saveBoolPref(activityPreference, active)
+  if (active) projectScrollTop = scrollable.value?.scrollTop ?? 0
+  await nextTick()
+  if (scrollable.value) scrollable.value.scrollTop = active ? 0 : projectScrollTop
+})
+
 const sidebarSearchInputRef = ref<HTMLInputElement | null>(null)
 const settingsPanelRef = ref<HTMLElement | null>(null)
 const settingsButtonRef = ref<HTMLElement | null>(null)
 const isModelCatalogOpen = ref(false)
+const activeSettingsSection = ref('settings-general-section')
 
-const isAccountOperationBusy = computed(() =>
-  props.isRefreshingAccounts
-    || props.isSwitchingAccounts
-    || props.isStartingCodexLogin
-    || props.isCompletingCodexLogin,
-)
+const settingsQuery = ref('')
+const settingsSections = [
+  { id: 'settings-general-section', group: 'Application', label: 'General', icon: IconCodexSettingsCog, keywords: ['UI language', 'App language', 'Startup screen', 'Last opened chat', 'Show context usage', 'Keep screen awake while running', 'Permissions', 'Approval policy', 'Sandbox mode'] },
+  { id: 'settings-appearance-section', group: 'Application', label: 'Appearance', icon: IconCodexSun, keywords: ['Theme', 'Dark', 'Light', 'Chat width', 'Code block scrollbars', 'Text shimmer animations'] },
+  { id: 'settings-configuration-section', group: 'Application', label: 'Configuration', icon: IconCodexShieldCode, keywords: ['Web search', 'Codex CLI', 'Restart Codex CLI'] },
+  { id: 'settings-personalization-section', group: 'Application', label: 'Personalization', icon: IconCodexFace, keywords: ['Require ⌘ + enter to send', 'When busy, send as', 'Steer', 'Queue'] },
+  { id: 'settings-voice-section', group: 'Application', label: 'Voice & input', icon: IconCodexKeyboard, keywords: ['Voice input', 'Dictation language'] },
+  { id: 'settings-account-section', group: 'Data & privacy', label: 'Account', icon: IconCodexAvatar, keywords: ['Plan limits', 'Usage'] },
+  { id: 'settings-integrations-section', group: 'Integrations', label: 'Apps and Telegram', icon: IconCodexAppWindow, keywords: ['Apps', 'Telegram'] },
+  { id: 'settings-mcp-section', group: 'Integrations', label: 'MCP', icon: IconCodexMcp },
+  { id: 'settings-model-section', group: 'Coding', label: 'Models', icon: IconCodexCodex, keywords: ['Model catalog'] },
+  { id: 'settings-automations-section', group: 'Coding', label: 'Automations', icon: IconCodexClock },
+  { id: 'settings-experimental-section', group: 'Coding', label: 'Experimental', icon: IconCodexFlask },
+]
+const visibleSections = computed(() => {
+  const query = settingsQuery.value.trim().toLowerCase()
+  if (!query) return settingsSections
+  return settingsSections.filter(section => [section.group, section.label, ...(section.keywords ?? [])]
+    .some(name => name.toLowerCase().includes(query) || t(name).toLowerCase().includes(query)))
+})
 const modelCatalogVisibleOptions = computed(() => props.modelCatalogOptions.slice(0, 8))
 const modelCatalogHiddenCount = computed(() => props.modelCatalogOptions.filter((option) => option.isHidden).length)
 const modelCatalogStatusText = computed(() =>
   `${props.modelCatalogOptions.length} ${t('models')}${modelCatalogHiddenCount.value > 0 ? `, ${modelCatalogHiddenCount.value} ${t('hidden')}` : ''}`,
 )
 
-onMounted(() => {
-  document.addEventListener('pointerdown', onDocumentPointerDown)
-})
-
-onUnmounted(() => {
-  document.removeEventListener('pointerdown', onDocumentPointerDown)
-})
+watch(() => props.isSettingsOpen, async (isOpen) => {
+  await nextTick()
+  if (isOpen) settingsPanelRef.value?.focus()
+  else {
+    settingsQuery.value = ''
+    settingsButtonRef.value?.focus()
+  }
+}, { immediate: props.isSettingsOpen })
 
 function toggleSidebarSearch(): void {
   const nextValue = !props.isSearchVisible
@@ -636,61 +703,91 @@ function clearSidebarSearch(): void {
 }
 
 function onSidebarSearchKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape') {
+  if (event.key === 'Escape' && !event.isComposing) {
+    event.preventDefault()
+    event.stopPropagation()
     emit('update:isSearchVisible', false)
     emit('update:searchQuery', '')
   }
 }
 
-function onDocumentPointerDown(event: PointerEvent): void {
-  const target = event.target
-  if (!(target instanceof Node)) return
-  if (!props.isSettingsOpen) return
-  if (settingsPanelRef.value?.contains(target)) return
-  if (settingsButtonRef.value?.contains(target)) return
-  if (isSettingsPortalTarget(target)) return
-  emit('update:isSettingsOpen', false)
+function openAutomations(): void {
+  emit('update:isSettingsOpen', true)
+  scrollSettingsTo('settings-automations-section')
 }
 
-function onSettingsAreaClick(event: MouseEvent): void {
-  if (!props.isSettingsOpen) return
-  const target = event.target
-  if (!(target instanceof Node)) return
-  if (settingsPanelRef.value?.contains(target)) return
-  if (settingsButtonRef.value?.contains(target)) return
-  emit('update:isSettingsOpen', false)
+function selectFirstSection(event: KeyboardEvent): void {
+  if (event.isComposing) return
+  event.preventDefault()
+  const section = visibleSections.value[0]
+  if (section) scrollSettingsTo(section.id)
 }
 
-function isSettingsPortalTarget(target: Node): boolean {
-  const targetElement = target instanceof Element ? target : target.parentElement
-  return Boolean(targetElement?.closest('.composer-dropdown-menu-wrap'))
+function onSettingsNavKeydown(event: KeyboardEvent): void {
+  if (event.isComposing) return
+  if (event.key === 'Escape' && settingsQuery.value) {
+    event.stopPropagation()
+    event.preventDefault()
+    settingsQuery.value = ''
+    return
+  }
+  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+  event.preventDefault()
+  const buttons = Array.from(settingsPanelRef.value?.querySelectorAll<HTMLButtonElement>('.settings-workspace-nav-item') ?? [])
+  if (buttons.length === 0) return
+  const index = buttons.indexOf(document.activeElement as HTMLButtonElement)
+  const next = event.key === 'ArrowDown' ? index + 1 : index < 0 ? buttons.length - 1 : index - 1
+  buttons[(next + buttons.length) % buttons.length]?.focus()
 }
 
-function isAccountActionDisabled(account: UiAccountEntry): boolean {
-  return isAccountOperationBusy.value || props.removingAccountId.length > 0
-    || (account.isActive && props.removingAccountId !== account.accountId && props.isAccountSwitchBlocked)
+function scrollSettingsTo(sectionId: string): void {
+  activeSettingsSection.value = sectionId
+  void nextTick(() => {
+    const section = document.getElementById(sectionId)
+    settingsPanelRef.value?.querySelector('.settings-workspace-content')?.scrollTo(0, 0)
+    settingsPanelRef.value?.querySelector('[aria-current="location"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    section?.querySelector<HTMLElement>('.settings-section-heading')?.focus({ preventScroll: true })
+  })
 }
 
-function isRemoveConfirmationActive(account: UiAccountEntry): boolean {
-  return props.confirmingRemoveAccountId === account.accountId
+const threadTreeRef = ref<InstanceType<typeof SidebarThreadTree> | null>(null)
+
+function openThreadActionDialog(action: ThreadAction, threadId: string, title: string): void {
+  threadTreeRef.value?.openThreadActionDialog(action, threadId, title)
 }
 
-function isRemoveVisible(account: UiAccountEntry): boolean {
-  return props.hoveredAccountId === account.accountId || isRemoveConfirmationActive(account)
+defineExpose({ scrollSettingsTo, openThreadActionDialog, toggleActivityView })
+
+function onSettingsPanelKeydown(event: KeyboardEvent): void {
+  if (event.isComposing) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    emit('update:isSettingsOpen', false)
+    return
+  }
+  if (event.key !== 'Tab') return
+  const panel = settingsPanelRef.value
+  if (!panel) return
+  const focusable = Array.from(panel.querySelectorAll<HTMLElement>('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'))
+    .filter(element => element.getAttribute('aria-hidden') !== 'true' && element.getClientRects().length > 0)
+  if (focusable.length === 0) {
+    event.preventDefault()
+    panel.focus()
+    return
+  }
+  const first = focusable[0]
+  const last = focusable[focusable.length - 1]
+  const active = document.activeElement
+  if (event.shiftKey && (active === first || active === panel || !panel.contains(active))) {
+    event.preventDefault()
+    last?.focus()
+  } else if (!event.shiftKey && (active === last || !panel.contains(active))) {
+    event.preventDefault()
+    first?.focus()
+  }
 }
 
-function getAccountSwitchLabel(account: UiAccountEntry): string {
-  if (isAccountUnavailable(account)) return t('Unavailable')
-  if (account.isActive) return t('Active')
-  if (props.isSwitchingAccounts) return t('Switching…')
-  return t('Switch')
-}
-
-function getAccountRemoveLabel(account: UiAccountEntry): string {
-  if (props.removingAccountId === account.accountId) return t('Removing…')
-  if (isRemoveConfirmationActive(account)) return t('Click again to remove')
-  return t('Remove')
-}
 </script>
 
 <style scoped>
@@ -706,17 +803,35 @@ function getAccountRemoveLabel(account: UiAccountEntry): string {
   @apply select-text;
 }
 
+.sidebar-scrollable,
+.sidebar-settings-area {
+  padding-inline: 5px 17px;
+}
+
+.sidebar-nav-sticky,
+.is-activity-view .sidebar-scrollable {
+  padding-inline: 11px 20px;
+}
+
+@media (max-width: 767px) {
+  .sidebar-nav-sticky,
+  .is-activity-view .sidebar-scrollable {
+    padding-inline-end: 11px;
+  }
+
+  .sidebar-scrollable,
+  .sidebar-settings-area {
+    padding-inline-end: 5px;
+  }
+}
+
 .sidebar-nav-sticky {
-  @apply shrink-0 px-2 pt-4 pb-2 flex flex-col gap-2;
+  @apply relative z-10 flex shrink-0 flex-col gap-2 pb-[13px];
 }
 
 .sidebar-scrollable {
-  @apply flex-1 min-h-0 overflow-y-auto px-2 pb-4 flex flex-col gap-2;
+  @apply flex min-h-0 flex-1 flex-col overflow-y-auto pb-4;
   background-color: transparent;
-}
-
-.sidebar-thread-controls-host {
-  @apply mt-1 -translate-y-px px-2 pb-1;
 }
 
 .sidebar-search-bar {
@@ -739,46 +854,14 @@ function getAccountRemoveLabel(account: UiAccountEntry): string {
   @apply w-3.5 h-3.5;
 }
 
-.sidebar-primary-link {
-  @apply mx-2 min-h-8 rounded-lg border border-transparent px-2 py-1 text-left transition cursor-pointer;
-  background-color: transparent;
-  color: var(--codex-muted-text);
-}
-
-.sidebar-primary-link:hover {
-  background-color: var(--codex-control-hover);
-  color: var(--codex-text);
-}
-
-.sidebar-primary-link.is-active {
-  @apply border-transparent;
-  background-color: var(--codex-control-hover);
-  color: var(--codex-text);
-}
-
-.sidebar-primary-link-icon {
-  @apply h-4 w-4 shrink-0;
-  color: var(--codex-muted-text);
-}
-
-.sidebar-primary-link:hover .sidebar-primary-link-icon,
-.sidebar-primary-link.is-active .sidebar-primary-link-icon {
-  color: var(--codex-text);
-}
-
-.sidebar-primary-link-title {
-  @apply truncate text-sm font-normal leading-5;
-  color: currentColor;
-}
-
 .sidebar-settings-area {
-  @apply shrink-0 pt-2 px-2 pb-2;
+  @apply shrink-0 pt-2 pb-1.5;
   background-color: transparent;
 }
 
 .sidebar-settings-button {
-  @apply flex items-center gap-2 w-full rounded-lg border-0 bg-transparent px-2 py-2 text-sm transition cursor-pointer;
-  color: var(--codex-muted-text);
+  @apply flex h-8 items-center gap-2 w-full rounded-[10px] border-0 bg-transparent px-2 text-sm transition cursor-pointer;
+  color: var(--codex-activity-text);
 }
 
 .sidebar-settings-button:hover {
@@ -787,21 +870,235 @@ function getAccountRemoveLabel(account: UiAccountEntry): string {
 }
 
 .sidebar-settings-icon {
-  @apply w-4.5 h-4.5;
+  @apply size-4;
 }
 
-.sidebar-settings-panel {
-  @apply mb-1 max-h-[min(70vh,36rem)] overflow-y-auto rounded-lg border;
-  border-color: var(--codex-border-heavy);
-  background-color: var(--codex-panel-surface);
+.settings-modal-layer {
+  @apply fixed inset-0 z-[100] grid place-items-center;
+  background: rgb(0 0 0 / 36%);
 }
 
-.sidebar-settings-row {
-  @apply flex items-center justify-between w-full px-3 py-2.5 text-sm border-0 bg-transparent transition cursor-pointer;
+.settings-workspace {
+  @apply relative overflow-hidden outline-none;
+  width: min(1000px, 94vw);
+  height: min(800px, 88dvh);
+  border-radius: var(--codex-radius-3xl);
+  background: var(--codex-surface-under);
+  box-shadow: 0 0 0 1px var(--codex-border), 0 16px 64px rgb(0 0 0 / 25%);
+  color: var(--codex-text);
+  --codex-switch-checked-bg: var(--accent-blue-icon, #0084ff);
+  --codex-switch-checked-thumb-bg: white;
+  --codex-switch-thumb-bg: white;
+}
+
+.settings-workspace-back {
+  @apply flex h-8 shrink-0 items-center gap-2 rounded-[10px] bg-transparent px-2 text-left text-sm transition;
   color: var(--codex-text);
 }
 
-.sidebar-settings-row:hover {
+.settings-workspace-back:hover,
+.settings-workspace-nav-item:hover {
+  background: var(--codex-control-hover);
+}
+
+.settings-workspace-back svg,
+.settings-workspace-nav-item svg,
+.settings-search svg {
+  @apply size-[18px] shrink-0;
+}
+
+.settings-workspace-body {
+  display: grid;
+  height: 100%;
+  grid-template-columns: min(32%, 272px) minmax(0, 1fr);
+}
+
+.settings-workspace-nav {
+  @apply flex min-h-0 flex-col gap-4 px-2 pt-2;
+  background: var(--codex-surface-under);
+}
+
+.settings-nav-group {
+  @apply m-0 px-2 pb-2 pt-6 text-sm;
+  color: var(--codex-muted-text);
+}
+
+.settings-nav-group:first-child { padding-top: 0; }
+
+.settings-search {
+  @apply flex h-[34px] shrink-0 items-center gap-2 rounded-full border px-3;
+  color: var(--codex-muted-text);
+  border-color: var(--codex-border-heavy);
+}
+
+.settings-search input {
+  @apply min-w-0 flex-1 bg-transparent text-sm outline-none;
+  color: var(--codex-text);
+}
+
+.settings-search input::placeholder,
+.settings-search-empty {
+  color: var(--codex-muted-text);
+}
+
+.settings-search-empty {
+  @apply px-2 py-1.5 text-sm;
+}
+
+.settings-nav-items {
+  @apply flex min-h-0 flex-col gap-px overflow-y-auto pb-4;
+  scrollbar-width: thin;
+  scrollbar-color: var(--codex-scrollbar-thumb) transparent;
+}
+
+.settings-workspace-nav-item {
+  @apply flex h-8 w-full shrink-0 items-center gap-2 rounded-[10px] border-0 bg-transparent px-2 text-left text-sm font-normal transition;
+  color: var(--codex-text);
+}
+
+.settings-workspace-nav-item.is-active { background: var(--codex-control-hover); }
+.settings-workspace-nav-item:focus-visible,
+.settings-workspace-back:focus-visible,
+.settings-search:focus-within {
+  outline: 2px solid var(--codex-focus-ring);
+  outline-offset: -2px;
+}
+
+.settings-workspace-content {
+  @apply my-1.5 mr-1.5 min-h-0 overflow-y-auto overscroll-contain px-8 pb-8;
+  border-radius: 14px;
+  box-shadow: 0 0 0 1px var(--codex-border-light);
+  background: var(--codex-surface);
+  scrollbar-width: thin;
+  scrollbar-color: var(--codex-scrollbar-thumb) transparent;
+}
+
+.sidebar-settings-panel {
+  max-width: 800px;
+  margin: 0 auto;
+}
+
+.settings-section-heading {
+  @apply m-0 pb-2 pt-7 text-2xl font-normal leading-tight tracking-tight outline-none;
+  color: var(--codex-text);
+}
+
+.settings-section-description {
+  @apply m-0 mb-10 text-sm;
+  color: var(--codex-muted-text);
+}
+
+.settings-group-label {
+  @apply mb-0 mt-8 pb-4 text-sm font-medium;
+}
+
+.settings-group-label + .sidebar-settings-row,
+.sidebar-settings-panel :deep(.execution-settings-field) {
+  border-top: 1px solid var(--codex-border);
+}
+
+.sidebar-settings-panel :deep(.execution-settings-panel),
+.sidebar-settings-panel :deep(.web-search-settings) {
+  @apply border-0 p-0;
+}
+
+.sidebar-settings-panel :deep(.execution-settings-header h3) {
+  @apply text-sm font-medium;
+}
+
+.sidebar-settings-panel :deep(.execution-settings-fields) {
+  @apply gap-0;
+}
+
+.sidebar-settings-panel :deep(.execution-settings-field) {
+  @apply py-3.5 text-sm;
+}
+
+.sidebar-settings-panel :deep(.execution-settings-field strong) {
+  display: block;
+  margin-bottom: 4px;
+  font-weight: var(--codex-ui-font-weight);
+}
+
+.sidebar-settings-panel :deep(.execution-settings-field span) {
+  display: block;
+}
+
+.sidebar-settings-panel :deep(.execution-settings-field small) {
+  @apply text-[13px] leading-5;
+}
+
+.sidebar-settings-label small {
+  @apply block text-[13px] leading-5;
+  color: var(--codex-muted-text);
+}
+
+.sidebar-settings-panel :deep(.execution-settings-field select) {
+  @apply h-[30px] min-w-0 shrink-0 rounded-[10px] py-0 text-[13px];
+  field-sizing: content;
+  background-color: var(--codex-panel-surface);
+}
+
+.sidebar-settings-panel :deep(.web-search-settings) {
+  @apply mb-5 mt-6;
+}
+
+.sidebar-settings-panel :deep(.web-search-settings-header p) {
+  @apply mx-0;
+}
+
+.sidebar-settings-panel :deep(.web-search-settings-field) {
+  @apply text-sm;
+}
+
+.settings-workspace-content .sidebar-settings-model-catalog {
+  @apply border-0 p-0;
+}
+
+.settings-workspace-content .sidebar-settings-codex-cli {
+  @apply border-0 px-0 py-4;
+}
+
+.settings-workspace-content .sidebar-settings-row {
+  @apply gap-4 px-0 py-3.5;
+}
+
+@media (max-width: 680px) {
+  .settings-workspace {
+    @apply h-dvh w-full rounded-none shadow-none;
+  }
+
+  .settings-workspace-body {
+    @apply flex flex-col;
+  }
+
+  .settings-workspace-nav {
+    @apply grid shrink-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-2 pt-3;
+  }
+
+  .settings-nav-group { display: none; }
+  .settings-search input { font-size: 16px; }
+  .settings-nav-items {
+    @apply col-span-2 flex-row overflow-x-auto overflow-y-hidden pb-1;
+    scrollbar-width: none;
+  }
+  .settings-workspace-nav-item {
+    @apply w-auto whitespace-nowrap px-3 py-1.5;
+  }
+  .settings-workspace-nav-item svg { display: none; }
+  .settings-workspace-content { @apply mx-0 mb-0 flex-1 rounded-none px-4; }
+  .settings-section-heading { @apply pt-5; }
+  .settings-section-description { @apply mb-5; }
+  .settings-workspace-content .sidebar-settings-row { @apply gap-2; }
+  .settings-workspace-content .sidebar-settings-language-select { max-width: 45%; }
+}
+
+.sidebar-settings-row {
+  @apply flex w-full items-center justify-between border-0 bg-transparent text-sm transition;
+  color: var(--codex-text);
+}
+
+button.sidebar-settings-row:hover {
   background-color: var(--codex-control-hover);
 }
 
@@ -987,180 +1284,38 @@ function getAccountRemoveLabel(account: UiAccountEntry): string {
   background-color: var(--codex-control-hover);
 }
 
-.sidebar-settings-account-section {
-  @apply border-t px-3 py-3;
-  border-color: var(--codex-border);
-  background-color: var(--codex-surface);
+.settings-group-header {
+  @apply mb-4 flex items-center justify-between gap-3;
 }
 
-.sidebar-settings-account-header {
-  @apply mb-2 flex items-center justify-between gap-2;
-}
-
-.sidebar-settings-account-header-main {
+.settings-group-main {
   @apply flex items-center gap-2;
 }
 
-.sidebar-settings-account-collapse {
-  @apply inline-flex h-5 w-5 items-center justify-center rounded border transition;
-  border-color: var(--codex-border-heavy);
-  background-color: var(--codex-control-bg);
-  color: var(--codex-text);
-}
-
-.sidebar-settings-account-collapse:hover {
-  background-color: var(--codex-control-hover);
-}
-
-.sidebar-settings-account-collapse-icon {
+.settings-group-disclosure {
   @apply text-[11px] leading-none;
 }
 
-.sidebar-settings-account-title {
-  @apply text-sm font-medium;
+.settings-group-title {
+  @apply text-base font-semibold;
   color: var(--codex-text);
-}
-
-.sidebar-settings-account-count {
-  @apply rounded px-1.5 py-0.5 text-[11px];
-  background-color: var(--codex-subtle-surface);
-  color: var(--codex-text);
-}
-
-.sidebar-settings-account-error {
-  @apply mb-2 rounded-md bg-rose-50 px-2 py-1.5 text-xs text-zinc-700;
-}
-
-.sidebar-settings-account-refresh {
-  @apply shrink-0 rounded-full border px-2.5 py-1 text-xs transition disabled:cursor-default disabled:opacity-60;
-  border-color: var(--codex-border-heavy);
-  background-color: var(--codex-control-bg);
-  color: var(--codex-text);
-}
-
-.sidebar-settings-account-refresh:hover {
-  background-color: var(--codex-control-hover);
-}
-
-.sidebar-settings-account-login {
-  @apply mb-2 flex items-center gap-2;
-}
-
-.sidebar-settings-account-login-button {
-  @apply shrink-0 rounded-full border px-3 py-1 text-xs font-medium transition disabled:cursor-default disabled:opacity-60;
-  border-color: var(--codex-border-heavy);
-  background-color: var(--codex-control-bg);
-  color: var(--codex-text);
-}
-
-.sidebar-settings-account-login-button:hover {
-  background-color: var(--codex-control-hover);
-}
-
-.sidebar-settings-account-login-link {
-  @apply min-w-0 truncate text-xs text-blue-600 hover:text-blue-700 hover:underline;
-}
-
-.sidebar-settings-account-empty {
-  @apply text-xs;
-  color: var(--codex-muted-text);
-}
-
-.sidebar-settings-account-list {
-  @apply flex flex-col gap-2;
-}
-
-.sidebar-settings-account-item {
-  @apply flex items-center gap-2 rounded-lg border px-2.5 py-2;
-  border-color: var(--codex-border);
-  background-color: var(--codex-surface);
-}
-
-.sidebar-settings-account-item.is-active {
-  border-color: var(--codex-selected-border);
-  background-color: var(--codex-selected-surface);
-}
-
-.sidebar-settings-account-item.is-unavailable {
-  @apply border-rose-200 bg-rose-50;
-}
-
-.sidebar-settings-account-main {
-  @apply min-w-0 flex-1;
-}
-
-.sidebar-settings-account-actions {
-  @apply flex w-24 shrink-0 flex-col items-end gap-1.5;
-}
-
-.sidebar-settings-account-email {
-  @apply truncate text-sm;
-  color: var(--codex-text);
-}
-
-.sidebar-settings-account-meta {
-  @apply truncate text-[11px];
-  color: var(--codex-muted-text);
-}
-
-.sidebar-settings-account-quota {
-  @apply truncate text-[11px];
-  color: var(--codex-text);
-}
-
-.sidebar-settings-account-id {
-  @apply mt-1 inline-flex max-w-full rounded-full px-2 py-0.5 font-mono text-[11px];
-  background-color: var(--codex-subtle-surface);
-  color: var(--codex-text);
-}
-
-.sidebar-settings-account-item.is-active .sidebar-settings-account-id {
-  background-color: var(--codex-primary-subtle-bg);
-  color: var(--codex-primary-subtle-fg);
-}
-
-.sidebar-settings-account-item.is-unavailable .sidebar-settings-account-id {
-  @apply bg-rose-100 text-zinc-700;
-}
-
-.sidebar-settings-account-switch {
-  @apply min-w-[4.75rem] shrink-0 rounded-full border px-2.5 py-1 text-center text-xs transition disabled:cursor-default disabled:opacity-60;
-  border-color: var(--codex-border-heavy);
-  background-color: var(--codex-control-bg);
-  color: var(--codex-text);
-}
-
-.sidebar-settings-account-switch:hover {
-  background-color: var(--codex-control-hover);
-}
-
-.sidebar-settings-account-remove {
-  @apply invisible shrink-0 rounded-full border border-amber-200 bg-white px-2 py-0.5 text-[10px] leading-4 text-zinc-500 opacity-0 pointer-events-none transition-colors hover:bg-amber-50 disabled:cursor-default disabled:opacity-60;
-}
-
-.sidebar-settings-account-remove.is-visible {
-  @apply visible opacity-100 pointer-events-auto;
-}
-
-.sidebar-settings-account-remove.is-confirming {
-  @apply border-amber-300 bg-amber-50 text-amber-700 font-medium;
 }
 
 .sidebar-settings-label {
-  @apply text-left;
+  @apply flex min-w-0 flex-col gap-1 text-left;
 }
 
 .sidebar-settings-value {
-  @apply text-xs rounded px-1.5 py-0.5;
+  @apply shrink-0 rounded-[10px] px-3 py-1.5 text-[13px];
   background-color: var(--codex-subtle-surface);
   color: var(--codex-muted-text);
 }
 
 .sidebar-settings-language-select {
-  @apply min-w-0 max-w-40 rounded-md border px-2 py-1 text-xs outline-none transition-colors cursor-pointer;
-  color-scheme: light dark;
-  border-color: var(--codex-border-heavy);
-  background-color: var(--codex-control-bg);
+  @apply h-[30px] min-w-0 max-w-48 shrink-0 cursor-pointer rounded-[10px] border px-2 text-[13px] outline-none transition-colors;
+  field-sizing: content;
+  border-color: var(--codex-border);
+  background-color: var(--codex-panel-surface);
   color: var(--codex-text);
 }
 
@@ -1174,19 +1329,9 @@ function getAccountRemoveLabel(account: UiAccountEntry): string {
   color: var(--codex-text);
 }
 
-.settings-panel-enter-active,
-.settings-panel-leave-active {
-  transition: all 150ms ease;
-}
-
-.settings-panel-enter-from,
-.settings-panel-leave-to {
-  opacity: 0;
-  transform: translateY(8px);
-}
-
 .sidebar-settings-context-row {
-  @apply cursor-default;
+  @apply cursor-default border-t;
+  border-color: var(--codex-border);
 }
 
 .sidebar-settings-context-value {
@@ -1211,13 +1356,8 @@ function getAccountRemoveLabel(account: UiAccountEntry): string {
   color: var(--codex-muted-text);
 }
 
-.sidebar-settings-rate-limits {
-  @apply border-t px-2 pt-2;
-  border-color: var(--codex-border);
-}
-
 .sidebar-settings-build-label {
-  @apply border-t px-3 py-2 text-[11px];
+  @apply border-t py-3 text-xs;
   border-color: var(--codex-border);
   color: var(--codex-muted-text);
 }

@@ -1,5 +1,8 @@
 import type { UiFileChange, UiMessage } from '../../types/codex'
-import { normalizePathDots, normalizePathSeparators, resolveRelativePath } from './threadFileLinks'
+import { mergeFileChangeDiff } from '../../utils/mergeFileChangeDiff'
+import { activityTurnKey, isFinalAnswer, transcriptItemKey } from '../../utils/turnActivity'
+import { getBasename, normalizePathDots, normalizePathSeparators, resolveRelativePath } from './threadFileLinks'
+import { showMessageInThread } from './threadPlanUtils'
 
 export const CODE_LANGUAGE_ALIASES: Record<string, string> = {
   js: 'javascript',
@@ -21,7 +24,8 @@ export const CODE_LANGUAGE_ALIASES: Record<string, string> = {
 export type TurnFileChangeSummary = {
   changes: UiFileChange[]
   sourceMessageIds: string[]
-  source: 'assistant' | 'metadata'
+  source: 'assistant' | 'metadata' | 'preview'
+  turnId?: string
 }
 
 export type FileChangeDeltaTone = 'add' | 'remove' | 'neutral'
@@ -59,10 +63,31 @@ export function fileChangeKey(change: UiFileChange): string {
   return `${change.path}\u0000${change.movedToPath ?? ''}`
 }
 
-export function mergeFileChangeDiff(first: string, second: string): string {
-  if (!first) return second
-  if (!second || first === second) return first
-  return `${first}\n${second}`.trim()
+export { mergeFileChangeDiff }
+
+export function hasDeferredDiff(change: UiFileChange): boolean {
+  return Boolean(change.diffRef || change.diffParts?.some(part => part.diffRef))
+}
+
+function diffParts({ diff, diffRef, diffParts }: UiFileChange): NonNullable<UiFileChange['diffParts']> {
+  if (diffParts) return diffParts
+  if (diffRef) return [{ diff: '', diffRef }]
+  return diff ? [{ diff }] : []
+}
+
+function mergeDiffContent(first: UiFileChange, second: UiFileChange) {
+  if (!first.diffRef && !second.diffRef && !first.diffParts && !second.diffParts) {
+    return { diff: mergeFileChangeDiff(first.diff, second.diff) }
+  }
+
+  // A deferred edit can precede, follow or sit between inline edits. Keep the
+  // full sequence until the viewer resolves it, without retaining whole items.
+  const parts = diffParts(first).slice()
+  for (const part of diffParts(second)) {
+    if (part.diffRef && part.diffRef === parts.at(-1)?.diffRef) continue
+    parts.push(part)
+  }
+  return parts.length > 1 ? { diff: '', diffParts: parts } : parts[0] ?? { diff: '' }
 }
 
 export function mergeFileChangeEntry(first: UiFileChange, second: UiFileChange): UiFileChange {
@@ -72,39 +97,105 @@ export function mergeFileChangeEntry(first: UiFileChange, second: UiFileChange):
       ? 'delete'
       : 'update'
   return {
-    path: second.path || first.path,
+    path: first.movedToPath ? first.path : second.path || first.path,
     operation,
     movedToPath: second.movedToPath ?? first.movedToPath ?? null,
-    diff: mergeFileChangeDiff(first.diff, second.diff),
+    ...mergeDiffContent(first, second),
     addedLineCount: first.addedLineCount + second.addedLineCount,
     removedLineCount: first.removedLineCount + second.removedLineCount,
   }
 }
 
-export function compareFileChanges(first: UiFileChange, second: UiFileChange): number {
-  const firstRank = first.operation === 'add' ? 0 : first.operation === 'update' ? 1 : 2
-  const secondRank = second.operation === 'add' ? 0 : second.operation === 'update' ? 1 : 2
-  if (firstRank !== secondRank) return firstRank - secondRank
-  return fileChangeKey(first).localeCompare(fileChangeKey(second))
-}
-
 export function aggregateFileChanges(changes: UiFileChange[]): UiFileChange[] {
   const byPath = new Map<string, UiFileChange>()
   for (const change of changes) {
-    const key = fileChangeKey(change)
+    const key = change.movedToPath || change.path
     const previous = byPath.get(key)
     byPath.set(key, previous ? mergeFileChangeEntry(previous, change) : { ...change })
   }
-  return Array.from(byPath.values()).sort(compareFileChanges)
+  return Array.from(byPath.values())
+}
+
+/** The turn-level patch is a snapshot, never an additional edit. Historical
+ * turns without a snapshot can still be reviewed from their file calls. */
+export function summarizeTurnChanges(messages: readonly UiMessage[], liveTurnId?: string) {
+  const turns = new Map<string, {
+    answer?: UiMessage
+    snapshot?: UiMessage
+    edits: Map<string, UiMessage>
+    lastMessage?: UiMessage
+  }>()
+  for (const message of messages) {
+    const key = activityTurnKey(message)
+    if (!key) continue
+    if (!turns.has(key)) turns.set(key, { edits: new Map() })
+    const turn = turns.get(key)!
+    if (message.messageType === 'turnDiff') {
+      turn.snapshot = message
+      continue
+    }
+    // Item ids are only unique inside a turn. A later turn can legitimately
+    // reuse the same id, and a replayed completion must update the original
+    // position rather than replace a different turn's edit.
+    if (message.messageType === 'fileChange') turn.edits.set(transcriptItemKey(message), message)
+    if (isFinalAnswer(message)) turn.answer = message
+    if (message.messageType !== 'worked' && showMessageInThread(message)) turn.lastMessage = message
+  }
+
+  const byAnswer: Record<string, TurnFileChangeSummary> = {}
+  const byLastItem = new Map<string, TurnFileChangeSummary>()
+  const byTurnId = new Map<string, TurnFileChangeSummary>()
+  let live: TurnFileChangeSummary | null = null
+  for (const [key, turn] of turns) {
+    const rows = turn.snapshot ? [turn.snapshot] : Array.from(turn.edits.values()).filter(isFileChangeMessage)
+    const changes = turn.snapshot || turn.edits.size ? rows.flatMap((message) => message.fileChanges ?? []) : turn.answer?.fileChanges
+    const files = changes?.filter(change => hasDiffViewerContent(change) && (change.addedLineCount > 0
+      || change.removedLineCount > 0 || change.movedToPath || change.operation !== 'update'
+      || hasDeferredDiff(change) || /^(?:Binary files |GIT binary patch|new mode )/mu.test(change.diff)))
+    if (!files?.length) continue
+    const turnId = (rows[0] ?? turn.answer)?.turnId?.trim()
+    const summary: TurnFileChangeSummary = {
+      changes: aggregateFileChanges(files),
+      sourceMessageIds: rows.map((message) => message.id),
+      source: rows.length ? 'metadata' : 'assistant',
+      ...(turnId ? { turnId } : {}),
+    }
+    if (summary.turnId) byTurnId.set(summary.turnId, summary)
+    if (liveTurnId && key === 'id:' + liveTurnId) live = summary
+    else if (turn.answer) byAnswer[transcriptItemKey(turn.answer)] = summary
+    // Interrupted turns may have applied edits without producing a reply.
+    else if (turn.lastMessage) byLastItem.set(transcriptItemKey(turn.lastMessage), summary)
+  }
+  return { byAnswer, byLastItem, byTurnId, live }
 }
 
 export function readFileChangeMessageSummary(message: UiMessage): TurnFileChangeSummary | null {
-  if (!isFileChangeMessage(message)) return null
+  const preview = message.messageType === 'fileChange' && message.fileChangeStatus === 'inProgress'
+  if (!preview && !isFileChangeMessage(message)) return null
+  const changes = message.fileChanges?.filter(hasDiffViewerContent)
+  if (!changes?.length) return null
   return {
-    changes: message.fileChanges ?? [],
+    changes,
     sourceMessageIds: [message.id],
-    source: 'metadata',
+    source: preview ? 'preview' : 'metadata',
+    ...(message.turnId?.trim() ? { turnId: message.turnId.trim() } : {}),
   }
+}
+
+export function fileChangeActivityRows(message: UiMessage, translate: FileChangeTranslator) {
+  const status = message.fileChangeStatus
+  const changes = message.fileChanges?.length ? message.fileChanges : [null]
+  return changes.map(change => {
+    const path = change?.path ?? ''
+    const name = getBasename(path)
+    let label: string
+    if (status === 'failed') label = name ? translate('Failed to edit {name}', { name }) : translate('File edit failed')
+    else if (status === 'declined') label = name ? translate('Edit declined: {name}', { name }) : translate('File edit declined')
+    else if (status === 'inProgress') label = name ? translate('Editing {name}', { name }) : translate('Editing files')
+    else label = status === 'completed' && name ? translate('Edited {name}', { name }) : translate('File changes')
+    const viewable = (status === 'completed' || status === 'inProgress') && hasDiffViewerContent(change)
+    return { key: change ? fileChangeKey(change) : '', path, label, change: viewable ? change : null }
+  })
 }
 
 export function fileChangeOperationLabel(change: UiFileChange): string {
@@ -157,10 +248,19 @@ export function fileChangeSummaryLabel(
 
 export function fileChangeSummaryStatusParts(summary: TurnFileChangeSummary | null): FileChangeDeltaPart[] {
   if (!summary || summary.changes.length === 0) return []
-  const totalAdded = summary.changes.reduce((sum, change) => sum + change.addedLineCount, 0)
-  const totalRemoved = summary.changes.reduce((sum, change) => sum + change.removedLineCount, 0)
-  const fallbackLabel = summary.changes.some((change) => change.movedToPath) ? 'Moved' : 'Ready'
-  return buildFileChangeDeltaParts(totalAdded, totalRemoved, fallbackLabel)
+  const { added, removed } = fileChangeSummaryTotals(summary)
+  const fallbackLabel = summary.changes.some((change) => change.movedToPath) ? 'Moved' : ''
+  return buildFileChangeDeltaParts(added, removed, fallbackLabel)
+}
+
+export function fileChangeSummaryTotals(summary: TurnFileChangeSummary | null): { added: number; removed: number } {
+  let added = 0
+  let removed = 0
+  for (const change of summary?.changes ?? []) {
+    added += change.addedLineCount
+    removed += change.removedLineCount
+  }
+  return { added, removed }
 }
 
 export function displayFileChangePath(pathValue: string, cwd: string): string {
@@ -194,109 +294,97 @@ export function inferDiffViewerLanguage(
 }
 
 export function hasStructuredUnifiedDiff(change: UiFileChange): boolean {
-  return change.operation === 'update' && /^diff --git |^@@ |^--- |^\+\+\+ |^[ +-]|^\*\*\* (Move to:|End of File)/mu.test(change.diff)
+  return /^(?:diff --git |--- .+\r?\n\+\+\+ )/u.test(change.diff)
+    || (change.operation === 'update' && /^@@ |^--- |^\+\+\+ |^[ +-]|^\*\*\* (Move to:|End of File)/mu.test(change.diff))
+}
+
+// Reuse a cursor when indexing large patches. A page can resume even inside
+// a very long line without splitting the entire patch or replaying earlier hunks.
+export function diffLineCursor(change: UiFileChange, unified = hasStructuredUnifiedDiff(change)) {
+  return {
+    source: change.diff, fileKey: fileChangeKey(change), unified,
+    offset: 0, index: -1, from: 0, to: 0, kind: 'meta' as DiffViewerLineKind,
+    oldLine: null as number | null, newLine: null as number | null,
+    nextOld: unified || change.operation !== 'delete' ? null : 1,
+    nextNew: unified || change.operation === 'delete' ? null : 1,
+  }
+}
+
+export type DiffLineCursor = ReturnType<typeof diffLineCursor>
+
+export function nextDiffLine(cursor: DiffLineCursor): boolean {
+  const { source, offset, nextOld, nextNew } = cursor
+  if (offset >= source.length) return false
+  const newline = source.indexOf('\n', offset)
+  cursor.from = offset
+  cursor.to = newline < 0 ? source.length : newline - Number(source[newline - 1] === '\r')
+  cursor.offset = newline < 0 ? source.length : newline + 1
+  cursor.index++
+  cursor.oldLine = cursor.newLine = null
+  if (!cursor.unified) {
+    cursor.kind = nextOld === null ? 'add' : 'remove'
+  } else {
+    const marker = source[offset]
+    const hunk = marker === '@' && /^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/u.exec(source.slice(offset, cursor.to))
+    if (hunk) {
+      cursor.kind = 'hunk'
+      cursor.nextOld = Number(hunk[1]) || null
+      cursor.nextNew = Number(hunk[2]) || null
+      return true
+    }
+    if (marker === '+' && (nextNew !== null || !source.startsWith('+++', offset))) cursor.kind = 'add'
+    else if (marker === '-' && (nextOld !== null || !source.startsWith('---', offset))) cursor.kind = 'remove'
+    else if (marker === ' ') cursor.kind = 'context'
+    else {
+      if (source.startsWith('diff --git ', offset)) cursor.nextOld = cursor.nextNew = null
+      cursor.kind = 'meta'
+      return true
+    }
+    cursor.from++
+  }
+  if (cursor.kind !== 'add' && nextOld !== null) {
+    cursor.oldLine = nextOld
+    cursor.nextOld = nextOld + 1
+  }
+  if (cursor.kind !== 'remove' && nextNew !== null) {
+    cursor.newLine = nextNew
+    cursor.nextNew = nextNew + 1
+  }
+  return true
+}
+
+export function diffLine(cursor: DiffLineCursor, end = cursor.to): DiffViewerLine {
+  return {
+    key: `${cursor.fileKey}:${cursor.unified ? cursor.kind : 'synthetic'}:${cursor.index}`,
+    kind: cursor.kind,
+    oldLine: cursor.oldLine,
+    newLine: cursor.newLine,
+    text: cursor.source.slice(cursor.from, end),
+  }
+}
+
+function collectDiffLines(change: UiFileChange, unified: boolean): DiffViewerLine[] {
+  const cursor = diffLineCursor(change, unified)
+  const output: DiffViewerLine[] = []
+  while (nextDiffLine(cursor)) output.push(diffLine(cursor))
+  return output
 }
 
 export function buildSyntheticDiffLines(change: UiFileChange): DiffViewerLine[] {
-  const normalized = change.diff.replace(/\r\n/g, '\n')
-  const lines = normalized.length > 0 ? normalized.split('\n') : []
-  if (lines.length > 0 && lines[lines.length - 1] === '') {
-    lines.pop()
-  }
-  return lines.map((line, index) => ({
-    key: `${fileChangeKey(change)}:synthetic:${index}`,
-    kind: change.operation === 'delete' ? 'remove' : 'add',
-    oldLine: change.operation === 'delete' ? index + 1 : null,
-    newLine: change.operation === 'delete' ? null : index + 1,
-    text: line,
-  }))
+  return collectDiffLines(change, false)
 }
 
 export function buildUnifiedDiffLines(change: UiFileChange): DiffViewerLine[] {
-  const normalized = change.diff.replace(/\r\n/g, '\n')
-  const lines = normalized.length > 0 ? normalized.split('\n') : []
-  if (lines.length > 0 && lines[lines.length - 1] === '') {
-    lines.pop()
-  }
-
-  const output: DiffViewerLine[] = []
-  let oldLine = 0
-  let newLine = 0
-
-  for (const [index, line] of lines.entries()) {
-    const hunkMatch = line.match(/^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/u)
-    if (hunkMatch) {
-      oldLine = Number(hunkMatch[1])
-      newLine = Number(hunkMatch[2])
-      output.push({
-        key: `${fileChangeKey(change)}:hunk:${index}`,
-        kind: 'hunk',
-        oldLine: null,
-        newLine: null,
-        text: line,
-      })
-      continue
-    }
-
-    if (line.startsWith('+') && !line.startsWith('+++')) {
-      output.push({
-        key: `${fileChangeKey(change)}:add:${index}`,
-        kind: 'add',
-        oldLine: null,
-        newLine,
-        text: line.slice(1),
-      })
-      newLine += 1
-      continue
-    }
-
-    if (line.startsWith('-') && !line.startsWith('---')) {
-      output.push({
-        key: `${fileChangeKey(change)}:remove:${index}`,
-        kind: 'remove',
-        oldLine,
-        newLine: null,
-        text: line.slice(1),
-      })
-      oldLine += 1
-      continue
-    }
-
-    if (line.startsWith(' ')) {
-      output.push({
-        key: `${fileChangeKey(change)}:context:${index}`,
-        kind: 'context',
-        oldLine,
-        newLine,
-        text: line.slice(1),
-      })
-      oldLine += 1
-      newLine += 1
-      continue
-    }
-
-    output.push({
-      key: `${fileChangeKey(change)}:meta:${index}`,
-      kind: 'meta',
-      oldLine: null,
-      newLine: null,
-      text: line,
-    })
-  }
-
-  return output
+  return collectDiffLines(change, true)
 }
 
 export function buildDiffViewerLines(change: UiFileChange | null): DiffViewerLine[] {
   if (!change || !change.diff.trim()) return []
-  if (hasStructuredUnifiedDiff(change)) {
-    return buildUnifiedDiffLines(change)
-  }
-  return buildSyntheticDiffLines(change)
+  return collectDiffLines(change, hasStructuredUnifiedDiff(change))
 }
 
 export function hasDiffViewerContent(change: UiFileChange | null): boolean {
-  return Boolean(change?.diff.trim())
+  return Boolean(change && (change.diff.trim() || hasDeferredDiff(change)))
 }
 
 export function diffViewerMarker(line: DiffViewerLine): string {

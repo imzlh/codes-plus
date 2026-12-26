@@ -1,101 +1,103 @@
 <template>
-  <Transition name="content-inspector-panel-transition">
-    <aside
-      v-if="visible"
-      class="content-inspector-panel"
-      :aria-label="t('Inspector')"
-    >
-      <div class="content-inspector-shell">
-        <div class="content-inspector-scroll">
-          <section class="content-inspector-section">
-            <div class="content-inspector-heading-row">
-              <h2 class="content-inspector-heading">{{ t('Environment') }}</h2>
-              <IconCodexSettingsCog class="content-inspector-heading-icon" aria-hidden="true" />
-            </div>
-            <div class="content-inspector-rows">
-              <div class="content-inspector-row">
-                <IconCodexPullRequestOpen class="content-inspector-row-icon" />
-                <span class="content-inspector-row-label">{{ t('Changes') }}</span>
-                <span class="content-inspector-row-value">{{ gitStatusText }}</span>
-              </div>
-              <div class="content-inspector-row">
-                <IconCodexLaptop class="content-inspector-row-icon" />
-                <span class="content-inspector-row-label">{{ t('Local') }}</span>
-              </div>
-              <div v-if="canShowBranchStatus" class="content-inspector-row" :title="branchStatusTitle">
-                <IconCodexWorktree class="content-inspector-row-icon" />
-                <span class="content-inspector-row-label">{{ branchDisplayLabel }}</span>
-              </div>
-              <div v-if="canShowBranchStatus" class="content-inspector-row">
-                <IconCodexSendToCloud class="content-inspector-row-icon" />
-                <span class="content-inspector-row-label">{{ t('Commit or push') }}</span>
-              </div>
-              <div v-if="commitText" class="content-inspector-row">
-                <span class="content-inspector-row-spacer" aria-hidden="true" />
-                <span class="content-inspector-row-label content-inspector-row-label--muted">{{ commitText }}</span>
-              </div>
-              <button
-                v-if="showOpenTerminal"
-                class="content-inspector-row content-inspector-row-button"
-                type="button"
-                :disabled="isOpeningTerminal"
-                :title="t('Open in terminal')"
-                @click="$emit('open-terminal')"
-              >
-                <IconCodexTerminal class="content-inspector-row-icon" />
-                <span class="content-inspector-row-label">{{ t('Open in terminal') }}</span>
-              </button>
-            </div>
-          </section>
-
-          <section v-if="showProgressSection" class="content-inspector-section">
-            <div class="content-inspector-heading-row content-inspector-progress-heading-row">
-              <h2 class="content-inspector-heading">{{ t('Progress') }}</h2>
-              <button
-                class="content-inspector-progress-heading-button"
-                type="button"
-                :aria-label="progressToggleLabel"
-                :title="progressToggleLabel"
-                @click="$emit('toggle-progress')"
-              >
-                <IconCodexChevronRight
-                  class="content-inspector-progress-chevron"
-                  :class="{ 'is-expanded': progressExpanded }"
-                />
-              </button>
-            </div>
-            <div v-if="progressExpanded" class="content-inspector-rows content-inspector-progress-rows">
-              <div
-                v-for="item in progressItems"
-                :key="item.label"
-                class="content-inspector-row"
-              >
-                <IconCodexCheckCircleFilled
-                  v-if="getProgressDotState(item.status) === 'done'"
-                  class="content-inspector-status-icon"
-                  data-state="done"
-                  aria-hidden="true"
-                />
-                <IconCodexUnselectedCircle
-                  v-else
-                  class="content-inspector-status-icon"
-                  :data-state="getProgressDotState(item.status)"
-                  aria-hidden="true"
-                />
-                <span class="content-inspector-row-label">{{ item.label }}</span>
-              </div>
-            </div>
-          </section>
-
+  <FloatingDetailDialog
+    class="content-inspector-panel"
+    style="--detail-width: 360px; --detail-height: auto"
+    :aria-label="t('Inspector')"
+    @close="$emit('close')"
+  >
+    <header class="content-inspector-header">
+      <strong>{{ t('Inspector') }}</strong>
+      <button class="content-inspector-close" type="button" :aria-label="t('Hide inspector')" @click="$emit('close')">
+        <IconCodexX />
+      </button>
+    </header>
+    <div class="content-inspector-scroll">
+      <section class="content-inspector-section">
+        <div class="content-inspector-heading-row">
+          <h2 class="content-inspector-heading">{{ t('Environment') }}</h2>
         </div>
-      </div>
-    </aside>
-  </Transition>
+        <div class="content-inspector-rows">
+          <div class="content-inspector-row">
+            <IconCodexPullRequestOpen class="content-inspector-row-icon" />
+            <span class="content-inspector-row-label">{{ t('Changes') }}</span>
+            <span class="content-inspector-row-value">{{ gitStatusText }}</span>
+          </div>
+          <div class="content-inspector-row">
+            <IconCodexLaptop class="content-inspector-row-icon" />
+            <span class="content-inspector-row-label">{{ t('Local') }}</span>
+          </div>
+          <div v-if="canShowBranchStatus" class="content-inspector-row" :data-tooltip="branchStatusTitle">
+            <IconCodexWorktree class="content-inspector-row-icon" />
+            <span class="content-inspector-row-label">{{ branchDisplayLabel }}</span>
+          </div>
+          <div v-if="canShowBranchStatus" class="content-inspector-row">
+            <IconCodexSendToCloud class="content-inspector-row-icon" />
+            <span class="content-inspector-row-label">{{ t('Commit or push') }}</span>
+          </div>
+          <div v-if="commitText" class="content-inspector-row">
+            <span class="content-inspector-row-spacer" aria-hidden="true" />
+            <span class="content-inspector-row-label content-inspector-row-label--muted">{{ commitText }}</span>
+          </div>
+          <button
+            v-if="showOpenTerminal"
+            class="content-inspector-row content-inspector-row-button"
+            type="button"
+            :disabled="isOpeningTerminal"
+            :data-tooltip="t('Open in terminal')"
+            @click="$emit('open-terminal')"
+          >
+            <IconCodexTerminal class="content-inspector-row-icon" />
+            <span class="content-inspector-row-label">{{ t('Open in terminal') }}</span>
+          </button>
+        </div>
+      </section>
+
+      <section v-if="showProgressSection" class="content-inspector-section">
+        <div class="content-inspector-heading-row content-inspector-progress-heading-row">
+          <h2 class="content-inspector-heading">{{ t('Progress') }}</h2>
+          <button
+            class="content-inspector-progress-heading-button"
+            type="button"
+            :aria-label="progressToggleLabel"
+            :data-tooltip="progressToggleLabel"
+            @click="$emit('toggle-progress')"
+          >
+            <IconCodexChevronRight
+              class="content-inspector-progress-chevron"
+              :class="{ 'is-expanded': progressExpanded }"
+            />
+          </button>
+        </div>
+        <div v-if="progressExpanded" class="content-inspector-rows content-inspector-progress-rows">
+          <div
+            v-for="item in progressItems"
+            :key="item.label"
+            class="content-inspector-row"
+          >
+            <IconCodexCheckCircleFilled
+              v-if="getProgressDotState(item.status) === 'done'"
+              class="content-inspector-status-icon"
+              data-state="done"
+              aria-hidden="true"
+            />
+            <IconCodexUnselectedCircle
+              v-else
+              class="content-inspector-status-icon"
+              :data-state="getProgressDotState(item.status)"
+              aria-hidden="true"
+            />
+            <span class="content-inspector-row-label">{{ item.label }}</span>
+          </div>
+        </div>
+      </section>
+    </div>
+  </FloatingDetailDialog>
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
+import FloatingDetailDialog from './FloatingDetailDialog.vue'
 import type { InspectorPlanProgressItem } from './inspectorProgress'
 import {
   IconCodexCheckCircleFilled,
@@ -103,14 +105,13 @@ import {
   IconCodexLaptop,
   IconCodexPullRequestOpen,
   IconCodexSendToCloud,
-  IconCodexSettingsCog,
+  IconCodexX,
   IconCodexTerminal,
   IconCodexUnselectedCircle,
   IconCodexWorktree,
 } from '../icons/codex'
 
 const props = defineProps<{
-  visible: boolean
   gitStatusText: string
   commitText: string
   canShowBranchStatus: boolean
@@ -127,6 +128,7 @@ const props = defineProps<{
 }>()
 
 defineEmits<{
+  close: []
   'toggle-progress': []
   'open-terminal': []
 }>()
@@ -150,47 +152,18 @@ function getProgressDotState(status: string): 'done' | 'active' | 'idle' {
 <style scoped>
 @reference "tailwindcss";
 
-.content-inspector-panel {
-  @apply min-h-0 w-[20.25rem] shrink-0 pl-2 pr-5 pt-3 pb-5;
+.content-inspector-header {
+  @apply flex shrink-0 items-center justify-between border-b py-2 pe-2 ps-4;
+  border-color: var(--codex-border);
 }
 
-.content-inspector-panel-transition-enter-active,
-.content-inspector-panel-transition-leave-active {
-  transition:
-    opacity 180ms ease,
-    transform 180ms ease,
-    width 180ms ease,
-    padding-left 180ms ease,
-    padding-right 180ms ease;
-  overflow: hidden;
-}
-
-.content-inspector-panel-transition-enter-from,
-.content-inspector-panel-transition-leave-to {
-  width: 0;
-  padding-left: 0;
-  padding-right: 0;
-  opacity: 0;
-  transform: translateX(12px);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .content-inspector-panel-transition-enter-active,
-  .content-inspector-panel-transition-leave-active {
-    transition: none;
-  }
-}
-
-.content-inspector-shell {
-  @apply flex max-h-full min-h-0 flex-col overflow-hidden rounded-[24px] border pt-3;
-  border-color: var(--codex-border-heavy);
-  background-color: var(--codex-elevated-surface);
-  box-shadow: 0 18px 48px -30px color-mix(in srgb, #000 45%, transparent);
-  backdrop-filter: blur(18px);
-}
+.content-inspector-header strong { @apply text-sm font-medium; }
+.content-inspector-close { @apply inline-flex size-8 cursor-pointer items-center justify-center rounded-lg; color: var(--codex-muted-text); }
+.content-inspector-close svg { @apply size-4; }
+.content-inspector-close:hover { color: var(--codex-text); background: var(--codex-control-hover); }
 
 .content-inspector-scroll {
-  @apply min-h-0 overflow-y-auto pb-3;
+  @apply min-h-0 overflow-y-auto overscroll-contain py-4;
 }
 
 .content-inspector-section {
@@ -212,11 +185,6 @@ function getProgressDotState(status: string): 'done' | 'active' | 'idle' {
 
 .content-inspector-heading-row .content-inspector-heading {
   @apply px-0 pb-0;
-}
-
-.content-inspector-heading-icon {
-  @apply h-4.5 w-4.5 shrink-0;
-  color: var(--codex-muted-text);
 }
 
 .content-inspector-progress-heading-row {
@@ -311,13 +279,4 @@ function getProgressDotState(status: string): 'done' | 'active' | 'idle' {
   color: var(--codex-muted-text);
 }
 
-@media (max-width: 920px) {
-  .content-inspector-panel {
-    @apply absolute right-0 top-0 bottom-0 z-30 w-[min(19.75rem,calc(100vw-1rem))] pl-2 pr-2;
-  }
-
-  .content-inspector-shell {
-    @apply shadow-2xl shadow-zinc-900/20;
-  }
-}
 </style>

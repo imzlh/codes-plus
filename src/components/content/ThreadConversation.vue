@@ -1,15 +1,24 @@
 <template>
   <section class="conversation-root" @click.capture="onConversationClick" @contextmenu.capture="onConversationContextMenu">
-    <p v-if="isLoading" class="conversation-loading">Loading messages...</p>
+    <p v-if="isLoading" class="conversation-loading">{{ t('Loading messages...') }}</p>
 
     <p
-      v-else-if="messages.length === 0 && pendingRequests.length === 0 && !liveOverlay"
+      v-else-if="!writerLocked && displayMessages.length === 0 && pendingRequests.length === 0 && !liveOverlay && !retryHistoryEdit"
       class="conversation-empty"
     >
-      No messages in this thread yet.
+      {{ t('No messages in this thread yet.') }}
     </p>
 
-    <ul v-else ref="conversationListRef" class="conversation-list" @scroll="onConversationScroll">
+    <ul
+      v-else
+      ref="conversationListRef"
+      class="conversation-list"
+      @scroll="onConversationScroll"
+      @wheel.passive="onConversationWheel"
+      @touchstart.passive="onConversationTouchStart"
+      @touchmove.passive="onConversationTouchMove"
+      @pointerdown="onConversationPointerDown"
+    >
       <li v-if="hasMoreAbove" class="conversation-load-more">
         <button
           type="button"
@@ -17,260 +26,313 @@
           :disabled="isLoadingMore || isLoadingPersistedAbove"
           @click="loadMoreAbove"
         >
-          {{ isLoadingMore || isLoadingPersistedAbove ? 'Loading…' : 'Load earlier messages' }}
+          {{ t(isLoadingMore || isLoadingPersistedAbove ? 'Loading earlier messages…' : 'Some chat history hasn’t loaded yet') }}
         </button>
       </li>
-      <template v-for="message in visibleMessages" :key="message.id">
-      <li
-        v-if="!hiddenGroupedCommandIds.has(message.id) && !hiddenFileChangeMessageIds.has(message.id) && !hiddenWorkedProcessMessageIds.has(message.id)"
-        class="conversation-item"
-        :data-role="message.role"
-        :data-message-type="message.messageType || ''"
-      >
-        <div v-if="isCommandMessage(message)" class="message-row" data-role="system">
+      <li v-if="parentAgentActivityMessage" class="conversation-item conversation-item-parent-agent" data-role="system">
+        <div class="message-row" data-role="system">
           <div class="message-stack" data-role="system">
-            <button
-              v-if="getGroupedCommandsForLatest(message).length > 0"
-              type="button"
-              class="cmd-row cmd-row-group cmd-compact command-group-summary-row"
-              :class="[commandStatusClass(message), { 'cmd-expanded': isCommandGroupExpanded(message) }]"
-              @click="toggleCommandGroup(message)"
-            >
-              <span class="cmd-chevron" :class="{ 'cmd-chevron-open': isCommandGroupExpanded(message) }">▶</span>
-              <span class="cmd-group-label">{{ commandGroupSummaryLabel(message) }}</span>
-              <span class="cmd-status">{{ commandGroupSummaryStatus(message) }}</span>
-            </button>
-            <div
-              v-if="getGroupedCommandsForLatest(message).length > 0"
-              class="cmd-group-wrap"
-              :class="{ 'cmd-group-visible': isCommandGroupExpanded(message) }"
-            >
-              <div class="cmd-group-inner">
-                <div
-                  v-for="cmd in getCommandBlockForLatest(message)"
-                  :key="`grouped-cmd-${cmd.id}`"
-                  class="worked-cmd-item"
-                >
-                  <ThreadCommandExecution
-                    :message="cmd"
-                    :expanded="isCommandExpanded(cmd)"
-                    :compact="true"
-                    :condensed-output="isCommandOutputCondensed(cmd)"
-                    :status-label="commandStatusLabel(cmd)"
-                    :status-class="commandStatusClass(cmd)"
-                    :grouped="true"
-                    @toggle="toggleCommandExpand(cmd)"
-                  />
-                </div>
-              </div>
-            </div>
-            <template v-else>
-              <ThreadCommandExecution
-                :message="message"
-                :expanded="isCommandExpanded(message)"
-                :compact="isCommandCompact(message)"
-                :condensed-output="isCommandOutputCondensed(message)"
-                :status-label="commandStatusLabel(message)"
-                :status-class="commandStatusClass(message)"
-                @toggle="toggleCommandExpand(message)"
-              />
-            </template>
-          </div>
-        </div>
-
-        <div
-          v-else-if="isFileChangeMessage(message)"
-          class="message-row"
-          :data-role="message.role"
-          :data-message-type="message.messageType || ''"
-        >
-          <div class="message-stack" :data-role="message.role">
-            <article class="message-body" :data-role="message.role">
-              <ThreadFileChangeSummary
-                v-if="readStandaloneFileChangeSummary(message)"
-                :summary="readStandaloneFileChangeSummary(message)"
-                :message-id="message.id"
-                :cwd="props.cwd"
-                :expanded="isFileChangeSummaryExpanded(message)"
-                @toggle="toggleFileChangeSummary(message)"
-                @open-diff="(change) => openDiffViewer(readStandaloneFileChangeSummary(message), change)"
-              />
-            </article>
-          </div>
-        </div>
-
-        <div v-else class="message-row" :data-role="message.role" :data-message-type="message.messageType || ''">
-          <div
-            class="message-stack"
-            :class="{ 'message-stack-has-file-change-summary': readAnchoredFileChangeSummary(message) }"
-            :data-role="message.role"
-          >
-            <article class="message-body" :data-role="message.role">
-              <ul
-                v-if="message.images && message.images.length > 0"
-                class="message-image-list"
-                :class="{ 'message-generated-image-list': message.messageType === 'imageView' }"
-                :data-role="message.role"
-              >
-                <li v-for="imageUrl in message.images" :key="imageUrl" class="message-image-item">
-                  <button class="message-image-button" type="button" @click="openImageModal(imageUrl)">
-                    <img
-                      class="message-image-preview"
-                      :class="{ 'message-generated-image-preview': message.messageType === 'imageView' }"
-                      :src="imageUrl"
-                      :alt="message.messageType === 'imageView' ? 'Generated image' : 'Message image preview'"
-                      loading="lazy"
-                    />
-                  </button>
-                </li>
-              </ul>
-
-              <div v-if="message.fileAttachments && message.fileAttachments.length > 0" class="message-file-attachments">
-                <span v-for="att in message.fileAttachments" :key="`${message.id}:${att.path}`" class="message-file-chip">
-                  <span class="message-file-chip-icon">📄</span>
-                  <a
-                    class="message-file-link message-file-chip-name"
-                    :href="toBrowseUrl(att.path)"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    :title="att.path"
-                  >
-                    {{ att.label }}
-                  </a>
-                </span>
-              </div>
-
-              <div v-if="message.skills && message.skills.length > 0" class="message-skill-attachments">
-                <a
-                  v-for="skill in message.skills"
-                  :key="`${message.id}:${skill.path}`"
-                  class="message-skill-chip"
-                  :href="toBrowseUrl(skill.path)"
-                  :title="skill.path"
-                >
-                  <span class="message-skill-chip-prefix">Skill</span>
-                  <span class="message-skill-chip-name">{{ skill.name }}</span>
-                </a>
-              </div>
-
-              <article v-if="message.text.length > 0" class="message-card" :data-role="message.role">
-                <ThreadWorkedTurn
-                  v-if="message.messageType === 'worked'"
-                  :message="message"
-                  :process-messages="getProcessMessagesForWorked(message)"
-                  :cwd="props.cwd"
-                  :expanded="isWorkedExpanded(message)"
-                  :is-command-expanded="isCommandExpanded"
-                  :is-command-compact="isCommandCompact"
-                  :is-command-output-condensed="isCommandOutputCondensed"
-                  :command-status-label="commandStatusLabel"
-                  :command-status-class="commandStatusClass"
-                  :is-file-change-summary-expanded="isFileChangeSummaryExpanded"
-                  :render-markdown-as-html="renderMarkdownBlocksAsHtml"
-                  @toggle-worked="toggleWorkedExpand(message)"
-                  @toggle-command="toggleCommandExpand"
-                  @toggle-file-change-summary="toggleFileChangeSummary"
-                  @open-diff="openDiffViewer"
-                />
-                <ThreadPlanCard
-                  v-else-if="showPlanCardInThread(message)"
-                  :message="message"
-                  :collapsed="isPlanCollapsed(message)"
-                  :copied="copiedResponseAnchorId === message.id"
-                  :text-animations-enabled="isTextAnimationEnabled"
-                  :render-markdown-as-html="renderMarkdownBlocksAsHtml"
-                  @download="downloadPlan(message)"
-                  @copy="copyResponse(message.id)"
-                  @toggle-collapse="togglePlanCollapsed(message)"
-                  @implement="implementPlan(message)"
-                />
-                <p v-else-if="message.role === 'user'" class="message-text message-text-plain">{{ message.text }}</p>
-                <ThreadMessageMarkdown
-                  v-else
-                  :message-id="message.id"
-                  :blocks="getMessageBlocks(message)"
-                  :cwd="props.cwd"
-                  :highlight-version="highlightCacheVersion"
-                  :math-render-version="mathRenderVersion"
-                  :image-failure-version="markdownImageFailureVersion"
-                  :get-inline-segments="getInlineSegments"
-                  :to-browse-url="toBrowseUrl"
-                  :render-list-item-content-as-html="renderListItemContentAsHtml"
-                  :render-highlighted-code-as-html="renderCachedHighlightedCodeAsHtml"
-                  :is-markdown-image-failed="isMarkdownImageFailed"
-                  @open-image="openImageModal"
-                  @image-error="onMarkdownImageError"
-                />
-              </article>
-
-              <ThreadFileChangeSummary
-                v-if="readAnchoredFileChangeSummary(message)"
-                :summary="readAnchoredFileChangeSummary(message)"
-                :message-id="message.id"
-                :cwd="props.cwd"
-                :expanded="isFileChangeSummaryExpanded(message)"
-                :inline="true"
-                @toggle="toggleFileChangeSummary(message)"
-                @open-diff="(change) => openDiffViewer(readAnchoredFileChangeSummary(message), change)"
-              />
-
-              <div
-                v-if="showMessageToolbar(message)"
-                class="message-toolbar"
-                :data-role="message.role"
-              >
-                <span v-if="formatMessageTime(message)" class="message-toolbar-time">{{ formatMessageTime(message) }}</span>
-                <button
-                  v-if="showCopyResponseButton(message)"
-                  type="button"
-                  class="message-copy-button"
-                  :data-copied="copiedResponseAnchorId === message.id"
-                  :aria-label="copyMessageButtonLabel(message)"
-                  :title="copyMessageButtonLabel(message)"
-                  @click="copyResponse(message.id)"
-                >
-                  <IconCodexCopy class="icon-svg message-copy-icon" />
-                </button>
-                <button
-                  v-if="showEditMessageButton(message)"
-                  type="button"
-                  class="message-edit-button"
-                  aria-label="Edit this message"
-                  title="Edit this message"
-                  @click="editMessage(message.id)"
-                >
-                  <IconCodexEdit class="icon-svg message-edit-icon" />
-                </button>
-                <button
-                  v-if="showForkResponseButton(message)"
-                  type="button"
-                  class="message-fork-button"
-                  aria-label="Fork thread from this response"
-                  title="Fork thread from this response"
-                  @click="forkResponse(message.id)"
-                >
-                  <IconCodexWorktree class="icon-svg message-fork-icon" />
-                </button>
-              </div>
-            </article>
+            <ThreadToolCallCard :data="parentAgentActivityMessage.toolCall!" :parent-activity="true" @select-thread="emit('selectThread', $event)" />
           </div>
         </div>
       </li>
-      </template>
-      <li v-if="liveOverlay" class="conversation-item conversation-item-overlay">
+      <li
+        v-for="entry in visibleEntries"
+        :key="entryStateKey(entry)"
+        class="conversation-item"
+        :class="{
+          'has-unanswered-changes': unansweredChanges(entry),
+          'conversation-item-arriving': entry === visibleEntries.at(-1) && arrivingEntryKey === entryStateKey(entry),
+        }"
+        :data-role="entryRole(entry)"
+        :data-message-type="entryType(entry)"
+        :data-turn-key="activityTurnKey(entry.groups[0].messages[0])"
+        :data-entry-key="entryStateKey(entry)"
+      >
+        <div class="message-row" :data-role="entryRole(entry)" :data-message-type="entryType(entry)">
+          <ThreadWorkedTurn
+            v-slot="{ group }"
+            :message="entry.worked"
+            :groups="entry.groups"
+            :expanded="isWorkedEntryExpanded(entry)"
+            :animate="autoFollowOutput || hasWorkedPreference(entry)"
+            @toggle-worked="toggleWorkedEntry(entry)"
+          >
+            <ThreadActivityGroup
+              :key="group.id"
+              :group="group"
+              :expanded="isActivityGroupExpanded(group)"
+              :plain="!activityGroupNeedsDisclosure(group)"
+              :live="groupOwnsLiveActivity(group, liveState, liveOverlay)"
+              :text-animations-enabled="isTextAnimationEnabled"
+              @toggle="toggleActivityGroup(entry, group)"
+            >
+              <template v-if="groupOwnsLiveActivity(group, liveState, liveOverlay) && turnChanges.live" #progress>
+                <span class="changes-separator" aria-hidden="true">·</span>
+                <ThreadFileChangeSummary :summary="turnChanges.live" live @open-diff="openDiffViewer" />
+              </template>
+              <div v-if="group.kind === 'image'" class="viewed-images">
+                <ThreadImageThumbnail
+                  v-for="(src, index) in viewedImages(group.messages)"
+                  :key="index"
+                  :src="src"
+                  :alt="t('Viewed image')"
+                  variant="viewed"
+                  @open="openImageModal(viewedImages(group.messages), index)"
+                />
+              </div>
+              <template v-else>
+                <template v-for="message in group.messages" :key="messageStateKey(message)">
+                  <ThreadCommandExecution
+                    v-if="message.commandExecution"
+                    :data-transcript-key="messageStateKey(message)"
+                    :message="message"
+                    :thread-id="activeThreadId"
+                    :live="group.messages.length === 1 && groupOwnsLiveActivity(group, liveState, liveOverlay) && isActivityInProgress(message)"
+                    :text-animations-enabled="isTextAnimationEnabled"
+                    :disclosure="itemDisclosure(message)"
+                    @toggle="toggleItem(entry, group, message)"
+                  >
+                    <template v-if="group.messages.length === 1 && groupOwnsLiveActivity(group, liveState, liveOverlay) && turnChanges.live" #progress>
+                      <span class="changes-separator" aria-hidden="true">·</span>
+                      <ThreadFileChangeSummary :summary="turnChanges.live" live @open-diff="openDiffViewer" />
+                    </template>
+                  </ThreadCommandExecution>
+                  <div
+                    v-else-if="message.messageType === 'fileChange'"
+                    class="activity-edits"
+                    :data-transcript-key="messageStateKey(message)"
+                    :data-status="message.fileChangeStatus"
+                  >
+                    <div v-for="row in fileChangeActivityRows(message, t)" :key="row.key" class="activity-file-row">
+                      <component
+                        :is="row.change ? 'button' : 'span'"
+                        :type="row.change ? 'button' : undefined"
+                        :aria-haspopup="row.change ? 'dialog' : undefined"
+                        :onClick="row.change ? () => openFileChange(message, row.change) : undefined"
+                        class="activity-file"
+                        :data-tooltip="row.path || undefined"
+                      >
+                        <IconCodexEdit />
+                        <ThinkingShimmer
+                          v-if="isLiveFileRow(group)"
+                          variant="activity"
+                          start-with-sweep
+                          :message="row.label"
+                          :active="isTextAnimationEnabled"
+                        />
+                        <span v-else>{{ row.label }}</span>
+                      </component>
+                      <template v-if="isLiveFileRow(group) && turnChanges.live">
+                        <span class="changes-separator" aria-hidden="true">·</span>
+                        <ThreadFileChangeSummary :summary="turnChanges.live" live @open-diff="openDiffViewer" />
+                      </template>
+                    </div>
+                  </div>
+                  <div
+                    v-else
+                    class="message-stack"
+                    :data-transcript-key="messageStateKey(message)"
+                    :data-role="message.role"
+                  >
+                    <slot v-if="isEditingHistoryMessage(message)" name="history-editor" />
+                    <ThreadErrorRow
+                      v-else-if="message.messageType === 'turnError' && message.turnError"
+                      :error="message.turnError"
+                      :allow-retry="!!retryTurnId && retryTurnId === message.turnId"
+                      :read-only="readOnly || turnRunning || !!editingMessageId || pendingRequests.length > 0"
+                      @select-model="emit('selectModel')"
+                      @retry="emit('retryTurn', message.turnId)"
+                    />
+                    <article v-else class="message-body" :data-role="message.role">
+                      <ThreadImageGeneration
+                        v-if="isImageGeneration(message)"
+                        :thread-id="activeThreadId"
+                        :message="message"
+                        :animate="isTextAnimationEnabled && groupOwnsLiveActivity(group, liveState, liveOverlay)"
+                        @open-image="openImageModal([$event], 0)"
+                      >
+                        <template v-if="turnChanges.live && groupOwnsLiveActivity(group, liveState, liveOverlay)">
+                          <span class="changes-separator" aria-hidden="true">·</span>
+                          <ThreadFileChangeSummary :summary="turnChanges.live" live @open-diff="openDiffViewer" />
+                        </template>
+                      </ThreadImageGeneration>
+                      <ul
+                        v-if="message.images && message.images.length > 0"
+                        class="message-image-list"
+                        :class="{ 'message-generated-image-list': message.generatedImage }"
+                        :data-role="message.role"
+                      >
+                        <li v-for="(imageUrl, index) in message.images" :key="index" class="message-image-item">
+                          <ThreadImageThumbnail
+                            :src="imageUrl"
+                            :alt="message.generatedImage ? t('Generated image') : t('User attachment')"
+                            :variant="message.generatedImage ? 'generated' : message.role === 'user' ? 'attachment' : undefined"
+                            @open="openImageModal(message.images!, index)"
+                          />
+                        </li>
+                      </ul>
+
+                      <div v-if="message.fileAttachments && message.fileAttachments.length > 0" class="message-file-attachments">
+                        <span v-for="att in message.fileAttachments" :key="`${messageStateKey(message)}:${att.path}`" class="message-file-chip">
+                          <span class="message-file-chip-icon">📄</span>
+                          <a
+                            class="message-file-link message-file-chip-name"
+                            :href="toBrowseUrl(att.path)"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            :data-tooltip="att.path"
+                          >
+                            {{ att.label }}
+                          </a>
+                        </span>
+                      </div>
+
+                      <div v-if="message.skills && message.skills.length > 0" class="message-skill-attachments">
+                        <a
+                          v-for="skill in message.skills"
+                          :key="`${messageStateKey(message)}:${skill.path}`"
+                          class="message-skill-chip"
+                          :href="toBrowseUrl(skill.path)"
+                          :data-tooltip="skill.path"
+                        >
+                          <span class="message-skill-chip-prefix">{{ t('Skill') }}</span>
+                          <span class="message-skill-chip-name">{{ skill.name }}</span>
+                        </a>
+                      </div>
+
+                      <article
+                        v-if="!isImageGeneration(message) && (message.text.length > 0 || message.toolCall || message.isUnhandled)"
+                        class="message-card"
+                        :class="{ 'message-card-final-answer': message.phase === 'final_answer' && message.role === 'assistant' }"
+                        :data-role="message.role"
+                      >
+                        <details v-if="message.isUnhandled" class="message-unhandled-item">
+                          <summary>{{ message.messageType ? t('Unsupported app-server item: {type}', { type: message.messageType }) : t('Unsupported app-server item') }}</summary>
+                          <pre>{{ message.rawPayload || t('(no payload)') }}</pre>
+                        </details>
+                        <ThreadAutomationPrompt v-if="message.automation" :prompt="message.automation" />
+                        <ThreadToolCallCard
+                          v-if="message.toolCall"
+                          :data="message.toolCall"
+                          :message="message"
+                          :thread-id="activeThreadId"
+                          :expanded="isItemExpanded(message)"
+                          :expanded-details="itemDetails.get(messageStateKey(message))"
+                          @toggle="toggleItem(entry, group, message)"
+                          @toggle-detail="toggleItemDetail(message, $event)"
+                          @select-thread="emit('selectThread', $event)"
+                        />
+                        <ThreadPlanCard
+                          v-else-if="showPlanCardInThread(message)"
+                          :read-only="readOnly"
+                          :implement-disabled="implementDisabled"
+                          :message="message"
+                          :collapsed="isPlanCollapsed(message)"
+                          :copied="copiedResponseAnchorId === messageStateKey(message)"
+                          :text-animations-enabled="isTextAnimationEnabled"
+                          :render-markdown-as-html="renderMarkdownBlocksAsHtml"
+                          @download="downloadPlan(message)"
+                          @copy="copyResponse(message)"
+                          @toggle-collapse="togglePlanCollapsed(message)"
+                          @implement="implementPlan(message)"
+                        />
+                        <p v-else-if="message.role === 'user' && !message.automation" class="message-text message-text-plain">{{ message.text }}</p>
+                        <ThreadMessageMarkdown
+                          v-else-if="message.role !== 'user' && !message.automation"
+                          :message-id="messageStateKey(message)"
+                          :blocks="getMessageBlocks(message)"
+                          :cwd="props.cwd"
+                          :highlight-version="highlightCacheVersion"
+                          :math-render-version="mathRenderVersion"
+                          :get-inline-segments="getInlineSegments"
+                          :to-browse-url="toBrowseUrl"
+                          :render-list-item-content-as-html="renderListItemContentAsHtml"
+                          :render-highlighted-code-as-html="renderCachedHighlightedCodeAsHtml"
+                          @open-image="openImageModal"
+                        />
+                      </article>
+
+                      <ThreadFileChangeSummary
+                        v-if="turnChanges.byAnswer[transcriptItemKey(message)]"
+                        v-bind="changeCardProps(turnChanges.byAnswer[transcriptItemKey(message)])"
+                        @open-diff="openDiffViewer"
+                        @undo="undoChanges"
+                      />
+
+                      <div
+                        v-if="showMessageToolbar(message)"
+                        class="message-toolbar"
+                        :class="{ 'message-toolbar--goal': isGoalSource(message) || isGoalAnswer(message) }"
+                        :data-role="message.role"
+                      >
+                        <button
+                          v-if="showCopyResponseButton(message)"
+                          type="button"
+                          class="message-copy-button"
+                          :data-copied="copiedResponseAnchorId === messageStateKey(message)"
+                          :aria-label="copyMessageButtonLabel(message)"
+                          :data-tooltip="copyMessageButtonLabel(message)"
+                          @click="copyResponse(message)"
+                        >
+                          <IconCodexCopy class="icon-svg message-copy-icon" />
+                        </button>
+                        <ThreadMessageActions
+                          v-if="showMessageActionsMenu(message)"
+                          :key="message.role"
+                          :message-key="messageStateKey(message)"
+                          :action="message.role === 'user' ? 'edit' : 'fork'"
+                          @edit="editMessage(message)"
+                          @fork="forkResponse(message)"
+                        />
+                        <span v-if="isGoalSource(message)" class="message-goal-source" data-goal-source="true">
+                          <IconCodexGoal class="message-goal-icon" />
+                          <span>{{ t('Sent as goal') }}</span>
+                        </span>
+                        <span v-if="isGoalAnswer(message)" class="message-goal-achieved" data-goal-achieved="true">
+                          <span class="message-goal-divider" aria-hidden="true" />
+                          <IconCodexCheckCircle class="message-goal-achieved-icon" />
+                          <span>{{ t('Goal achieved in {time}', { time: goalElapsedTime }) }}</span>
+                        </span>
+                      </div>
+                    </article>
+                  </div>
+                </template>
+              </template>
+            </ThreadActivityGroup>
+          </ThreadWorkedTurn>
+        </div>
+        <div v-if="unansweredChanges(entry)" class="message-row">
+          <ThreadFileChangeSummary :summary="unansweredChanges(entry)" :cwd="cwd" read-only @open-diff="openDiffViewer" />
+        </div>
+      </li>
+      <li v-if="retryHistoryEdit" class="conversation-item" data-role="user">
+        <div class="message-row" data-role="user">
+          <slot name="history-editor" />
+        </div>
+      </li>
+      <li v-if="liveOverlay && (liveState.label || liveOverlay.errorText || liveOverlay.error || showLiveChanges)" class="conversation-item conversation-item-overlay">
         <div class="message-row">
           <div class="message-stack">
             <article class="live-overlay-inline" aria-live="polite">
-              <p class="live-overlay-label">
-                <ThinkingShimmer :message="liveOverlayDisplayLabel" :active="isTextAnimationEnabled && !liveOverlay.errorText" />
+              <p v-if="liveState.label || showLiveChanges" class="live-overlay-label">
+                <ThinkingShimmer
+                  v-if="liveState.label"
+                  :message="t(liveState.label)"
+                  :active="isTextAnimationEnabled"
+                  :start-with-sweep="liveState.label === 'Compacting context'"
+                />
+                <template v-if="showLiveChanges">
+                  <span v-if="liveState.label" class="changes-separator" aria-hidden="true">·</span>
+                  <ThreadFileChangeSummary :summary="turnChanges.live" live @open-diff="openDiffViewer" />
+                </template>
               </p>
-              <p
-                v-if="isLiveReasoningTextEnabled && liveOverlayLatestReasoningLine"
-                class="live-overlay-reasoning"
-              >
-                {{ liveOverlayLatestReasoningLine }}
-              </p>
-              <div v-if="liveOverlay.errorText" class="live-overlay-error">
+              <ThreadErrorRow
+                v-if="liveOverlay.error"
+                :error="liveOverlay.error"
+                live
+              />
+              <div v-else-if="liveOverlay.errorText" class="live-overlay-error">
                 <span>{{ liveOverlay.errorText }}</span>
               </div>
             </article>
@@ -284,81 +346,96 @@
       v-if="showJumpToLatestButton"
       type="button"
       class="jump-to-latest-button"
-      title="Jump to latest"
-      aria-label="Jump to latest output"
+      :data-tooltip="t('Jump to latest')"
+      :aria-label="t('Jump to latest output')"
       @click="jumpToLatest"
     >
       <IconCodexArrowUp class="icon-svg jump-to-latest-icon" />
     </button>
 
-    <div v-if="modalImageUrl.length > 0" class="image-modal-backdrop" @click="closeImageModal">
-      <div class="image-modal-content" @click.stop>
-        <button class="image-modal-close" type="button" aria-label="Close image preview" @click="closeImageModal">
-          <IconCodexX class="icon-svg" />
-        </button>
-        <img class="image-modal-image" :src="modalImageUrl" alt="Expanded message image" />
-      </div>
-    </div>
+    <OverlayTransition kind="preview">
+      <ThreadImagePreview
+        v-if="imagePreview"
+        :images="imagePreview.images"
+        :initial-index="imagePreview.index"
+        @close="imagePreview = null"
+      />
+    </OverlayTransition>
 
-    <div
-      v-if="isFileLinkContextMenuVisible"
-      ref="fileLinkContextMenuRef"
-      class="file-link-context-menu"
-      :style="fileLinkContextMenuStyle"
-      @click.stop
-    >
-      <button type="button" class="file-link-context-menu-item" @click="openFileLinkContextBrowse">
-        Open link
-      </button>
-      <button type="button" class="file-link-context-menu-item" @click="copyFileLinkContextLink">
-        Copy link
-      </button>
-      <button
-        v-if="fileLinkContextEditUrl"
-        type="button"
-        class="file-link-context-menu-item"
-        @click="openFileLinkContextEdit"
+    <Teleport v-if="fileLinkContext" :to="fileLinkContext.contextElement.closest('dialog') ?? 'body'">
+      <div
+        ref="fileLinkContextMenuRef"
+        class="file-link-context-menu"
+        :style="fileLinkContextMenuStyle"
+        role="menu"
+        :aria-label="t('Link actions')"
+        @pointerdown.self.prevent
+        @contextmenu.prevent
+        @keydown.esc.prevent.stop="closeFileLinkMenu"
+        @keydown.tab.stop="closeFileLinkMenu"
+        @keydown.up.down.home.end.prevent.stop="navigateFileLinkMenu"
       >
-        Edit file
-      </button>
-    </div>
+        <button type="button" class="file-link-context-menu-item" role="menuitem" tabindex="-1" @click="selectFileLinkAction('open')">
+          {{ t('Open link') }}
+        </button>
+        <button type="button" class="file-link-context-menu-item" role="menuitem" tabindex="-1" @click="selectFileLinkAction('copy')">
+          {{ t('Copy link') }}
+        </button>
+        <button v-if="fileLinkContext.editUrl" type="button" class="file-link-context-menu-item" role="menuitem" tabindex="-1" @click="selectFileLinkAction('edit')">
+          {{ t('Edit file') }}
+        </button>
+      </div>
+    </Teleport>
 
-    <ThreadDiffViewer
-      v-if="activeDiffViewerChange"
-      :changes="diffViewerChanges"
-      :active-change="activeDiffViewerChange"
-      :cwd="props.cwd"
-      :is-mobile="isMobile"
-      :is-file-list-open="isDiffViewerFileListOpen"
-      @close="closeDiffViewer"
-      @toggle-file-list="toggleDiffViewerFileList"
-      @close-file-list="closeDiffViewerFileList"
-      @select-change="selectDiffViewerChange"
-    />
+    <OverlayTransition kind="detail">
+      <ThreadDiffViewer
+        :key="diffViewerKey"
+        v-if="activeDiffSummary"
+        :summary="activeDiffSummary"
+        :initial-file-key="diffRequest?.initialFileKey"
+        :scope-label="diffScopeLabel"
+        :cwd="props.cwd"
+        @close="closeDiffViewer"
+      />
+    </OverlayTransition>
   </section>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, onUpdated, ref, shallowRef, watch } from 'vue'
+import { autoUpdate, flip, shift, useFloating } from '@floating-ui/vue'
 import type { UiFileChange, UiLiveOverlay, UiMessage, UiPlanStep, UiServerRequest } from '../../types/codex'
-import { useMobile } from '../../composables/useMobile'
+import { withGoalMessage, type ThreadGoalDisplay } from '../../api/threadGoal'
+import { draftFromUserMessage, type TurnDraft } from '../../app/turnHistoryActions'
 import { useUiLanguage } from '../../composables/useUiLanguage'
-import { formatLiveOverlayDuration } from '../../utils/liveOverlay'
+import OverlayTransition from '../ui/OverlayTransition.vue'
+import { isActiveWriterError } from '../../composables/useDesktopState'
+import { undoTurnFiles } from '../../api/codexGateway'
 import ThinkingShimmer from './ThinkingShimmer.vue'
 import ThreadCommandExecution from './ThreadCommandExecution.vue'
 import ThreadDiffViewer from './ThreadDiffViewer.vue'
 import ThreadFileChangeSummary from './ThreadFileChangeSummary.vue'
+import ThreadMessageActions from './ThreadMessageActions.vue'
 import ThreadMessageMarkdown from './ThreadMessageMarkdown.vue'
+import ThreadImageGeneration from './ThreadImageGeneration.vue'
+import ThreadImagePreview from './ThreadImagePreview.vue'
+import ThreadImageThumbnail from './ThreadImageThumbnail.vue'
 import ThreadPlanCard from './ThreadPlanCard.vue'
+import ThreadToolCallCard from './ThreadToolCallCard.vue'
+import ThreadAutomationPrompt from './ThreadAutomationPrompt.vue'
+import ThreadErrorRow from './ThreadErrorRow.vue'
 import ThreadWorkedTurn from './ThreadWorkedTurn.vue'
-import { buildWorkedTurnGroups } from './threadWorkedGrouping'
+import ThreadActivityGroup from './ThreadActivityGroup.vue'
+import { activityGroupNeedsDisclosure, buildConversationEntries, groupOwnsLiveActivity, isActivityInProgress, liveActivityState } from './threadWorkedGrouping'
+import type { ConversationEntry, WorkedActivityGroup } from './threadWorkedGrouping'
+import { useThreadDisclosures } from './threadDisclosureState'
+import { activityTurnKey, isImageGeneration, transcriptItemKey } from '../../utils/turnActivity'
 import {
   buildPlanCopyText,
   planStepStatusIcon,
   readPlanExplanation,
   readPlanMarkdown,
   readPlanSteps,
-  showMessageInThread,
   showPlanCardInThread,
 } from './threadPlanUtils'
 import {
@@ -378,12 +455,12 @@ import {
 import type { ListItem, MessageBlock } from './threadMarkdownBlocks'
 import { mathRenderVersion } from './threadMath'
 import {
-  aggregateFileChanges,
   buildFileChangeCopyText as buildFileChangeCopyTextForCwd,
   CODE_LANGUAGE_ALIASES,
+  fileChangeActivityRows,
   fileChangeKey,
-  isFileChangeMessage,
-  readActiveDiffViewerChange,
+  summarizeTurnChanges,
+  readFileChangeMessageSummary,
 } from './threadFileChanges'
 import type { TurnFileChangeSummary } from './threadFileChanges'
 import {
@@ -394,45 +471,74 @@ import {
 
 import {
   IconCodexArrowUp,
+  IconCodexCheckCircle,
   IconCodexCopy,
   IconCodexEdit,
-  IconCodexWorktree,
-  IconCodexX,
 } from '../icons/codex'
+import IconCodexGoal from '../icons/codex/IconCodexGoal.vue'
+import { formatTurnDuration } from '../../utils/turnDuration'
 
 type HighlightJsModule = (typeof import('highlight.js/lib/common'))['default']
 
-const expandedCommandIds = ref<Set<string>>(new Set())
-const expandedCommandGroupIds = ref<Set<string>>(new Set())
-const expandedWorkedIds = ref<Set<string>>(new Set())
-const expandedFileChangeSummaryIds = ref<Set<string>>(new Set())
+const {
+  isItemExpanded, itemDisclosure, itemDetails, isActivityGroupExpanded, isWorkedEntryExpanded, hasWorkedPreference,
+  toggleItem, toggleItemDetail, toggleActivityGroup, toggleWorkedEntry, pruneDisclosures,
+} = useThreadDisclosures(messageStateKey, pauseForDisclosure)
 const collapsedPlanIds = ref<Set<string>>(new Set())
-const activeDiffViewerSummary = ref<TurnFileChangeSummary | null>(null)
-const activeDiffViewerChangeKey = ref('')
-const isDiffViewerFileListOpen = ref(false)
+const diffRequest = ref<{
+  generation: number
+  turnId?: string
+  messageKey?: string
+  initialFileKey?: string
+  fallback?: TurnFileChangeSummary
+} | null>(null)
+let nextDiffRequestGeneration = 0
+const diffViewerKey = computed(() => interactionStateKey(String(diffRequest.value?.generation ?? 0), 'diff'))
 const fileLinkContextMenuRef = ref<HTMLElement | null>(null)
-const isFileLinkContextMenuVisible = ref(false)
-const fileLinkContextMenuX = ref(0)
-const fileLinkContextMenuY = ref(0)
-const fileLinkContextBrowseUrl = ref('')
-const fileLinkContextEditUrl = ref('')
-const { isMobile } = useMobile()
-const { t } = useUiLanguage()
+const fileLinkContext = shallowRef<{
+  contextElement: HTMLAnchorElement
+  getBoundingClientRect: () => DOMRect
+  browseUrl: string
+  editUrl: string
+} | null>(null)
+const { floatingStyles: fileLinkContextMenuStyle } = useFloating(fileLinkContext, fileLinkContextMenuRef, {
+  strategy: 'fixed',
+  placement: 'bottom-start',
+  whileElementsMounted: autoUpdate,
+  middleware: [flip({ padding: 8 }), shift({ padding: 8, crossAxis: true })],
+})
+const { t, uiLanguage } = useUiLanguage()
 
-function isCommandMessage(message: UiMessage): boolean {
-  return message.messageType === 'commandExecution' && !!message.commandExecution
+/**
+ * Expansion state belongs to the active conversation. Item ids are normally
+ * UUIDs, but restored/synthetic rows can reuse ids while a component is being
+ * switched between threads. Namespacing here also covers the short render
+ * window before the activeThreadId watcher clears the old state.
+ */
+function interactionStateKey(id: string, turnKey = ''): string {
+  return JSON.stringify([props.activeThreadId, turnKey, id])
+}
+
+function messageStateKey(message: UiMessage): string {
+  return interactionStateKey(message.id, activityTurnKey(message))
+}
+
+function entryStateKey(entry: ConversationEntry): string {
+  const first = entry.worked ?? entry.groups[0]?.messages[0]
+  return interactionStateKey(entry.id, first ? activityTurnKey(first) : '')
 }
 
 function isPlanCollapsed(message: UiMessage): boolean {
-  return collapsedPlanIds.value.has(message.id)
+  return collapsedPlanIds.value.has(messageStateKey(message))
 }
 
 function togglePlanCollapsed(message: UiMessage): void {
+  const key = messageStateKey(message)
   const next = new Set(collapsedPlanIds.value)
-  if (next.has(message.id)) {
-    next.delete(message.id)
+  if (next.has(key)) {
+    next.delete(key)
   } else {
-    next.add(message.id)
+    next.add(key)
   }
   collapsedPlanIds.value = next
 }
@@ -461,295 +567,90 @@ function implementPlan(message: UiMessage): void {
 
 function isCopyableAssistantMessage(message: UiMessage): boolean {
   return message.role === 'assistant'
-    && !isCommandMessage(message)
-    && message.messageType !== 'worked'
-    && !hiddenWorkedProcessMessageIds.value.has(message.id)
+    && message.messageType !== 'reasoning'
+    && message.messageType !== 'reasoning.live'
+    && message.messageType !== 'imageView'
+    && !isImageGeneration(message)
+    && message.phase !== 'commentary'
+    && !workedProcessIds.value.has(transcriptItemKey(message))
     && !(message.messageType ?? '').endsWith('.live')
 }
 
-const activeCommandMessageId = computed(() => {
-  for (let index = props.messages.length - 1; index >= 0; index -= 1) {
-    const message = props.messages[index]
-    if (message.messageType === 'commandExecution' && message.commandExecution?.status === 'inProgress') {
-      return message.id
+function isLiveFileRow(group: WorkedActivityGroup): boolean {
+  return !activityGroupNeedsDisclosure(group) && groupOwnsLiveActivity(group, liveState.value, props.liveOverlay)
+}
+
+function openFileChange(message: UiMessage, change: UiFileChange | null): void {
+  if (!change) return
+  if (message.fileChangeStatus === 'inProgress') {
+    diffRequest.value = {
+      generation: ++nextDiffRequestGeneration,
+      messageKey: transcriptItemKey(message),
+      initialFileKey: fileChangeKey(change),
     }
-  }
-  return ''
-})
-
-const hasLiveAssistantText = computed(() =>
-  props.messages.some((message) =>
-    message.role === 'assistant' &&
-    message.messageType === 'agentMessage.live' &&
-    message.text.trim().length > 0,
-  ),
-)
-
-const isLiveTurnRuntime = computed(() =>
-  Boolean(props.liveOverlay) || activeCommandMessageId.value.length > 0 || hasLiveAssistantText.value,
-)
-
-const groupedCommandsByLatestId = computed<Record<string, UiMessage[]>>(() => {
-  const next: Record<string, UiMessage[]> = {}
-  for (let index = 0; index < props.messages.length;) {
-    const message = props.messages[index]
-    if (!isCommandMessage(message)) {
-      index += 1
-      continue
-    }
-
-    const block: UiMessage[] = []
-    while (index < props.messages.length && isCommandMessage(props.messages[index])) {
-      block.push(props.messages[index])
-      index += 1
-    }
-
-    if (block.length <= 1) continue
-    const latest = block[block.length - 1]
-    next[latest.id] = block.slice(0, -1)
-  }
-  return next
-})
-
-const hiddenGroupedCommandIds = computed(() => {
-  const next = new Set<string>()
-  for (const commands of Object.values(groupedCommandsByLatestId.value)) {
-    for (const command of commands) {
-      next.add(command.id)
-    }
-  }
-  return next
-})
-
-const workedTurnGroups = computed(() => buildWorkedTurnGroups(props.messages))
-
-function getProcessMessagesForWorked(message: UiMessage): UiMessage[] {
-  return workedTurnGroups.value.processMessagesByWorkedId[message.id] ?? []
+  } else openDiffViewer(readFileChangeMessageSummary(message), change)
 }
 
-const hiddenWorkedProcessMessageIds = computed(() => workedTurnGroups.value.hiddenProcessIds)
-
-function isCommandExpanded(message: UiMessage): boolean {
-  if (!isCommandMessage(message)) return false
-  return expandedCommandIds.value.has(message.id)
-}
-
-function isCommandCompact(message: UiMessage): boolean {
-  return isCommandMessage(message) && isLiveTurnRuntime.value
-}
-
-function isCommandOutputCondensed(message: UiMessage): boolean {
-  return isCommandMessage(message) && (isLiveTurnRuntime.value || message.commandExecution?.status === 'inProgress')
-}
-
-function toggleCommandExpand(message: UiMessage): void {
-  if (!isCommandMessage(message)) return
-
-  const nextExpanded = new Set(expandedCommandIds.value)
-  if (nextExpanded.has(message.id)) nextExpanded.delete(message.id)
-  else nextExpanded.add(message.id)
-
-  expandedCommandIds.value = nextExpanded
-}
-
-function getGroupedCommandsForLatest(message: UiMessage): UiMessage[] {
-  return groupedCommandsByLatestId.value[message.id] ?? []
-}
-
-function getCommandBlockForLatest(message: UiMessage): UiMessage[] {
-  if (!isCommandMessage(message)) return []
-  return [...getGroupedCommandsForLatest(message), message]
-}
-
-function toggleCommandGroup(message: UiMessage): void {
-  const groupedCommands = getGroupedCommandsForLatest(message)
-  if (groupedCommands.length === 0) return
-  const next = new Set(expandedCommandGroupIds.value)
-  if (next.has(message.id)) next.delete(message.id)
-  else next.add(message.id)
-  expandedCommandGroupIds.value = next
-}
-
-function isCommandGroupExpanded(message: UiMessage): boolean {
-  return expandedCommandGroupIds.value.has(message.id)
-}
-
-function commandGroupSummaryLabel(message: UiMessage): string {
-  const commands = getCommandBlockForLatest(message)
-  const count = commands.length
-  const latestCommand = message.commandExecution?.command?.trim() || '(command)'
-  const countLabel = count === 1 ? '1 command' : `${count} commands`
-  return `${countLabel} · latest: ${latestCommand}`
-}
-
-function commandGroupSummaryStatus(message: UiMessage): string {
-  return commandStatusLabel(message)
-}
-
-function toggleWorkedExpand(message: UiMessage): void {
-  const next = new Set(expandedWorkedIds.value)
-  if (next.has(message.id)) next.delete(message.id)
-  else next.add(message.id)
-  expandedWorkedIds.value = next
-}
-
-function isWorkedExpanded(message: UiMessage): boolean {
-  return expandedWorkedIds.value.has(message.id)
-}
-
-function toggleFileChangeSummary(message: UiMessage): void {
-  const next = new Set(expandedFileChangeSummaryIds.value)
-  if (next.has(message.id)) next.delete(message.id)
-  else next.add(message.id)
-  expandedFileChangeSummaryIds.value = next
-}
-
-function isFileChangeSummaryExpanded(message: UiMessage): boolean {
-  return expandedFileChangeSummaryIds.value.has(message.id)
-}
-
-function openDiffViewer(summary: TurnFileChangeSummary | null, change: UiFileChange): void {
-  if (!summary) return
-  activeDiffViewerSummary.value = summary
-  activeDiffViewerChangeKey.value = fileChangeKey(change)
-  isDiffViewerFileListOpen.value = false
+function openDiffViewer(summary: TurnFileChangeSummary | null, change?: UiFileChange): void {
+  if (!summary?.changes.length) return
+  const generation = ++nextDiffRequestGeneration
+  const initialFileKey = change && fileChangeKey(change)
+  const turn = summary.turnId && turnChanges.value.byTurnId.get(summary.turnId)
+  diffRequest.value = turn && (!initialFileKey || turn.changes.some(file => fileChangeKey(file) === initialFileKey))
+    ? { generation, turnId: summary.turnId, initialFileKey }
+    : { generation, fallback: summary, initialFileKey }
 }
 
 function closeDiffViewer(): void {
-  activeDiffViewerSummary.value = null
-  activeDiffViewerChangeKey.value = ''
-  isDiffViewerFileListOpen.value = false
-}
-
-function toggleDiffViewerFileList(): void {
-  isDiffViewerFileListOpen.value = !isDiffViewerFileListOpen.value
-}
-
-function closeDiffViewerFileList(): void {
-  isDiffViewerFileListOpen.value = false
-}
-
-function selectDiffViewerChange(change: UiFileChange): void {
-  activeDiffViewerChangeKey.value = fileChangeKey(change)
-  if (isMobile.value) {
-    isDiffViewerFileListOpen.value = false
-  }
-}
-
-function commandStatusLabel(message: UiMessage): string {
-  const ce = message.commandExecution
-  if (!ce) return ''
-  const compact = isCommandCompact(message)
-  switch (ce.status) {
-    case 'inProgress': return compact ? 'Running' : '⟳ Running'
-    case 'completed': return ce.exitCode === 0 ? (compact ? 'Done' : '✓ Completed') : `Exit ${ce.exitCode ?? '?'}`
-    case 'failed': return compact ? 'Failed' : '✗ Failed'
-    case 'declined': return compact ? 'Declined' : '⊘ Declined'
-    case 'interrupted': return compact ? 'Stopped' : '⊘ Interrupted'
-    default: return ''
-  }
-}
-
-function commandStatusClass(message: UiMessage): string {
-  const s = message.commandExecution?.status
-  if (s === 'inProgress') return 'cmd-status-running'
-  if (s === 'completed' && message.commandExecution?.exitCode === 0) return 'cmd-status-ok'
-  return 'cmd-status-error'
-}
-
-function pruneCommandIdSet(source: Set<string>, validIds: Set<string>): Set<string> {
-  if (source.size === 0) return source
-  const next = new Set<string>()
-  for (const id of source) {
-    if (validIds.has(id)) next.add(id)
-  }
-  return next.size === source.size ? source : next
+  diffRequest.value = null
 }
 
 const props = defineProps<{
   messages: UiMessage[]
   pendingRequests: UiServerRequest[]
+  readOnly?: boolean
+  implementDisabled?: boolean
+  writerLocked?: boolean
+  turnRunning?: boolean
+  editingMessageId?: string
+  editingMessageTurnId?: string
+  retryHistoryEdit?: boolean
+  retryTurnId?: string
   liveOverlay: UiLiveOverlay | null
+  sleepCountdownVisible?: boolean
   isLoading: boolean
   activeThreadId: string
+  parentThreadId?: string | null
   cwd: string
   hasMorePersistedAbove?: boolean
   isLoadingPersistedAbove?: boolean
   loadEarlierMessages?: (threadId: string) => Promise<void>
   textAnimationsEnabled?: boolean
-  liveReasoningTextEnabled?: boolean
+  goalDisplay?: ThreadGoalDisplay | null
 }>()
 
 const emit = defineEmits<{
+  selectThread: [threadId: string]
   forkThread: [payload: { threadId: string; turnIndex: number }]
-  editHistoryMessage: [payload: { turnId: string; text: string }]
+  editHistoryMessage: [payload: { messageId: string; turnId: string; draft: TurnDraft }]
+  undoError: [threadId: string, error: unknown]
   implementPlan: [payload: { turnId: string }]
+  selectModel: []
+  retryTurn: [turnId?: string]
   respondServerRequest: [payload: { id: number; result?: unknown; error?: { code?: number; message: string } }]
 }>()
 
-const liveOverlayNowMs = ref(Date.now())
-let liveOverlayTimer: number | undefined
 const isTextAnimationEnabled = computed(() => props.textAnimationsEnabled !== false)
-const isLiveReasoningTextEnabled = computed(() => props.liveReasoningTextEnabled !== false)
-
-const liveOverlayDisplayLabel = computed(() => {
-  const overlay = props.liveOverlay
-  const baseLabel = overlay?.activityLabel?.trim() || 'Thinking'
-  const startedAtMs = overlay?.activityStartedAtMs
-  if (typeof startedAtMs !== 'number' || !Number.isFinite(startedAtMs)) return baseLabel
-
-  const elapsedMs = Math.max(0, liveOverlayNowMs.value - startedAtMs)
-  if (elapsedMs < 1000) return baseLabel
-
-  const time = formatLiveOverlayDuration(elapsedMs)
-  if (baseLabel === 'Thinking') {
-    return t('Thinking for {time}', { time })
-  }
-  return t('{label} for {time}', { label: baseLabel, time })
-})
-
-const liveOverlayLatestReasoningLine = computed(() => {
-  const text = props.liveOverlay?.reasoningText ?? ''
-  const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n')
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    const line = lines[index].trim()
-    if (line.length > 0) return line
-  }
-  return ''
-})
-
-function clearLiveOverlayTimer(): void {
-  if (liveOverlayTimer === undefined) return
-  window.clearInterval(liveOverlayTimer)
-  liveOverlayTimer = undefined
-}
-
-function syncLiveOverlayTimer(): void {
-  clearLiveOverlayTimer()
-  const startedAtMs = props.liveOverlay?.activityStartedAtMs
-  if (typeof startedAtMs !== 'number' || !Number.isFinite(startedAtMs)) return
-  liveOverlayNowMs.value = Date.now()
-  liveOverlayTimer = window.setInterval(() => {
-    liveOverlayNowMs.value = Date.now()
-  }, 1000)
-}
-
-watch(
-  () => props.liveOverlay?.activityStartedAtMs ?? null,
-  () => syncLiveOverlayTimer(),
-  { immediate: true },
-)
-
-onBeforeUnmount(clearLiveOverlayTimer)
 
 const conversationListRef = ref<HTMLElement | null>(null)
 const bottomAnchorRef = ref<HTMLElement | null>(null)
-const modalImageUrl = ref('')
+const imagePreview = ref<{ images: string[]; index: number } | null>(null)
 const copiedResponseAnchorId = ref('')
 const toolQuestionAnswers = ref<Record<string, string>>({})
 const toolQuestionOtherAnswers = ref<Record<string, string>>({})
 const mcpElicitationAnswers = ref<Record<string, string | number | boolean | string[]>>({})
 const autoFollowOutput = ref(true)
+const atConversationBottom = ref(true)
 const BOTTOM_THRESHOLD_PX = 16
 
 let conversationScrollFrame = 0
@@ -760,9 +661,14 @@ let copiedCodeBlockResetTimer: ReturnType<typeof setTimeout> | null = null
 let copiedCodeBlockButton: HTMLButtonElement | null = null
 let conversationScrollPromise: Promise<void> | null = null
 const trackedPendingImages = new WeakSet<HTMLImageElement>()
+let userScrollIntentUntil = 0
+let userScrollDirection = 0
+let conversationTouchY: number | null = null
+let isDraggingConversationScrollbar = false
+let conversationResizeObserver: ResizeObserver | null = null
+const observedConversationElements = new Set<Element>()
 const highlightJsModule = ref<HighlightJsModule | null>(null)
 const highlightCacheVersion = ref(0)
-const markdownImageFailureVersion = ref(0)
 let highlightJsLoader: Promise<void> | null = null
 const MESSAGE_BLOCK_CACHE_LIMIT = 300
 const INLINE_SEGMENT_CACHE_LIMIT = 1200
@@ -806,11 +712,65 @@ const LOAD_MORE_SCROLL_THRESHOLD_PX = 200
 const renderWindowStart = ref(0)
 const isLoadingMore = ref(false)
 
-const visibleMessages = computed(() => props.messages.slice(renderWindowStart.value).filter(showMessageInThread))
+const displayMessages = computed(() => withGoalMessage(props.messages, props.goalDisplay))
+const goalElapsedTime = computed(() => formatTurnDuration(
+  Math.max(0, props.goalDisplay?.timeUsedSeconds ?? 0) * 1000,
+))
+
+function isParentAgentActivity(message: UiMessage): boolean {
+  const parent = props.parentThreadId?.trim()
+  return !!parent && message.toolCall?.subAgentActivity?.agentThreadId === parent
+}
+
+const parentAgentActivityMessage = computed(() => {
+  for (let i = props.messages.length - 1; i >= 0; i--) {
+    if (isParentAgentActivity(props.messages[i])) return props.messages[i]
+  }
+  return null
+})
+
+const transcript = computed(() => buildConversationEntries(
+  displayMessages.value.filter((message) => !isParentAgentActivity(message)), props.liveOverlay,
+))
+const visibleEntries = computed(() => transcript.value.slice(renderWindowStart.value))
+// Animate a live addition once, never a re-mounted history page, an earlier
+// entry revealed by rollback, or another delta for the current message.
+const arrivingEntryKey = ref('')
+watch([() => props.activeThreadId, () => props.isLoading, transcript], ([id, loading, entries], [oldId, wasLoading, previous]) => {
+  const tail = entries.at(-1)
+  if (loading || wasLoading || id !== oldId || !tail) {
+    arrivingEntryKey.value = ''
+    return
+  }
+  const tailKey = entryStateKey(tail)
+  const previousTail = previous.at(-1)
+  if (previousTail && tailKey === entryStateKey(previousTail)) return
+  const type = entryType(tail)
+  const incoming = type === 'userMessage.optimistic' || type === 'agentMessage.live'
+  arrivingEntryKey.value = incoming && autoFollowOutput.value && !previous.some(entry => entryStateKey(entry) === tailKey)
+    ? tailKey : ''
+})
+
+const liveState = computed(() => liveActivityState(
+  transcript.value, props.liveOverlay, props.pendingRequests.length > 0 || props.sleepCountdownVisible === true,
+))
+const workedProcessIds = computed(() => new Set(transcript.value.flatMap((entry) =>
+  entry.groups.flatMap((group) => group.collapsible ? group.messages.map(transcriptItemKey) : []))))
+
+function entryRole(entry: ConversationEntry): UiMessage['role'] {
+  return entry.worked || entry.groups[0].kind !== 'message' ? 'system' : entry.groups[0].messages[0].role
+}
+
+function entryType(entry: ConversationEntry): string {
+  if (entry.worked) return 'worked'
+  const group = entry.groups[0]
+  return group.messages.length > 1 ? group.kind : group.messages[0].messageType ?? ''
+}
+
 const hasMoreAbove = computed(() => renderWindowStart.value > 0 || props.hasMorePersistedAbove === true)
 
 const showJumpToLatestButton = computed(
-  () => !autoFollowOutput.value && (props.messages.length > 0 || props.pendingRequests.length > 0 || Boolean(props.liveOverlay)),
+  () => !autoFollowOutput.value && !atConversationBottom.value,
 )
 
 function ensureHighlightJsLoaded(): Promise<void> {
@@ -855,165 +815,143 @@ type McpElicitationField = {
 
 const copyableResponseContentByAnchorId = computed<Record<string, string>>(() => {
   const fileChangeCopyByAnchorId: Record<string, string> = {}
-  for (const [anchorMessageId, summary] of Object.entries(anchoredFileChangeSummaryByAnchorId.value)) {
+  for (const [anchorMessageId, summary] of Object.entries(turnChanges.value.byAnswer)) {
     if (summary.source !== 'metadata') continue
     const fileChangeCopy = buildFileChangeCopyText(summary)
     if (!fileChangeCopy) continue
     fileChangeCopyByAnchorId[anchorMessageId] = fileChangeCopy
   }
-  return buildCopyableResponseContentByAnchorId(props.messages, isCopyableAssistantMessage, fileChangeCopyByAnchorId)
+  return buildCopyableResponseContentByAnchorId(displayMessages.value, isCopyableAssistantMessage, fileChangeCopyByAnchorId)
 })
 
 const copyableMessageContentByAnchorId = computed<Record<string, string>>(() => {
-  return buildCopyableMessageContentByAnchorId(props.messages, copyableResponseContentByAnchorId.value)
+  return buildCopyableMessageContentByAnchorId(displayMessages.value, copyableResponseContentByAnchorId.value)
 })
 
 const forkableTurnIndexByAnchorId = computed<Record<string, number>>(() => {
-  return buildForkableTurnIndexByAnchorId(props.messages, isCopyableAssistantMessage)
+  return buildForkableTurnIndexByAnchorId(displayMessages.value, isCopyableAssistantMessage)
 })
 
+function isSyntheticGoalMessage(message: UiMessage): boolean {
+  return message.messageType === 'threadGoal.synthetic' && props.goalDisplay?.synthetic?.message.id === message.id
+}
+
+function isGoalSource(message: UiMessage): boolean {
+  return message.role === 'user' && !!props.goalDisplay
+    && (props.goalDisplay.userMessageKey === transcriptItemKey(message) || isSyntheticGoalMessage(message))
+}
+
+function isGoalAnswer(message: UiMessage): boolean {
+  return message.role === 'assistant' && !!props.goalDisplay && props.goalDisplay.answerMessageKey === transcriptItemKey(message)
+}
+
+function showMessageActionsMenu(message: UiMessage): boolean {
+  return !isSyntheticGoalMessage(message) && (showEditMessageButton(message) || showForkResponseButton(message))
+}
+
 function showCopyResponseButton(message: UiMessage): boolean {
-  return typeof copyableMessageContentByAnchorId.value[message.id] === 'string'
+  return typeof copyableMessageContentByAnchorId.value[transcriptItemKey(message)] === 'string'
 }
 
 function showForkResponseButton(message: UiMessage): boolean {
-  return typeof forkableTurnIndexByAnchorId.value[message.id] === 'number'
-}
-
-function formatMessageTime(message: UiMessage): string {
-  const sentAtIso = message.sentAtIso?.trim() ?? ''
-  if (!sentAtIso) return ''
-  const timestamp = Date.parse(sentAtIso)
-  if (!Number.isFinite(timestamp)) return ''
-  return new Intl.DateTimeFormat(undefined, {
-    hour: 'numeric',
-    minute: '2-digit',
-  }).format(new Date(timestamp))
+  return message.role === 'assistant' && !props.readOnly && typeof forkableTurnIndexByAnchorId.value[transcriptItemKey(message)] === 'number'
 }
 
 function showMessageToolbar(message: UiMessage): boolean {
-  if (hiddenWorkedProcessMessageIds.value.has(message.id)) return false
-  return Boolean(formatMessageTime(message))
-    || showCopyResponseButton(message)
+  if (isGoalSource(message) || isGoalAnswer(message)) return true
+  if (workedProcessIds.value.has(transcriptItemKey(message))) return false
+  return showCopyResponseButton(message)
     || showEditMessageButton(message)
     || showForkResponseButton(message)
 }
 
 function copyMessageButtonLabel(message: UiMessage): string {
-  if (copiedResponseAnchorId.value === message.id) {
+  if (copiedResponseAnchorId.value === messageStateKey(message)) {
     return message.role === 'assistant' ? t('Response copied') : t('Message copied')
   }
   return message.role === 'assistant' ? t('Copy response') : t('Copy message')
 }
 
-const anchoredFileChangeSummaryByAnchorId = computed<Record<string, TurnFileChangeSummary>>(() => {
-  const assistantAnchorIdByTurnKey = new Map<string, string>()
-  const assistantSummaryByAnchorId = new Map<string, TurnFileChangeSummary>()
-  const fileChangeMessagesByTurnKey = new Map<string, UiMessage[]>()
+const turnChanges = computed(() => summarizeTurnChanges(
+  props.messages,
+  props.liveOverlay?.errorText ? undefined : props.liveOverlay?.turnId,
+))
+const showLiveChanges = computed(() => turnChanges.value.live && !liveState.value.groupId)
 
-  for (const message of props.messages) {
-    if (isCopyableAssistantMessage(message) && typeof message.turnIndex === 'number') {
-      assistantAnchorIdByTurnKey.set(`turn:${message.turnIndex}`, message.id)
-      if (Array.isArray(message.fileChanges) && message.fileChanges.length > 0) {
-        assistantSummaryByAnchorId.set(message.id, {
-          changes: aggregateFileChanges(message.fileChanges),
-          sourceMessageIds: [],
-          source: 'assistant',
-        })
-      }
-    }
-
-    if (!isFileChangeMessage(message)) continue
-    const turnKey = typeof message.turnIndex === 'number' ? `turn:${message.turnIndex}` : `message:${message.id}`
-    const current = fileChangeMessagesByTurnKey.get(turnKey)
-    if (current) current.push(message)
-    else fileChangeMessagesByTurnKey.set(turnKey, [message])
-  }
-
-  const summaries: Record<string, TurnFileChangeSummary> = {}
-  for (const [turnKey, messages] of fileChangeMessagesByTurnKey.entries()) {
-    const anchorId = assistantAnchorIdByTurnKey.get(turnKey)
-    if (!anchorId) continue
-    summaries[anchorId] = {
-      changes: aggregateFileChanges(messages.flatMap((message) => message.fileChanges ?? [])),
-      sourceMessageIds: messages.map((message) => message.id),
-      source: 'metadata',
-    }
-  }
-
-  for (const [anchorId, summary] of assistantSummaryByAnchorId.entries()) {
-    if (!summaries[anchorId]) {
-      summaries[anchorId] = summary
-    }
-  }
-
-  return summaries
-})
-
-const standaloneFileChangeSummaryByMessageId = computed<Record<string, TurnFileChangeSummary>>(() => {
-  const assistantAnchorIdByTurnKey = new Map<string, string>()
-  const fileChangeMessagesByTurnKey = new Map<string, UiMessage[]>()
-
-  for (const message of props.messages) {
-    if (isCopyableAssistantMessage(message) && typeof message.turnIndex === 'number') {
-      assistantAnchorIdByTurnKey.set(`turn:${message.turnIndex}`, message.id)
-    }
-
-    if (!isFileChangeMessage(message)) continue
-    const turnKey = typeof message.turnIndex === 'number' ? `turn:${message.turnIndex}` : `message:${message.id}`
-    const current = fileChangeMessagesByTurnKey.get(turnKey)
-    if (current) current.push(message)
-    else fileChangeMessagesByTurnKey.set(turnKey, [message])
-  }
-
-  const summaries: Record<string, TurnFileChangeSummary> = {}
-  for (const [turnKey, messages] of fileChangeMessagesByTurnKey.entries()) {
-    if (assistantAnchorIdByTurnKey.has(turnKey)) continue
-    const visibleMessage = messages[messages.length - 1]
-    if (!visibleMessage) continue
-    summaries[visibleMessage.id] = {
-      changes: aggregateFileChanges(messages.flatMap((message) => message.fileChanges ?? [])),
-      sourceMessageIds: messages.map((message) => message.id),
-      source: 'metadata',
-    }
-  }
-
-  return summaries
-})
-
-const hiddenFileChangeMessageIds = computed(() => {
-  const next = new Set<string>()
-  for (const summary of Object.values(anchoredFileChangeSummaryByAnchorId.value)) {
-    for (const messageId of summary.sourceMessageIds) {
-      next.add(messageId)
-    }
-  }
-  for (const [messageId, summary] of Object.entries(standaloneFileChangeSummaryByMessageId.value)) {
-    for (const sourceMessageId of summary.sourceMessageIds) {
-      if (sourceMessageId !== messageId) {
-        next.add(sourceMessageId)
-      }
-    }
-  }
-  return next
-})
-
-function readAnchoredFileChangeSummary(message: UiMessage): TurnFileChangeSummary | null {
-  return anchoredFileChangeSummaryByAnchorId.value[message.id] ?? null
+function unansweredChanges(entry: ConversationEntry): TurnFileChangeSummary | null {
+  const last = entry.groups.at(-1)?.messages.at(-1)
+  return last ? turnChanges.value.byLastItem.get(transcriptItemKey(last)) ?? null : null
 }
 
-function readStandaloneFileChangeSummary(message: UiMessage): TurnFileChangeSummary | null {
-  return standaloneFileChangeSummaryByMessageId.value[message.id] ?? null
+const undoingKey = ref('')
+const undoneKeys = ref(new Set<string>())
+const undoErrors = ref(new Map<string, string>())
+const blockUndo = computed(() => props.turnRunning || props.isLoading || props.pendingRequests.length > 0
+  || Boolean(props.liveOverlay && !props.liveOverlay.errorText))
+
+function changeCardProps(summary: TurnFileChangeSummary) {
+  const key = interactionStateKey('undo', summary.turnId)
+  return {
+    summary,
+    cwd: props.cwd,
+    readOnly: props.readOnly || !props.activeThreadId.trim(),
+    turnRunning: blockUndo.value || Boolean(undoingKey.value),
+    undoPending: undoingKey.value === key,
+    undone: undoneKeys.value.has(key),
+    undoError: undoErrors.value.get(key),
+  }
+}
+
+async function undoChanges(summary: TurnFileChangeSummary): Promise<void> {
+  const threadId = props.activeThreadId.trim()
+  const turnId = summary.turnId
+  if (!threadId || !turnId || props.readOnly || blockUndo.value || undoingKey.value) return
+  if (summary.source !== 'metadata' || turnChanges.value.byTurnId.get(turnId) !== summary) return
+  const key = interactionStateKey('undo', turnId)
+  if (undoneKeys.value.has(key)) return
+  undoingKey.value = key
+  undoErrors.value.delete(key)
+  try {
+    await undoTurnFiles(threadId, turnId)
+    undoneKeys.value.add(key)
+    if (props.activeThreadId === threadId && activeDiffSummary.value?.turnId === turnId) closeDiffViewer()
+  } catch (error) {
+    if (isActiveWriterError(error)) {
+      emit('undoError', threadId, error)
+      return
+    }
+    const message = error instanceof Error ? error.message.trim() : ''
+    undoErrors.value.set(key, message || t('Could not undo these changes.'))
+  } finally {
+    undoingKey.value = ''
+  }
 }
 
 function buildFileChangeCopyText(summary: TurnFileChangeSummary | null): string {
   return buildFileChangeCopyTextForCwd(summary, props.cwd)
 }
 
-const diffViewerChanges = computed<UiFileChange[]>(() => activeDiffViewerSummary.value?.changes ?? [])
+const activeDiffSummary = computed(() => {
+  const request = diffRequest.value
+  if (request?.messageKey) {
+    const message = props.messages.find(item => transcriptItemKey(item) === request.messageKey)
+    const summary = message && readFileChangeMessageSummary(message)
+    return summary?.changes.some(file => fileChangeKey(file) === request.initialFileKey) ? summary : null
+  }
+  return request?.turnId ? turnChanges.value.byTurnId.get(request.turnId) : request?.fallback
+})
 
-const activeDiffViewerChange = computed<UiFileChange | null>(() => {
-  return readActiveDiffViewerChange(diffViewerChanges.value, activeDiffViewerChangeKey.value)
+watch(activeDiffSummary, summary => {
+  if (!summary) closeDiffViewer()
+})
+
+const diffScopeLabel = computed(() => {
+  const turnId = diffRequest.value?.turnId
+  if (!turnId) return ''
+  if (turnId === props.liveOverlay?.turnId) return t('Current turn')
+  if (turnId === props.messages.at(-1)?.turnId) return t('Last turn')
+  const index = props.messages.find(message => message.turnId === turnId)?.turnIndex
+  return index === undefined ? '' : t('Turn {number}', { number: index + 1 })
 })
 
 function copyTextWithSelectionFallback(text: string): boolean {
@@ -1040,11 +978,16 @@ function copyTextWithSelectionFallback(text: string): boolean {
   }
 }
 
-function resetCodeCopyButton(button: HTMLButtonElement): void {
-  button.dataset.copied = 'false'
-  button.setAttribute('aria-label', 'Copy code')
-  button.setAttribute('title', 'Copy code')
+function setCodeCopyButton(button: HTMLButtonElement, copied: boolean): void {
+  const label = t(copied ? 'Code copied' : 'Copy code')
+  button.dataset.copied = String(copied)
+  button.setAttribute('aria-label', label)
+  button.dataset.tooltip = label
 }
+
+watch(uiLanguage, () => {
+  if (copiedCodeBlockButton?.isConnected) setCodeCopyButton(copiedCodeBlockButton, true)
+}, { flush: 'post' })
 
 function markCodeCopyButtonCopied(button: HTMLButtonElement): void {
   if (copiedCodeBlockResetTimer) {
@@ -1052,17 +995,15 @@ function markCodeCopyButtonCopied(button: HTMLButtonElement): void {
     copiedCodeBlockResetTimer = null
   }
   if (copiedCodeBlockButton && copiedCodeBlockButton !== button && copiedCodeBlockButton.isConnected) {
-    resetCodeCopyButton(copiedCodeBlockButton)
+    setCodeCopyButton(copiedCodeBlockButton, false)
   }
 
   copiedCodeBlockButton = button
-  button.dataset.copied = 'true'
-  button.setAttribute('aria-label', 'Code copied')
-  button.setAttribute('title', 'Code copied')
+  setCodeCopyButton(button, true)
 
   copiedCodeBlockResetTimer = setTimeout(() => {
     if (copiedCodeBlockButton === button && button.isConnected) {
-      resetCodeCopyButton(button)
+      setCodeCopyButton(button, false)
     }
     copiedCodeBlockButton = null
     copiedCodeBlockResetTimer = null
@@ -1104,8 +1045,10 @@ function onConversationClick(event: MouseEvent): void {
   void copyCodeBlock(codeCopyButton)
 }
 
-async function copyResponse(anchorMessageId: string): Promise<void> {
-  const content = copyableMessageContentByAnchorId.value[anchorMessageId] ?? ''
+async function copyResponse(message: UiMessage): Promise<void> {
+  const actionKey = transcriptItemKey(message)
+  const stateKey = messageStateKey(message)
+  const content = copyableMessageContentByAnchorId.value[actionKey] ?? ''
   if (!content) return
 
   let copied = false
@@ -1124,20 +1067,20 @@ async function copyResponse(anchorMessageId: string): Promise<void> {
 
   if (!copied) return
 
-  copiedResponseAnchorId.value = anchorMessageId
+  copiedResponseAnchorId.value = stateKey
   if (copiedMessageResetTimer) {
     clearTimeout(copiedMessageResetTimer)
   }
   copiedMessageResetTimer = setTimeout(() => {
-    if (copiedResponseAnchorId.value === anchorMessageId) {
+    if (copiedResponseAnchorId.value === stateKey) {
       copiedResponseAnchorId.value = ''
     }
     copiedMessageResetTimer = null
   }, 1800)
 }
 
-function forkResponse(anchorMessageId: string): void {
-  const turnIndex = forkableTurnIndexByAnchorId.value[anchorMessageId]
+function forkResponse(message: UiMessage): void {
+  const turnIndex = forkableTurnIndexByAnchorId.value[transcriptItemKey(message)]
   if (typeof turnIndex !== 'number') return
   if (!props.activeThreadId) return
   emit('forkThread', {
@@ -1146,28 +1089,21 @@ function forkResponse(anchorMessageId: string): void {
   })
 }
 
-const editableTurnIdByMessageId = computed<Record<string, string>>(() => {
-  const next: Record<string, string> = {}
-  for (const message of props.messages) {
-    if (message.role !== 'user' || typeof message.turnIndex !== 'number') continue
-    const turnId = typeof message.turnId === 'string' && message.turnId.length > 0 ? message.turnId : ''
-    if (!turnId || message.text.trim().length === 0) continue
-    next[message.id] = turnId
-  }
-  return next
-})
-
 function showEditMessageButton(message: UiMessage): boolean {
-  return typeof editableTurnIdByMessageId.value[message.id] === 'string'
+  return !props.readOnly && !props.editingMessageId && !props.retryHistoryEdit && message.role === 'user' && !message.isUnhandled
+    && typeof message.turnIndex === 'number' && Boolean(message.turnId?.trim())
+    && Boolean(message.text.trim() || message.images?.length || message.fileAttachments?.length)
 }
 
-function editMessage(messageId: string): void {
-  const turnId = editableTurnIdByMessageId.value[messageId]
-  if (!turnId) return
-  const message = props.messages.find((item) => item.id === messageId)
-  const text = message?.text ?? ''
-  if (!text.trim()) return
-  emit('editHistoryMessage', { turnId, text })
+function editMessage(message: UiMessage): void {
+  if (!message.turnId || !showEditMessageButton(message)) return
+  emit('editHistoryMessage', { messageId: message.id, turnId: message.turnId, draft: draftFromUserMessage(message, props.cwd) })
+}
+
+function isEditingHistoryMessage(message: UiMessage): boolean {
+  return message.role === 'user' && !!props.editingMessageId && props.editingMessageId === message.id
+    && !!props.editingMessageTurnId && props.editingMessageTurnId === message.turnId
+    && !props.retryHistoryEdit
 }
 
 function getInlineSegments(text: string): InlineSegment[] {
@@ -1184,106 +1120,80 @@ function toBrowseUrl(pathValue: string): string {
   return buildBrowseUrl(pathValue, props.cwd)
 }
 
-const fileLinkContextMenuStyle = computed(() => ({
-  left: `${String(fileLinkContextMenuX.value)}px`,
-  top: `${String(fileLinkContextMenuY.value)}px`,
-}))
-
-function toEditUrlFromBrowseHref(href: string): string {
-  return buildEditUrlFromBrowseHref(href, window.location.href)
-}
-
 function onConversationContextMenu(event: MouseEvent): void {
-  const target = event.target
-  if (!(target instanceof Element)) return
-
-  const anchor = target.closest('a.message-file-link')
+  const anchor = event.target instanceof Element ? event.target.closest('a.message-file-link') : null
   if (!(anchor instanceof HTMLAnchorElement)) return
-
-  const href = (anchor.getAttribute('href') ?? '').trim()
-  if (!href || href === '#') return
+  const browseUrl = anchor.getAttribute('href')?.trim()
+  if (!browseUrl || browseUrl === '#') return
 
   event.preventDefault()
   event.stopPropagation()
-
-  fileLinkContextBrowseUrl.value = href
-  fileLinkContextEditUrl.value = toEditUrlFromBrowseHref(href)
-  fileLinkContextMenuX.value = event.clientX
-  fileLinkContextMenuY.value = event.clientY
-  isFileLinkContextMenuVisible.value = true
+  const { clientX, clientY } = event
+  fileLinkContext.value = {
+    contextElement: anchor,
+    getBoundingClientRect: () => new DOMRect(clientX, clientY, 0, 0),
+    browseUrl,
+    editUrl: buildEditUrlFromBrowseHref(browseUrl, window.location.href),
+  }
 }
 
-function closeFileLinkContextMenu(): void {
-  if (!isFileLinkContextMenuVisible.value) return
-  isFileLinkContextMenuVisible.value = false
+function closeFileLinkMenu(): void {
+  const anchor = fileLinkContext.value?.contextElement
+  fileLinkContext.value = null
+  anchor?.focus({ preventScroll: true })
 }
 
-function openFileLinkContextBrowse(): void {
-  const href = fileLinkContextBrowseUrl.value
-  closeFileLinkContextMenu()
-  if (!href || href === '#') return
-  window.open(href, '_blank', 'noopener,noreferrer')
+function navigateFileLinkMenu(event: KeyboardEvent): void {
+  const buttons = Array.from(fileLinkContextMenuRef.value?.querySelectorAll('button') ?? [])
+  const current = buttons.findIndex(button => button === document.activeElement)
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
+    : (current + (event.key === 'ArrowUp' ? -1 : 1) + buttons.length) % buttons.length
+  buttons[next]?.focus()
 }
 
-function openFileLinkContextEdit(): void {
-  const href = fileLinkContextEditUrl.value
-  closeFileLinkContextMenu()
-  if (!href || href === '#') return
-  window.open(href, '_blank', 'noopener,noreferrer')
-}
-
-async function copyFileLinkContextLink(): Promise<void> {
-  const href = fileLinkContextBrowseUrl.value
-  closeFileLinkContextMenu()
-  if (!href || href === '#') return
-
+async function selectFileLinkAction(action: 'open' | 'copy' | 'edit'): Promise<void> {
+  const context = fileLinkContext.value
+  if (!context) return
+  const href = action === 'edit' ? context.editUrl : context.browseUrl
+  closeFileLinkMenu()
+  if (!href) return
+  if (action !== 'copy') {
+    window.open(href, '_blank', 'noopener,noreferrer')
+    return
+  }
   try {
     await navigator.clipboard.writeText(href)
   } catch {
-    const textarea = document.createElement('textarea')
-    textarea.value = href
-    textarea.setAttribute('readonly', 'true')
-    textarea.style.position = 'fixed'
-    textarea.style.opacity = '0'
-    document.body.appendChild(textarea)
-    textarea.select()
-    document.execCommand('copy')
-    document.body.removeChild(textarea)
+    copyTextWithSelectionFallback(href)
   }
 }
 
-function onWindowPointerDownForFileLinkContextMenu(event: PointerEvent): void {
-  if (!isFileLinkContextMenuVisible.value) return
-  const menu = fileLinkContextMenuRef.value
-  if (!menu) {
-    closeFileLinkContextMenu()
-    return
+watch(fileLinkContext, (context, _, onCleanup) => {
+  if (!context) return
+  fileLinkContextMenuRef.value?.querySelector('button')?.focus({ preventScroll: true })
+  const outside = (event: Event) => {
+    if (event.target instanceof Node && !fileLinkContextMenuRef.value?.contains(event.target)) fileLinkContext.value = null
   }
-  const target = event.target
-  if (target instanceof Node && menu.contains(target)) return
-  closeFileLinkContextMenu()
-}
-
-function onWindowBlurForFileLinkContextMenu(): void {
-  closeFileLinkContextMenu()
-}
-
-function onWindowKeydownForFileLinkContextMenu(event: KeyboardEvent): void {
-  if (event.key !== 'Escape') return
-  closeFileLinkContextMenu()
-}
+  const listeners = new AbortController()
+  const { signal } = listeners
+  window.addEventListener('pointerdown', outside, { capture: true, signal })
+  window.addEventListener('focusin', outside, { capture: true, signal })
+  window.addEventListener('blur', () => { fileLinkContext.value = null }, { signal })
+  onCleanup(() => listeners.abort())
+}, { flush: 'post' })
 
 function getMessageBlocks(message: UiMessage): MessageBlock[] {
-  const cached = messageBlockCache.get(message.id)
+  const key = messageStateKey(message)
+  const cached = messageBlockCache.get(key)
   if (cached && cached.text === message.text && cached.cwd === props.cwd) {
-    messageBlockCache.delete(message.id)
-    messageBlockCache.set(message.id, cached)
+    messageBlockCache.delete(key)
+    messageBlockCache.set(key, cached)
     return cached.blocks
   }
   const blocks = parseMessageBlocks(message.text)
   return setBoundedCacheEntry(
     messageBlockCache,
-    message.id,
+    key,
     { text: message.text, cwd: props.cwd, blocks },
     MESSAGE_BLOCK_CACHE_LIMIT,
   ).blocks
@@ -1340,7 +1250,7 @@ function renderListItemContentAsHtml(item: ListItem): string {
 }
 
 function renderMarkdownBlocksAsHtml(text: string): string {
-  const cacheKey = `${props.cwd}\u0000${highlightCacheVersion.value}\u0000${mathRenderVersion.value}\u0000${text}`
+  const cacheKey = `${uiLanguage.value}\u0000${props.cwd}\u0000${highlightCacheVersion.value}\u0000${mathRenderVersion.value}\u0000${text}`
   const cached = markdownHtmlCache.get(cacheKey)
   if (
     cached &&
@@ -1781,10 +1691,91 @@ function onRejectUnknownRequest(requestId: number): void {
 
 function scrollToBottom(): void {
   const container = conversationListRef.value
-  const anchor = bottomAnchorRef.value
-  if (!container || !anchor) return
-  container.scrollTop = container.scrollHeight
-  anchor.scrollIntoView({ block: 'end' })
+  if (!container || !bottomAnchorRef.value) return
+  // Scroll only this list. scrollIntoView can also move ancestor panes and
+  // ignores the bottom padding in the floating agent transcript.
+  const bottom = container.scrollHeight - container.clientHeight
+  if (container.scrollTop < bottom) container.scrollTop = bottom
+}
+
+function cancelBottomLock(): void {
+  if (bottomLockFrame) cancelAnimationFrame(bottomLockFrame)
+  bottomLockFrame = 0
+  bottomLockFramesLeft = 0
+}
+
+function pauseForDisclosure(): void {
+  userScrollIntentUntil = 0
+  userScrollDirection = 0
+  autoFollowOutput.value = false
+  cancelBottomLock()
+}
+
+function markUserScrollIntent(towardEarlierMessages: boolean): void {
+  userScrollIntentUntil = Date.now() + 900
+  userScrollDirection = towardEarlierMessages ? -1 : 1
+  if (!towardEarlierMessages) {
+    if (atConversationBottom.value) autoFollowOutput.value = true
+    return
+  }
+  autoFollowOutput.value = false
+  cancelBottomLock()
+}
+
+function markScrollDelta(target: EventTarget | null, delta: number): void {
+  const output = target instanceof Element && target.closest('.thread-tool-output-text, .command-text')
+  if (output && (delta < 0 ? output.scrollTop > 0 : output.scrollTop + output.clientHeight < output.scrollHeight)) return
+  markUserScrollIntent(delta < 0)
+}
+
+function onConversationWheel(event: WheelEvent): void {
+  if (!event.ctrlKey && event.deltaY !== 0) markScrollDelta(event.target, event.deltaY)
+}
+
+function onConversationTouchStart(event: TouchEvent): void {
+  conversationTouchY = event.touches[0]?.clientY ?? null
+}
+
+function onConversationTouchMove(event: TouchEvent): void {
+  if (event.touches.length !== 1) return
+  const nextY = event.touches[0]?.clientY ?? null
+  if (nextY === null || conversationTouchY === null) return
+  const delta = conversationTouchY - nextY
+  conversationTouchY = nextY
+  if (Math.abs(delta) > 1) markScrollDelta(event.target, delta)
+}
+
+function onConversationPointerDown(event: PointerEvent): void {
+  const container = conversationListRef.value
+  if (!container || event.pointerType === 'touch') return
+  const bounds = container.getBoundingClientRect()
+  // Overlay scrollbars have zero layout width and sit inside the border box.
+  const scrollbarWidth = Math.max(container.offsetWidth - container.clientWidth, 12)
+  const scrollbarStart = getComputedStyle(container).direction === 'rtl' ? bounds.left : bounds.right - scrollbarWidth
+  if (event.clientX < scrollbarStart || event.clientX > scrollbarStart + scrollbarWidth) return
+  isDraggingConversationScrollbar = true
+  markUserScrollIntent(false)
+}
+
+function onConversationPointerUp(): void {
+  if (!isDraggingConversationScrollbar) return
+  isDraggingConversationScrollbar = false
+  userScrollIntentUntil = Date.now() + 250
+}
+
+function onConversationKeydown(event: KeyboardEvent): void {
+  if (event.defaultPrevented) return
+  const target = event.target
+  if (target instanceof HTMLElement) {
+    if (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return
+    if (event.key === ' ' && target.closest('button, summary')) return
+    if (target !== document.body && target !== document.documentElement && !conversationListRef.value?.contains(target)) return
+  }
+  if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey)) {
+    markUserScrollIntent(true)
+  } else if (['ArrowDown', 'PageDown', 'End', ' '].includes(event.key)) {
+    markUserScrollIntent(false)
+  }
 }
 
 function isAtBottom(container: HTMLElement): boolean {
@@ -1844,6 +1835,8 @@ function onPendingImageSettled(): void {
 
 function jumpToLatest(): void {
   autoFollowOutput.value = true
+  userScrollIntentUntil = 0
+  userScrollDirection = 0
   enforceBottomState()
   scheduleBottomLock(4)
 }
@@ -1852,6 +1845,8 @@ async function loadMoreAbove(): Promise<void> {
   const container = conversationListRef.value
   if (!container || !hasMoreAbove.value || isLoadingMore.value || props.isLoadingPersistedAbove === true) return
 
+  autoFollowOutput.value = false
+  cancelBottomLock()
   isLoadingMore.value = true
   const threadIdAtStart = props.activeThreadId
 
@@ -1894,6 +1889,34 @@ function bindPendingImageHandlers(): void {
   }
 }
 
+function bindConversationResizeObserver(): void {
+  const container = conversationListRef.value
+  if (!container || typeof ResizeObserver === 'undefined') return
+  if (!conversationResizeObserver) {
+    conversationResizeObserver = new ResizeObserver(() => {
+      // Fonts, images, disclosures and the composer can change the scrollable
+      // height without changing messages. That resize must preserve following.
+      if (shouldLockToBottom()) {
+        enforceBottomState()
+        scheduleBottomLock(2)
+      } else if (conversationListRef.value) {
+        atConversationBottom.value = isAtBottom(conversationListRef.value)
+      }
+    })
+  }
+  const targets = new Set<Element>([container, ...container.children])
+  for (const previous of observedConversationElements) {
+    if (targets.has(previous)) continue
+    conversationResizeObserver.unobserve(previous)
+    observedConversationElements.delete(previous)
+  }
+  for (const target of targets) {
+    if (observedConversationElements.has(target)) continue
+    observedConversationElements.add(target)
+    conversationResizeObserver.observe(target, { box: 'border-box' })
+  }
+}
+
 async function scheduleConversationScroll(): Promise<void> {
   if (conversationScrollPromise) return conversationScrollPromise
 
@@ -1904,6 +1927,7 @@ async function scheduleConversationScroll(): Promise<void> {
     conversationScrollFrame = requestAnimationFrame(() => {
       conversationScrollFrame = 0
       conversationScrollPromise = null
+      bindConversationResizeObserver()
       applyConversationScrollState()
       bindPendingImageHandlers()
       scheduleBottomLock()
@@ -1921,43 +1945,118 @@ function clearRenderCaches(): void {
   highlightHtmlCache.clear()
 }
 
+// Final answers reparent live tools under Worked. An unopened command can
+// also disappear into a newly formed group, even while following output.
+function preserveDisclosureFocus(container: HTMLElement, threadId: string): void {
+  const focused = document.activeElement
+  if (!(focused instanceof HTMLButtonElement) || !container.contains(focused)) return
+  const itemButtons = '.command-execution-row, .tool-call-toggle, button.activity-file'
+  if (!focused.matches(itemButtons + ', .activity-group-toggle, [data-turn-disclosure-button]')) return
+  const turn = focused.closest<HTMLElement>('[data-turn-key]')?.dataset.turnKey
+  if (turn === undefined) return
+  const group = focused.closest<HTMLElement>('[data-activity-group]')?.dataset.activityGroup
+  const disclosureGroup = focused.dataset.turnDisclosureButton
+  const item = focused.closest<HTMLElement>('[data-transcript-key]')?.dataset.transcriptKey
+
+  void nextTick(() => {
+    if (container !== conversationListRef.value || threadId !== props.activeThreadId) return
+    if (focused.isConnected && !focused.disabled && !focused.closest('[inert]')) return
+    if (document.activeElement !== document.body && document.activeElement !== focused) return
+
+    // Only query the rendered list when a control was actually lost. Never
+    // reopen a disclosure to recover focus or target its leaving animation.
+    const owner = visibleEntries.value.find(entry => activityTurnKey(entry.groups[0].messages[0]) === turn
+      && entry.groups.some(candidate => item
+        ? candidate.messages.some(message => messageStateKey(message) === item)
+        : candidate.id === (group ?? disclosureGroup)))
+    const ownerRow = owner
+      ? container.querySelector<HTMLElement>(`[data-entry-key="${CSS.escape(entryStateKey(owner))}"]`)
+      : null
+    const find = (selector: string) => ownerRow?.querySelector<HTMLButtonElement>(`${selector}:enabled:not([inert] *)`) ?? null
+    const target = (item && find(`[data-transcript-key="${CSS.escape(item)}"] :is(${itemButtons})`))
+      || (group && find(`[data-activity-group="${CSS.escape(group)}"] .activity-group-toggle`))
+      || find('[data-turn-disclosure-button]')
+    target?.focus({ preventScroll: true })
+  })
+}
+
+function preserveTranscriptPosition(container: HTMLElement): void {
+  const bounds = container.getBoundingClientRect()
+  const positions = new Map<string, number>()
+  const outputOffsets = new Map<string, number>()
+  let reading: { key: string; top: number; scrolled: boolean } | undefined
+  const outputSelector = '.thread-tool-output-text:not([inert] *)'
+  const rows = () => container.querySelectorAll<HTMLElement>('[data-transcript-key]')
+  for (const row of rows()) {
+    const box = row.getBoundingClientRect()
+    if (box.top >= bounds.bottom) break
+    if (box.bottom <= bounds.top || row.closest('[inert]')) continue
+    const key = row.dataset.transcriptKey!
+    const output = row.querySelector(outputSelector)
+    if (output) {
+      const scrollTop = output.scrollTop
+      if (!reading || (!reading.scrolled && scrollTop > 0)) {
+        const rect = output.getBoundingClientRect()
+        if (rect.top < bounds.bottom && rect.bottom > bounds.top) {
+          reading = { key, top: rect.top, scrolled: scrollTop > 0 }
+        }
+      }
+      if (scrollTop && !row.classList.contains('command-execution')) outputOffsets.set(key, scrollTop)
+    }
+    if (box.top >= bounds.top || box.bottom > bounds.bottom || output) positions.set(key, box.top)
+  }
+  if (!positions.size) return
+  void nextTick(() => {
+    if (autoFollowOutput.value || container !== conversationListRef.value) return
+    let offset: number | undefined
+    for (const row of rows()) {
+      const key = row.dataset.transcriptKey!
+      const top = positions.get(key)
+      if (top === undefined || row.closest('[inert]')) continue
+      const outputTop = outputOffsets.get(key)
+      if (reading?.key === key || outputTop) {
+        const output = row.querySelector(outputSelector)
+        if (output && reading?.key === key) offset = output.getBoundingClientRect().top - reading.top
+        if (output && outputTop) output.scrollTop = outputTop
+      }
+      offset ??= row.getBoundingClientRect().top - top
+    }
+    if (offset) container.scrollTop += offset
+  })
+}
+
+watch([() => props.messages, () => props.activeThreadId], ([messages, id], [, previousId]) => {
+  if (id !== previousId) pruneDisclosures([])
+  else if (!props.isLoading) pruneDisclosures(messages)
+})
+
 watch(
-  () => props.messages,
-  async (next) => {
+  [transcript, () => props.activeThreadId],
+  async ([entries, threadId], [previous, previousThreadId]) => {
     if (props.isLoading) return
 
-    const commandIds = new Set(
-      next
-        .filter((message) => message.messageType === 'commandExecution' && message.commandExecution)
-        .map((message) => message.id),
-    )
-    expandedCommandIds.value = pruneCommandIdSet(expandedCommandIds.value, commandIds)
-    expandedCommandGroupIds.value = pruneCommandIdSet(
-      expandedCommandGroupIds.value,
-      new Set(Object.keys(groupedCommandsByLatestId.value)),
-    )
-    expandedFileChangeSummaryIds.value = pruneCommandIdSet(
-      expandedFileChangeSummaryIds.value,
-      new Set([
-        ...Object.keys(anchoredFileChangeSummaryByAnchorId.value),
-        ...Object.keys(standaloneFileChangeSummaryByMessageId.value),
-      ]),
-    )
-
-    // Keep renderWindowStart in bounds whenever the message list changes length.
-    // Following output: always pin the window to the last RENDER_WINDOW_SIZE messages so
-    //   the rendered count stays bounded (handles both growth and shrink/rollback).
-    // Scrolled up: only clamp downward so renderWindowStart never exceeds the list length
-    //   (prevents visibleMessages from becoming empty after a rollback).
-    if (autoFollowOutput.value) {
-      renderWindowStart.value = Math.max(0, next.length - RENDER_WINDOW_SIZE)
+    const container = conversationListRef.value
+    if (container && threadId === previousThreadId) preserveDisclosureFocus(container, threadId)
+    const latestStart = Math.max(0, entries.length - RENDER_WINDOW_SIZE)
+    if (autoFollowOutput.value || threadId !== previousThreadId) {
+      renderWindowStart.value = latestStart
     } else {
-      renderWindowStart.value = Math.min(renderWindowStart.value, Math.max(0, next.length - 1))
+      if (container && !isLoadingMore.value && previous.some((entry, index) => {
+        const next = entries[index]
+        return entry.id !== next?.id || entry.streaming !== next.streaming
+          || entry.groups.length !== next.groups.length
+          || entry.groups[0].messages.length !== next.groups[0].messages.length
+      })) preserveTranscriptPosition(container)
+      renderWindowStart.value = Math.min(renderWindowStart.value, latestStart)
     }
 
     await scheduleConversationScroll()
   },
 )
+
+watch(conversationListRef, () => {
+  void scheduleConversationScroll()
+}, { flush: 'post' })
 
 watch(
   () => props.messages.some((message) => message.text.includes('```')),
@@ -1983,6 +2082,7 @@ watch(
     if (!overlay) return
     if (!autoFollowOutput.value) return
     await nextTick()
+    if (!autoFollowOutput.value) return
     enforceBottomState()
     scheduleBottomLock(8)
   },
@@ -1993,7 +2093,7 @@ watch(
   () => props.isLoading,
   async (loading) => {
     if (loading) return
-    renderWindowStart.value = Math.max(0, props.messages.length - RENDER_WINDOW_SIZE)
+    renderWindowStart.value = Math.max(0, transcript.value.length - RENDER_WINDOW_SIZE)
     await scheduleConversationScroll()
   },
 )
@@ -2001,11 +2101,18 @@ watch(
 watch(
   () => props.activeThreadId,
   async () => {
+    copiedResponseAnchorId.value = ''
+    fileLinkContext.value = null
     autoFollowOutput.value = true
-    modalImageUrl.value = ''
+    userScrollIntentUntil = 0
+    userScrollDirection = 0
+    conversationTouchY = null
+    isDraggingConversationScrollbar = false
+    imagePreview.value = null
     isLoadingMore.value = false
+    closeDiffViewer()
     // Apply immediately for cached threads where isLoading never toggles.
-    renderWindowStart.value = Math.max(0, props.messages.length - RENDER_WINDOW_SIZE)
+    renderWindowStart.value = Math.max(0, transcript.value.length - RENDER_WINDOW_SIZE)
     await scheduleConversationScroll()
   },
   { flush: 'post' },
@@ -2014,42 +2121,31 @@ watch(
 function onConversationScroll(): void {
   const container = conversationListRef.value
   if (!container || props.isLoading) return
-  autoFollowOutput.value = isAtBottom(container)
-  if (hasMoreAbove.value && !isLoadingMore.value && container.scrollTop < LOAD_MORE_SCROLL_THRESHOLD_PX) {
+  atConversationBottom.value = isAtBottom(container)
+  const userIsScrolling = isDraggingConversationScrollbar || Date.now() <= userScrollIntentUntil
+  if (isDraggingConversationScrollbar) autoFollowOutput.value = atConversationBottom.value
+  else if (userIsScrolling && userScrollDirection > 0 && atConversationBottom.value) autoFollowOutput.value = true
+  else if (autoFollowOutput.value && !atConversationBottom.value) scheduleBottomLock(2)
+  if (userIsScrolling && !autoFollowOutput.value && hasMoreAbove.value && !isLoadingMore.value && container.scrollTop < LOAD_MORE_SCROLL_THRESHOLD_PX) {
     void loadMoreAbove()
   }
 }
 
-const failedMarkdownImages = ref(new Set<string>())
-
-function markdownImageKey(messageId: string, blockIndex: number): string {
-  return `${messageId}:${blockIndex}`
+function viewedImages(messages: UiMessage[]): string[] {
+  return messages.flatMap((message) => message.images ?? [])
 }
 
-function isMarkdownImageFailed(messageId: string, blockIndex: number): boolean {
-  return failedMarkdownImages.value.has(markdownImageKey(messageId, blockIndex))
-}
-
-function onMarkdownImageError(messageId: string, blockIndex: number): void {
-  const next = new Set(failedMarkdownImages.value)
-  next.add(markdownImageKey(messageId, blockIndex))
-  failedMarkdownImages.value = next
-  markdownImageFailureVersion.value += 1
-}
-
-function openImageModal(imageUrl: string): void {
-  modalImageUrl.value = imageUrl
-}
-
-function closeImageModal(): void {
-  modalImageUrl.value = ''
+function openImageModal(images: string[], index: number): void {
+  imagePreview.value = { images, index }
 }
 
 onMounted(() => {
-  window.addEventListener('pointerdown', onWindowPointerDownForFileLinkContextMenu)
-  window.addEventListener('blur', onWindowBlurForFileLinkContextMenu)
-  window.addEventListener('keydown', onWindowKeydownForFileLinkContextMenu)
+  window.addEventListener('keydown', onConversationKeydown)
+  window.addEventListener('pointerup', onConversationPointerUp)
+  window.addEventListener('pointercancel', onConversationPointerUp)
 })
+
+onUpdated(bindConversationResizeObserver)
 
 onBeforeUnmount(() => {
   clearRenderCaches()
@@ -2070,9 +2166,12 @@ onBeforeUnmount(() => {
     copiedCodeBlockResetTimer = null
   }
   copiedCodeBlockButton = null
-  window.removeEventListener('pointerdown', onWindowPointerDownForFileLinkContextMenu)
-  window.removeEventListener('blur', onWindowBlurForFileLinkContextMenu)
-  window.removeEventListener('keydown', onWindowKeydownForFileLinkContextMenu)
+  conversationResizeObserver?.disconnect()
+  conversationResizeObserver = null
+  observedConversationElements.clear()
+  window.removeEventListener('keydown', onConversationKeydown)
+  window.removeEventListener('pointerup', onConversationPointerUp)
+  window.removeEventListener('pointercancel', onConversationPointerUp)
 })
 </script>
 
@@ -2092,26 +2191,38 @@ onBeforeUnmount(() => {
 }
 
 .conversation-list {
-  @apply h-full min-h-0 list-none m-0 px-2 sm:px-6 py-0 overflow-y-auto overflow-x-visible flex flex-col gap-2 sm:gap-3;
+  @apply h-full min-h-0 list-none m-0 px-2 sm:px-6 py-0 overflow-y-auto overflow-x-visible flex flex-col gap-4;
+  padding-top: 2px;
 }
 
 .conversation-load-more {
-  @apply flex justify-center py-3 m-0;
+  @apply flex justify-center py-1.5 m-0;
 }
 
 .load-more-button {
-  @apply cursor-pointer rounded-full border bg-transparent px-4 py-1.5 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-40;
-  border-color: var(--codex-border-heavy);
+  @apply cursor-pointer border-0 bg-transparent px-0 py-0 text-sm transition-colors disabled:cursor-not-allowed disabled:opacity-40;
   color: var(--codex-muted-text);
 }
 
 .load-more-button:hover {
-  background-color: var(--codex-control-hover);
   color: var(--codex-text);
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .conversation-item {
-  @apply m-0 w-full min-w-0 flex;
+  @apply m-0 flex w-full min-w-0 shrink-0;
+}
+
+.conversation-item[data-role='user']:has(.message-goal-source) {
+  @apply mb-4;
+}
+
+/* A child thread starts with the parent-agent disclosure. Codex leaves a
+   full message gap before the child activity group, rather than stacking the
+   two disclosures as adjacent rows. */
+.conversation-item-parent-agent {
+  margin-bottom: 31px;
 }
 
 .conversation-item-request {
@@ -2122,8 +2233,26 @@ onBeforeUnmount(() => {
   @apply justify-center;
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .conversation-item-arriving {
+    animation: message-arrive 150ms cubic-bezier(.2, .75, .25, 1);
+  }
+
+  .live-overlay-label,
+  .live-overlay-error {
+    transition: opacity 110ms ease-out;
+    @starting-style { opacity: .5; }
+  }
+}
+
+@keyframes message-arrive {
+  from { opacity: .55; transform: translateY(3px); }
+}
+
+.conversation-item.has-unanswered-changes { @apply flex-col; }
+
 .message-row {
-  @apply relative w-full min-w-0 max-w-[min(var(--chat-column-max,45rem),100%)] mx-auto flex;
+  @apply relative w-full min-w-0 max-w-[min(48rem,100%)] mx-auto flex;
 }
 
 .message-row[data-role='user'] {
@@ -2226,12 +2355,10 @@ onBeforeUnmount(() => {
 }
 
 .live-overlay-label {
-  @apply m-0 text-sm leading-5 font-medium text-zinc-600;
+  @apply m-0 flex min-w-0 items-center font-normal;
 }
 
-.live-overlay-reasoning {
-  @apply m-0 min-w-0 max-w-full truncate text-sm leading-5 text-zinc-500;
-}
+.changes-separator { @apply mx-2; color: var(--codex-muted-text); }
 
 .live-overlay-error {
   @apply m-0 flex items-start justify-between gap-3 text-sm leading-5 whitespace-pre-wrap;
@@ -2254,16 +2381,28 @@ onBeforeUnmount(() => {
 }
 
 .message-toolbar {
-  @apply mt-1.5 self-start inline-flex items-center gap-0.5 opacity-0 transition-opacity duration-150;
+  @apply relative mt-1.5 self-start inline-flex items-center gap-0.5 opacity-0 transition-opacity duration-150;
 }
 
 .message-toolbar[data-role='user'] {
   @apply self-end;
 }
 
-.message-row:hover .message-toolbar,
+.message-toolbar--goal,
+.message-toolbar:has(.message-actions-trigger[aria-expanded='true']),
+.message-stack:hover .message-toolbar,
 .message-toolbar:focus-within {
   @apply opacity-100;
+}
+
+.message-toolbar--goal[data-role='assistant'] {
+  @apply mt-2.5;
+}
+
+@media (hover: hover) {
+  .message-stack:not(:hover) .message-toolbar--goal[data-role='user']:not(:focus-within):not(:has([aria-expanded='true'])) > button {
+    opacity: 0;
+  }
 }
 
 @media (hover: none) {
@@ -2275,10 +2414,6 @@ onBeforeUnmount(() => {
 .message-copy-button,
 .message-fork-button {
   @apply inline-flex h-6 w-6 items-center justify-center rounded-md border border-transparent p-0 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-950 focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-300;
-}
-
-.message-toolbar-time {
-  @apply px-1 text-xs leading-6 tabular-nums text-zinc-500;
 }
 
 .message-copy-button[data-copied='true'] {
@@ -2295,41 +2430,48 @@ onBeforeUnmount(() => {
   @apply inline-flex h-6 w-6 items-center justify-center rounded-md border border-transparent p-0 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-950 focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-300;
 }
 
-.message-fork-icon,
 .message-copy-icon {
   @apply h-4 w-4;
 }
 
-.message-edit-icon {
-  @apply h-4 w-4;
+.message-goal-source {
+  @apply mx-1 inline-flex items-center gap-2 text-xs leading-5;
+  color: var(--codex-muted-text);
+}
+
+.message-goal-icon,
+.message-goal-achieved-icon {
+  @apply size-4 shrink-0;
+}
+
+.message-goal-achieved {
+  @apply ms-1.5 inline-flex h-full items-center gap-1.5 text-xs leading-5;
+  color: var(--codex-muted-text);
+}
+
+.message-goal-divider {
+  @apply h-3 shrink-0 border-s;
+  border-color: var(--codex-border);
 }
 
 .message-image-list {
-  @apply list-none m-0 mb-2 p-0 flex flex-wrap gap-2;
+  @apply m-0 mb-2 flex max-w-full list-none flex-wrap items-end gap-2 p-0;
 }
 
 .message-image-list[data-role='user'] {
   @apply ml-auto justify-end;
 }
 
+.message-image-list[data-role='user'] .message-image-item {
+  @apply flex-none;
+}
+
 .message-generated-image-list {
-  @apply gap-3;
+  @apply my-2 gap-3;
 }
 
 .message-image-item {
-  @apply m-0;
-}
-
-.message-image-button {
-  @apply block rounded-xl overflow-hidden border border-slate-300 bg-white p-0 transition hover:border-slate-400;
-}
-
-.message-image-preview {
-  @apply block w-16 h-16 object-cover;
-}
-
-.message-generated-image-preview {
-  @apply w-auto h-auto max-w-[min(560px,85vw)] max-h-[min(460px,62vh)] object-contain bg-white;
+  @apply m-0 min-w-0 max-w-full;
 }
 
 .message-file-attachments {
@@ -2375,11 +2517,12 @@ onBeforeUnmount(() => {
 }
 
 .message-card {
-  @apply max-w-[min(var(--chat-card-max,76ch),100%)] px-0 py-0 bg-transparent border-none rounded-none;
+  @apply max-w-[min(48rem,100%)] px-0 py-0 bg-transparent border-none rounded-none;
 }
 
 .message-text {
-  @apply m-0 whitespace-pre-wrap break-words text-slate-800;
+  @apply m-0 whitespace-pre-wrap break-words;
+  color: var(--codex-text);
   font-size: var(--codex-chat-font-size);
   line-height: var(--codex-chat-line-height);
   overflow-wrap: anywhere;
@@ -2402,11 +2545,24 @@ onBeforeUnmount(() => {
 }
 
 .file-link-context-menu {
-  @apply fixed z-50 min-w-36 rounded-lg border border-zinc-200 bg-white p-1 shadow-xl;
+  @apply z-[70] overflow-y-auto overscroll-contain rounded-2xl border p-1.5 shadow-lg;
+  width: min(9rem, calc(100vw - 16px));
+  max-height: calc(100dvh - 16px);
+  background: var(--codex-popover-surface);
+  border-color: var(--codex-border);
+  color: var(--codex-text);
 }
 
 .file-link-context-menu-item {
-  @apply block w-full rounded-md px-2 py-1.5 text-left text-xs text-zinc-700 hover:bg-zinc-100;
+  @apply block w-full rounded-[10px] border-0 bg-transparent px-2.5 py-1.5 text-start text-[13px] leading-[18px] outline-none;
+  color: inherit;
+  overflow-wrap: anywhere;
+}
+
+.file-link-context-menu-item:is(:hover, :focus-visible) { background: var(--codex-control-hover); }
+
+@media (pointer: coarse) {
+  .file-link-context-menu-item { @apply min-h-10 text-sm; }
 }
 
 .message-stack[data-role='user'] {
@@ -2431,6 +2587,23 @@ onBeforeUnmount(() => {
   @apply px-0 py-0 bg-transparent border-none rounded-none;
 }
 
+.message-unhandled-item {
+  @apply max-w-[min(48rem,100%)] rounded-lg border px-3 py-2 text-xs;
+  border-color: var(--codex-file-summary-border);
+  background-color: var(--codex-file-summary-bg);
+  color: var(--codex-muted-text);
+}
+
+.message-unhandled-item summary {
+  @apply cursor-pointer font-medium;
+  color: var(--codex-text);
+}
+
+.message-unhandled-item pre {
+  @apply mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-words;
+  font-family: var(--codex-code-font-family);
+}
+
 :global(.dark) .message-file-chip {
   @apply border-zinc-700 bg-zinc-900 text-zinc-200;
 }
@@ -2445,164 +2618,49 @@ onBeforeUnmount(() => {
   color: var(--codex-skill-fg);
 }
 
-.conversation-item[data-message-type='worked'] .message-stack,
-.conversation-item[data-message-type='worked'] .message-body,
-.conversation-item[data-message-type='worked'] .message-card {
+.conversation-item[data-message-type='worked'] .message-stack:not([data-role='user']),
+.conversation-item[data-message-type='worked'] .message-body:not([data-role='user']),
+.conversation-item[data-message-type='worked'] .message-card:not([data-role='user']) {
   @apply w-full max-w-full;
 }
 
 .conversation-item[data-message-type='fileChange'] .message-stack,
 .conversation-item[data-message-type='fileChange'] .message-body,
-.conversation-item[data-message-type='fileChange'] .message-card,
-.message-stack-has-file-change-summary {
+.conversation-item[data-message-type='fileChange'] .message-card {
   @apply w-full max-w-full;
 }
 
-.worked-cmd-item {
-  @apply flex flex-col;
+.viewed-images {
+  @apply flex min-w-0 items-start gap-1 overflow-x-auto;
 }
 
-.image-modal-backdrop {
-  @apply fixed inset-0 z-50 bg-black/40 p-6 flex items-center justify-center;
+.viewed-image { @apply shrink-0; }
+
+.activity-edits {
+  @apply flex w-full min-w-0 flex-col gap-1.5;
 }
 
-.image-modal-content {
-  @apply relative max-w-[min(92vw,1100px)] max-h-[92vh];
+.activity-file-row { @apply flex min-w-0 items-center; }
+
+.activity-file {
+  @apply inline-flex min-w-0 max-w-full items-center gap-2 border-0 bg-transparent p-0;
+  color: var(--codex-activity-text);
+  font-size: var(--codex-chat-font-size);
+  line-height: calc(var(--codex-chat-font-size) + 8px);
 }
 
-.image-modal-close {
-  @apply absolute top-2 right-2 z-10 w-10 h-10 rounded-full bg-white/90 text-slate-900 border border-slate-300 flex items-center justify-center;
-}
-
-.image-modal-image {
-  @apply block max-w-full max-h-[90vh] rounded-2xl shadow-2xl bg-white;
-}
+.activity-file svg { @apply size-4 shrink-0; }
+.activity-file span { @apply truncate; }
+button.activity-file { @apply cursor-pointer; }
+button.activity-file:is(:hover, :focus-visible) { color: var(--codex-text); }
+.activity-edits:is([data-status='failed'], [data-status='declined']) .activity-file { color: var(--codex-muted-text); }
 
 .icon-svg {
   @apply w-5 h-5;
 }
 
-.message-fork-icon.icon-svg,
 .message-copy-icon.icon-svg {
   @apply h-4 w-4;
-}
-
-.message-edit-icon.icon-svg {
-  @apply h-4 w-4;
-}
-
-.cmd-row {
-  @apply w-full flex items-center gap-2 px-3 py-1.5 rounded-lg border cursor-pointer transition text-left;
-  background-color: var(--codex-file-summary-bg);
-  border-color: var(--codex-file-summary-border);
-}
-
-.cmd-row:hover {
-  background-color: var(--codex-file-summary-hover);
-}
-
-.cmd-row.cmd-row-group {
-  color: var(--codex-text);
-}
-
-.cmd-row.cmd-compact {
-  gap: 0.375rem;
-  padding: 0.375rem 0.625rem;
-  border-radius: 0.625rem;
-}
-
-.cmd-row.cmd-compact .cmd-chevron {
-  font-size: 9px;
-}
-
-.cmd-row.cmd-expanded {
-  @apply rounded-b-none;
-}
-
-.cmd-chevron {
-  @apply text-[10px] text-zinc-400 transition-transform duration-150 flex-shrink-0;
-}
-
-.cmd-chevron-open {
-  transform: rotate(90deg);
-}
-
-.cmd-group-label {
-  @apply flex-1 min-w-0 truncate text-xs font-mono text-zinc-700;
-}
-
-.cmd-status {
-  @apply max-w-24 truncate text-right text-[11px] font-medium flex-shrink-0;
-}
-
-.cmd-status-running .cmd-status {
-  @apply text-amber-600;
-}
-
-.cmd-status-ok .cmd-status {
-  color: var(--codex-success-fg);
-}
-
-.cmd-status-error .cmd-status {
-  color: var(--codex-muted-text);
-}
-
-.cmd-group-wrap {
-  display: grid;
-  grid-template-rows: 0fr;
-  min-height: 0;
-  overflow: hidden;
-  visibility: hidden;
-  transition: grid-template-rows 220ms ease-out, visibility 0s linear 220ms;
-}
-
-.cmd-group-wrap.cmd-group-visible {
-  grid-template-rows: 1fr;
-  visibility: visible;
-  transition-delay: 0s;
-}
-
-.cmd-group-inner {
-  @apply mb-1 flex min-h-0 flex-col gap-0 overflow-hidden rounded-b-xl border pl-0;
-  background-color: var(--codex-file-summary-bg);
-  border-color: var(--codex-file-summary-border);
-  border-top: 0;
-}
-
-.cmd-group-wrap:not(.cmd-group-visible) .cmd-group-inner {
-  margin-bottom: 0;
-  border-color: transparent;
-}
-
-.cmd-group-inner .worked-cmd-item {
-  border-top: 1px solid var(--codex-file-row-border);
-}
-
-.cmd-row.command-group-summary-row {
-  @apply min-h-11 rounded-xl px-3 py-2 shadow-none;
-  background-color: var(--codex-file-summary-bg);
-  border: 1px solid var(--codex-file-summary-border);
-  color: var(--codex-text);
-  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.02);
-}
-
-.cmd-row.command-group-summary-row:hover {
-  background-color: var(--codex-file-summary-hover);
-}
-
-.cmd-row.command-group-summary-row.cmd-expanded {
-  border-bottom-right-radius: 0;
-  border-bottom-left-radius: 0;
-}
-
-.cmd-row.command-group-summary-row .cmd-group-label {
-  @apply text-[13px] font-medium;
-  color: var(--codex-text);
-  font-family: var(--codex-ui-font-family);
-}
-
-.cmd-row.command-group-summary-row .cmd-status {
-  @apply inline-flex max-w-28 items-center justify-end text-xs font-medium;
 }
 
 </style>

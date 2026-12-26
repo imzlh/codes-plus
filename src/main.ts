@@ -4,7 +4,7 @@ import router from './router'
 import './style.css'
 import { t } from './composables/useUiLanguage'
 
-console.log('Welcome to CodeS.')
+console.log('Welcome to CodeS Plus.')
 
 createApp(App).use(router).mount('#app')
 

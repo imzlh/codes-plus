@@ -77,7 +77,7 @@ function onClick(): void {
 }
 
 .codex-switch-thumb {
-  @apply rounded-full border shadow-sm transition-transform duration-200 ease-out;
+  @apply rounded-full border shadow-sm motion-safe:transition-transform motion-safe:duration-200 ease-out;
   border-color: var(--codex-switch-thumb-bg);
   background-color: var(--codex-switch-thumb-bg);
 }

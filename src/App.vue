@@ -6,6 +6,7 @@
   >
     <template #sidebar>
       <AppSidebar
+        ref="appSidebarRef"
         v-model:search-query="sidebarSearchQuery"
         v-model:is-search-visible="isSidebarSearchVisible"
         v-model:is-settings-open="isSettingsOpen"
@@ -15,37 +16,44 @@
         v-model:telegram-allowed-user-ids-draft="telegramAllowedUserIdsDraft"
         :is-sidebar-collapsed="isSidebarCollapsed"
         :groups="projectGroups"
+        :configured-project-roots="configuredProjectRoots"
+        :project-root-real-paths="projectRootRealPaths"
+        :thread-sort-mode="threadSortMode"
+        @set-thread-sort-mode="setThreadSortMode"
+        @reorder-projects="reorderProjects"
         :project-display-name-by-id="projectDisplayNameById"
         :project-git-repo-by-name="projectGitRepoByName"
         :project-cwd-by-name="projectCwdByName"
         :selected-thread-id="selectedThreadId"
-        :is-loading-threads="isLoadingThreads"
+        :get-thread-reply="getThreadReply"
+        :pinned-threads="pinnedThreads"
+        :ensure-thread-summary-loaded="ensureThreadSummaryLoaded"
+        :archive-thread="archiveThreadById"
+        :perform-thread-action="performThreadAction"
+        :is-home-active="isHomeRoute"
+        :is-plugins-active="isPluginsRoute"
+        :automation-thread-id="automationThreadTargetId"
+        :automation-cwd="automationCwdTarget"
+        :automation-scope="automationScopeTarget"
+        :is-loading-threads="!hasInitialized || isLoadingThreads"
         :is-thread-list-fully-loaded="isThreadListFullyLoaded"
         :has-more-thread-history="hasMoreThreadHistory"
         :is-loading-more-thread-history="isLoadingMoreThreadHistory"
         :search-matched-thread-ids="serverMatchedThreadIds"
-        :accounts="accounts"
-        :is-accounts-section-collapsed="isAccountsSectionCollapsed"
-        :is-refreshing-accounts="isRefreshingAccounts"
-        :is-switching-accounts="isSwitchingAccounts"
-        :is-starting-codex-login="isStartingCodexLogin"
-        :is-completing-codex-login="isCompletingCodexLogin"
-        :is-account-switch-blocked="isAccountSwitchBlocked"
-        :removing-account-id="removingAccountId"
-        :confirming-remove-account-id="confirmingRemoveAccountId"
-        :hovered-account-id="hoveredAccountId"
-        :account-action-error="accountActionError"
-        :codex-login-url="codexLoginUrl"
         :settings-help="SETTINGS_HELP"
         :send-with-enter="sendWithEnter"
         :in-progress-send-mode="inProgressSendMode"
         :dark-mode="darkMode"
-        :ui-language="uiLanguage"
+        :ui-language="uiLanguagePreference"
         :ui-language-options="uiLanguageOptions"
+        v-model:restore-last-chat="restoreLastChat"
+        v-model:show-context-window-usage="showContextWindowUsage"
+        v-model:keep-screen-awake="keepScreenAwake"
+        :screen-wake-lock-supported="screenWakeLockSupported"
+        :screen-wake-lock-unavailable="screenWakeLockUnavailable"
         :chat-width-label="chatWidthLabel"
         :code-block-scrollbars-enabled="codeBlockScrollbarsEnabled"
         :text-animations-enabled="textAnimationsEnabled"
-        :live-reasoning-text-enabled="liveReasoningTextEnabled"
         :dictation-enabled="dictationEnabled"
         :dictation-click-to-toggle="dictationClickToToggle"
         :dictation-auto-send="dictationAutoSend"
@@ -67,40 +75,35 @@
         :thread-context-tooltip="threadContextTooltip"
         :thread-context-primary-text="threadContextPrimaryText"
         :thread-context-secondary-text="threadContextSecondaryText"
-        :account-rate-limit-snapshots="accountRateLimitSnapshots"
         :worktree-name="worktreeName"
         :app-version="appVersion"
         @set-sidebar-collapsed="setSidebarCollapsed"
         @start-new-thread-toolbar="onStartNewThreadFromToolbar"
         @select-thread="onSelectThread"
-        @archive-thread="onArchiveThread"
+        @refresh-thread-list="refreshAll"
         @start-new-thread="onStartNewThread"
+        @add-project="onOpenExistingFolder"
         @rename-project="onRenameProject"
         @browse-project-files="onBrowseProjectFiles"
         @request-project-git-status="onRequestProjectGitStatus"
         @create-project-worktree="onCreateProjectWorktree"
-        @rename-thread="onRenameThread"
         @fork-thread="onForkThread"
-        @delete-thread="onDeleteThread"
+        @manage-thread-automations="onManageThreadAutomations"
+        @manage-project-automations="onManageProjectAutomations"
+        :is-skills-active="isSkillsRoute"
+        @navigate-plugins="onNavigatePlugins"
+        @navigate-skills="onNavigateSkills"
         @hide-project="onHideProject"
         @delete-project="onDeleteProject"
         @load-more-thread-history="loadMoreThreadHistory"
         @export-thread="onExportThread"
-        @toggle-accounts-section="toggleAccountsSectionCollapsed"
-        @refresh-accounts="onRefreshAccounts"
-        @start-codex-login="onStartCodexLogin"
-        @account-pointer-enter="onAccountCardPointerEnter"
-        @account-pointer-leave="onAccountCardPointerLeave"
-        @switch-account="onSwitchAccount"
-        @remove-account="onRemoveAccount"
         @toggle-send-with-enter="toggleSendWithEnter"
         @cycle-in-progress-send-mode="cycleInProgressSendMode"
-        @cycle-dark-mode="cycleDarkMode"
+        @set-dark-mode="setDarkMode"
         @set-ui-language="setUiLanguage"
         @cycle-chat-width="cycleChatWidth"
         @toggle-code-block-scrollbars="toggleCodeBlockScrollbars"
         @toggle-text-animations="toggleTextAnimations"
-        @toggle-live-reasoning-text="toggleLiveReasoningText"
         @toggle-dictation-enabled="toggleDictationEnabled"
         @toggle-dictation-click-to-toggle="toggleDictationClickToToggle"
         @toggle-dictation-auto-send="toggleDictationAutoSend"
@@ -108,7 +111,15 @@
         @save-model-catalog-config="saveModelCatalogConfigText"
         @restart-codex-cli="restartCodexCliFromSettings"
         @save-telegram-config="saveTelegramConfig"
-      />
+      >
+        <template #account>
+          <AccountSettingsPanel
+            :state="accountState"
+            :is-switch-blocked="isAccountSwitchBlocked"
+            :snapshots="accountRateLimitSnapshots"
+          />
+        </template>
+      </AppSidebar>
     </template>
 
     <template #content>
@@ -120,7 +131,7 @@
         :style="contentStyle"
       >
         <span v-if="isVirtualKeyboardOpen" class="content-keyboard-spacer" aria-hidden="true" />
-        <ContentHeader :title="contentTitle" :accent="isSkillsRoute">
+        <ContentHeader :title="contentTitle" :accent="isSkillsRoute" :class="{ 'home-header': isHomeRoute }">
           <template #leading>
             <SidebarThreadControls
               v-if="isSidebarCollapsed || isMobile"
@@ -140,7 +151,7 @@
               :class="{ 'is-active': showInspectorPanel }"
               type="button"
               :aria-label="showInspectorPanel ? t('Hide inspector') : t('Show inspector')"
-              :title="showInspectorPanel ? t('Hide inspector') : t('Show inspector')"
+              :data-tooltip="showInspectorPanel ? t('Hide inspector') : t('Show inspector')"
               :aria-pressed="showInspectorPanel"
               @click="toggleInspectorPanel"
             >
@@ -150,9 +161,10 @@
           </template>
         </ContentHeader>
 
-        <div class="content-workspace" :class="{ 'is-inspector-open': showInspectorPanel }">
+        <div class="content-workspace">
         <section class="content-body">
-          <template v-if="isSkillsRoute">
+          <PluginsHub v-if="isPluginsRoute" :cwd="composerCwd" />
+          <template v-else-if="isSkillsRoute">
             <SkillsHub
               :try-in-flight-key="directoryTryInFlightKey"
               @skills-changed="onSkillsChanged"
@@ -162,148 +174,10 @@
           <template v-else-if="isHomeRoute">
             <div class="content-grid content-grid-home">
               <div class="new-thread-empty">
-                <p class="new-thread-hero">{{ t("Let's build") }}</p>
-                <ComposerDropdown class="new-thread-folder-dropdown" :model-value="newThreadCwd"
-                  :options="newThreadFolderOptions" :placeholder="t('Choose folder')"
-                  :enable-search="true"
-                  :search-placeholder="t('Quick search project')"
-                  :disabled="false" @update:model-value="onSelectNewThreadFolder" />
-                <p v-if="newThreadCwd" class="new-thread-folder-selected" :title="newThreadCwd">
-                  {{ t('Selected folder') }}: {{ newThreadCwd }}
-                </p>
-                <div class="new-thread-folder-actions">
-                  <button class="new-thread-folder-action new-thread-folder-action-primary" type="button" @click="onOpenExistingFolder">
-                    {{ t('Select folder') }}
-                  </button>
-                  <button class="new-thread-folder-action" type="button" @click="onOpenProjectSetupModal">
-                    {{ t('Create Project') }}
-                  </button>
-                </div>
-                <Teleport to="body">
-                  <div v-if="isExistingFolderPickerOpen" class="new-thread-open-folder-overlay" @click.self="onCloseExistingFolderPanel">
-                    <div class="new-thread-open-folder" role="dialog" aria-modal="true" :aria-label="t('Select folder')" @keydown.esc.prevent="onCloseExistingFolderPanel">
-                      <div class="new-thread-open-folder-header">
-                        <p class="new-thread-open-folder-title">{{ t('Select folder') }}</p>
-                        <button class="new-thread-open-folder-close" type="button" @click="onCloseExistingFolderPanel">
-                          {{ t('Cancel') }}
-                        </button>
-                      </div>
-                      <p class="new-thread-open-folder-label">{{ t('Current folder') }}</p>
-                      <div class="new-thread-open-folder-current">
-                        <input
-                          ref="existingFolderPathInputRef"
-                          v-model="existingFolderPathDraft"
-                          class="new-thread-open-folder-path"
-                          type="text"
-                          :placeholder="t('Current folder')"
-                          :title="existingFolderPathDraft || t('Unavailable')"
-                          :disabled="isExistingFolderLoading || isOpeningExistingFolder"
-                          @blur="onExistingFolderPathBlur"
-                          @keydown="onExistingFolderPathKeydown"
-                        />
-                        <button
-                          class="new-thread-folder-action new-thread-folder-action-primary"
-                          type="button"
-                          :disabled="!resolvedExistingFolderPath || isExistingFolderLoading || isOpeningExistingFolder"
-                          @click="onConfirmExistingFolder()"
-                        >
-                          {{ isOpeningExistingFolder ? t('Opening…') : t('Open') }}
-                        </button>
-                      </div>
-                      <div class="new-thread-open-folder-actions">
-                        <label class="new-thread-open-folder-toggle">
-                          <input
-                            v-model="showHiddenFolders"
-                            class="new-thread-open-folder-toggle-input"
-                            type="checkbox"
-                            @change="onToggleHiddenFolders"
-                          />
-                          <span>{{ t('Show hidden folders') }}</span>
-                        </label>
-                        <button
-                          class="new-thread-folder-action"
-                          :class="{ 'new-thread-folder-action-primary': isCreateFolderOpen }"
-                          type="button"
-                          :aria-pressed="isCreateFolderOpen"
-                          :disabled="!existingFolderBrowsePath || isExistingFolderLoading || isOpeningExistingFolder || isCreatingFolder || (!!existingFolderError && !isCreateFolderOpen)"
-                          @click="onOpenCreateFolderPanel"
-                        >
-                          {{ t('New folder') }}
-                        </button>
-                      </div>
-                      <div v-if="isCreateFolderOpen" class="new-thread-open-folder-create">
-                        <div class="new-thread-open-folder-create-composer">
-                          <input
-                            ref="createFolderInputRef"
-                            v-model="createFolderDraft"
-                            class="new-thread-open-folder-create-input"
-                            type="text"
-                            :placeholder="t('Folder name')"
-                            @keydown="onCreateFolderInputKeydown"
-                          />
-                          <button
-                            class="new-thread-folder-action new-thread-folder-action-primary new-thread-open-folder-create-submit"
-                            type="button"
-                            :disabled="!canCreateFolder || isCreatingFolder"
-                            @click="onCreateFolder"
-                          >
-                            {{ createFolderSubmitLabel }}
-                          </button>
-                        </div>
-                        <div v-if="createFolderError" class="new-thread-open-folder-error">
-                          <span>{{ createFolderError }}</span>
-                        </div>
-                      </div>
-                      <input
-                        ref="existingFolderFilterInputRef"
-                        v-model="existingFolderFilter"
-                        class="new-thread-open-folder-filter"
-                        type="text"
-                        :placeholder="t('Filter folders...')"
-                        @keydown.esc.prevent="onCloseExistingFolderPanel"
-                      />
-                      <div v-if="existingFolderError" class="new-thread-open-folder-error-actions">
-                        <div class="new-thread-open-folder-error">
-                          <span>{{ existingFolderError }}</span>
-                        </div>
-                        <button
-                          class="new-thread-folder-action"
-                          type="button"
-                          :disabled="isExistingFolderLoading || isOpeningExistingFolder"
-                          @click="onRetryExistingFolderBrowse"
-                        >
-                          {{ t('Retry') }}
-                        </button>
-                      </div>
-                      <p v-if="isExistingFolderLoading" class="new-thread-open-folder-status">{{ t('Loading folders…') }}</p>
-                      <p v-else-if="!existingFolderError && existingFolderFilteredEntries.length === 0" class="new-thread-open-folder-status">
-                        {{ existingFolderFilter.trim() ? t('No folders match this filter.') : t('No subfolders found here.') }}
-                      </p>
-                      <ul v-else-if="existingFolderFilteredEntries.length > 0" class="new-thread-open-folder-list">
-                        <li v-for="entry in existingFolderFilteredEntries" :key="entry.key" class="new-thread-open-folder-item">
-                          <button
-                            class="new-thread-open-folder-item-main"
-                            type="button"
-                            :title="entry.path"
-                            :disabled="isExistingFolderLoading || isOpeningExistingFolder"
-                            @click="onBrowseExistingFolder(entry.path)"
-                          >
-                            <span class="new-thread-open-folder-item-name">{{ entry.name }}</span>
-                          </button>
-                          <button
-                            v-if="entry.kind === 'directory'"
-                            class="new-thread-open-folder-item-open"
-                            type="button"
-                            :disabled="isExistingFolderLoading || isOpeningExistingFolder"
-                            @click="onConfirmExistingFolder(entry.path)"
-                          >
-                            {{ t('Open') }}
-                          </button>
-                        </li>
-                      </ul>
-                    </div>
-                  </div>
-                </Teleport>
+                <IconCodexHomepageLogo class="new-thread-logo" />
+                <h1 class="new-thread-hero">{{ t('What should we build?') }}</h1>
+              </div>
+              <div class="composer-with-queue">
                 <Teleport to="body">
                   <div v-if="isProjectSetupModalOpen" class="new-thread-open-folder-overlay" @click.self="onCloseProjectSetupModal">
                     <div class="new-thread-project-modal" role="dialog" aria-modal="true" :aria-label="t('Create or clone project')" @keydown.esc.prevent="onCloseProjectSetupModal">
@@ -390,39 +264,10 @@
                     </div>
                   </div>
                 </Teleport>
-                <ComposerRuntimeDropdown
-                  v-if="isNewThreadCwdGitRepo"
-                  class="new-thread-runtime-dropdown"
-                  v-model="newThreadRuntime"
-                />
-                <div v-if="newThreadRuntime === 'worktree'" class="new-thread-branch-select">
-                  <p class="new-thread-branch-select-label">{{ t('Base branch') }}</p>
-                  <ComposerDropdown
-                    class="new-thread-branch-dropdown"
-                    :model-value="newWorktreeBaseBranch"
-                    :options="newWorktreeBranchDropdownOptions"
-                    :placeholder="t('Select branch')"
-                    :enable-search="true"
-                    :search-placeholder="t('Search branches...')"
-                    :disabled="isLoadingWorktreeBranches || newWorktreeBranchDropdownOptions.length === 0"
-                    @update:model-value="onSelectNewWorktreeBranch"
-                  />
-                  <p class="new-thread-branch-select-help">
-                    {{
-                      isLoadingWorktreeBranches
-                        ? t('Loading branches…')
-                        : selectedWorktreeBranchLabel
-                          ? t('New worktree branch will start from {branch}.', { branch: selectedWorktreeBranchLabel })
-                          : t('No Git branches found for this folder.')
-                    }}
-                  </p>
-                </div>
-                <p v-if="isNewThreadCwdGitRepo" class="new-thread-runtime-help">
-                  {{ t('Local project uses the selected folder directly. New worktree creates an isolated Git worktree before the first prompt.') }}
-                </p>
                 <div
                   v-if="worktreeInitStatus.phase !== 'idle'"
                   class="worktree-init-status"
+                  role="status"
                   :class="{
                     'is-running': worktreeInitStatus.phase === 'running',
                     'is-error': worktreeInitStatus.phase === 'error',
@@ -431,9 +276,6 @@
                   <strong class="worktree-init-status-title">{{ worktreeInitStatus.title }}</strong>
                   <span class="worktree-init-status-message">{{ worktreeInitStatus.message }}</span>
                 </div>
-              </div>
-
-              <div class="composer-with-queue">
                 <div v-if="homeLiveOverlay" class="new-thread-live-overlay" aria-live="polite">
                   <p class="new-thread-live-overlay-label">
                     <ThinkingShimmer :message="homeLiveOverlayDisplayLabel" :active="textAnimationsEnabled" />
@@ -442,17 +284,72 @@
                 <div v-if="codexCliMissingError" class="composer-runtime-error" role="alert">
                   <span>{{ t(codexCliMissingError) }}</span>
                 </div>
+                <div class="new-thread-workspace">
+                  <ComposerRuntimeDropdown
+                    v-model="newThreadRuntime"
+                    class="new-thread-runtime-dropdown"
+                    :allow-worktree="isNewThreadCwdGitRepo"
+                  />
+                  <ComposerDropdown
+                    class="new-thread-folder-dropdown"
+                    :class="{ 'is-empty': !newThreadCwd }"
+                    :model-value="newThreadCwd"
+                    :options="newThreadFolderOptions"
+                    :placeholder="t('Choose project')"
+                    :selected-prefix-icon="IconCodexFolder"
+                    :enable-search="true"
+                    :search-placeholder="t('Quick search project')"
+                    :empty-label="t('No results')"
+                    open-direction="up"
+                    @update:model-value="onSelectNewThreadFolder"
+                  >
+                    <template #actions="{ close }">
+                      <div class="new-thread-folder-actions">
+                        <button v-if="newThreadCwd" type="button" @click="close(); onSelectNewThreadFolder('')">
+                          <IconCodexX />{{ t('No project') }}
+                        </button>
+                        <button type="button" @click="close(); onOpenExistingFolder(true)">
+                          <IconCodexFolder />{{ t('Select folder') }}
+                        </button>
+                        <button type="button" @click="close(); onOpenProjectSetupModal()">
+                          <IconCodexPlus />{{ t('Create or clone project') }}
+                        </button>
+                      </div>
+                    </template>
+                  </ComposerDropdown>
+                  <span v-if="newThreadCwd" class="new-thread-folder-selected sr-only" role="status">
+                    {{ t('Selected folder') }}: {{ newThreadCwd }}
+                  </span>
+                  <ComposerDropdown
+                    v-if="newThreadRuntime === 'worktree'"
+                    class="new-thread-branch-dropdown"
+                    :model-value="newWorktreeBaseBranch"
+                    :options="newWorktreeBranchDropdownOptions"
+                    :placeholder="isLoadingWorktreeBranches ? t('Loading branches…') : t('No Git branches found for this folder.')"
+                    :selected-prefix-icon="IconCodexBranch"
+                    :enable-search="true"
+                    :search-placeholder="t('Search branches...')"
+                    :empty-label="t('No results')"
+                    :disabled="isLoadingWorktreeBranches || newWorktreeBranchDropdownOptions.length === 0"
+                    open-direction="up"
+                    @update:model-value="onSelectNewWorktreeBranch"
+                  />
+                </div>
+                <ThreadGoalRow v-if="goalActionError" :error="goalActionError" />
                 <ThreadComposer ref="homeThreadComposerRef" :active-thread-id="composerThreadContextId"
+                  :draft-id="composerDraftId"
+                  :sent-message-history="[]"
+                  :is-submitting="draftSubmissions.isPending(composerDraftId)"
+                  @draft-edited="draftSubmissions.noteEdit"
                   :cwd="composerCwd"
                   :collaboration-modes="availableCollaborationModes"
                   :selected-collaboration-mode="selectedCollaborationMode"
                   :models="availableModelOptions" :selected-model="composerSelectedModelId"
                   :is-selected-model-selectable="composerSelectedModelIsSelectable"
-                  :selected-reasoning-effort="selectedReasoningEffort"
+                  :selected-reasoning-effort="composerSelectedReasoningEffort"
                   :selected-speed-mode="selectedSpeedMode"
                   :is-updating-speed-mode="isUpdatingSpeedMode"
                   :skills="installedSkills"
-                  :thread-token-usage="selectedThreadTokenUsage"
                   :codex-quota="codexQuota"
                   :is-turn-in-progress="false"
                   :is-stop-pending="false"
@@ -461,13 +358,20 @@
                   :dictation-click-to-toggle="dictationClickToToggle" :dictation-auto-send="dictationAutoSend"
                   :dictation-language="dictationLanguage"
                   @submit="onSubmitThreadMessage"
+                  @command="onComposerCommand"
                   @update:selected-collaboration-mode="onSelectCollaborationMode"
                   @update:selected-model="onSelectModel"
                   @update:selected-reasoning-effort="onSelectReasoningEffort"
-                  @update:selected-speed-mode="onSelectSpeedMode" />
+                  @update:selected-speed-mode="onSelectSpeedMode"
+                  @permission-error="lockThreadForActiveWriter"
+                  @update:permission-mode="permissionOverrides = $event" />
               </div>
             </div>
           </template>
+          <div v-else-if="unavailableThreadId && unavailableThreadId === routeThreadId" class="thread-unavailable" role="alert">
+            <span>{{ t('Could not load this conversation.') }}</span>
+            <button type="button" @click="retryThreadRoute">{{ t('Retry') }}</button>
+          </div>
           <template v-else>
             <div class="content-grid">
               <ReviewPane
@@ -475,122 +379,337 @@
                 :thread-id="selectedThreadId"
                 :cwd="composerCwd"
                 :is-thread-in-progress="isSelectedThreadInProgress"
+                @review-error="lockThreadForActiveWriter"
                 @close="isReviewPaneOpen = false"
               />
 
               <template v-else>
                 <div class="content-thread">
                   <ThreadConversation ref="threadConversationRef" :messages="filteredMessages" :is-loading="isLoadingMessages"
-                    :active-thread-id="composerThreadContextId" :cwd="composerCwd"
-                    :live-overlay="liveOverlay"
-                    :pending-requests="selectedThreadServerRequests"
+                    :goal-display="selectedThreadGoalDisplay"
+                    :active-thread-id="composerThreadContextId" :cwd="composerCwd" :parent-thread-id="selectedThread?.parentThreadId"
+                    :live-overlay="selectedLiveOverlay"
+                    :sleep-countdown-visible="sleepCountdownVisible"
+                    :read-only="selectedThreadWriterLocked"
+                    :implement-disabled="!permissionsReady"
+                    :writer-locked="selectedThreadWriterLocked"
+                    :editing-message-id="historyEdit?.messageId"
+                    :editing-message-turn-id="historyEdit?.turnId"
+                    :retry-history-edit="historyEdit?.reverted && !historyEdit.sending"
+                    :retry-turn-id="failedPrompt?.turnId"
+                    :turn-running="isSelectedThreadInProgress || isSendingMessage || isRollingBack || isContinuingInterruptedTurn"
+                    :pending-requests="selectedThreadWriterLocked ? [] : selectedThreadServerRequests"
                     :has-more-persisted-above="hasMoreOlderMessages"
                     :is-loading-persisted-above="isLoadingOlderMessages"
                     :load-earlier-messages="loadOlderMessages"
                     :text-animations-enabled="textAnimationsEnabled"
-                    :live-reasoning-text-enabled="liveReasoningTextEnabled"
                     @fork-thread="onForkThreadFromMessage"
+                    @select-thread="openAgentPanel"
                     @edit-history-message="onEditHistoryMessage"
+                    @undo-error="lockThreadForActiveWriter"
                     @implement-plan="onImplementPlan"
-                    @respond-server-request="onRespondServerRequest" />
+                    @select-model="onSelectModelFromError"
+                    @retry-turn="onRetryTurn"
+                    @respond-server-request="onRespondServerRequest">
+                    <template #history-editor>
+                      <ThreadHistoryMessageEditor
+                        v-if="historyEdit"
+                        :key="JSON.stringify([selectedThreadId, historyEdit.turnId, historyEdit.messageId])"
+                        :draft="historyEdit.draft"
+                        :disabled="historyEdit.sending || selectedThreadWriterLocked"
+                        :can-send="canSendHistoryEdit"
+                        :send-with-enter="sendWithEnter"
+                        @change="historyEdit.draft = $event"
+                        @cancel="historyEdits.delete(selectedThreadId)"
+                        @submit="submitEditedHistoryMessage"
+                      />
+                    </template>
+                  </ThreadConversation>
                 </div>
 
                 <div class="composer-with-queue">
+                  <WriterConflictAlert
+                    v-if="selectedWriterLock"
+                    :retrying="selectedWriterLock.retry === 'checking'"
+                    @retry="retrySelectedWriterLock"
+                  />
+                  <template v-else>
                   <div v-if="codexCliMissingError" class="composer-runtime-error" role="alert">
                     <span>{{ t(codexCliMissingError) }}</span>
                   </div>
+                  <div
+                    v-if="selectedInterruptedTurnId && !selectedManualInterruptedTurnId && !isEditingHistoryMessage && !goalReplacement && !codexCliMissingError"
+                    class="thread-writer-lock" role="status" aria-live="polite"
+                  >
+                    <span>{{ t('The last turn was interrupted when CodeS Plus stopped.') }}</span>
+                    <button type="button" :disabled="!permissionsReady || isContinuingInterruptedTurn || isGoalBusy || isHistoryActionInFlight || draftSubmissions.isPending(composerThreadContextId)"
+                      :data-tooltip="t('Continue the interrupted task from where you left off.')" @click="onContinueInterruptedTurn('restart')">
+                      {{ t('Continue') }}
+                    </button>
+                  </div>
+                  <PersistentTurnStatusPill
+                    v-if="visiblePersistentTurnStatus"
+                    :status="visiblePersistentTurnStatus"
+                  />
+                  <div v-if="selectedQueueError" class="thread-writer-lock queue-action-error" role="alert">
+                    <span>{{ t(selectedQueueError) }}</span>
+                    <button type="button" :aria-label="t('Close')" @click="dismissQueueError"><IconCodexX /></button>
+                  </div>
+                  <div v-for="edit in deferredQueueEdits.get(selectedThreadId)" :key="edit.message.id"
+                    class="thread-writer-lock queue-draft-recovery" role="status">
+                    <span class="truncate">{{ t('Removed from the queue') }} · {{ edit.message.text || t('Edit queued message') }}</span>
+                    <button type="button" data-restore-queued-draft
+                      :disabled="!threadComposerRef || draftSubmissions.isPending(selectedThreadId)"
+                      @click="restoreQueuedDraft(edit)">{{ t('Edit') }}</button>
+                    <button type="button" :aria-label="t('Close')" @click="dismissQueuedDraft(edit)"><IconCodexX /></button>
+                  </div>
                   <QueuedMessages
                     :messages="selectedThreadQueuedMessages"
+                    :inert="selectedQueueBusy"
+                    :aria-busy="selectedQueueBusy"
                     @edit="onEditQueuedMessage"
                     @steer="steerQueuedMessage"
                     @delete="removeQueuedMessage"
                     @reorder="onReorderQueuedMessage"
                   />
+                  <ThreadGoalRow
+                    v-if="selectedThreadGoal || goalReplacement || goalActionError"
+                    :key="composerThreadContextId"
+                    :goal="selectedThreadGoal"
+                    :error="goalActionError"
+                    :busy="isGoalBusy || isRollingBack || isContinuingInterruptedTurn"
+                    :read-only="selectedThreadWriterLocked"
+                    :turn-running="isSelectedThreadInProgress"
+                    :replacement="goalReplacement"
+                    @toggle="onToggleThreadGoal"
+                    @resume-budget="onResumeThreadGoalBudget"
+                    @clear="onClearThreadGoal"
+                    @edit="onEditThreadGoal"
+                    @close="closeGoalEditor"
+                  />
                   <ThreadPendingRequestPanel
                     v-if="selectedThreadPendingRequest"
                     :request="selectedThreadPendingRequest"
                     :request-count="selectedThreadServerRequests.length"
-                    :has-queue-above="selectedThreadQueuedMessages.length > 0"
                     @respond-server-request="onRespondServerRequest"
                   />
-                  <div
-                    v-else
-                    class="history-edit-composer-stack"
-                    :class="{ 'is-editing-history': isEditingHistoryMessage }"
-                  >
-                    <div
-                      v-if="isEditingHistoryMessage"
-                      class="history-edit-banner"
-                      role="status"
-                      aria-live="polite"
-                    >
-                      <span class="history-edit-banner-text">{{ t('Editing message') }}</span>
-                      <button
-                        class="history-edit-banner-cancel"
-                        type="button"
-                        @click="onCancelHistoryMessageEdit"
-                      >
-                        <IconCodexX class="history-edit-banner-cancel-icon" />
-                        <span>{{ t('Cancel') }}</span>
-                      </button>
-                    </div>
+                  <div v-else class="history-edit-composer-stack">
                     <ThreadComposer
                       ref="threadComposerRef"
                       :active-thread-id="composerThreadContextId"
+                      :permission-context-ready="permissionContextReady"
+                      :sent-message-history="composerSentMessageHistory"
+                      :is-submitting="isContinuingInterruptedTurn || draftSubmissions.isPending(composerThreadContextId)"
+                      @draft-edited="draftSubmissions.noteEdit"
+                      :has-more-sent-message-history="hasMoreOlderMessages"
+                      :is-loading-sent-message-history="isLoadingOlderMessages"
+                      :load-older-sent-message-history="loadOlderMessages"
                       :cwd="composerCwd"
                       :collaboration-modes="availableCollaborationModes"
                       :selected-collaboration-mode="selectedCollaborationMode"
                       :models="availableModelOptions"
                       :selected-model="composerSelectedModelId"
                       :is-selected-model-selectable="composerSelectedModelIsSelectable"
-                      :selected-reasoning-effort="selectedReasoningEffort"
+                      :selected-reasoning-effort="composerSelectedReasoningEffort"
                       :selected-speed-mode="selectedSpeedMode"
                       :is-updating-speed-mode="isUpdatingSpeedMode"
                       :skills="installedSkills"
                       :thread-token-usage="selectedThreadTokenUsage"
+                      :show-context-window-usage="showContextWindowUsage"
                       :codex-quota="codexQuota"
                       :is-turn-in-progress="isSelectedThreadInProgress"
+                      :is-compaction-pending="selectedThreadCompactionPending"
                       :is-stop-pending="isSelectedThreadInterruptPending"
                       :is-interrupting-turn="isInterruptingTurn"
-                      :has-queue-above="selectedThreadQueuedMessages.length > 0 || isEditingHistoryMessage"
+                      :can-resume-interrupted-turn="canResumeManuallyInterruptedTurn"
+                      :persistent-turn-status="selectedPersistentTurnStatus"
                       :send-with-enter="sendWithEnter" :in-progress-submit-mode="inProgressSendMode"
                       :dictation-enabled="dictationEnabled"
                       :dictation-click-to-toggle="dictationClickToToggle" :dictation-auto-send="dictationAutoSend"
                       :dictation-language="dictationLanguage"
                       @update:selected-collaboration-mode="onSelectCollaborationMode"
-                      @submit="onSubmitThreadMessage" @update:selected-model="onSelectModel"
+                      @submit="onSubmitThreadMessage" @command="onComposerCommand" @update:selected-model="onSelectModel"
                       @update:selected-reasoning-effort="onSelectReasoningEffort"
                       @update:selected-speed-mode="onSelectSpeedMode"
-                      @interrupt="onInterruptTurn" />
+                      @permission-error="lockThreadForActiveWriter"
+                      @update:permission-mode="permissionOverrides = $event"
+                      @interrupt="onInterruptTurn" @resume="onContinueInterruptedTurn('manual')" />
                   </div>
+                  </template>
                 </div>
               </template>
             </div>
           </template>
         </section>
-        <ContentInspectorPanel
-          v-if="hasLoadedInspectorPanel"
-          :visible="showInspectorPanel"
-          :git-status-text="inspectorGitStatusText"
-          :commit-text="inspectorCommitText"
-          :can-show-branch-status="canShowInspectorBranchStatus"
-          :current-branch="currentThreadBranch"
-          :head-sha="currentThreadHeadSha"
-          :head-subject="currentThreadHeadSubject"
-          :loading-branches="isLoadingThreadBranches"
-          :show-progress-section="showInspectorProgressSection"
-          :progress-toggle-label="inspectorProgressToggleLabel"
-          :progress-expanded="isInspectorProgressExpanded"
-          :progress-items="inspectorProgressItems"
-          :show-open-terminal="showInspectorOpenTerminal"
-          :is-opening-terminal="isOpeningInspectorTerminal"
-          @toggle-progress="toggleInspectorProgress"
-          @open-terminal="onOpenTerminalFromInspector"
-        />
+        <OverlayTransition kind="detail">
+          <AgentPanel
+            v-if="isAgentPanelOpen"
+            :parent-id="selectedThreadId"
+            :parent-messages="filteredMessages"
+            :cwd="composerCwd"
+            :transcript="agentTranscript"
+            :text-animations-enabled="textAnimationsEnabled"
+            :load-earlier-messages="loadOlderMessages"
+            @select="openAgentPanel"
+            @retry="inspectAgent(agentTranscript.id)"
+            @close="closeAgentPanel"
+          />
+        </OverlayTransition>
+        <OverlayTransition kind="detail">
+          <ContentInspectorPanel
+            v-if="showInspectorPanel"
+            :git-status-text="inspectorGitStatusText"
+            :commit-text="inspectorCommitText"
+            :can-show-branch-status="canShowInspectorBranchStatus"
+            :current-branch="currentThreadBranch"
+            :head-sha="currentThreadHeadSha"
+            :head-subject="currentThreadHeadSubject"
+            :loading-branches="isLoadingThreadBranches"
+            :show-progress-section="showInspectorProgressSection"
+            :progress-toggle-label="inspectorProgressToggleLabel"
+            :progress-expanded="isInspectorProgressExpanded"
+            :progress-items="inspectorProgressItems"
+            :show-open-terminal="showInspectorOpenTerminal"
+            :is-opening-terminal="isOpeningInspectorTerminal"
+            @close="showInspectorPanel = false"
+            @toggle-progress="toggleInspectorProgress"
+            @open-terminal="onOpenTerminalFromInspector"
+          />
+        </OverlayTransition>
         </div>
       </section>
     </template>
   </DesktopLayout>
+  <Teleport to="body">
+    <div v-if="isExistingFolderPickerOpen" class="new-thread-open-folder-overlay" @click.self="onCloseExistingFolderPanel">
+      <div class="new-thread-open-folder" role="dialog" aria-modal="true" :aria-label="t('Select folder')" @keydown.esc.prevent="onCloseExistingFolderPanel">
+        <div class="new-thread-open-folder-header">
+          <p class="new-thread-open-folder-title">{{ t('Select folder') }}</p>
+          <button class="new-thread-open-folder-close" type="button" @click="onCloseExistingFolderPanel">
+            {{ t('Cancel') }}
+          </button>
+        </div>
+        <p class="new-thread-open-folder-label">{{ t('Current folder') }}</p>
+        <div class="new-thread-open-folder-current">
+          <input
+            ref="existingFolderPathInputRef"
+            v-model="existingFolderPathDraft"
+            class="new-thread-open-folder-path"
+            type="text"
+            :aria-label="t('Current folder')"
+            :placeholder="t('Current folder')"
+            :data-tooltip="existingFolderPathDraft || t('Unavailable')"
+            :disabled="isExistingFolderLoading || isOpeningExistingFolder"
+            @blur="onExistingFolderPathBlur"
+            @keydown="onExistingFolderPathKeydown"
+          />
+          <button
+            class="new-thread-folder-action new-thread-folder-action-primary"
+            type="button"
+            :disabled="!resolvedExistingFolderPath || isExistingFolderLoading || isOpeningExistingFolder"
+            @click="onConfirmExistingFolder()"
+          >
+            {{ isOpeningExistingFolder ? t('Opening…') : t('Open') }}
+          </button>
+        </div>
+        <div class="new-thread-open-folder-actions">
+          <label class="new-thread-open-folder-toggle">
+            <input
+              v-model="showHiddenFolders"
+              class="new-thread-open-folder-toggle-input"
+              type="checkbox"
+              @change="onToggleHiddenFolders"
+            />
+            <span>{{ t('Show hidden folders') }}</span>
+          </label>
+          <button
+            class="new-thread-folder-action"
+            :class="{ 'new-thread-folder-action-primary': isCreateFolderOpen }"
+            type="button"
+            :aria-pressed="isCreateFolderOpen"
+            :disabled="!existingFolderBrowsePath || isExistingFolderLoading || isOpeningExistingFolder || isCreatingFolder || (!!existingFolderError && !isCreateFolderOpen)"
+            @click="onOpenCreateFolderPanel"
+          >
+            {{ t('New folder') }}
+          </button>
+        </div>
+        <div v-if="isCreateFolderOpen" class="new-thread-open-folder-create">
+          <div class="new-thread-open-folder-create-composer">
+            <input
+              ref="createFolderInputRef"
+              v-model="createFolderDraft"
+              class="new-thread-open-folder-create-input"
+              type="text"
+              :placeholder="t('Folder name')"
+              @keydown="onCreateFolderInputKeydown"
+            />
+            <button
+              class="new-thread-folder-action new-thread-folder-action-primary new-thread-open-folder-create-submit"
+              type="button"
+              :disabled="!canCreateFolder || isCreatingFolder"
+              @click="onCreateFolder"
+            >
+              {{ createFolderSubmitLabel }}
+            </button>
+          </div>
+          <div v-if="createFolderError" class="new-thread-open-folder-error">
+            <span>{{ createFolderError }}</span>
+          </div>
+        </div>
+        <input
+          ref="existingFolderFilterInputRef"
+          v-model="existingFolderFilter"
+          class="new-thread-open-folder-filter"
+          type="text"
+          :placeholder="t('Filter folders...')"
+          @keydown.esc.prevent="onCloseExistingFolderPanel"
+        />
+        <div v-if="existingFolderError" class="new-thread-open-folder-error-actions">
+          <div class="new-thread-open-folder-error">
+            <span>{{ existingFolderError }}</span>
+          </div>
+          <button
+            class="new-thread-folder-action"
+            type="button"
+            :disabled="isExistingFolderLoading || isOpeningExistingFolder"
+            @click="onRetryExistingFolderBrowse"
+          >
+            {{ t('Retry') }}
+          </button>
+        </div>
+        <p v-if="isExistingFolderLoading" class="new-thread-open-folder-status">{{ t('Loading folders…') }}</p>
+        <p v-else-if="!existingFolderError && existingFolderFilteredEntries.length === 0" class="new-thread-open-folder-status">
+          {{ existingFolderFilter.trim() ? t('No folders match this filter.') : t('No subfolders found here.') }}
+        </p>
+        <ul v-else-if="existingFolderFilteredEntries.length > 0" class="new-thread-open-folder-list">
+          <li v-for="entry in existingFolderFilteredEntries" :key="entry.key" class="new-thread-open-folder-item">
+            <button
+              class="new-thread-open-folder-item-main"
+              type="button"
+              :data-tooltip="entry.path"
+              :disabled="isExistingFolderLoading || isOpeningExistingFolder"
+              @click="onBrowseExistingFolder(entry.path)"
+            >
+              <span class="new-thread-open-folder-item-name">{{ entry.name }}</span>
+            </button>
+            <button
+              v-if="entry.kind === 'directory'"
+              class="new-thread-open-folder-item-open"
+              type="button"
+              :disabled="isExistingFolderLoading || isOpeningExistingFolder"
+              @click="onConfirmExistingFolder(entry.path)"
+            >
+              {{ t('Open') }}
+            </button>
+          </li>
+        </ul>
+      </div>
+    </div>
+  </Teleport>
+  <div v-if="archivedUndoThread" class="conversation-action-toast" role="status" aria-live="polite">
+    <span>{{ t('Thread archived') }}</span>
+    <button type="button" @click="undoArchiveThread">{{ t('Undo') }}</button>
+  </div>
   <CodexLoginModal
     v-if="isCodexLoginModalOpen"
     v-model:callback-url="codexLoginCallbackUrl"
@@ -600,17 +719,23 @@
     @cancel="onCancelCodexLoginModal"
     @submit="onSubmitCodexLoginCallback"
   />
+  <AppTooltip />
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, provide, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import DesktopLayout from './components/layout/DesktopLayout.vue'
 import AppSidebar from './components/sidebar/AppSidebar.vue'
+import { usePinnedThreads } from './components/sidebar/pinnedThreadUtils'
 import ContentHeader from './components/content/ContentHeader.vue'
 import ThreadComposer from './components/content/ThreadComposer.vue'
+import ThreadHistoryMessageEditor from './components/content/ThreadHistoryMessageEditor.vue'
 import ThreadPendingRequestPanel from './components/content/ThreadPendingRequestPanel.vue'
 import QueuedMessages from './components/content/QueuedMessages.vue'
+import ThreadGoalRow from './components/content/ThreadGoalRow.vue'
+import WriterConflictAlert from './components/content/WriterConflictAlert.vue'
+import PersistentTurnStatusPill from './components/content/PersistentTurnStatusPill.vue'
 import ThinkingShimmer from './components/content/ThinkingShimmer.vue'
 import ComposerDropdown from './components/content/ComposerDropdown.vue'
 import ComposerRuntimeDropdown from './components/content/ComposerRuntimeDropdown.vue'
@@ -618,35 +743,39 @@ import SidebarThreadControls from './components/sidebar/SidebarThreadControls.vu
 import IconTablerLayoutSidebar from './components/icons/IconTablerLayoutSidebar.vue'
 import IconTablerLayoutSidebarFilled from './components/icons/IconTablerLayoutSidebarFilled.vue'
 import {
+  IconCodexBranch,
+  IconCodexFolder,
+  IconCodexHomepageLogo,
+  IconCodexPlus,
   IconCodexSkills,
   IconCodexX,
 } from './components/icons/codex'
 import { buildInspectorPlanProgress } from './components/content/inspectorProgress'
 import {
   CHAT_WIDTH_PRESETS,
-  MOBILE_RESUME_RELOAD_MIN_HIDDEN_MS,
   buildSettingsHelp,
 } from './app/appConfig'
 import { buildDirectoryTryPrompt, getDirectoryTryItemKey } from './app/directoryTry'
 import {
-  loadAccountsSectionCollapsed,
-  loadInspectorPanelOpen,
+  loadLastChatId,
   loadSidebarCollapsed,
-  saveAccountsSectionCollapsed,
-  saveInspectorPanelOpen,
+  saveLastChatId,
   saveSidebarCollapsed,
 } from './app/preferences'
 import {
   buildExportFileName,
   buildThreadMarkdown,
 } from './app/threadExport'
-import { useDesktopState } from './composables/useDesktopState'
+import { isActiveWriterError, ThreadGoalSubmissionError, useDesktopState } from './composables/useDesktopState'
 import { useMobile } from './composables/useMobile'
 import { useAccounts } from './composables/useAccounts'
 import { usePreferences } from './composables/usePreferences'
 import { useTelegramConfig } from './composables/useTelegramConfig'
 import { useHomeDirectory } from './composables/useHomeDirectory'
+import { useScreenWakeLock } from './composables/useScreenWakeLock'
 import { useUiLanguage } from './composables/useUiLanguage'
+import OverlayTransition from './components/ui/OverlayTransition.vue'
+import AppTooltip from './components/ui/AppTooltip.vue'
 import {
   cloneGithubRepository,
   createPermanentWorktree,
@@ -657,52 +786,90 @@ import {
   getWorktreeBranchOptions,
   createLocalDirectory,
   getProjectRootSuggestion,
-  getWorkspaceRootsState,
   listLocalDirectories,
   openProjectRoot,
   openTerminalAtDirectory,
   searchThreads,
+  startThreadReview,
 } from './api/codexGateway'
-import type { ReasoningEffort, SpeedMode, UiLiveOverlay, UiServerRequest, UiServerRequestReply, UiThreadTokenUsage } from './types/codex'
-import type { ComposerDraftPayload, ThreadComposerExposed } from './components/content/ThreadComposer.vue'
-import type { LocalDirectoryEntry, WorktreeBranchOption } from './api/codexGateway'
+import {
+  cloneTurnDraft,
+  draftFromUserMessage,
+  findFinalAssistantResponse,
+  findLatestUserTurn,
+  type TurnDraft,
+} from './app/turnHistoryActions'
+import type { ComposerServiceTier, ReasoningEffort, SpeedMode, UiServerRequest, UiServerRequestReply, UiThreadTokenUsage } from './types/codex'
+import { goalCommandAction, goalObjectiveError, type ThreadGoal, type ThreadGoalEdit, type ThreadGoalStatus } from './api/threadGoal'
+import type { ComposerDraftPayload, SubmitPayload as ThreadSubmitPayload, ThreadComposerExposed } from './components/content/ThreadComposer.vue'
+import type { ComposerHistoryMessage } from './components/content/composerInputHistory'
+import { createDraftSubmissions, discardStoredDraft, newThreadDraftId, persistDraftForThread } from './components/content/threadComposerDraft'
+import { retryablePrompt } from './components/content/threadErrorPresentation'
+import { parseGoalCommand, type ComposerSlashCommand } from './components/content/slashCommands'
+import type { LocalDirectoryEntry, ThreadQueueRemoval, WorktreeBranchOption } from './api/codexGateway'
 import type {
   DirectoryTryItemPayload,
 } from './app/appTypes'
-import { getPathLeafName, getPathParent, isProjectlessChatPath, normalizePathForUi } from './pathUtils.js'
+import { encodeBrowsePath, getPathLeafName, getPathParent, normalizePathForUi } from './pathUtils.js'
+import { projectKey, projectTitle } from './utils/threadOrder'
 import { isImeComposingKeydown, shouldHandleEnterKeydown } from './utils/keyboard'
-import { formatLiveOverlayDuration } from './utils/liveOverlay'
-import { hasDuplicateFolderLeaf, isWorktreePath, joinPath, normalizeAbsolutePath } from './utils/pathHelpers'
+import { isEditableShortcutTarget, matchesCodexShortcut } from './utils/shortcuts'
+import { joinPath, normalizeAbsolutePath } from './utils/pathHelpers'
 import { isPwaDisplayMode } from './utils/pwaTheme'
+import { onThreadPermissionSettings, type ThreadPermissionOverrides } from './api/threadPermissions'
+import { createPendingComposerPermissions, pendingComposerPermissionsKey } from './components/content/pendingComposerPermissions'
 
 const ThreadConversation = defineAsyncComponent(() => import('./components/content/ThreadConversation.vue'))
+const AgentPanel = defineAsyncComponent(() => import('./components/content/AgentPanel.vue'))
 const ReviewPane = defineAsyncComponent(() => import('./components/content/ReviewPane.vue'))
+const PluginsHub = defineAsyncComponent(() => import('./components/content/PluginsHub.vue'))
 const SkillsHub = defineAsyncComponent(() => import('./components/content/SkillsHub.vue'))
 const ContentInspectorPanel = defineAsyncComponent(() => import('./components/content/ContentInspectorPanel.vue'))
 const CodexLoginModal = defineAsyncComponent(() => import('./components/content/CodexLoginModal.vue'))
-const { t, uiLanguage, uiLanguageOptions, setUiLanguage } = useUiLanguage()
+const AccountSettingsPanel = defineAsyncComponent(() => import('./components/content/AccountSettingsPanel.vue'))
+const { t, uiLanguagePreference, uiLanguageOptions, setUiLanguage } = useUiLanguage()
+const appSidebarRef = ref<InstanceType<typeof AppSidebar> | null>(null)
+const pinnedThreads = usePinnedThreads()
 
 const worktreeName = import.meta.env.VITE_WORKTREE_NAME ?? 'unknown'
 const appVersion = import.meta.env.VITE_APP_VERSION ?? 'unknown'
-const SETTINGS_HELP = buildSettingsHelp(t)
+const SETTINGS_HELP = computed(() => buildSettingsHelp(t))
 
 const {
   projectGroups,
+  configuredProjectRoots,
+  projectRootRealPaths,
+  loadWorkspaceRootOptionsState,
+  threadSortMode,
+  setThreadSortMode,
+  reorderProjects,
   projectDisplayNameById,
   selectedThread,
   selectedThreadInProgress,
+  selectedThreadCompactionPending,
+  selectedThreadGoal,
+  selectedThreadGoalDisplay,
+  selectedInterruptedTurnId,
+  selectedManualInterruptedTurnId,
+  isContinuingInterruptedTurn,
+  continueInterruptedTurn,
+  selectedPersistentTurnStatus,
   selectedThreadTokenUsage,
   selectedThreadServerRequests,
   selectedLiveOverlay,
+  agentTranscript,
+  inspectAgent,
+  parentOfThread,
   newThreadLiveOverlay,
   codexQuota,
   selectedThreadId,
   availableCollaborationModes,
   availableModelOptions,
   selectedCollaborationMode,
-  selectedModelId,
-  selectedReasoningEffort,
-  selectedSpeedMode,
+  readReasoningEffortForThread,
+  readSpeedModeForThread,
+  readServiceTierForThread,
+  restoreQueuedServiceTier,
   modelCatalogConfigText,
   modelCatalogConfigPath,
   modelCatalogConfigError,
@@ -714,6 +881,7 @@ const {
   installedSkills,
   accountRateLimitSnapshots,
   messages,
+  getThreadReply,
   hasMoreOlderMessages,
   isLoadingThreads,
   isThreadListFullyLoaded,
@@ -725,25 +893,35 @@ const {
   isInterruptingTurn,
   isSelectedThreadInterruptPending,
   isUpdatingSpeedMode,
+  isRollingBack,
   isModelCatalogSaving,
   error: desktopError,
   refreshAll,
   refreshSkills,
   selectThread,
   ensureThreadMessagesLoaded,
+  ensureThreadSummaryLoaded,
+  compactSelectedThread,
   loadOlderMessages,
   loadMoreThreadHistory,
   insertThreadSummaries,
   archiveThreadById,
+  unarchiveThreadById,
   deleteThreadSessionById,
   forkThreadById,
   renameThreadById,
   forkThreadFromTurn,
   sendMessageToThread,
-  sendMessageToSelectedThread,
   sendMessageToNewThread,
   interruptSelectedThreadTurn,
+  selectedThreadWriterLocked,
+  selectedWriterLock,
+  retrySelectedWriterLock,
+  lockThreadForActiveWriter,
   selectedThreadQueuedMessages,
+  selectedQueueBusy,
+  selectedQueueError,
+  dismissQueueError,
   removeQueuedMessage,
   reorderQueuedMessage,
   steerQueuedMessage,
@@ -763,11 +941,16 @@ const {
   removeProject,
   deleteProjectSessionsByCwd,
   pinProjectToTop,
-  startPolling,
-  stopPolling,
+  continueActiveGoalOnOpen,
+  ensureThreadGoal,
+  submitGoalCommand,
+  updateThreadGoal,
+  clearThreadGoalForThread,
+  startRealtimeSync,
+  stopRealtimeSync,
   primeSelectedThread,
   rollbackSelectedThread,
-} = useDesktopState()
+} = useDesktopState({ onThreadsRemoved: pinnedThreads.removeThreadPins })
 
 const route = useRoute()
 const router = useRouter()
@@ -776,10 +959,12 @@ const {
   sendWithEnter,
   inProgressSendMode,
   darkMode,
+  restoreLastChat,
+  showContextWindowUsage,
+  keepScreenAwake,
   chatWidth,
   codeBlockScrollbarsEnabled,
   textAnimationsEnabled,
-  liveReasoningTextEnabled,
   dictationEnabled,
   dictationClickToToggle,
   dictationAutoSend,
@@ -788,65 +973,86 @@ const {
   dictationLanguageOptions,
   toggleSendWithEnter,
   cycleInProgressSendMode,
-  cycleDarkMode,
+  setDarkMode,
   cycleChatWidth,
   toggleCodeBlockScrollbars,
   toggleTextAnimations,
-  toggleLiveReasoningText,
   toggleDictationEnabled,
   toggleDictationClickToToggle,
   toggleDictationAutoSend,
 } = usePreferences()
 type HistoryMessageEditState = {
+  messageId: string
+  turnId: string
+  draft: ComposerDraftPayload
+  reverted: boolean
+  sending: boolean
+}
+type UndoneTurnState = {
   threadId: string
   turnId: string
-  previousDraft: ComposerDraftPayload
-}
-type ThreadSubmitPayload = {
-  text: string
-  imageUrls: string[]
-  fileAttachments: Array<{ label: string; path: string; fsPath: string }>
-  skills: Array<{ name: string; path: string }>
-  mode: 'steer' | 'queue'
+  draft: TurnDraft
 }
 type ThreadRunConfigSnapshot = {
+  modelId: string
   reasoningEffort: ReasoningEffort | ''
+  serviceTier?: ComposerServiceTier
   collaborationMode: 'default' | 'plan'
+  permissionOverrides?: ThreadPermissionOverrides
+  awaitTurnStart?: boolean
 }
 function captureThreadRunConfig(): ThreadRunConfigSnapshot {
   return {
-    reasoningEffort: selectedReasoningEffort.value,
+    modelId: composerSelectedModelId.value,
+    reasoningEffort: composerSelectedReasoningEffort.value,
+    serviceTier: readServiceTierForThread(composerThreadContextId.value),
     collaborationMode: selectedCollaborationMode.value,
+    ...(permissionOverrides.value ? { permissionOverrides: permissionOverrides.value } : {}),
   }
+}
+function submitWithPermissions(send: (config: ThreadRunConfigSnapshot) => Promise<boolean>): Promise<boolean> {
+  if (!permissionsReady.value) return Promise.resolve(false)
+  const config = captureThreadRunConfig()
+  return pendingPermissions.submit(config.permissionOverrides, () => send(config))
 }
 function captureNewThreadSendOptions() {
   return {
-    modelId: readModelIdForThread('__new-thread__'),
     ...captureThreadRunConfig(),
     selectCreatedThread: false,
+    awaitTurnStart: true,
   } as const
 }
 const homeThreadComposerRef = ref<ThreadComposerExposed | null>(null)
 const threadComposerRef = ref<ThreadComposerExposed | null>(null)
+const draftSubmissions = createDraftSubmissions()
+const permissionOverrides = shallowRef<ThreadPermissionOverrides>()
+const pendingPermissions = createPendingComposerPermissions()
+provide(pendingComposerPermissionsKey, pendingPermissions)
+// A settings notification may arrive while this thread's composer is unmounted.
+onUnmounted(onThreadPermissionSettings(pendingPermissions.receiveSettings))
+const busyGoalContexts = ref(new Set<string>())
+const goalError = ref<{ contextId: string; message: string } | null>(null)
+const goalReplacement = ref('')
+const archivedUndoThread = ref<{ id: string; title: string } | null>(null)
+let archivedUndoTimer: ReturnType<typeof setTimeout> | null = null
 const threadConversationRef = ref<{ jumpToLatest: () => void } | null>(null)
-const editingQueuedMessageState = ref<{ threadId: string; queueIndex: number } | null>(null)
-const editingHistoryMessageState = ref<HistoryMessageEditState | null>(null)
+const editingQueueIndices = new Map<string, number>()
+const deferredQueueEdits = ref(new Map<string, ThreadQueueRemoval[]>())
+const historyEdits = ref(new Map<string, HistoryMessageEditState>())
+const undoneTurnsByThreadId = ref<Record<string, UndoneTurnState[]>>({})
+const isHistoryActionInFlight = ref(false)
 const isRouteSyncInProgress = ref(false)
 const directoryTryInFlightKey = ref('')
 let hasPendingRouteSync = false
 const hasInitialized = ref(false)
 const newThreadCwd = ref('')
 const newThreadRuntime = ref<'local' | 'worktree'>('local')
+let existingFolderFromComposer = false
 const gitRepoStatusByCwd = ref<Record<string, boolean>>({})
 const gitRepoStatusRequestByCwd = new Map<string, Promise<boolean>>()
 const newWorktreeBaseBranch = ref('')
 const worktreeBranchOptions = ref<WorktreeBranchOption[]>([])
 const isLoadingWorktreeBranches = ref(false)
-const workspaceRootOptionsState = ref<{ order: string[]; labels: Record<string, string>; projectOrder: string[] }>({
-  order: [],
-  labels: {},
-  projectOrder: [],
-})
 const worktreeInitStatus = ref<{ phase: 'idle' | 'running' | 'error'; title: string; message: string }>({
   phase: 'idle',
   title: '',
@@ -860,7 +1066,18 @@ let threadSearchTimer: ReturnType<typeof setTimeout> | null = null
 let threadBranchesRequestId = 0
 const defaultNewProjectName = ref('New Project (1)')
 const isSettingsOpen = ref(false)
-const isAccountsSectionCollapsed = ref(loadAccountsSectionCollapsed())
+const automationTarget = ref<{ scope: 'thread' | 'project'; threadId: string; cwd: string } | null>(null)
+const automationThreadTargetId = computed(() => {
+  if (isSettingsOpen.value && automationTarget.value) return automationTarget.value.threadId
+  return route.name === 'thread' ? selectedThreadId.value : ''
+})
+const automationCwdTarget = computed(() => {
+  if (isSettingsOpen.value && automationTarget.value) return automationTarget.value.cwd
+  return isDirectoryRoute.value ? '' : composerCwd.value
+})
+const automationScopeTarget = computed(() =>
+  isSettingsOpen.value && automationTarget.value ? automationTarget.value.scope : 'thread',
+)
 const isReviewPaneOpen = ref(false)
 const currentThreadBranch = ref<string | null>(null)
 const currentThreadHeadSha = ref<string | null>(null)
@@ -893,31 +1110,41 @@ const isExistingFolderLoading = ref(false)
 const isOpeningExistingFolder = ref(false)
 const showHiddenFolders = ref(false)
 const existingFolderFilter = ref('')
-const mobileHiddenAtMs = ref<number | null>(null)
-const mobileResumeReloadTriggered = ref(false)
-const mobileResumeSyncInProgress = ref(false)
 const visualViewportHeight = ref(typeof window !== 'undefined' ? window.visualViewport?.height ?? window.innerHeight : 0)
 const visualViewportOffsetTop = ref(typeof window !== 'undefined' ? window.visualViewport?.offsetTop ?? 0 : 0)
 const layoutViewportHeight = ref(typeof window !== 'undefined' ? window.innerHeight : 0)
 let existingFolderBrowseRequestId = 0
-const isInspectorPanelOpen = ref(loadInspectorPanelOpen())
-const hasLoadedInspectorPanel = ref(isInspectorPanelOpen.value)
+const showInspectorPanel = ref(false)
+
+watch(isSettingsOpen, (isOpen) => {
+  if (!isOpen) automationTarget.value = null
+})
 
 const routeThreadId = computed(() => {
   const rawThreadId = route.params.threadId
   return typeof rawThreadId === 'string' ? rawThreadId : ''
 })
+const unavailableThreadId = ref('')
+const isAgentPanelOpen = computed(() => Boolean(routeThreadId.value)
+  && routeThreadId.value === selectedThreadId.value && route.query.agent !== undefined)
+watch(() => isAgentPanelOpen.value && typeof route.query.agent === 'string' ? route.query.agent.trim() : '', (id) => {
+  void inspectAgent(id)
+}, { immediate: true })
 
 const isHomeRoute = computed(() => route.name === 'home')
+const isPluginsRoute = computed(() => route.name === 'plugins')
 const isSkillsRoute = computed(() => route.name === 'skills')
+const isDirectoryRoute = computed(() => isPluginsRoute.value || isSkillsRoute.value)
 const contentTitle = computed(() => {
+  if (isPluginsRoute.value) return t('Plugins')
   if (isSkillsRoute.value) return t('Skills')
   if (isHomeRoute.value) return t('Start new thread')
   return selectedThread.value?.title ?? t('Choose a thread')
 })
 const pageTitle = computed(() => {
+  if (isDirectoryRoute.value) return contentTitle.value
   const threadTitle = selectedThread.value?.title?.trim() ?? ''
-  return threadTitle || 'CodeS'
+  return threadTitle || 'CodeS Plus'
 })
 const filteredMessages = computed(() =>
   messages.value.filter((message) => {
@@ -927,6 +1154,20 @@ const filteredMessages = computed(() =>
     return true
   }),
 )
+const composerSentMessageHistory = computed<ComposerHistoryMessage[]>((previous) => {
+  const sent = filteredMessages.value.filter((message) => message.role === 'user'
+    && !message.isUnhandled
+    && !message.automation
+    && (message.messageType !== 'userMessage.optimistic' || !draftSubmissions.isPending(selectedThreadId.value))
+    && !message.messageType?.startsWith('userContent.')
+    && message.text.trim().length > 0)
+  // Assistant deltas rebuild the transcript without changing the composer's input history.
+  if (previous?.length === sent.length && sent.every(({ id, turnId, turnIndex, text }, index) => {
+    const old = previous[index]
+    return old.id === id && old.turnId === turnId && old.turnIndex === turnIndex && old.text === text
+  })) return previous
+  return sent.map(({ id, turnId, turnIndex, text }) => ({ id, turnId, turnIndex, text }))
+})
 const latestUserTurnId = computed(() => {
   for (let index = messages.value.length - 1; index >= 0; index -= 1) {
     const message = messages.value[index]
@@ -936,23 +1177,69 @@ const latestUserTurnId = computed(() => {
   }
   return ''
 })
-const isEditingHistoryMessage = computed(() => {
-  const state = editingHistoryMessageState.value
-  return Boolean(state && state.threadId === selectedThreadId.value)
-})
-const liveOverlay = computed(() => selectedLiveOverlay.value)
-const homeLiveOverlay = computed(() => (isHomeRoute.value ? newThreadLiveOverlay.value : null))
-const composerThreadContextId = computed(() => (isHomeRoute.value ? '__new-thread__' : selectedThreadId.value))
+const historyEdit = computed(() => historyEdits.value.get(selectedThreadId.value))
+const failedPrompt = computed(() => retryablePrompt(filteredMessages.value))
+const isEditingHistoryMessage = computed(() => Boolean(historyEdit.value))
+const canSendHistoryEdit = computed(() => !isHomeRoute.value && !selectedThreadWriterLocked.value
+  && !isHistoryActionInFlight.value && !isSelectedThreadInProgress.value && !isRollingBack.value
+  && permissionsReady.value && !isUpdatingSpeedMode.value && !isContinuingInterruptedTurn.value && !isGoalBusy.value
+  && composerSelectedModelIsSelectable.value && !selectedThreadPendingRequest.value
+  && !draftSubmissions.isPending(selectedThreadId.value))
+const composerThreadContextId = computed(() => (isHomeRoute.value || isDirectoryRoute.value ? '__new-thread__' : selectedThreadId.value))
+const composerDraftId = computed(() => isHomeRoute.value ? newThreadDraftId(newThreadCwd.value) : composerThreadContextId.value)
+const homeLiveOverlay = computed(() => isHomeRoute.value && draftSubmissions.isPending(composerDraftId.value) ? newThreadLiveOverlay.value : null)
+let homeDraftRevision = 0
+watch([composerDraftId, () => route.fullPath], () => { homeDraftRevision += 1 }, { flush: 'sync' })
 const composerSelectedModelId = computed(() => readModelIdForThread(composerThreadContextId.value))
+const isGoalBusy = computed(() => busyGoalContexts.value.has(composerDraftId.value))
+const goalActionError = computed(() => goalError.value?.contextId === composerDraftId.value ? goalError.value.message : '')
+watch(composerDraftId, closeGoalEditor)
+// Completion can arrive while a replacement is awaiting confirmation. Leave
+// the unsent text in the composer; only another submit should start the goal.
+watch(() => selectedThreadGoal.value?.status, status => {
+  if (!status || status === 'complete') closeGoalEditor()
+})
+const composerSelectedReasoningEffort = computed(() => readReasoningEffortForThread(composerThreadContextId.value))
+const selectedSpeedMode = computed(() => readSpeedModeForThread(composerThreadContextId.value))
 const composerSelectedModelIsSelectable = computed(() => isModelSelectableForThread(composerThreadContextId.value))
 const selectedThreadPendingRequest = computed<UiServerRequest | null>(() => {
   const rows = selectedThreadServerRequests.value
   return rows.length > 0 ? rows[rows.length - 1] : null
 })
+const canResumeManuallyInterruptedTurn = computed(() => Boolean(selectedManualInterruptedTurnId.value) && permissionsReady.value
+  && !isEditingHistoryMessage.value && !isHistoryActionInFlight.value && !isRollingBack.value
+  && !goalReplacement.value && !isGoalBusy.value && !codexCliMissingError.value)
+const visiblePersistentTurnStatus = computed(() => (
+  selectedThreadQueuedMessages.value.length || isEditingHistoryMessage.value || selectedThreadWriterLocked.value || selectedThreadPendingRequest.value
+    ? null : selectedPersistentTurnStatus.value
+))
+const sleepCountdownVisible = computed(() => {
+  const status = visiblePersistentTurnStatus.value
+  return status?.isSleeping === true && Number.isFinite(status.startedAtMs) && Number.isFinite(status.durationMs)
+    && !selectedLiveOverlay.value?.errorText
+})
+const pluginsCwd = ref('')
 const composerCwd = computed(() => {
+  if (isPluginsRoute.value) return pluginsCwd.value
   if (isHomeRoute.value) return newThreadCwd.value.trim()
   return selectedThread.value?.cwd?.trim() ?? ''
 })
+// A persisted thread starts selected from the URL before thread/list has
+// hydrated its workspace metadata. Avoid a projectless permission read in
+// that gap; new-chat/projectless contexts already know their config scope.
+const permissionContextReady = computed(() => {
+  if (isHomeRoute.value || isDirectoryRoute.value) return true
+  const threadId = selectedThreadId.value.trim()
+  if (threadId) return selectedThread.value?.id === threadId
+  // On a direct /thread/:id open, selectedThreadId is still empty before the
+  // router's startup selection runs. That is not a projectless chat.
+  return !routeThreadId.value.trim()
+})
+const permissionsReady = computed(() => permissionContextReady.value
+  && pendingPermissions.ready(composerThreadContextId.value, composerCwd.value, permissionOverrides.value))
+watch([composerThreadContextId, composerCwd, isDirectoryRoute], () => {
+  permissionOverrides.value = undefined
+}, { flush: 'sync' })
 const canShowInspectorBranchStatus = computed(() => (
   (route.name === 'thread' && selectedThreadId.value.length > 0) ||
   (isHomeRoute.value && isNewThreadCwdGitRepo.value)
@@ -963,79 +1250,34 @@ const isVirtualKeyboardOpen = computed(() => {
   return layoutViewportHeight.value - visualViewportHeight.value > 120
 })
 const isSelectedThreadInProgress = computed(() => !isHomeRoute.value && selectedThreadInProgress.value)
-const showThreadContextBadge = computed(() => !isHomeRoute.value && !isSkillsRoute.value && selectedThreadId.value.trim().length > 0)
+const hasRunningTasks = computed(() => isSendingMessage.value || isSelectedThreadInProgress.value
+  || projectGroups.value.some(group => group.threads.some(thread => thread.inProgress)))
+const { supported: screenWakeLockSupported, unavailable: screenWakeLockUnavailable } = useScreenWakeLock(keepScreenAwake, hasRunningTasks)
+const showThreadContextBadge = computed(() => route.name === 'thread' && selectedThreadId.value.trim().length > 0)
 const isAccountSwitchBlocked = computed(() =>
   isSendingMessage.value ||
   isInterruptingTurn.value ||
   isSelectedThreadInProgress.value ||
   selectedThreadServerRequests.value.length > 0,
 )
-const homeLiveOverlayNowMs = ref(Date.now())
-let homeLiveOverlayTimer: number | undefined
-const homeLiveOverlayDisplayLabel = computed(() => {
-  const overlay = homeLiveOverlay.value
-  return formatLiveOverlayDisplayLabel(overlay, homeLiveOverlayNowMs.value)
-})
-
-function formatLiveOverlayDisplayLabel(overlay: UiLiveOverlay | null, nowMs: number): string {
-  const baseLabel = overlay?.activityLabel?.trim() || 'Thinking'
-  const startedAtMs = overlay?.activityStartedAtMs
-  if (typeof startedAtMs !== 'number' || !Number.isFinite(startedAtMs)) return t(baseLabel)
-
-  const elapsedMs = Math.max(0, nowMs - startedAtMs)
-  if (elapsedMs < 1000) return t(baseLabel)
-
-  const time = formatLiveOverlayDuration(elapsedMs)
-  if (baseLabel === 'Thinking') {
-    return t('Thinking for {time}', { time })
-  }
-  return t('{label} for {time}', { label: t(baseLabel), time })
-}
-
-function clearHomeLiveOverlayTimer(): void {
-  if (homeLiveOverlayTimer === undefined) return
-  window.clearInterval(homeLiveOverlayTimer)
-  homeLiveOverlayTimer = undefined
-}
-
-function syncHomeLiveOverlayTimer(): void {
-  clearHomeLiveOverlayTimer()
-  const startedAtMs = homeLiveOverlay.value?.activityStartedAtMs
-  if (typeof startedAtMs !== 'number' || !Number.isFinite(startedAtMs)) return
-  homeLiveOverlayNowMs.value = Date.now()
-  homeLiveOverlayTimer = window.setInterval(() => {
-    homeLiveOverlayNowMs.value = Date.now()
-  }, 1000)
-}
-const {
-  accounts,
-  isRefreshingAccounts,
-  isSwitchingAccounts,
-  isStartingCodexLogin,
-  isCompletingCodexLogin,
-  isCodexLoginModalOpen,
-  codexLoginUrl,
-  codexLoginCallbackUrl,
-  removingAccountId,
-  confirmingRemoveAccountId,
-  hoveredAccountId,
-  accountActionError,
-  loadAccountsState,
-  onRefreshAccounts,
-  onStartCodexLogin,
-  onCancelCodexLoginModal,
-  onSubmitCodexLoginCallback,
-  onSwitchAccount,
-  onRemoveAccount,
-  onAccountCardPointerEnter,
-  onAccountCardPointerLeave,
-} = useAccounts(isAccountSwitchBlocked, () => {
-  stopPolling()
-  startPolling()
+const homeLiveOverlayDisplayLabel = computed(() => t(homeLiveOverlay.value?.activityLabel?.trim() || 'Thinking'))
+const accountState = useAccounts(isAccountSwitchBlocked, () => {
+  stopRealtimeSync()
+  startRealtimeSync()
   void refreshAll({
     includeSelectedThreadMessages: true,
   })
 })
+const {
+  isCompletingCodexLogin,
+  isCodexLoginModalOpen,
+  codexLoginUrl,
+  codexLoginCallbackUrl,
+  accountActionError,
+  loadAccountsState,
+  onCancelCodexLoginModal,
+  onSubmitCodexLoginCallback,
+} = accountState
 const {
   isTelegramConfigOpen,
   telegramBotTokenDraft,
@@ -1047,10 +1289,7 @@ const {
   saveTelegramConfig,
 } = useTelegramConfig()
 const { homeDirectory, loadHomeDirectory } = useHomeDirectory()
-const showInspectorPanel = computed(() => isInspectorPanelOpen.value)
-watch(showInspectorPanel, (visible) => {
-  if (visible) hasLoadedInspectorPanel.value = true
-}, { immediate: true })
+watch(() => route.fullPath, () => { showInspectorPanel.value = false })
 const inspectorPlanProgress = computed(() => buildInspectorPlanProgress(filteredMessages.value))
 const showInspectorProgressSection = computed(() => inspectorPlanProgress.value !== null)
 const inspectorProgressItems = computed(() => inspectorPlanProgress.value?.items ?? [])
@@ -1176,99 +1415,28 @@ const threadContextSecondaryText = computed(() => {
 
 const threadContextTooltip = computed(() => buildThreadContextTooltip(selectedThreadTokenUsage.value))
 
-function getFolderOptionLabel(path: string, fallbackLabel = ''): string {
-  const normalizedPath = normalizePathForUi(path).trim()
-  const explicitLabel = fallbackLabel.trim()
-  if (explicitLabel) return explicitLabel
-  const leafName = getPathLeafName(normalizedPath)
-  const knownPaths = [
-    ...workspaceRootOptionsState.value.order,
-    ...projectGroups.value.map((group) => group.threads[0]?.cwd?.trim() ?? '').filter(Boolean),
-  ]
-  return hasDuplicateFolderLeaf(normalizedPath, knownPaths) ? normalizedPath : leafName
-}
-
-function getOrderedWorkspaceRootOptions(): string[] {
-  const savedRoots = new Set(workspaceRootOptionsState.value.order)
-  const orderedRoots = workspaceRootOptionsState.value.projectOrder.filter((item) => savedRoots.has(item))
-  for (const rootPath of workspaceRootOptionsState.value.order) {
-    if (!orderedRoots.includes(rootPath)) orderedRoots.push(rootPath)
-  }
-  return orderedRoots
-}
-
-function getProjectOrderNameForPath(path: string): string {
-  const normalizedPath = normalizePathForUi(path).trim()
-  const knownPaths = [
-    ...workspaceRootOptionsState.value.order,
-    ...projectGroups.value.map((group) => group.threads[0]?.cwd?.trim() ?? '').filter(Boolean),
-  ]
-  return hasDuplicateFolderLeaf(normalizedPath, knownPaths) ? normalizedPath : getPathLeafName(normalizedPath)
-}
-
-function resolveWorkspaceRootCwd(projectName: string): string {
-  const normalizedProjectName = normalizePathForUi(projectName).trim()
-  if (!normalizedProjectName) return ''
-  const knownPaths = [
-    ...workspaceRootOptionsState.value.order,
-    ...projectGroups.value.map((group) => group.threads[0]?.cwd?.trim() ?? '').filter(Boolean),
-  ]
-  for (const cwdRaw of workspaceRootOptionsState.value.order) {
-    const cwd = normalizePathForUi(cwdRaw).trim()
-    if (!cwd) continue
-    const leafName = getPathLeafName(cwd)
-    const orderName = hasDuplicateFolderLeaf(cwd, knownPaths) ? cwd : leafName
-    if (cwd === normalizedProjectName || orderName === normalizedProjectName || leafName === normalizedProjectName) {
-      return cwd
-    }
-  }
-  return ''
-}
-
 const newThreadFolderOptions = computed(() => {
-  const options: Array<{ value: string; label: string }> = []
-  const seenCwds = new Set<string>()
-
-  for (const cwdRaw of getOrderedWorkspaceRootOptions()) {
-    const cwd = cwdRaw.trim()
-    if (!cwd || seenCwds.has(cwd)) continue
-    seenCwds.add(cwd)
-    options.push({
-      value: cwd,
-      label: getFolderOptionLabel(cwd, workspaceRootOptionsState.value.labels[cwd]),
-    })
+  const roots = configuredProjectRoots.value
+  const realPaths = projectRootRealPaths.value
+  const selected = newThreadCwd.value.trim()
+  const selectedKey = selected ? projectKey(selected, realPaths) : ''
+  const options = roots.map((root) => ({
+    value: projectKey(root, realPaths) === selectedKey ? selected : root,
+    label: projectTitle(root, roots, projectDisplayNameById.value),
+  }))
+  if (selected && realPaths[selected] !== null && !options.some((option) => option.value === selected)) {
+    options.unshift({ value: selected, label: projectTitle(selected, roots, projectDisplayNameById.value) })
   }
-
-  for (const group of projectGroups.value) {
-    const cwd = group.threads[0]?.cwd?.trim() ?? ''
-    if (!cwd || seenCwds.has(cwd) || isProjectlessChatPath(cwd)) continue
-    seenCwds.add(cwd)
-    options.push({
-      value: cwd,
-      label: getFolderOptionLabel(cwd, projectDisplayNameById.value[group.projectName]),
-    })
-  }
-
-  const selectedCwd = newThreadCwd.value.trim()
-  if (selectedCwd && !seenCwds.has(selectedCwd)) {
-    options.unshift({
-      value: selectedCwd,
-      label: getFolderOptionLabel(selectedCwd),
-    })
-  }
-
   return options
 })
+
 const isNewThreadCwdGitRepo = computed(() => {
   const cwd = newThreadCwd.value.trim()
   return cwd ? gitRepoStatusByCwd.value[cwd] === true : false
 })
 const projectGitRepoByName = computed<Record<string, boolean>>(() => {
   const result: Record<string, boolean> = {}
-  for (const group of projectGroups.value) {
-    const cwd = resolvePreferredLocalCwd(group.projectName, group.threads[0]?.cwd?.trim() ?? '')
-    result[group.projectName] = cwd ? gitRepoStatusByCwd.value[cwd] === true : false
-  }
+  for (const root of configuredProjectRoots.value) result[root] = gitRepoStatusByCwd.value[root] === true
   return result
 })
 const newWorktreeBranchDropdownOptions = computed<Array<{ value: string; label: string }>>(() => {
@@ -1278,12 +1446,6 @@ const newWorktreeBranchDropdownOptions = computed<Array<{ value: string; label: 
     options.unshift({ value: selectedBranch, label: selectedBranch })
   }
   return options
-})
-const selectedWorktreeBranchLabel = computed(() => {
-  const selectedBranch = newWorktreeBaseBranch.value.trim()
-  if (!selectedBranch) return ''
-  const selected = newWorktreeBranchDropdownOptions.value.find((option) => option.value === selectedBranch)
-  return selected?.label ?? selectedBranch
 })
 const createFolderParentPath = computed(() => existingFolderBrowsePath.value.trim())
 const isCreateFolderNameValid = computed(() => {
@@ -1371,13 +1533,12 @@ const contentStyle = computed(() => {
 
 onMounted(() => {
   window.addEventListener('keydown', onWindowKeyDown)
-  document.addEventListener('visibilitychange', onDocumentVisibilityChange)
-  window.addEventListener('pageshow', onWindowPageShow)
   window.addEventListener('focus', onWindowFocus)
   window.addEventListener('resize', updateVisualViewportState)
   window.visualViewport?.addEventListener('resize', updateVisualViewportState)
   window.visualViewport?.addEventListener('scroll', updateVisualViewportState)
   updateVisualViewportState()
+  startRealtimeSync()
   void initialize()
   void loadWorkspaceRootOptionsState()
   void refreshDefaultProjectName()
@@ -1385,8 +1546,6 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onWindowKeyDown)
-  document.removeEventListener('visibilitychange', onDocumentVisibilityChange)
-  window.removeEventListener('pageshow', onWindowPageShow)
   window.removeEventListener('focus', onWindowFocus)
   window.removeEventListener('resize', updateVisualViewportState)
   window.visualViewport?.removeEventListener('resize', updateVisualViewportState)
@@ -1395,8 +1554,11 @@ onUnmounted(() => {
     clearTimeout(threadSearchTimer)
     threadSearchTimer = null
   }
-  stopPolling()
-  clearHomeLiveOverlayTimer()
+  if (archivedUndoTimer) {
+    clearTimeout(archivedUndoTimer)
+    archivedUndoTimer = null
+  }
+  stopRealtimeSync()
 })
 
 function updateVisualViewportState(): void {
@@ -1405,12 +1567,6 @@ function updateVisualViewportState(): void {
   visualViewportHeight.value = window.visualViewport?.height ?? window.innerHeight
   visualViewportOffsetTop.value = window.visualViewport?.offsetTop ?? 0
 }
-
-watch(
-  () => homeLiveOverlay.value?.activityStartedAtMs ?? null,
-  syncHomeLiveOverlayTimer,
-  { immediate: true },
-)
 
 watch(sidebarSearchQuery, (value) => {
   const query = value.trim()
@@ -1441,11 +1597,71 @@ function onSkillsChanged(): void {
   void refreshSkills()
 }
 
+function onNavigatePlugins(): void {
+  pluginsCwd.value = composerCwd.value
+  void router.push({ name: 'plugins' })
+  if (isMobile.value) setSidebarCollapsed(true)
+}
+
+function onNavigateSkills(): void {
+  void router.push({ name: 'skills' })
+  if (isMobile.value) setSidebarCollapsed(true)
+}
+
 function onSelectThread(threadId: string): void {
   if (!threadId) return
-  if (route.name === 'thread' && routeThreadId.value === threadId) return
-  void router.push({ name: 'thread', params: { threadId } })
+  const parent = parentOfThread(threadId)
+  if (parent) {
+    void router.push({ name: 'thread', params: { threadId: parent }, query: { agent: threadId } })
+  } else if (routeThreadId.value === threadId) {
+    if (isAgentPanelOpen.value) closeAgentPanel()
+  } else {
+    void router.push({ name: 'thread', params: { threadId } })
+  }
   if (isMobile.value) setSidebarCollapsed(true)
+}
+
+// A collaboration link opens the subagent inspector, not a new top-level
+// conversation. An empty agent query denotes the list of sibling agents.
+function openAgentPanel(id: string): void {
+  if (!selectedThreadId.value || selectedThreadId.value !== routeThreadId.value) return
+  if (id === selectedThreadId.value) return closeAgentPanel()
+  const query = { ...route.query, agent: id || null }
+  if (isAgentPanelOpen.value) void router.replace({ query })
+  else void router.push({ query })
+}
+
+function closeAgentPanel(): void {
+  const { agent: _agent, ...query } = route.query
+  if (window.history.state?.back === router.resolve({ query }).fullPath) router.back()
+  else void router.replace({ query })
+}
+
+function openAutomationsSettings(target: { scope: 'thread' | 'project'; threadId: string; cwd: string }): void {
+  automationTarget.value = target
+  if (isSidebarCollapsed.value) setSidebarCollapsed(false)
+  isSettingsOpen.value = true
+  void nextTick(() => {
+    appSidebarRef.value?.scrollSettingsTo?.('settings-automations-section')
+  })
+}
+
+function openSettingsSection(sectionId = 'settings-account-section'): void {
+  if (isSidebarCollapsed.value) setSidebarCollapsed(false)
+  isSettingsOpen.value = true
+  void nextTick(() => appSidebarRef.value?.scrollSettingsTo?.(sectionId))
+}
+
+function onManageThreadAutomations(payload: { threadId: string; cwd: string }): void {
+  const threadId = payload.threadId.trim()
+  if (!threadId) return
+  openAutomationsSettings({ scope: 'thread', threadId, cwd: payload.cwd.trim() })
+}
+
+function onManageProjectAutomations(payload: { projectName: string; cwd: string }): void {
+  const cwd = payload.cwd.trim() || getProjectCwd(payload.projectName)
+  if (!cwd) return
+  openAutomationsSettings({ scope: 'project', threadId: '', cwd })
 }
 
 async function onExportThread(threadId: string): Promise<void> {
@@ -1458,12 +1674,25 @@ async function onExportThread(threadId: string): Promise<void> {
   onExportChat()
 }
 
-function onArchiveThread(threadId: string): void {
-  void archiveThreadById(threadId)
+async function performThreadAction(action: 'rename' | 'archive' | 'delete', threadId: string, title: string): Promise<void> {
+  const success = action === 'rename' ? await renameThreadById(threadId, title)
+    : action === 'delete' ? await deleteThreadSessionById(threadId)
+    : await archiveThreadById(threadId)
+  if (!success) throw new Error(desktopError.value || t('Error'))
+  if (action !== 'archive') return
+  archivedUndoThread.value = { id: threadId, title }
+  if (archivedUndoTimer) clearTimeout(archivedUndoTimer)
+  archivedUndoTimer = setTimeout(() => { archivedUndoThread.value = null; archivedUndoTimer = null }, 8000)
 }
 
-function onDeleteThread(threadId: string): void {
-  void deleteThreadSessionById(threadId)
+async function undoArchiveThread(): Promise<void> {
+  const archived = archivedUndoThread.value
+  if (!archived) return
+  if (archivedUndoTimer) { clearTimeout(archivedUndoTimer); archivedUndoTimer = null }
+  archivedUndoThread.value = null
+  if (await unarchiveThreadById(archived.id)) {
+    await refreshAll({ includeSelectedThreadMessages: false })
+  }
 }
 
 async function onForkThread(threadId: string): Promise<void> {
@@ -1477,36 +1706,22 @@ async function onForkThread(threadId: string): Promise<void> {
   if (isMobile.value) setSidebarCollapsed(true)
 }
 
-function resolvePreferredLocalCwd(projectName: string, fallbackCwd = ''): string {
-  const group = projectGroups.value.find((row) => row.projectName === projectName)
-  if (!group) return resolveWorkspaceRootCwd(projectName) || fallbackCwd.trim()
-  const nonWorktreeThread = group.threads.find((thread) => !isWorktreePath(thread.cwd))
-  const candidate = nonWorktreeThread?.cwd?.trim() ?? group.threads[0]?.cwd?.trim() ?? ''
-  return candidate || resolveWorkspaceRootCwd(projectName) || fallbackCwd.trim()
-}
-
 function onStartNewThread(projectName: string): void {
-  const projectGroup = projectGroups.value.find((group) => group.projectName === projectName)
-  const projectCwd = resolvePreferredLocalCwd(projectName, projectGroup?.threads[0]?.cwd?.trim() ?? '')
-  if (projectCwd) {
-    newThreadCwd.value = projectCwd
-  }
+  const projectCwd = getProjectCwd(projectName)
+  if (!projectCwd) return
+  newThreadCwd.value = projectCwd
+  newThreadRuntime.value = 'local'
   if (isMobile.value) setSidebarCollapsed(true)
   if (isHomeRoute.value) return
   void router.push({ name: 'home' })
 }
 
 function getProjectCwd(projectName: string): string {
-  const projectGroup = projectGroups.value.find((group) => group.projectName === projectName)
-  return resolvePreferredLocalCwd(projectName, projectGroup?.threads[0]?.cwd?.trim() ?? '')
+  return projectCwdByName.value[projectName] ?? ''
 }
 
 const projectCwdByName = computed<Record<string, string>>(() =>
-  Object.fromEntries(
-    projectGroups.value
-      .map((group) => [group.projectName, getProjectCwd(group.projectName).trim()] as const)
-      .filter(([, cwd]) => cwd.length > 0),
-  ),
+  Object.fromEntries(configuredProjectRoots.value.map((root) => [root, root])),
 )
 
 function getProjectDisplayNameForWorktree(projectName: string): string {
@@ -1526,7 +1741,7 @@ function toWorktreeFolderNameDraft(projectName: string): string {
 function onBrowseProjectFiles(projectName: string): void {
   const targetCwd = getProjectCwd(projectName)
   if (!targetCwd || typeof window === 'undefined') return
-  window.open(`/codex-local-browse${encodeURI(targetCwd)}`, '_blank', 'noopener,noreferrer')
+  window.open(`/codex-local-browse${encodeBrowsePath(targetCwd)}`, '_blank', 'noopener,noreferrer')
 }
 
 async function onCreateProjectWorktree(projectName: string): Promise<void> {
@@ -1556,7 +1771,7 @@ async function onCreateProjectWorktree(projectName: string): Promise<void> {
 
     newThreadCwd.value = normalizedPath
     newThreadRuntime.value = 'local'
-    pinProjectToTop(getProjectOrderNameForPath(normalizedPath))
+    pinProjectToTop(normalizedPath)
     await loadWorkspaceRootOptionsState()
     await refreshDefaultProjectName()
     if (isMobile.value) setSidebarCollapsed(true)
@@ -1613,10 +1828,6 @@ function onRenameProject(payload: { projectName: string; displayName: string }):
   renameProject(payload.projectName, payload.displayName)
 }
 
-function onRenameThread(payload: { threadId: string; title: string }): void {
-  void renameThreadById(payload.threadId, payload.title)
-}
-
 async function onHideProject(projectName: string): Promise<void> {
   await removeProject(projectName)
   await loadWorkspaceRootOptionsState()
@@ -1631,28 +1842,29 @@ async function onDeleteProject(projectName: string): Promise<void> {
 }
 
 function onRequestProjectGitStatus(projectName: string): void {
-  const group = projectGroups.value.find((entry) => entry.projectName === projectName)
-  const cwd = resolvePreferredLocalCwd(projectName, group?.threads[0]?.cwd?.trim() ?? '')
-  void loadGitRepoStatus(cwd)
+  void loadGitRepoStatus(getProjectCwd(projectName))
 }
 
 function onRespondServerRequest(payload: UiServerRequestReply): void {
   const threadId = selectedThreadId.value
-  if (!threadId || isHomeRoute.value) return
-  void handleServerRequestResponse(payload, threadId, captureThreadRunConfig())
+  if (!threadId || isHomeRoute.value || selectedThreadWriterLocked.value) return
+  void handleServerRequestResponse(payload, threadId)
 }
 
 async function handleServerRequestResponse(
   payload: UiServerRequestReply,
   threadId: string,
-  runConfig: ThreadRunConfigSnapshot,
 ): Promise<void> {
   const responded = await respondToPendingServerRequest(payload)
   const followUpMessageText = payload.followUpMessageText?.trim() ?? ''
   if (!responded || !followUpMessageText) return
 
   try {
-    await sendMessageToThread(threadId, followUpMessageText, [], [], [], runConfig)
+    if (threadId !== composerThreadContextId.value || !permissionsReady.value) {
+      desktopError.value = t('Failed to send message')
+      return
+    }
+    await submitWithPermissions(runConfig => sendMessageToThread(threadId, followUpMessageText, [], [], [], runConfig))
   } catch {
     // sendMessageToThread 已经通过共享状态展示错误。
   }
@@ -1675,14 +1887,37 @@ function setSidebarCollapsed(nextValue: boolean): void {
 }
 
 function toggleInspectorPanel(): void {
-  isInspectorPanelOpen.value = !isInspectorPanelOpen.value
-  saveInspectorPanelOpen(isInspectorPanelOpen.value)
+  if (!isAgentPanelOpen.value) showInspectorPanel.value = !showInspectorPanel.value
+}
+
+function hasOpenModalAboveSidebar(): boolean {
+  return !!document.querySelector('[aria-modal="true"]:not(.mobile-drawer, [inert], [inert] *)')
 }
 
 function onWindowKeyDown(event: KeyboardEvent): void {
-  if (event.defaultPrevented) return
+  if (event.defaultPrevented || document.querySelector('dialog[open]')) return
+  if (event.key === 'Escape' && (event.repeat || isImeComposingKeydown(event))) return
   if (event.key === 'Escape' && isSettingsOpen.value) {
+    event.preventDefault()
     isSettingsOpen.value = false
+    return
+  }
+  if (event.key === 'Escape' && isExistingFolderPickerOpen.value) {
+    event.preventDefault()
+    onCloseExistingFolderPanel()
+    return
+  }
+  if (hasOpenModalAboveSidebar()) return
+  if (event.key === 'Escape' && isMobile.value && !isSidebarCollapsed.value) {
+    event.preventDefault()
+    setSidebarCollapsed(true)
+    return
+  }
+  if (event.key === 'Escape' && (isAgentPanelOpen.value || showInspectorPanel.value)) {
+    event.preventDefault()
+    event.stopPropagation()
+    if (isAgentPanelOpen.value) closeAgentPanel()
+    else showInspectorPanel.value = false
     return
   }
   if (shouldInterruptSelectedTurnFromEscape(event)) {
@@ -1691,90 +1926,84 @@ function onWindowKeyDown(event: KeyboardEvent): void {
     onInterruptTurn()
     return
   }
-  if (!event.ctrlKey && !event.metaKey) return
-  if (event.shiftKey || event.altKey) return
-  const key = event.key.toLowerCase()
-  if (key === 'b') {
+
+  if (matchesCodexShortcut(event, 'toggleSidebar')) {
     event.preventDefault()
     setSidebarCollapsed(!isSidebarCollapsed.value)
+    return
+  }
+
+  if (matchesCodexShortcut(event, 'toggleActivityView')) {
+    if (isImeComposingKeydown(event) || event.getModifierState('AltGraph')) return
+    event.preventDefault()
+    if (event.repeat) return
+    if (isSidebarCollapsed.value) setSidebarCollapsed(false)
+    void nextTick(() => appSidebarRef.value?.toggleActivityView())
+    return
+  }
+
+  if (matchesCodexShortcut(event, 'openSettings')) {
+    event.preventDefault()
+    if (isSidebarCollapsed.value) setSidebarCollapsed(false)
+    isSettingsOpen.value = true
+    return
+  }
+
+  if (matchesCodexShortcut(event, 'focusSearch')) {
+    if (isEditableShortcutTarget(event.target)) return
+    event.preventDefault()
+    if (isSidebarCollapsed.value) setSidebarCollapsed(false)
+    isSidebarSearchVisible.value = true
+    void nextTick(() => document.querySelector<HTMLInputElement>('.sidebar-search-input')?.focus())
+    return
+  }
+
+  if (matchesCodexShortcut(event, 'newConversation')) {
+    event.preventDefault()
+    isSettingsOpen.value = false
+    onStartNewThreadFromToolbar()
   }
 }
 
 function shouldInterruptSelectedTurnFromEscape(event: KeyboardEvent): boolean {
   if (event.key !== 'Escape') return false
+  if (selectedThreadWriterLocked.value) return false
   if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false
   if (!isSelectedThreadInProgress.value) return false
-  if (isSelectedThreadInterruptPending.value || isInterruptingTurn.value) return false
+  if (selectedThreadCompactionPending.value || isSelectedThreadInterruptPending.value || isInterruptingTurn.value) return false
 
   const target = event.target
   if (target instanceof Element) {
-    if (target.closest('[role="dialog"], [data-codex-approval-surface]')) return false
+    // Editors, selects, and controls get first refusal for Escape. This keeps
+    // a menu or an in-progress edit from stopping the active turn underneath.
+    if (isEditableShortcutTarget(target)) return false
+    if (target.closest(
+      '[role="dialog"], [role="menu"], [role="listbox"], [role="tooltip"], '
+      + '[data-codex-approval-surface], details[open], '
+      + '.composer-dropdown-menu-wrap, .composer-permission-menu, '
+      + '.thread-pending-request-allow-menu-items, .file-link-context-menu',
+    )) return false
+  }
+
+  // A focus transition can leave the event target on <body> while a floating
+  // menu is still open. Check visible escape surfaces once more before the
+  // global stop shortcut gets a chance to fire.
+  if (typeof document !== 'undefined') {
+    const openSurface = document.querySelector<HTMLElement>(
+      '[role="dialog"], [role="menu"], [role="listbox"], '
+      + '[data-codex-approval-surface], details[open], '
+      + '.composer-dropdown-menu-wrap, .composer-permission-menu, '
+      + '.thread-pending-request-allow-menu-items, .file-link-context-menu',
+    )
+    if (openSurface && openSurface.getClientRects().length > 0) return false
   }
   return true
-}
-
-function onDocumentVisibilityChange(): void {
-  if (typeof document === 'undefined') return
-  if (!isMobile.value) return
-
-  if (document.visibilityState === 'hidden') {
-    mobileHiddenAtMs.value = Date.now()
-    mobileResumeReloadTriggered.value = false
-    return
-  }
-
-  maybeSyncAfterMobileResume()
-}
-
-function onWindowPageShow(event: PageTransitionEvent): void {
-  if (!event.persisted) return
-  maybeSyncAfterMobileResume()
 }
 
 function onWindowFocus(): void {
   if (route.name === 'home') {
     void loadWorkspaceRootOptionsState()
     void refreshDefaultProjectName()
-  }
-  maybeSyncAfterMobileResume()
-}
-
-function maybeSyncAfterMobileResume(): void {
-  if (typeof window === 'undefined' || typeof document === 'undefined') return
-  if (!isMobile.value) return
-  if (document.visibilityState !== 'visible') return
-  if (mobileResumeReloadTriggered.value) return
-  if (mobileHiddenAtMs.value === null) return
-
-  const hiddenForMs = Date.now() - mobileHiddenAtMs.value
-  if (hiddenForMs < MOBILE_RESUME_RELOAD_MIN_HIDDEN_MS) return
-
-  mobileResumeReloadTriggered.value = true
-  mobileHiddenAtMs.value = null
-  void syncAfterMobileResume()
-}
-
-async function syncAfterMobileResume(): Promise<void> {
-  if (mobileResumeSyncInProgress.value) return
-  mobileResumeSyncInProgress.value = true
-
-  try {
-    await refreshAll({
-      includeSelectedThreadMessages: true,
-      awaitAncillaryRefreshes: true,
-    })
-    await syncThreadSelectionWithRoute()
-  } finally {
-    mobileResumeSyncInProgress.value = false
-  }
-}
-
-function toComposerDraftPayload(payload: ThreadSubmitPayload): ComposerDraftPayload {
-  return {
-    text: payload.text,
-    imageUrls: [...payload.imageUrls],
-    fileAttachments: payload.fileAttachments.map((attachment) => ({ ...attachment })),
-    skills: payload.skills.map((skill) => ({ ...skill })),
   }
 }
 
@@ -1787,59 +2016,230 @@ function createEmptyComposerDraftPayload(): ComposerDraftPayload {
   }
 }
 
-async function submitEditedHistoryMessage(
-  state: HistoryMessageEditState,
-  payload: ThreadSubmitPayload,
-  runConfig: ThreadRunConfigSnapshot,
-): Promise<void> {
-  if (isHomeRoute.value || selectedThreadId.value !== state.threadId) return
-
-  const rolledBack = await rollbackSelectedThread(state.turnId)
-  if (!rolledBack) {
-    if (!isHomeRoute.value && selectedThreadId.value === state.threadId) {
-      editingHistoryMessageState.value = state
-      threadComposerRef.value?.hydrateDraft(toComposerDraftPayload(payload))
-    }
-    return
-  }
-
-  void sendMessageToThread(
-    state.threadId,
-    payload.text,
-    payload.imageUrls,
-    payload.skills,
-    payload.fileAttachments,
-    runConfig,
-  )
+function readUndoneTurnStack(threadId: string): UndoneTurnState[] {
+  return undoneTurnsByThreadId.value[threadId] ?? []
 }
 
-function onSubmitThreadMessage(payload: ThreadSubmitPayload): void {
-  const text = payload.text
+function appendUndoneTurn(state: UndoneTurnState): void {
+  const previous = readUndoneTurnStack(state.threadId)
+  undoneTurnsByThreadId.value = {
+    ...undoneTurnsByThreadId.value,
+    [state.threadId]: [...previous, state],
+  }
+}
+
+function clearUndoneTurns(threadId: string): void {
+  if (!threadId || !undoneTurnsByThreadId.value[threadId]) return
+  const next = { ...undoneTurnsByThreadId.value }
+  delete next[threadId]
+  undoneTurnsByThreadId.value = next
+}
+
+function removeUndoneTurn(threadId: string, turnId: string): void {
+  const previous = readUndoneTurnStack(threadId)
+  let index = -1
+  for (let cursor = previous.length - 1; cursor >= 0; cursor -= 1) {
+    if (previous[cursor]?.turnId === turnId) {
+      index = cursor
+      break
+    }
+  }
+  if (index < 0) return
+  const nextStack = previous.slice(0, index)
+  if (nextStack.length === 0) {
+    clearUndoneTurns(threadId)
+    return
+  }
+  undoneTurnsByThreadId.value = {
+    ...undoneTurnsByThreadId.value,
+    [threadId]: nextStack,
+  }
+}
+
+async function submitEditedHistoryMessage(payload: TurnDraft): Promise<void> {
   const threadId = selectedThreadId.value
-  const runConfig = captureThreadRunConfig()
-  scheduleMobileConversationJumpToLatest()
-  const editingHistoryState = editingHistoryMessageState.value
-  if (editingHistoryState && editingHistoryState.threadId === threadId) {
-    editingHistoryMessageState.value = null
-    editingQueuedMessageState.value = null
-    void submitEditedHistoryMessage(editingHistoryState, payload, runConfig)
+  const edit = historyEdit.value
+  if (!edit || edit.sending || !canSendHistoryEdit.value) return
+  edit.draft = payload
+  edit.sending = true
+  isHistoryActionInFlight.value = true
+  try {
+    const sent = await submitWithPermissions(async runConfig => {
+      if (!edit.reverted) {
+        if (!await rollbackSelectedThread(edit.turnId)) return false
+        edit.reverted = true
+        clearUndoneTurns(threadId)
+      }
+      return sendMessageToThread(threadId, payload.text, payload.imageUrls, payload.skills, payload.fileAttachments, runConfig)
+    })
+    if (sent) historyEdits.value.delete(threadId)
+  } catch (error) {
+    if (!isActiveWriterError(error)) desktopError.value = error instanceof Error ? error.message : t('Failed to send message')
+  } finally {
+    edit.sending = false
+    isHistoryActionInFlight.value = false
+    if (edit.reverted && selectedThreadId.value === threadId) void nextTick(() => threadConversationRef.value?.jumpToLatest())
+  }
+}
+
+function reportHistoryActionError(message: string): void {
+  const normalizedMessage = message.trim() || t('Unable to update conversation history.')
+  desktopError.value = normalizedMessage
+  if (typeof window !== 'undefined') window.alert(normalizedMessage)
+}
+
+async function undoLatestTurn(): Promise<void> {
+  if (isHistoryActionInFlight.value) {
+    reportHistoryActionError(t('Wait for the current history action to finish.'))
+    return
+  }
+  const threadId = selectedThreadId.value.trim()
+  if (isHomeRoute.value || !threadId) {
+    reportHistoryActionError(t('Open a conversation before undoing a turn.'))
+    return
+  }
+  if (isRollingBack.value || isSelectedThreadInProgress.value || isSendingMessage.value) {
+    reportHistoryActionError(t('Wait for the current turn to finish before undoing it.'))
+    return
+  }
+  const latestUser = findLatestUserTurn(filteredMessages.value)
+  if (!latestUser?.turnId) {
+    reportHistoryActionError(t('There is no completed turn to undo.'))
     return
   }
 
-  const editingState = editingQueuedMessageState.value
-  const queueInsertIndex =
-    payload.mode === 'queue'
-    && editingState
-    && editingState.threadId === threadId
-      ? editingState.queueIndex
-      : undefined
-  editingQueuedMessageState.value = null
-  if (isHomeRoute.value) {
-    void submitFirstMessageForNewThread(text, payload.imageUrls, payload.skills, payload.fileAttachments)
+  // Capture both the thread and cwd before the async rollback. Selection can
+  // change while the server is restoring history.
+  const turnId = latestUser.turnId.trim()
+  const draft = draftFromUserMessage(latestUser, composerCwd.value)
+  isHistoryActionInFlight.value = true
+  try {
+    const rolledBack = await rollbackSelectedThread(turnId)
+    if (!rolledBack) {
+      reportHistoryActionError(desktopError.value || t('Failed to undo the latest turn.'))
+      return
+    }
+    appendUndoneTurn({ threadId, turnId, draft })
+    if (selectedThreadId.value === threadId) scheduleMobileConversationJumpToLatest()
+  } finally {
+    isHistoryActionInFlight.value = false
+  }
+}
+
+async function redoUndoneTurn(): Promise<void> {
+  const threadId = selectedThreadId.value.trim()
+  const undone = readUndoneTurnStack(threadId).at(-1)
+  if (isHistoryActionInFlight.value) {
+    reportHistoryActionError(t('Wait for the current history action to finish.'))
     return
   }
-  if (!threadId) return
-  void sendMessageToThread(
+  if (!undone || undone.threadId !== threadId || isHomeRoute.value) {
+    reportHistoryActionError(t('There is no undone turn to redo.'))
+    return
+  }
+  if (isRollingBack.value || isSelectedThreadInProgress.value || isSendingMessage.value) {
+    reportHistoryActionError(t('Wait for the current turn to finish before redoing the undone turn.'))
+    return
+  }
+  const hasContent = undone.draft.text.trim().length > 0
+    || undone.draft.imageUrls.length > 0
+    || undone.draft.fileAttachments.length > 0
+    || undone.draft.skills.length > 0
+  if (!hasContent) {
+    reportHistoryActionError(t('The undone turn has no content to resend.'))
+    return
+  }
+  if (isUpdatingSpeedMode.value) {
+    reportHistoryActionError(t('Wait for the speed setting to finish before redoing the turn.'))
+    return
+  }
+  if (!isModelSelectableForThread(undone.threadId)) {
+    reportHistoryActionError(t('Select an available model before redoing the turn.'))
+    return
+  }
+  if (selectedThreadServerRequests.value.some((request) => request.method === 'item/tool/requestUserInput')) {
+    reportHistoryActionError(t('Answer the pending question before redoing the turn.'))
+    return
+  }
+
+  const draft = cloneTurnDraft(undone.draft)
+  isHistoryActionInFlight.value = true
+  try {
+    const sent = await submitWithPermissions(runConfig => sendMessageToThread(
+      undone.threadId,
+      draft.text,
+      draft.imageUrls,
+      draft.skills,
+      draft.fileAttachments,
+      runConfig,
+    ))
+    if (!sent) return
+    removeUndoneTurn(threadId, undone.turnId)
+    scheduleMobileConversationJumpToLatest()
+  } catch (error) {
+    reportHistoryActionError(error instanceof Error ? error.message : t('Failed to redo the undone turn'))
+  } finally {
+    isHistoryActionInFlight.value = false
+  }
+}
+
+async function onContinueInterruptedTurn(source: 'manual' | 'restart'): Promise<void> {
+  const threadId = selectedThreadId.value
+  if (threadId !== composerThreadContextId.value || isContinuingInterruptedTurn.value
+    || draftSubmissions.isPending(threadId) || isGoalBusy.value || isHistoryActionInFlight.value) return
+  if (source === 'manual' && !canResumeManuallyInterruptedTurn.value) return
+  if (source === 'restart' && (!selectedInterruptedTurnId.value || selectedManualInterruptedTurnId.value)) return
+  try {
+    const sent = await submitWithPermissions(runConfig => continueInterruptedTurn(t('Continue the interrupted task from where you left off.'), runConfig))
+    if (sent) {
+      clearUndoneTurns(threadId)
+      if (selectedThreadId.value === threadId) scheduleMobileConversationJumpToLatest()
+    }
+  } catch (error) {
+    if (!isActiveWriterError(error)) desktopError.value = error instanceof Error ? error.message : t('Failed to send message')
+  }
+}
+
+async function onSubmitThreadMessage(payload: ThreadSubmitPayload): Promise<void> {
+  if (payload.goalMode) {
+    await onComposerCommand({
+      id: 'goal',
+      name: '/goal',
+      label: t('Goal'),
+      description: '',
+      goalObjective: payload.text.trim(),
+    })
+    return
+  }
+  const contextId = composerDraftId.value
+  if (!isHomeRoute.value && (isContinuingInterruptedTurn.value || historyEdit.value?.sending)) return
+  const composer = isHomeRoute.value ? homeThreadComposerRef : threadComposerRef
+  const submitted = composer.value?.getDraftPayload()
+  if (!submitted) return
+  try {
+    await draftSubmissions.submit(contextId, () => submitThreadMessage(payload), () => {
+      if (composerDraftId.value === contextId && composer.value) composer.value.clearDraft()
+      else discardStoredDraft(contextId, submitted)
+    })
+  } catch (error) {
+    if (isActiveWriterError(error)) return
+    // Keep the composer payload intact on transport failures. The shared state
+    // already exposes the error; swallowing here prevents an unhandled Vue
+    // event rejection from becoming a page error.
+    desktopError.value = error instanceof Error ? error.message : t('Failed to send message')
+  }
+}
+
+async function submitThreadMessage(payload: ThreadSubmitPayload): Promise<boolean> {
+  const text = payload.text
+  if (isHomeRoute.value) {
+    return submitFirstMessageForNewThread(text, payload.imageUrls, payload.skills, payload.fileAttachments)
+  }
+  const threadId = selectedThreadId.value
+  if (!threadId) return false
+  if (!isSelectedThreadInProgress.value || payload.mode !== 'steer') scheduleMobileConversationJumpToLatest()
+  const queueInsertIndex = payload.mode === 'queue' ? editingQueueIndices.get(threadId) : undefined
+  const sent = await submitWithPermissions(runConfig => sendMessageToThread(
     threadId,
     text,
     payload.imageUrls,
@@ -1850,69 +2250,78 @@ function onSubmitThreadMessage(payload: ThreadSubmitPayload): void {
       mode: payload.mode,
       queueInsertIndex,
     },
-  )
+  ))
+  if (!sent) return false
+  clearUndoneTurns(threadId)
+  editingQueueIndices.delete(threadId)
+  return true
 }
 
-function onEditHistoryMessage(payload: { turnId: string; text: string }): void {
+function onEditHistoryMessage(payload: { messageId: string; turnId: string; draft: TurnDraft }): void {
   const threadId = selectedThreadId.value
-  const turnId = payload.turnId.trim()
-  const text = payload.text
-  const composer = threadComposerRef.value
-  if (isHomeRoute.value || !threadId || !turnId || !text.trim() || !composer) return
-
-  const currentEdit = editingHistoryMessageState.value
-  if (currentEdit?.threadId === threadId && currentEdit.turnId === turnId) return
-
-  if (!currentEdit && composer.hasUnsavedDraft()) {
-    const shouldReplace = window.confirm('Replace the current draft with this message for editing?')
-    if (!shouldReplace) return
-  }
-
-  editingQueuedMessageState.value = null
-  editingHistoryMessageState.value = {
-    threadId,
-    turnId,
-    previousDraft: currentEdit?.threadId === threadId
-      ? currentEdit.previousDraft
-      : composer.getDraftPayload(),
-  }
-  composer.hydrateDraft({
-    ...createEmptyComposerDraftPayload(),
-    text,
-  })
+  if (isHomeRoute.value || !threadId || !payload.turnId.trim() || historyEdit.value || draftSubmissions.isPending(threadId)) return
+  const message = filteredMessages.value.find((candidate) => candidate.role === 'user'
+    && candidate.id === payload.messageId && candidate.turnId === payload.turnId)
+  if (!message) return
+  historyEdits.value.set(threadId, { ...payload, reverted: false, sending: false })
 }
 
-function onCancelHistoryMessageEdit(): void {
-  const state = editingHistoryMessageState.value
-  if (!state || state.threadId !== selectedThreadId.value) return
+async function onEditQueuedMessage(messageId: string): Promise<void> {
+  const threadId = selectedThreadId.value
+  const composer = threadComposerRef.value
+  if (!composer || !threadId || selectedQueueBusy.value || draftSubmissions.isPending(threadId)) return
+  if (composer.hasUnsavedDraft() && !window.confirm(t('Replace the current draft with this message for editing?'))) return
 
-  editingHistoryMessageState.value = null
-  threadComposerRef.value?.hydrateDraft(state.previousDraft)
+  // An edit takes ownership only after the queue processor confirms it lost the race.
+  // The existing draft guard also detects typing, pastes and image changes while waiting.
+  const stop = watch(composerDraftId, () => draftSubmissions.noteEdit(threadId), { flush: 'sync' })
+  try {
+    await draftSubmissions.submit(threadId, async () => {
+      const removed = await removeQueuedMessage(messageId, threadId)
+      if (!removed) return false
+      deferredQueueEdits.value.set(threadId, [...(deferredQueueEdits.value.get(threadId) ?? []), removed])
+      return true
+    }, () => {
+      if (composerDraftId.value !== threadId || threadComposerRef.value !== composer || selectedThreadWriterLocked.value) return
+      const edit = deferredQueueEdits.value.get(threadId)?.find(item => item.message.id === messageId)
+      if (edit) restoreQueuedDraft(edit, true)
+    })
+  } finally {
+    stop()
+  }
 }
 
-function onEditQueuedMessage(messageId: string): void {
-  const queueIndex = selectedThreadQueuedMessages.value.findIndex((item) => item.id === messageId)
-  const message = queueIndex >= 0 ? selectedThreadQueuedMessages.value[queueIndex] : undefined
+function dismissQueuedDraft(edit: ThreadQueueRemoval): void {
+  const threadId = selectedThreadId.value
+  const remaining = deferredQueueEdits.value.get(threadId)?.filter(item => item.message.id !== edit.message.id)
+  if (remaining?.length) deferredQueueEdits.value.set(threadId, remaining)
+  else deferredQueueEdits.value.delete(threadId)
+}
+
+function restoreQueuedDraft(edit: ThreadQueueRemoval, confirmed = false): void {
   const composer = threadComposerRef.value
-  if (!message || !composer) return
-
-  if (composer.hasUnsavedDraft()) {
-    const shouldReplace = window.confirm('Replace the current draft with this queued message for editing?')
-    if (!shouldReplace) return
-  }
-
-  editingQueuedMessageState.value = selectedThreadId.value
-    ? { threadId: selectedThreadId.value, queueIndex }
-    : null
-  editingHistoryMessageState.value = null
+  const threadId = selectedThreadId.value
+  if (!composer || !deferredQueueEdits.value.get(threadId)?.includes(edit)) return
+  if (!confirmed && composer.hasUnsavedDraft() && !window.confirm(t('Replace the current draft with this message for editing?'))) return
+  const { message, index } = edit
+  editingQueueIndices.set(threadId, index)
   const payload: ComposerDraftPayload = {
     text: message.text,
     imageUrls: [...message.imageUrls],
     fileAttachments: message.fileAttachments.map((attachment) => ({ ...attachment })),
     skills: message.skills.map((skill) => ({ ...skill })),
   }
+  const queuedModel = availableModelOptions.value.find((model) => model.id === message.modelId && model.isSelectable)
+  if (queuedModel) {
+    onSelectModel(queuedModel.id)
+    if (message.reasoningEffort && queuedModel.reasoningEfforts.includes(message.reasoningEffort)) {
+      onSelectReasoningEffort(message.reasoningEffort)
+    }
+  }
+  restoreQueuedServiceTier(composerThreadContextId.value, message.serviceTier)
+  setSelectedCollaborationMode(message.collaborationMode)
   composer.hydrateDraft(payload)
-  removeQueuedMessage(messageId)
+  dismissQueuedDraft(edit)
 }
 
 
@@ -1935,6 +2344,10 @@ function scheduleMobileConversationJumpToLatest(): void {
 }
 
 function onSelectNewThreadFolder(cwd: string): void {
+  if (isHomeRoute.value && !newThreadCwd.value && cwd.trim()
+    && !draftSubmissions.isPending(composerDraftId.value) && !draftSubmissions.isPending(newThreadDraftId(cwd))) {
+    homeThreadComposerRef.value?.assignDraftToProject(cwd)
+  }
   newThreadCwd.value = cwd.trim()
   createFolderError.value = ''
 }
@@ -2044,8 +2457,8 @@ async function onSubmitProjectSetup(): Promise<void> {
         : await createProjectFromSetupModal()
     if (!normalizedPath) return
 
-    newThreadCwd.value = normalizedPath
-    pinProjectToTop(getProjectOrderNameForPath(normalizedPath))
+    onSelectNewThreadFolder(normalizedPath)
+    pinProjectToTop(normalizedPath)
     await loadWorkspaceRootOptionsState()
     await refreshDefaultProjectName()
     isProjectSetupModalOpen.value = false
@@ -2066,7 +2479,8 @@ function onProjectSetupInputKeydown(event: KeyboardEvent): void {
   void onSubmitProjectSetup()
 }
 
-async function onOpenExistingFolder(): Promise<void> {
+async function onOpenExistingFolder(fromComposer = false): Promise<void> {
+  existingFolderFromComposer = fromComposer
   const startPath = newThreadCwd.value.trim() || await resolveProjectBaseDirectory()
   if (!startPath) return
   isCreateFolderOpen.value = false
@@ -2158,11 +2572,14 @@ async function onConfirmExistingFolder(path = resolvedExistingFolderPath.value):
       return
     }
 
-    newThreadCwd.value = normalizedPath
-    pinProjectToTop(getProjectOrderNameForPath(normalizedPath))
+    if (existingFolderFromComposer) onSelectNewThreadFolder(normalizedPath)
+    else newThreadCwd.value = normalizedPath
+    pinProjectToTop(normalizedPath)
     await loadWorkspaceRootOptionsState()
     await refreshDefaultProjectName()
     onCloseExistingFolderPanel()
+    if (isMobile.value) setSidebarCollapsed(true)
+    if (!isHomeRoute.value) await router.push({ name: 'home' })
   } catch (error) {
     existingFolderError.value = error instanceof Error ? error.message : 'Failed to open the selected folder.'
   } finally {
@@ -2268,7 +2685,7 @@ async function applyLaunchProjectPathFromUrl(): Promise<boolean> {
     })
     if (!normalizedPath) return false
     newThreadCwd.value = normalizedPath
-    pinProjectToTop(getProjectOrderNameForPath(normalizedPath))
+    pinProjectToTop(normalizedPath)
     await router.replace({ name: 'home' })
     await loadWorkspaceRootOptionsState()
     const nextUrl = new URL(window.location.href)
@@ -2318,19 +2735,6 @@ function getProjectBaseDirectory(): string {
   return homeDirectory.value.trim()
 }
 
-async function loadWorkspaceRootOptionsState(): Promise<void> {
-  try {
-    const state = await getWorkspaceRootsState()
-    workspaceRootOptionsState.value = {
-      order: [...state.order],
-      labels: { ...state.labels },
-      projectOrder: [...state.projectOrder],
-    }
-  } catch {
-    workspaceRootOptionsState.value = { order: [], labels: {}, projectOrder: [] }
-  }
-}
-
 async function loadExistingFolderListing(path: string): Promise<void> {
   const requestId = ++existingFolderBrowseRequestId
   const normalizedRequestedPath = normalizePathForUi(path).trim()
@@ -2368,27 +2772,191 @@ function onSelectModel(modelId: string): void {
 }
 
 function onSelectReasoningEffort(effort: ReasoningEffort | ''): void {
-  setSelectedReasoningEffort(effort)
+  setSelectedReasoningEffort(effort, composerThreadContextId.value)
 }
 
 function onSelectSpeedMode(mode: SpeedMode): void {
-  void updateSelectedSpeedMode(mode)
+  void updateSelectedSpeedMode(mode, composerThreadContextId.value)
+}
+
+async function onComposerCommand(command: ComposerSlashCommand): Promise<void> {
+  const hasActiveThread = !isHomeRoute.value && Boolean(selectedThreadId.value.trim())
+  if (hasActiveThread && selectedThreadWriterLocked.value) return
+  if (command.requiresThread && !hasActiveThread) {
+    reportHistoryActionError(t('This command requires an open conversation.'))
+    return
+  }
+
+  switch (command.id) {
+    case 'rename':
+    case 'archive':
+    case 'delete': {
+      const threadId = selectedThreadId.value
+      if (!hasActiveThread) return
+      if (isSidebarCollapsed.value) setSidebarCollapsed(false)
+      await nextTick()
+      if (selectedThreadId.value !== threadId || isHomeRoute.value || selectedThreadWriterLocked.value) return
+      appSidebarRef.value?.openThreadActionDialog(command.id, threadId, selectedThread.value?.title || threadId)
+      return
+    }
+    case 'fork':
+      if (hasActiveThread) await onForkThread(selectedThreadId.value)
+      return
+    case 'goal': {
+      const contextId = composerDraftId.value
+      if ((!hasActiveThread && !isHomeRoute.value) || isGoalBusy.value || draftSubmissions.isPending(contextId)) return
+      const objective = command.goalObjective ?? ''
+      const validationError = goalObjectiveError(objective)
+      if (validationError) {
+        goalError.value = { contextId, message: t(validationError) }
+        return
+      }
+      if (hasActiveThread && !selectedThreadGoal.value) {
+        const ready = await runGoalAction(async () => {
+          if (await ensureThreadGoal(contextId) === undefined) throw new Error(t('Failed to load goal'))
+        })
+        if (!ready || contextId !== composerDraftId.value || selectedThreadWriterLocked.value) return
+        const currentDraft = threadComposerRef.value?.getDraftPayload()
+        const currentObjective = currentDraft?.goalMode === true
+          ? currentDraft.text.trim()
+          : parseGoalCommand(currentDraft?.text ?? '')?.objective
+        if (currentObjective !== objective) return
+      }
+      if (selectedCollaborationMode.value === 'plan') onSelectCollaborationMode('default')
+      if (!hasActiveThread || goalCommandAction(selectedThreadGoal.value, objective) !== 'replace') {
+        await submitComposerGoal(objective)
+        return
+      }
+      goalReplacement.value = objective
+      return
+    }
+    case 'persistent':
+      onSelectReasoningEffort('persistent')
+      return
+    case 'plan':
+      onSelectCollaborationMode(selectedCollaborationMode.value === 'plan' ? 'default' : 'plan')
+      return
+    case 'default':
+      onSelectCollaborationMode('default')
+      return
+    case 'fast':
+      onSelectSpeedMode(selectedSpeedMode.value === 'fast' ? 'standard' : 'fast')
+      return
+    case 'standard':
+      onSelectSpeedMode('standard')
+      return
+    case 'new': {
+      const cwd = composerCwd.value
+      onStartNewThreadFromToolbar()
+      newThreadCwd.value = cwd
+      return
+    }
+    case 'settings':
+      openSettingsSection()
+      return
+    case 'skills':
+      onNavigateSkills()
+      return
+    case 'mcp':
+      openSettingsSection('settings-mcp-section')
+      return
+    case 'automations':
+      if (!isHomeRoute.value && selectedThreadId.value && composerCwd.value) {
+        openAutomationsSettings({ scope: 'thread', threadId: selectedThreadId.value, cwd: composerCwd.value })
+      } else if (newThreadCwd.value.trim()) {
+        openAutomationsSettings({ scope: 'project', threadId: '', cwd: newThreadCwd.value.trim() })
+      } else {
+        openSettingsSection('settings-automations-section')
+      }
+      return
+    case 'undo': {
+      await undoLatestTurn()
+      return
+    }
+    case 'redo': {
+      await redoUndoneTurn()
+      return
+    }
+    case 'copy': {
+      const latestAssistantMessage = findFinalAssistantResponse(filteredMessages.value)
+      if (!latestAssistantMessage) {
+        reportHistoryActionError(t('There is no completed assistant response to copy.'))
+        return
+      }
+      try {
+        await navigator.clipboard.writeText(latestAssistantMessage.text)
+      } catch {
+        reportHistoryActionError(t('Clipboard access is unavailable'))
+      }
+      return
+    }
+    case 'export':
+      onExportChat()
+      return
+    case 'prompt':
+      if (isHomeRoute.value) {
+        homeThreadComposerRef.value?.openPromptPicker()
+      } else {
+        threadComposerRef.value?.openPromptPicker()
+      }
+      return
+    case 'compact': {
+      if (!hasActiveThread || isSelectedThreadInProgress.value) return
+      threadConversationRef.value?.jumpToLatest()
+      await compactSelectedThread()
+      return
+    }
+    case 'review': {
+      const threadId = selectedThreadId.value.trim()
+      if (isHomeRoute.value || !threadId || !composerCwd.value.trim()) return
+      isReviewPaneOpen.value = true
+      void startThreadReview(threadId, 'workspace', 'unstaged').catch((error: unknown) => {
+        if (lockThreadForActiveWriter(threadId, error)) return
+        desktopError.value = error instanceof Error ? error.message : t('Failed to start review')
+      })
+      return
+    }
+  }
 }
 
 function onInterruptTurn(): void {
   void interruptSelectedThreadTurn()
 }
 
+function onSelectModelFromError(): void {
+  if (isHomeRoute.value || selectedThreadWriterLocked.value) return
+  threadComposerRef.value?.openModelPicker()
+}
+
+function onRetryTurn(turnId?: string): void {
+  const threadId = selectedThreadId.value.trim()
+  const stableTurnId = turnId?.trim() ?? ''
+  if (!threadId || isHomeRoute.value || !stableTurnId || selectedThreadWriterLocked.value
+    || isSelectedThreadInProgress.value || isRollingBack.value || isHistoryActionInFlight.value
+    || draftSubmissions.isPending(threadId) || historyEdit.value) return
+
+  const failedUserMessage = failedPrompt.value
+  if (failedUserMessage?.turnId !== stableTurnId) return
+
+  onEditHistoryMessage({
+    messageId: failedUserMessage.id,
+    turnId: stableTurnId,
+    draft: draftFromUserMessage(failedUserMessage, composerCwd.value),
+  })
+}
+
 function onImplementPlan(payload: { turnId: string }): void {
-  if (isHomeRoute.value || !selectedThreadId.value) return
+  if (isHomeRoute.value || !selectedThreadId.value || selectedThreadWriterLocked.value || !permissionsReady.value) return
   setSelectedCollaborationMode('default')
   scheduleMobileConversationJumpToLatest()
-  void sendMessageToSelectedThread('Implement', [], [], 'steer', [], undefined, 'default')
+  void submitWithPermissions(runConfig => sendMessageToThread(selectedThreadId.value, 'Implement', [], [], [], runConfig)).catch(() => {
+    // The shared send path already reports the failure or locks the thread.
+  })
 }
 
 
 function onExportChat(): void {
-  if (isHomeRoute.value || isSkillsRoute.value || typeof document === 'undefined') return
+  if (route.name !== 'thread' || typeof document === 'undefined') return
   const thread = selectedThread.value
   if (!thread || filteredMessages.value.length === 0) return
   const exportedAt = new Date()
@@ -2405,11 +2973,6 @@ function onExportChat(): void {
   window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0)
 }
 
-function toggleAccountsSectionCollapsed(): void {
-  isAccountsSectionCollapsed.value = !isAccountsSectionCollapsed.value
-  saveAccountsSectionCollapsed(isAccountsSectionCollapsed.value)
-}
-
 function normalizeMessageType(rawType: string | undefined, role: string): string {
   const normalized = (rawType ?? '').trim()
   if (normalized.length > 0) {
@@ -2422,8 +2985,99 @@ function onSelectCollaborationMode(mode: 'default' | 'plan'): void {
   setSelectedCollaborationMode(mode)
 }
 
+function closeGoalEditor(): void {
+  goalReplacement.value = ''
+}
+
+async function runGoalAction(action: () => Promise<unknown>): Promise<boolean> {
+  const contextId = composerDraftId.value
+  if (!contextId || isGoalBusy.value || (!isHomeRoute.value && selectedThreadWriterLocked.value)) return false
+  busyGoalContexts.value.add(contextId)
+  goalError.value = null
+  try {
+    return await action() !== false
+  } catch (error) {
+    if (!isActiveWriterError(error)) {
+      const message = error instanceof Error ? t(error.message) : t('Failed to update goal')
+      goalError.value = { contextId, message }
+      if (composerDraftId.value === contextId) desktopError.value = message
+    }
+    return false
+  } finally {
+    busyGoalContexts.value.delete(contextId)
+  }
+}
+
+function onToggleThreadGoal(): void {
+  const goal = selectedThreadGoal.value
+  if (!goal) return
+  const status: ThreadGoalStatus = goal.status === 'active' ? 'paused' : 'active'
+  if (status === 'paused') void runGoalAction(() => updateThreadGoal(goal.threadId, { status }))
+  else void runGoalAction(() => activateThreadGoal(goal.threadId))
+}
+
+function activateThreadGoal(threadId: string, objective?: string, edit?: ThreadGoalEdit): Promise<boolean> {
+  return submitWithPermissions(async runConfig => {
+    await updateThreadGoal(threadId, { ...(objective ? { objective } : {}), status: 'active' }, runConfig, edit)
+    return true
+  })
+}
+
+async function onResumeThreadGoalBudget(tokenBudget: number | null, saved: () => void, expected: ThreadGoal): Promise<void> {
+  const contextId = composerThreadContextId.value
+  if (contextId !== expected.threadId || isRollingBack.value || isContinuingInterruptedTurn.value) return
+  const success = await runGoalAction(async () => {
+    const goal = selectedThreadGoal.value
+    if (!goal || goal.threadId !== expected.threadId || goal.createdAt !== expected.createdAt
+      || goal.objective !== expected.objective || goal.tokenBudget !== expected.tokenBudget || goal.status !== 'budgetLimited') {
+      throw new Error('The goal has changed. Reopen the editor to review it.')
+    }
+    return updateThreadGoal(contextId, { status: 'active', tokenBudget }, undefined, { expected })
+  })
+  if (success && composerThreadContextId.value === contextId) saved()
+}
+
+function onClearThreadGoal(): void {
+  const threadId = selectedThreadId.value.trim()
+  if (!threadId) return
+  void runGoalAction(() => clearThreadGoalForThread(threadId))
+}
+
+async function submitComposerGoal(objective: string, edit: ThreadGoalEdit = { expected: selectedThreadGoal.value }): Promise<boolean> {
+  const contextId = composerDraftId.value
+  const home = isHomeRoute.value
+  const composer = home ? homeThreadComposerRef : threadComposerRef
+  const submitted = composer.value?.getDraftPayload()
+  if (!submitted) return false
+  const fromCommand = parseGoalCommand(submitted.text)?.objective === objective
+  const useDraft = fromCommand || submitted.goalMode === true || !submitted.text.trim()
+  const send = async () => {
+    if (!home) return submitWithPermissions(async runConfig => {
+      await submitGoalCommand(contextId, objective, { ...edit, appendTranscriptItem: true }, runConfig)
+      return true
+    })
+    const goalDraft = useDraft ? submitted : createEmptyComposerDraftPayload()
+    return submitFirstMessageForNewThread(objective, goalDraft.imageUrls, goalDraft.skills, goalDraft.fileAttachments, goalDraft)
+  }
+  return runGoalAction(() => draftSubmissions.submit(contextId, send, () => {
+    if (!useDraft) return
+    if (composerDraftId.value === contextId && composer.value) composer.value.clearDraft(!home)
+    else discardStoredDraft(contextId, submitted, !home)
+  }))
+}
+
+async function onEditThreadGoal(objective: string, saved: () => void, edit: ThreadGoalEdit): Promise<void> {
+  const contextId = composerThreadContextId.value
+  const success = goalReplacement.value
+    ? await submitComposerGoal(objective, edit)
+    : await runGoalAction(() => activateThreadGoal(contextId, objective, edit))
+  if (success && composerThreadContextId.value === contextId) saved()
+}
+
 async function initialize(): Promise<void> {
   await router.isReady()
+  const startupRoute = route.fullPath
+  const savedChat = restoreLastChat.value && isHomeRoute.value ? loadLastChatId() : ''
 
   if (route.name === 'thread' && routeThreadId.value) {
     primeSelectedThread(routeThreadId.value)
@@ -2433,15 +3087,28 @@ async function initialize(): Promise<void> {
     includeSelectedThreadMessages: route.name === 'thread',
   })
   void loadAccountsState({ silent: true })
-  await applyLaunchProjectPathFromUrl()
+  const launchedProject = await applyLaunchProjectPathFromUrl()
+  const canRestore = () => route.fullPath === startupRoute && !newThreadCwd.value && restoreLastChat.value
+  if (!launchedProject && savedChat && canRestore() && await ensureThreadSummaryLoaded(savedChat) && canRestore()) {
+    await router.replace({ name: 'thread', params: { threadId: savedChat } })
+  }
   hasInitialized.value = true
   await syncThreadSelectionWithRoute()
-  startPolling()
+  if (selectedThreadId.value) void continueActiveGoalOnOpen(selectedThreadId.value)
 }
 
 function threadExistsInSidebar(threadId: string): boolean {
   if (!threadId) return false
   return projectGroups.value.some((group) => group.threads.some((thread) => thread.id === threadId))
+}
+
+watch([hasInitialized, routeThreadId, selectedThreadId], ([initialized, routeId, threadId]) => {
+  if (initialized && threadId && routeId === threadId && threadExistsInSidebar(threadId)) saveLastChatId(threadId)
+}, { flush: 'post' })
+
+function retryThreadRoute(): void {
+  unavailableThreadId.value = ''
+  void syncThreadSelectionWithRoute()
 }
 
 async function syncThreadSelectionWithRoute(): Promise<void> {
@@ -2455,7 +3122,8 @@ async function syncThreadSelectionWithRoute(): Promise<void> {
     do {
       hasPendingRouteSync = false
 
-      if (route.name === 'home' || route.name === 'skills') {
+      if (isHomeRoute.value || isDirectoryRoute.value) {
+        unavailableThreadId.value = ''
         if (selectedThreadId.value !== '') {
           await selectThread('')
         }
@@ -2466,15 +3134,24 @@ async function syncThreadSelectionWithRoute(): Promise<void> {
         const threadId = routeThreadId.value
         if (!threadId) continue
 
+        // Canonicalize bookmarked child URLs and search results. A child
+        // doesn't have to be listed, and we never select it as the writer.
+        if (!parentOfThread(threadId) && !threadExistsInSidebar(threadId) && unavailableThreadId.value !== threadId) {
+          await ensureThreadSummaryLoaded(threadId)
+          if (threadId !== routeThreadId.value) continue
+        }
+        const parent = parentOfThread(threadId)
+        if (parent && parent !== route.query.agent) {
+          await router.replace({ name: 'thread', params: { threadId: parent }, query: { agent: route.query.agent || threadId } })
+          hasPendingRouteSync = true
+          continue
+        }
+        if (!threadExistsInSidebar(threadId)) {
+          unavailableThreadId.value = threadId
+          continue
+        }
+        unavailableThreadId.value = ''
         if (selectedThreadId.value !== threadId) {
-          if (!threadExistsInSidebar(threadId)) {
-            if (selectedThreadId.value) {
-              await router.replace({ name: 'thread', params: { threadId: selectedThreadId.value } })
-            } else {
-              await router.replace({ name: 'home' })
-            }
-            continue
-          }
           await selectThread(threadId)
         } else {
           void ensureThreadMessagesLoaded(threadId, { silent: true })
@@ -2488,13 +3165,7 @@ async function syncThreadSelectionWithRoute(): Promise<void> {
 }
 
 watch(
-  () =>
-    [
-      route.name,
-      routeThreadId.value,
-      isLoadingThreads.value,
-      selectedThreadId.value,
-    ] as const,
+  [() => route.name, routeThreadId],
   async () => {
     if (!hasInitialized.value) return
     await syncThreadSelectionWithRoute()
@@ -2511,21 +3182,14 @@ watch(
 )
 
 watch(
-  () => selectedThreadId.value,
-  async (threadId) => {
-    if (!hasInitialized.value) return
-    if (isRouteSyncInProgress.value) return
-    if (isHomeRoute.value || isSkillsRoute.value) return
-
-    if (!threadId) {
-      if (route.name !== 'home') {
-        await router.replace({ name: 'home' })
-      }
-      return
+  selectedThreadId,
+  async (threadId, previousThreadId) => {
+    if (route.name !== 'thread') return
+    if (routeThreadId.value !== threadId && routeThreadId.value !== previousThreadId) return
+    if (threadId && hasInitialized.value) void continueActiveGoalOnOpen(threadId)
+    if (routeThreadId.value === previousThreadId) {
+      await router.replace(threadId ? { name: 'thread', params: { threadId } } : { name: 'home' })
     }
-
-    if (route.name === 'thread' && routeThreadId.value === threadId) return
-    await router.replace({ name: 'thread', params: { threadId } })
   },
 )
 
@@ -2596,21 +3260,8 @@ watch(
 watch(
   () => newThreadRuntime.value,
   (runtime) => {
-    if (runtime === 'local') {
-      worktreeInitStatus.value = { phase: 'idle', title: '', message: '' }
-      const current = newThreadCwd.value.trim()
-      if (current && isWorktreePath(current)) {
-        const fallbackProjectName = selectedThread.value?.projectName ?? getPathLeafName(current)
-        const localCwd = resolvePreferredLocalCwd(fallbackProjectName, '')
-        if (localCwd) {
-          newThreadCwd.value = localCwd
-        }
-      }
-      return
-    }
-    if (isNewThreadCwdGitRepo.value) {
-      void loadWorktreeBranches(newThreadCwd.value)
-    }
+    if (runtime !== 'local') return
+    worktreeInitStatus.value = { phase: 'idle', title: '', message: '' }
   },
 )
 
@@ -2625,6 +3276,10 @@ watch(
     }
   },
 )
+
+watch(selectedThreadWriterLocked, (locked) => {
+  if (locked) isReviewPaneOpen.value = false
+})
 
 watch(
   () => selectedThreadId.value,
@@ -2652,7 +3307,7 @@ watch(
     if (typeof document === 'undefined') return
     const isPwaWindow = typeof window !== 'undefined' && typeof navigator !== 'undefined'
       && isPwaDisplayMode(window, navigator)
-    document.title = isPwaWindow ? 'CodeS' : value
+    document.title = isPwaWindow ? 'CodeS Plus' : value
   },
   { immediate: true },
 )
@@ -2669,11 +3324,16 @@ async function submitFirstMessageForNewThread(
   imageUrls: string[] = [],
   skills: Array<{ name: string; path: string }> = [],
   fileAttachments: Array<{ label: string; path: string; fsPath: string }> = [],
-): Promise<void> {
-  const routeFullPathAtSubmit = route.fullPath
+  goalDraft?: ComposerDraftPayload,
+): Promise<boolean> {
+  if (!permissionsReady.value) return false
+  // Different projects share the home URL. A late send must not navigate
+  // away from a new draft, even if the user has since switched back.
+  const revision = homeDraftRevision
   const runConfig = captureNewThreadSendOptions()
   try {
     worktreeInitStatus.value = { phase: 'idle', title: '', message: '' }
+    // Generated workspaces belong to this request, not the open composer.
     let targetCwd = newThreadCwd.value
     if (newThreadRuntime.value === 'worktree') {
       worktreeInitStatus.value = {
@@ -2682,29 +3342,49 @@ async function submitFirstMessageForNewThread(
         message: t('Creating a worktree and running setup.'),
       }
       try {
-        const created = await createWorktree(newThreadCwd.value, newWorktreeBaseBranch.value)
+        const created = await createWorktree(targetCwd, newWorktreeBaseBranch.value)
         targetCwd = created.cwd
-        newThreadCwd.value = created.cwd
-        worktreeInitStatus.value = { phase: 'idle', title: '', message: '' }
+        if (homeDraftRevision === revision) worktreeInitStatus.value = { phase: 'idle', title: '', message: '' }
       } catch {
-        worktreeInitStatus.value = {
+        if (homeDraftRevision === revision) worktreeInitStatus.value = {
           phase: 'error',
           title: t('Worktree setup failed'),
           message: t('Unable to create worktree. Try again or switch to Local project.'),
         }
-        return
+        return false
       }
     } else if (!targetCwd.trim()) {
       const directory = await createProjectlessThreadDirectory(text)
       targetCwd = directory.cwd
-      newThreadCwd.value = directory.cwd
     }
-    const threadId = await sendMessageToNewThread(text, targetCwd, imageUrls, skills, fileAttachments, runConfig)
-    if (!threadId || route.fullPath !== routeFullPathAtSubmit) return
+    const threadId = await sendMessageToNewThread(text, targetCwd, imageUrls, skills, fileAttachments,
+      goalDraft ? { ...runConfig, goalObjective: text, collaborationMode: 'default' } : runConfig)
+    if (!threadId) return false
+    pendingPermissions.consume(runConfig.permissionOverrides)
+    if (homeDraftRevision !== revision) return true
     await router.replace({ name: 'thread', params: { threadId } })
     scheduleMobileConversationJumpToLatest()
-  } catch {
+    return true
+  } catch (error) {
+    if (goalDraft && error instanceof ThreadGoalSubmissionError) {
+      // The first turn was accepted; only saving its goal failed.
+      pendingPermissions.consume(runConfig.permissionOverrides)
+      const { threadId, message } = error
+      const retryText = goalDraft.goalMode || parseGoalCommand(goalDraft.text)?.objective === text ? goalDraft.text : '/goal ' + text
+      persistDraftForThread(threadId, {
+        text: retryText,
+        goalMode: goalDraft.goalMode === true,
+        imageUrls: [],
+        fileAttachments: [],
+        skills: [],
+      })
+      goalError.value = { contextId: threadId, message }
+      if (homeDraftRevision === revision) await router.replace({ name: 'thread', params: { threadId } })
+      return true
+    }
+    if (goalDraft) throw error
     // Error is already reflected in state.
+    return false
   }
 }
 
@@ -2777,10 +3457,6 @@ async function loadWorktreeBranches(sourceCwd: string): Promise<void> {
   @apply flex min-h-0 min-w-0 flex-1 overflow-hidden;
 }
 
-.content-workspace.is-inspector-open {
-  @apply gap-0;
-}
-
 .sidebar-thread-controls-header-host {
   @apply ml-1;
 }
@@ -2812,7 +3488,7 @@ async function loadWorktreeBranches(sourceCwd: string): Promise<void> {
 }
 
 .content-root.is-virtual-keyboard-open .composer-with-queue {
-  gap: 0.375rem;
+  --composer-stack-gap: 0.375rem;
   padding-bottom: max(0.25rem, env(safe-area-inset-bottom));
 }
 
@@ -2826,12 +3502,47 @@ async function loadWorktreeBranches(sourceCwd: string): Promise<void> {
   @apply m-0 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-zinc-700;
 }
 
+.thread-unavailable {
+  @apply m-auto flex items-center gap-3 text-sm;
+  color: var(--codex-muted-text);
+}
+.thread-unavailable button { color: var(--codex-text); text-decoration: underline; }
+
+.conversation-action-toast {
+  @apply fixed bottom-5 left-1/2 z-[70] flex -translate-x-1/2 items-center gap-3 rounded-xl border px-3 py-2 text-sm shadow-lg;
+  border-color: var(--codex-border-heavy);
+  background: var(--codex-surface);
+  color: var(--codex-text);
+}
+
+.conversation-action-toast button {
+  @apply rounded-md px-2 py-1 text-sm font-medium;
+  color: var(--codex-primary);
+}
+
+.conversation-action-toast button:hover {
+  background: var(--codex-control-hover);
+}
+
 .content-grid {
   @apply flex-1 min-h-0 flex flex-col gap-3;
 }
 
 .content-grid-home {
-  @apply overflow-y-auto;
+  @apply gap-0;
+  container-type: inline-size;
+}
+
+.home-header {
+  padding-right: 12px;
+}
+
+.home-header :deep(.content-title) {
+  display: none;
+}
+
+.home-header .content-header-inspector-toggle-icon {
+  transform: scaleX(-1);
 }
 
 .content-thread {
@@ -2839,7 +3550,52 @@ async function loadWorktreeBranches(sourceCwd: string): Promise<void> {
 }
 
 .composer-with-queue {
-  @apply w-full shrink-0 px-2 sm:px-6 flex flex-col gap-2;
+  @apply w-full shrink-0 px-2 sm:px-6 flex flex-col;
+  --composer-stack-gap: 0.5rem;
+  --composer-rail-inset: 13px;
+  --composer-rail-width: calc(min(var(--chat-column-max, 48rem), 100%) - 2 * var(--composer-rail-inset));
+  --composer-rail-overlap: calc(var(--codex-radius-2xl) + var(--codex-spacing));
+  gap: var(--composer-stack-gap);
+}
+
+.composer-with-queue :deep(.persistent-turn-status-pill) {
+  margin-bottom: 0;
+}
+
+.composer-with-queue :deep(.thread-goal-error) {
+  order: -1;
+}
+
+.composer-with-queue :deep(.queued-messages:has(~ .thread-goal-row)) {
+  --queue-overlap: 0px;
+}
+
+.composer-with-queue :deep(.queued-messages ~ .thread-goal-row) {
+  border-radius: 0;
+  border-top: 1px solid var(--codex-border);
+}
+
+.composer-with-queue :deep(:is(.thread-goal-row, .queued-messages) ~ .thread-pending-request),
+.composer-with-queue :deep(:is(.thread-goal-row, .queued-messages) ~ .history-edit-composer-stack) {
+  position: relative;
+}
+
+.thread-writer-lock {
+  @apply mx-auto flex w-full max-w-[min(var(--chat-column-max,72rem),100%)] items-center justify-center gap-2 px-2 py-2 text-sm;
+  color: var(--codex-muted-text);
+}
+
+.thread-writer-lock svg {
+  @apply size-4 shrink-0;
+}
+
+.thread-writer-lock button {
+  @apply shrink-0 rounded-lg px-2 py-1 font-medium disabled:opacity-50;
+  color: var(--codex-text);
+}
+
+.thread-writer-lock button:hover:not(:disabled) {
+  background: var(--codex-control-hover);
 }
 
 .history-edit-composer-stack {
@@ -2848,22 +3604,6 @@ async function loadWorktreeBranches(sourceCwd: string): Promise<void> {
 
 .history-edit-composer-stack :deep(.thread-composer) {
   @apply max-w-none;
-}
-
-.history-edit-banner {
-  @apply flex w-full items-center justify-between gap-3 rounded-t-2xl border-x border-t border-zinc-300 bg-zinc-50/90 px-3 py-2 text-sm text-zinc-700;
-}
-
-.history-edit-banner-text {
-  @apply min-w-0 truncate font-medium;
-}
-
-.history-edit-banner-cancel {
-  @apply inline-flex shrink-0 items-center gap-1.5 rounded-md border border-zinc-300 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 transition hover:bg-zinc-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-300;
-}
-
-.history-edit-banner-cancel-icon {
-  @apply h-3.5 w-3.5;
 }
 
 .composer-runtime-error {
@@ -2906,35 +3646,113 @@ async function loadWorktreeBranches(sourceCwd: string): Promise<void> {
 }
 
 .new-thread-empty {
-  @apply flex-1 min-h-0 flex flex-col items-center justify-center gap-0.5 px-3 sm:px-6;
+  @apply flex min-h-0 flex-1 flex-col items-center justify-center gap-6 overflow-hidden px-3 text-center;
+  container-type: size;
+  padding-bottom: min(38px, 5svh);
+}
+
+.new-thread-logo {
+  @apply size-[60px] shrink-0 opacity-30 transition-opacity hover:opacity-40;
 }
 
 .new-thread-hero {
-  @apply m-0 text-2xl sm:text-[2.5rem] font-normal leading-[1.05] text-zinc-900;
+  @apply m-0 font-normal;
+  color: var(--codex-text);
+  font-size: 28px;
+  line-height: 1.2;
 }
 
-.new-thread-folder-dropdown {
-  @apply text-2xl sm:text-[2.5rem] text-zinc-500;
+.new-thread-workspace {
+  @apply mx-auto flex min-w-0 items-center gap-3;
+  width: calc(min(768px, 100%) - 2 * var(--composer-rail-inset));
+  padding: 7px 8px calc(7px + var(--composer-rail-overlap));
+  margin-bottom: calc(-1 * (var(--composer-rail-overlap) + var(--composer-stack-gap)));
+  border-radius: var(--codex-radius-2xl) var(--codex-radius-2xl) 0 0;
+  background-color: var(--codex-subtle-surface);
 }
 
-.new-thread-folder-dropdown :deep(.composer-dropdown-trigger) {
-  @apply h-auto p-0 text-2xl sm:text-[2.5rem] leading-[1.05];
+.new-thread-workspace :deep(.runtime-local),
+.new-thread-workspace :deep(.composer-dropdown-trigger) {
+  @apply inline-flex h-7 min-w-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-0;
+  color: var(--codex-text);
+  font-size: var(--codex-ui-font-size);
 }
 
-.new-thread-folder-dropdown :deep(.composer-dropdown-value) {
-  @apply leading-[1.05];
+.new-thread-workspace :deep(.runtime-local),
+.new-thread-workspace :deep(.new-thread-runtime-dropdown) {
+  @apply shrink-0;
 }
 
-.new-thread-folder-dropdown :deep(.composer-dropdown-chevron) {
-  @apply h-4 w-4 sm:h-5 sm:w-5 mt-0;
+.new-thread-workspace :deep(.runtime-local svg),
+.new-thread-workspace :deep(.composer-dropdown-prefix-icon) {
+  @apply size-4 shrink-0;
+  color: inherit;
 }
 
-.new-thread-folder-selected {
-  @apply mt-2 mb-0 max-w-3xl text-center text-xs text-zinc-500 break-all;
+.new-thread-workspace :deep(.composer-dropdown-value) {
+  padding-bottom: 0;
+}
+
+.new-thread-workspace :deep(.composer-dropdown-chevron) {
+  display: none;
+}
+
+.new-thread-workspace .is-empty :deep(.composer-dropdown-trigger) {
+  color: color-mix(in srgb, var(--codex-text) 55%, transparent);
+}
+
+.new-thread-workspace :deep(.composer-dropdown-trigger:is(:hover, :focus-visible):enabled) {
+  background-color: var(--codex-control-hover);
+  color: var(--codex-text);
+}
+
+.new-thread-branch-dropdown {
+  @apply ml-auto;
+  max-width: 45%;
 }
 
 .new-thread-folder-actions {
-  @apply mt-3 flex w-full max-w-3xl flex-wrap items-center justify-center gap-2;
+  @apply mt-1 flex flex-col border-t pt-1;
+  border-color: var(--codex-border);
+}
+
+.new-thread-folder-actions button {
+  @apply flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm;
+  color: var(--codex-text);
+}
+
+.new-thread-folder-actions button:is(:hover, :focus-visible) {
+  background-color: var(--codex-control-hover);
+}
+
+.new-thread-folder-actions svg {
+  @apply size-4 shrink-0;
+}
+
+@container (max-width: 480px) {
+  .new-thread-workspace {
+    @apply gap-1;
+  }
+
+  .new-thread-workspace:has(.new-thread-branch-dropdown) :deep(.new-thread-runtime-dropdown .composer-dropdown-value) {
+    display: none;
+  }
+
+  .new-thread-hero {
+    font-size: 24px;
+  }
+}
+
+@container (max-height: 128px) {
+  .new-thread-logo {
+    display: none;
+  }
+}
+
+@container (max-height: 36px) {
+  .new-thread-hero {
+    display: none;
+  }
 }
 
 .new-thread-launch-card {
@@ -3284,32 +4102,8 @@ async function loadWorktreeBranches(sourceCwd: string): Promise<void> {
   background-color: var(--codex-control-hover);
 }
 
-.new-thread-runtime-dropdown {
-  @apply mt-3;
-}
-
-.new-thread-branch-select {
-  @apply mt-3 w-full max-w-3xl;
-}
-
-.new-thread-branch-select-label {
-  @apply m-0 mb-1 text-xs font-medium uppercase tracking-wide text-zinc-500;
-}
-
-.new-thread-branch-dropdown :deep(.composer-dropdown-trigger) {
-  @apply h-9 rounded-xl border border-zinc-200 bg-white px-3 text-sm text-zinc-700;
-}
-
-.new-thread-branch-select-help {
-  @apply mt-1 mb-0 text-xs text-zinc-500;
-}
-
-.new-thread-runtime-help {
-  @apply mt-2 mb-0 max-w-3xl text-center text-xs text-zinc-500;
-}
-
 .worktree-init-status {
-  @apply mt-3 flex w-full max-w-xl flex-col gap-1 rounded-xl border px-3 py-2 text-sm;
+  @apply mx-auto flex w-full max-w-3xl flex-col gap-1 rounded-xl border px-3 py-2 text-sm;
 }
 
 .worktree-init-status.is-running {

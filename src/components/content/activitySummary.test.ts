@@ -1,0 +1,136 @@
+import { describe, expect, it } from 'vitest'
+import type { CommandExecutionData, UiCommandAction, UiMessage } from '../../types/codex'
+import { activitySummary, displayCommand } from './activitySummary'
+
+const t = (text: string, values?: Record<string, string | number>) => text.replace(/\{(\w+)\}/gu, (_, key) => String(values?.[key]))
+
+function command(command: string, options: Partial<CommandExecutionData> = {}): UiMessage {
+  return {
+    id: command,
+    role: 'system',
+    text: command,
+    messageType: 'commandExecution',
+    commandExecution: { command, cwd: '/app', status: 'completed', aggregatedOutput: '', exitCode: 0, ...options },
+  }
+}
+
+describe('activitySummary', () => {
+  it('counts unique paths and repeated operations, even when the server batches actions into a call', () => {
+    const reads = Array.from({ length: 10 }, (_, i): UiCommandAction => ({
+      type: 'read', command: 'cat', name: 'index.ts', path: 'src/' + i + '/index.ts',
+    }))
+    const messages = [
+      command('git status', { actions: [
+        { type: 'listFiles', command: 'ls' },
+        ...reads,
+        { type: 'read', command: 'cat', path: '/app/src/./2/index.ts' },
+        { type: 'search', command: 'rg foo', query: 'foo' },
+        { type: 'listFiles', command: 'ls' },
+      ] }),
+      command('rg foo'),
+      command('grep foo src'),
+    ]
+    expect(activitySummary(messages, false, 'en', t)).toEqual({
+      label: 'Read 10 files, searched files 3 times, listed files 2 times', icon: 'read',
+    })
+  })
+
+  it('infers common operations in older snapshots without losing unrelated commands', () => {
+    const messages = [
+      command("/bin/zsh -lc 'cat README.md'"),
+      command('head -n 30 ./README.md'),
+      command('sed -n "5,10p;20p" "src/long name.ts" | head -2'),
+      command('rg -n "alpha|beta" src'),
+      command('rg --files src | head -5', { actions: [{ type: 'unknown', command: 'rg --files src' }] }),
+      command('git status --short'),
+      command('pnpm run build'),
+    ]
+    expect(activitySummary(messages, false, 'en', t).label).toBe(
+      'Read 2 files, searched files once, listed files once, ran 2 commands',
+    )
+  })
+
+  it('does not invent file counts for unresolved patterns or treat in-place changes as reads', () => {
+    const messages = [command('cat src/*.ts'), command("sed -i 's/debug/info/g' src/log.ts")]
+    expect(activitySummary(messages, false, 'en', t).label).toBe('Read files, ran a command')
+  })
+
+  it('uses the newest running operation only for the active group', () => {
+    const messages = [
+      command('pnpm run build', { status: 'inProgress' }),
+      command('rg TODO', { status: 'inProgress' }),
+      command('cat README.md'),
+    ]
+    expect(activitySummary(messages, true, 'en', t)).toEqual({ label: 'Searching files', icon: 'search' })
+    expect(activitySummary(messages, false, 'en', t).label).toBe('Read a file, searched files once, ran a command')
+  })
+
+  it('shows the active action, not the raw shell wrapper, output or MCP arguments', () => {
+    const read = command('cat src/app.ts', {
+      status: 'inProgress',
+      actions: [{ type: 'read', name: 'app.ts', command: 'cat src/app.ts' }],
+    })
+    const shell = command("/bin/zsh -lc 'pnpm build'", { status: 'inProgress' })
+    const mcp: UiMessage = {
+      id: 'mcp', role: 'system', text: '', messageType: 'mcpToolCall',
+      toolCall: { kind: 'mcp', name: 'docs · find', status: 'inProgress', detail: 'Input: {}', output: 'log' },
+    }
+    expect(activitySummary([read], true, 'en', t).label).toBe('Reading app.ts')
+    expect(activitySummary([shell], true, 'en', t).label).toBe('Running pnpm build')
+    expect(activitySummary([mcp], true, 'en', t).label).toBe('Calling docs · find')
+    mcp.toolCall!.progress = ['Loading documents', 'Checking page 2']
+    expect(activitySummary([mcp], true, 'en', t).label).toBe('Checking page 2')
+  })
+
+  it('counts files changed per distinct path and views per image', () => {
+    const file: UiMessage = {
+      id: 'edit', role: 'system', text: '', messageType: 'fileChange', fileChangeStatus: 'completed',
+      fileChanges: ['src/App.vue', 'src/index.ts', './src/App.vue'].map((path) => ({
+        path, operation: 'update', diff: '', addedLineCount: 1, removedLineCount: 0,
+      })),
+    }
+    const image: UiMessage = { id: 'image', role: 'assistant', text: '', messageType: 'imageView', images: ['/image.png'] }
+    expect(activitySummary([image], false, 'en', t)).toEqual({ label: 'Viewed an image', icon: 'image' })
+    expect(activitySummary([command('cat index.ts'), file], false, 'en', t)).toEqual({
+      label: 'Edited 2 files, read a file', icon: 'edit',
+    })
+  })
+
+  it('counts only applied paths and reports each unsuccessful patch once', () => {
+    const file: UiMessage = {
+      id: 'edit', role: 'system', text: '', messageType: 'fileChange', fileChangeStatus: 'completed',
+      fileChanges: [{ path: 'one.ts', operation: 'add', diff: 'one', addedLineCount: 1, removedLineCount: 0 }],
+    }
+    const failed: UiMessage = {
+      ...file, id: 'failed', fileChangeStatus: 'failed',
+      fileChanges: ['two.ts', 'three.ts'].map(path => ({ ...file.fileChanges![0], path })),
+    }
+    const declined: UiMessage = { ...file, id: 'declined', fileChangeStatus: 'declined', fileChanges: [] }
+    const running: UiMessage = { ...file, id: 'pending', fileChangeStatus: 'inProgress' }
+    expect(activitySummary([file, failed, declined], false, 'en', t).label).toBe('Edited a file, file edit failed, file edit declined')
+    expect(activitySummary([declined, running], false, 'en', t).label).toBe('File edit declined, editing files')
+    expect(activitySummary([failed, running], true, 'en', t).label).toBe('Editing one.ts')
+  })
+
+  it('separates Chinese units and keeps a leading search capitalized in English', () => {
+    const messages = [command('rg foo'), command('ls')]
+    const translations: Record<string, string> = {
+      'Searched files once': '搜索了 1 次文件',
+      'Listed files once': '列出了 1 次文件',
+    }
+    expect(activitySummary(messages, false, 'zh-CN', (s) => translations[s]).label).toBe('搜索了 1 次文件，列出了 1 次文件')
+    expect(activitySummary(messages, false, 'en', t)).toEqual({
+      label: 'Searched files once, listed files once', icon: 'search',
+    })
+  })
+})
+
+describe('displayCommand', () => {
+  it('removes -c shell wrappers, preserving inner quotes, patterns, and non-shell invocations', () => {
+    expect(displayCommand("/bin/zsh -lc 'sed -n \"1,20p\" src/App.vue'")).toBe('sed -n "1,20p" src/App.vue')
+    expect(displayCommand('/bin/bash -c "ls -la"')).toBe('ls -la')
+    expect(displayCommand("sh -c 'rg \\x61'")).toBe('rg \\x61')
+    expect(displayCommand('/usr/bin/env /usr/bin/bash -lc "git status --short"')).toBe('git status --short')
+    expect(displayCommand('sh -x build.sh')).toBe('sh -x build.sh')
+  })
+})

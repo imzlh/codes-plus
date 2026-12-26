@@ -3,7 +3,9 @@
     <button
       class="composer-dropdown-trigger"
       type="button"
-      :title="triggerAccessibleLabel"
+      :aria-expanded="isOpen"
+      aria-haspopup="dialog"
+      :data-tooltip="isOpen ? undefined : triggerAccessibleLabel"
       :aria-label="triggerAccessibleLabel"
       :disabled="disabled"
       @click="onToggle"
@@ -13,16 +15,19 @@
       <IconCodexChevron class="composer-dropdown-chevron" />
     </button>
 
-    <Teleport to="body">
+    <OverlayTransition kind="menu">
       <div
         v-if="isOpen"
         ref="menuRef"
+        role="dialog"
+        :aria-label="placeholder || triggerAccessibleLabel"
         class="composer-dropdown-menu-wrap"
         :class="{
           'composer-dropdown-menu-wrap-up': openDirection === 'up',
           'composer-dropdown-menu-wrap-down': openDirection === 'down',
         }"
         :style="menuStyle"
+        @keydown="onMenuKeydown"
       >
         <div class="composer-dropdown-menu">
           <div v-if="enableSearch" class="composer-dropdown-search-wrap">
@@ -32,35 +37,40 @@
               class="composer-dropdown-search-input"
               type="text"
               :placeholder="searchPlaceholderText"
-              @keydown="onSearchInputKeydown"
+              :aria-label="searchPlaceholderText"
             />
           </div>
 
-          <ul class="composer-dropdown-options" role="listbox">
+          <ul class="composer-dropdown-options" role="listbox" :aria-label="placeholder || triggerAccessibleLabel">
             <li v-for="option in filteredOptions" :key="option.value">
               <button
                 class="composer-dropdown-option"
                 :class="{ 'is-selected': option.value === modelValue }"
+                :aria-selected="option.value === modelValue"
+                role="option"
+                :data-tooltip="option.value || option.label"
                 type="button"
                 @click="onSelect(option.value)"
               >
-                {{ option.label }}
+                <span class="truncate">{{ option.label }}</span>
+                <IconCodexCheckMd v-if="option.value === modelValue" class="ml-auto size-4 shrink-0" />
               </button>
             </li>
-            <li v-if="filteredOptions.length === 0" class="composer-dropdown-empty">
+            <li v-if="filteredOptions.length === 0 && (searchQuery.trim() || !$slots.actions)" class="composer-dropdown-empty">
               {{ emptyText }}
             </li>
           </ul>
-
+          <slot name="actions" :close="closeMenu" />
         </div>
       </div>
-    </Teleport>
+    </OverlayTransition>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
-import { IconCodexChevron } from '../icons/codex'
+import OverlayTransition from '../ui/OverlayTransition.vue'
+import { IconCodexCheckMd, IconCodexChevron } from '../icons/codex'
 import { isImeComposingKeydown } from '../../utils/keyboard'
 
 type DropdownOption = {
@@ -119,33 +129,48 @@ function onToggle(): void {
     searchQuery.value = ''
     nextTick(() => {
       nextTick(updateMenuPosition)
-      if (enableSearch.value) searchInputRef.value?.focus()
+      const menu = menuRef.value
+      const target = searchInputRef.value ?? menu?.querySelector<HTMLButtonElement>('.is-selected, button')
+      target?.focus({ preventScroll: true })
     })
   }
 }
 
 function onSelect(value: string): void {
   emit('update:modelValue', value)
+  closeMenu()
+}
+
+function closeMenu(): void {
   isOpen.value = false
   searchQuery.value = ''
+  rootRef.value?.querySelector('button')?.focus({ preventScroll: true })
 }
 
-function onEscapeSearch(): void {
-  if (searchQuery.value.length > 0) {
-    searchQuery.value = ''
-    return
-  }
-  isOpen.value = false
-}
-
-function onSearchInputKeydown(event: KeyboardEvent): void {
+function onMenuKeydown(event: KeyboardEvent): void {
   if (isImeComposingKeydown(event)) {
     event.stopPropagation()
     return
   }
-  if (event.key !== 'Escape') return
-  event.preventDefault()
-  onEscapeSearch()
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    if (searchQuery.value) searchQuery.value = ''
+    else closeMenu()
+    return
+  }
+  if (event.key === 'Enter' && event.target === searchInputRef.value) {
+    event.preventDefault()
+    if (filteredOptions.value.length) onSelect(filteredOptions.value[0].value)
+    return
+  }
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault()
+    const items = Array.from(menuRef.value?.querySelectorAll<HTMLElement>('input, button:not(:disabled)') ?? [])
+    const index = items.indexOf(event.target as HTMLElement)
+    const offset = event.key === 'ArrowDown' ? 1 : -1
+    items[(index + offset + items.length) % items.length]?.focus()
+  }
 }
 
 function onDocumentPointerDown(event: PointerEvent): void {
@@ -245,14 +270,12 @@ onBeforeUnmount(() => {
   @apply z-[120];
 }
 
-.composer-dropdown-menu-wrap-down {
-}
-
 .composer-dropdown-menu-wrap-up {
+  --menu-offset: 0 3px;
 }
 
 .composer-dropdown-menu {
-  @apply m-0 min-w-56 rounded-xl border p-1 shadow-lg;
+  @apply m-0 max-h-[min(22rem,50dvh)] overflow-y-auto rounded-xl border p-1 shadow-lg;
   border-color: var(--codex-border-heavy);
   background-color: var(--codex-popover-surface);
   box-shadow: 0 18px 48px color-mix(in srgb, #000 20%, transparent);
@@ -274,11 +297,12 @@ onBeforeUnmount(() => {
 }
 
 .composer-dropdown-option {
-  @apply flex w-full items-center rounded-lg border-0 bg-transparent px-2 py-1.5 text-left text-sm transition;
+  @apply flex w-full items-center gap-2 rounded-lg border-0 bg-transparent px-2 py-1.5 text-left text-sm transition;
   color: var(--codex-text);
 }
 
-.composer-dropdown-option:hover {
+.composer-dropdown-option:hover,
+.composer-dropdown-option:focus-visible {
   background-color: var(--codex-control-hover);
 }
 

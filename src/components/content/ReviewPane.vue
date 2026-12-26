@@ -195,7 +195,7 @@
                 class="review-pane-file review-pane-tree-file"
                 :style="treeIndentStyle(node.depth)"
                 :data-active="selectedFile?.id === node.file.id"
-                :title="node.file.path"
+                :data-tooltip="node.file.path"
                 @click="selectFile(node.file.id)"
               >
                 <span class="review-pane-file-meta-row">
@@ -367,7 +367,7 @@
                 class="review-pane-file review-pane-tree-file"
                 :style="treeIndentStyle(node.depth)"
                 :data-active="selectedFile?.id === node.file.id"
-                :title="node.file.path"
+                :data-tooltip="node.file.path"
                 @click="selectFile(node.file.id)"
               >
                 <span class="review-pane-file-meta-row">
@@ -425,8 +425,9 @@ const props = defineProps<{
   isThreadInProgress: boolean
 }>()
 
-defineEmits<{
+const emit = defineEmits<{
   close: []
+  'review-error': [threadId: string, error: unknown]
 }>()
 
 const { isMobile } = useMobile()
@@ -904,6 +905,7 @@ async function initializeGit(): Promise<void> {
 
 async function runReview(): Promise<void> {
   if (!canRunReview.value || isRunningReview.value) return
+  const threadId = props.threadId
   reviewError.value = ''
   reviewStatusLabel.value = activeScope.value === 'workspace'
     ? 'Reviewing current changes'
@@ -913,12 +915,14 @@ async function runReview(): Promise<void> {
 
   try {
     await startThreadReview(
-      props.threadId,
+      threadId,
       activeScope.value,
       workspaceView.value,
       selectedBaseBranch.value || (snapshot.value?.baseBranch ?? null),
     )
   } catch (error) {
+    emit('review-error', threadId, error)
+    if (threadId !== props.threadId) return
     isRunningReview.value = false
     reviewStatusLabel.value = ''
     reviewError.value = error instanceof Error ? error.message : 'Failed to start review'
@@ -1017,6 +1021,7 @@ watch(
     selectedFileId.value = ''
     selectedHunkId.value = ''
     reviewResultsByKey.value = {}
+    isRunningReview.value = false
     pendingReviewKey.value = ''
     reviewError.value = ''
     reviewStatusLabel.value = ''
@@ -1528,24 +1533,26 @@ onBeforeUnmount(() => {
   @apply flex max-h-[60vh] flex-col gap-2 overflow-y-auto pb-3;
 }
 
-.review-pane-sheet-enter-active,
-.review-pane-sheet-leave-active {
-  transition: opacity 160ms ease;
-}
+@media (prefers-reduced-motion: no-preference) {
+  .review-pane-sheet-enter-active,
+  .review-pane-sheet-leave-active {
+    transition: opacity 160ms ease;
+  }
 
-.review-pane-sheet-enter-active .review-pane-sheet,
-.review-pane-sheet-leave-active .review-pane-sheet {
-  transition: transform 200ms ease;
-}
+  .review-pane-sheet-enter-active .review-pane-sheet,
+  .review-pane-sheet-leave-active .review-pane-sheet {
+    transition: transform 160ms ease;
+  }
 
-.review-pane-sheet-enter-from,
-.review-pane-sheet-leave-to {
-  opacity: 0;
-}
+  .review-pane-sheet-enter-from,
+  .review-pane-sheet-leave-to {
+    opacity: 0;
+  }
 
-.review-pane-sheet-enter-from .review-pane-sheet,
-.review-pane-sheet-leave-to .review-pane-sheet {
-  transform: translateY(16px);
+  .review-pane-sheet-enter-from .review-pane-sheet,
+  .review-pane-sheet-leave-to .review-pane-sheet {
+    transform: translateY(16px);
+  }
 }
 
 @media (max-width: 767px) {

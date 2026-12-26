@@ -2,12 +2,12 @@
   <div
     class="plan-card"
     :data-streaming="message.messageType === 'plan.live'"
-    :data-collapsed="collapsed"
+    :data-collapsed="isPreview"
   >
     <div class="plan-card-header">
       <p class="plan-card-title">
         <ThinkingShimmer
-          :message="planCardTitle(message)"
+          :message="t(planCardTitle(message))"
           :active="textAnimationsEnabled && message.messageType === 'plan.live'"
         />
       </p>
@@ -16,8 +16,8 @@
           v-if="planMarkdown"
           type="button"
           class="plan-card-icon-button"
-          aria-label="Download plan"
-          title="Download plan"
+          :aria-label="t('Download plan')"
+          :data-tooltip="t('Download plan')"
           @click="$emit('download')"
         >
           <IconCodexDownload class="icon-svg plan-card-action-icon" />
@@ -26,23 +26,27 @@
           v-if="planMarkdown"
           type="button"
           class="plan-card-icon-button"
-          :aria-label="copied ? 'Plan copied' : 'Copy plan'"
-          :title="copied ? 'Plan copied' : 'Copy plan'"
+          :aria-label="t(copied ? 'Plan copied' : 'Copy plan')"
+          :data-tooltip="t(copied ? 'Plan copied' : 'Copy plan')"
           @click="$emit('copy')"
         >
           <IconCodexCheckMd v-if="copied" class="icon-svg plan-card-action-icon" />
           <IconCodexCopy v-else class="icon-svg plan-card-action-icon" />
         </button>
         <button
+          v-if="canCollapse"
+          ref="toggleButton"
           type="button"
           class="plan-card-icon-button"
-          :aria-label="collapsed ? 'Expand plan summary' : 'Collapse plan summary'"
-          :title="collapsed ? 'Expand plan summary' : 'Collapse plan summary'"
+          :aria-controls="contentId"
+          :aria-expanded="!isPreview"
+          :aria-label="toggleLabel"
+          :data-tooltip="toggleLabel"
           @click="$emit('toggle-collapse')"
         >
           <IconCodexChevron
             class="icon-svg plan-card-action-icon plan-card-collapse-icon"
-            :class="{ 'is-collapsed': collapsed }"
+            :class="{ 'is-collapsed': isPreview }"
           />
         </button>
       </div>
@@ -50,30 +54,44 @@
     <div
       v-if="planMarkdown"
       class="plan-card-content"
-      :data-collapsed="collapsed"
+      :data-collapsed="isPreview"
     >
-      <div class="plan-card-markdown" v-html="renderMarkdownAsHtml(planMarkdown)" />
-      <div v-if="collapsed" class="plan-card-collapse-fade">
-        <button type="button" class="plan-card-expand-button" @click="$emit('toggle-collapse')">
-          Expand plan
+      <div
+        :id="contentId"
+        class="plan-card-preview"
+        :style="{ maxHeight: isPreview ? previewHeight + 'px' : undefined }"
+      >
+        <div ref="markdown" class="plan-card-markdown" v-html="planHtml" />
+      </div>
+      <div v-if="isPreview" class="plan-card-collapse-fade">
+        <button
+          type="button"
+          class="plan-card-expand-button"
+          :aria-controls="contentId"
+          aria-expanded="false"
+          @click="expandPlan"
+        >
+          {{ t('Expand plan') }}
         </button>
       </div>
     </div>
-    <div v-if="showImplementPlanButton(message)" class="plan-card-actions">
+    <div v-if="!readOnly && showImplementPlanButton(message)" class="plan-card-actions">
       <button
         type="button"
         class="plan-card-implement-button"
+        :disabled="implementDisabled"
         @click="$emit('implement')"
       >
-        Implement plan
+        {{ t('Implement plan') }}
       </button>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, useId, watch } from 'vue'
 import type { UiMessage } from '../../types/codex'
+import { useUiLanguage } from '../../composables/useUiLanguage'
 import ThinkingShimmer from './ThinkingShimmer.vue'
 import {
   planCardTitle,
@@ -89,33 +107,81 @@ import {
 
 const props = defineProps<{
   message: UiMessage
+  readOnly?: boolean
+  implementDisabled?: boolean
   collapsed: boolean
   copied: boolean
   textAnimationsEnabled: boolean
   renderMarkdownAsHtml: (text: string) => string
 }>()
 
-defineEmits<{
+const emit = defineEmits<{
   download: []
   copy: []
   'toggle-collapse': []
   implement: []
 }>()
 
+const { t } = useUiLanguage()
+const contentId = useId()
+const toggleButton = ref<HTMLButtonElement | null>(null)
+const markdown = ref<HTMLElement | null>(null)
 const planMarkdown = computed(() => readPlanMarkdown(props.message))
+const planHtml = computed(() => props.renderMarkdownAsHtml(planMarkdown.value))
+const canCollapse = ref(false)
+const previewHeight = ref(0)
+const isPreview = computed(() => canCollapse.value && props.collapsed)
+const toggleLabel = computed(() => t(isPreview.value ? 'Expand plan summary' : 'Collapse plan summary'))
+
+function expandPlan(): void {
+  toggleButton.value?.focus({ preventScroll: true })
+  emit('toggle-collapse')
+}
+
+function updatePreview(): void {
+  const body = markdown.value
+  if (!body) {
+    canCollapse.value = false
+    return
+  }
+  const bounds = body.getBoundingClientRect()
+  const rem = parseFloat(getComputedStyle(document.documentElement).fontSize)
+  const maxHeight = 20 * rem
+  const expandRowHeight = 2.75 * rem
+  canCollapse.value = bounds.height > maxHeight
+  previewHeight.value = maxHeight - expandRowHeight
+  if (!isPreview.value) {
+    for (const control of body.querySelectorAll<HTMLElement>('[inert]')) control.inert = false
+    return
+  }
+  const limit = bounds.top + previewHeight.value
+  for (const control of body.querySelectorAll<HTMLElement>('a, button, pre, .message-math-block, .message-table-wrap')) {
+    const rect = control.getBoundingClientRect()
+    const hidden = rect.top >= limit || (control.matches('a, button') && rect.bottom > limit)
+    if (hidden && control.contains(document.activeElement)) toggleButton.value?.focus({ preventScroll: true })
+    control.inert = hidden
+  }
+}
+
+watch(markdown, (body, _, onCleanup) => {
+  if (!body) return
+  const observer = new ResizeObserver(updatePreview)
+  observer.observe(body)
+  onCleanup(() => observer.disconnect())
+})
+watch([planHtml, () => props.collapsed], updatePreview, { flush: 'post' })
 </script>
 
 <style scoped>
 @reference "tailwindcss";
 
 .plan-card {
-  --plan-card-bg: color-mix(in srgb, var(--codex-text) 5%, transparent);
-  --plan-card-hover-bg: color-mix(in srgb, var(--codex-text) 8%, transparent);
+  --plan-card-bg: transparent;
+  --plan-card-hover-bg: var(--codex-control-hover);
   @apply relative flex max-w-[min(var(--chat-card-max,76ch),100%)] flex-col;
   gap: 0;
   overflow: clip;
-  border: 0;
-  border-radius: var(--codex-radius-lg);
+  border-radius: 0;
   background-color: var(--plan-card-bg);
   color: var(--codex-text);
 }
@@ -127,15 +193,15 @@ const planMarkdown = computed(() => readPlanMarkdown(props.message))
 }
 
 .plan-card-header {
-  @apply relative flex flex-wrap items-center justify-between gap-2 px-3 py-2;
-  min-height: 2.5rem;
+  @apply relative flex flex-wrap items-center justify-between gap-2 px-3 py-1.5;
+  min-height: 2.25rem;
 }
 
 .plan-card-title {
   @apply m-0 min-w-0 flex-1 font-semibold;
   color: var(--codex-text);
-  font-size: 1rem;
-  line-height: 1.25;
+  font-size: var(--codex-chat-font-size);
+  line-height: var(--codex-chat-line-height);
   letter-spacing: 0;
 }
 
@@ -167,8 +233,10 @@ const planMarkdown = computed(() => readPlanMarkdown(props.message))
   @apply h-3.5 w-3.5;
 }
 
-.plan-card-collapse-icon {
-  transition: transform 160ms ease;
+@media (prefers-reduced-motion: no-preference) {
+  .plan-card-collapse-icon {
+    transition: transform 160ms ease;
+  }
 }
 
 .plan-card-collapse-icon.is-collapsed {
@@ -176,32 +244,32 @@ const planMarkdown = computed(() => readPlanMarkdown(props.message))
 }
 
 .plan-card-content {
-  @apply relative overflow-hidden px-3 pb-3;
+  @apply relative min-w-0 px-3 pb-2;
 }
 
-.plan-card-content[data-collapsed='true'] {
-  max-height: 20rem;
+.plan-card-content[data-collapsed='true'] .plan-card-preview {
+  overflow: clip;
 }
 
 .plan-card-collapse-fade {
-  @apply pointer-events-none absolute inset-x-0 bottom-0 flex justify-center pt-16 pb-3;
-  background: linear-gradient(
-    to top,
-    var(--plan-card-bg) 0%,
-    color-mix(in srgb, var(--plan-card-bg) 92%, transparent) 48%,
-    transparent 100%
-  );
+  @apply relative flex justify-center pt-2 pb-1;
+}
+
+.plan-card-collapse-fade::before {
+  content: '';
+  @apply pointer-events-none absolute inset-x-0 bottom-full h-5;
+  background: linear-gradient(to top, var(--codex-bg), transparent);
 }
 
 .plan-card-expand-button {
   @apply pointer-events-auto inline-flex h-8 items-center rounded-md border px-3 text-xs font-medium transition;
-  border-color: color-mix(in srgb, var(--codex-text) 14%, transparent);
-  background-color: color-mix(in srgb, var(--codex-bg) 88%, var(--codex-text) 12%);
+  border-color: var(--codex-border-heavy);
+  background-color: var(--codex-surface);
   color: var(--codex-text);
 }
 
 .plan-card-expand-button:hover {
-  background-color: color-mix(in srgb, var(--codex-bg) 80%, var(--codex-text) 20%);
+  background-color: var(--codex-control-hover);
 }
 
 .plan-card-expand-button:focus-visible {
@@ -212,6 +280,7 @@ const planMarkdown = computed(() => readPlanMarkdown(props.message))
 .plan-card-markdown {
   @apply flex flex-col gap-2;
   color: var(--codex-text);
+  overflow-wrap: anywhere;
 }
 
 .plan-card-markdown :deep(.message-text),
@@ -264,8 +333,7 @@ const planMarkdown = computed(() => readPlanMarkdown(props.message))
 }
 
 .plan-card-markdown :deep(.message-blockquote) {
-  @apply rounded-r-lg py-1 pl-4 whitespace-pre-wrap;
-  border-left: 3px solid color-mix(in srgb, var(--codex-text) 20%, transparent);
+  @apply rounded-lg py-1 px-3 whitespace-pre-wrap;
   background-color: color-mix(in srgb, var(--codex-text) 4%, transparent);
   color: var(--codex-muted-text);
   font-size: var(--codex-chat-font-size);
@@ -388,20 +456,28 @@ const planMarkdown = computed(() => readPlanMarkdown(props.message))
   background-color: var(--codex-surface);
 }
 
+.plan-card-markdown :deep(.message-table-wrap) {
+  overflow-x: auto;
+}
+
 .plan-card-actions {
   @apply flex justify-end px-3 pb-3;
 }
 
 .plan-card-implement-button {
   @apply inline-flex h-8 items-center rounded-md border px-3 text-xs font-medium transition;
-  border-color: color-mix(in srgb, var(--codex-text) 14%, transparent);
-  background-color: color-mix(in srgb, var(--codex-bg) 88%, var(--codex-text) 12%);
+  border-color: var(--codex-border-heavy);
+  background-color: var(--codex-surface);
   color: var(--codex-text);
 }
 
-.plan-card-implement-button:hover {
-  border-color: color-mix(in srgb, var(--codex-text) 22%, transparent);
-  background-color: color-mix(in srgb, var(--codex-bg) 80%, var(--codex-text) 20%);
+.plan-card-implement-button:hover:not(:disabled) {
+  border-color: var(--codex-border-heavy);
+  background-color: var(--codex-control-hover);
+}
+
+.plan-card-implement-button:disabled {
+  @apply cursor-default opacity-50;
 }
 
 .plan-card-implement-button:focus-visible {

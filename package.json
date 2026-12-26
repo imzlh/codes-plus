@@ -1,12 +1,14 @@
 {
-  "name": "@voeid/codes",
+  "name": "@imzlh/codes-plus",
   "version": "0.1.87",
-  "description": "CodeS is a lightweight web interface for Codex that runs on top of the Codex app-server, allowing remote access from any browser",
+  "private": true,
+  "description": "CodeS Plus, a Bun-powered fork of the CodeS web interface for Codex CLI",
   "type": "module",
   "license": "MIT",
   "author": "Pavel Voronin, Igor Levochkin",
-  "publishConfig": {
-    "access": "public"
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/imzlh/codes-plus.git"
   },
   "keywords": [
     "codex",
@@ -15,40 +17,34 @@
     "remote",
     "cli"
   ],
+  "packageManager": "bun@1.4.5",
   "engines": {
-    "node": ">=18"
+    "bun": ">=1.4.5"
   },
   "bin": {
-    "codes": "dist-cli/index.js"
+    "codes": "src/cli/index.ts"
   },
   "files": [
     "configs/runtime_defaults.json",
     "dist/",
-    "dist-cli/",
-    "scripts/dev.cjs",
-    "scripts/env.cjs"
+    "src/"
   ],
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "esbuild",
-      "protobufjs"
-    ]
-  },
+  "trustedDependencies": [
+    "esbuild"
+  ],
   "scripts": {
-    "dev": "node scripts/dev.cjs",
-    "dev:open": "pnpm run build:cli && sh -c 'pnpm run dev & VPID=$!; node dist-cli/index.js --open-project \"${1:-.}\"; wait $VPID' --",
-    "typecheck": "pnpm run typecheck:frontend && pnpm run typecheck:server && pnpm run typecheck:config",
+    "dev": "bun --bun vite",
+    "dev:open": "sh -c 'bun run dev & VPID=$!; bun src/cli/index.ts --open-project \"${1:-.}\"; wait $VPID' --",
+    "typecheck": "bun run typecheck:frontend && bun run typecheck:server && bun run typecheck:config",
     "typecheck:frontend": "vue-tsc --noEmit -p tsconfig.app.json",
     "typecheck:server": "tsc --noEmit -p tsconfig.server.json",
     "typecheck:config": "tsc --noEmit -p tsconfig.node.json",
-    "build:frontend": "pnpm run typecheck:frontend && vite build",
-    "build:cli": "tsup",
-    "build": "pnpm run typecheck && vite build && pnpm run build:cli",
+    "build:frontend": "bun run typecheck:frontend && vite build",
+    "build": "bun run typecheck && vite build",
     "test:unit": "vitest run",
     "preview": "vite preview",
-    "prepublishOnly": "pnpm run build",
-    "profile:browser": "node scripts/profile-browser-runtime.cjs",
-    "profile:thread": "PROFILE_ROUTE='#/thread/019da7c0-4e12-7a91-837c-f7c11cc8ab6c' node scripts/profile-browser-runtime.cjs"
+    "profile:browser": "bun scripts/profile-browser-runtime.cjs",
+    "profile:thread": "PROFILE_ROUTE='#/thread/019da7c0-4e12-7a91-837c-f7c11cc8ab6c' bun scripts/profile-browser-runtime.cjs"
   },
   "dependencies": {
     "@floating-ui/vue": "^1.1.11",
@@ -73,7 +69,6 @@
     "@vitejs/plugin-vue": "^5.2.1",
     "playwright": "^1.59.1",
     "tailwindcss": "^4.1.18",
-    "tsup": "^8.4.0",
     "typescript": "^5.7.3",
     "vite": "^6.1.0",
     "vitest": "^4.1.5",

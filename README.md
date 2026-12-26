@@ -1,297 +1,147 @@
 <div align="center">
 
-<img src="public/icons/app-icon.png" alt="CodeS" width="96" height="96" />
+<img src="public/icons/app-icon.png" alt="CodeS Plus" width="88" height="88" />
 
-# CodeS
+# CodeS Plus
 
-面向 Codex CLI 的轻量级 Web UI，从任意浏览器远程访问本地 Codex CLI 实例
+在电脑或手机浏览器里使用本机的 Codex CLI
 
-[![npm version](https://img.shields.io/npm/v/%40voeid%2Fcodes?logo=npm&style=flat-square)](https://www.npmjs.com/package/@voeid/codes)
-[![Node](https://img.shields.io/badge/Node.js-%3E%3D18-339933?logo=node.js&logoColor=white&style=flat-square)](./package.json)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](./LICENSE)
-
-[特性](#特性) · [界面预览](#界面预览) · [模型配置](#模型与-provider-配置) · [安装与运行](#安装与运行) · [命令行](#命令行选项) · [开发](#从源码开发) · [许可证](#license)
+[项目主页](https://github.com/imzlh/codes-plus) · [快速开始](#快速开始) · [升级内容](#升级内容) · [模型配置](#模型配置) · [开发与测试](#开发与测试) · [MIT](./LICENSE)
 
 </div>
 
-**CodeS** 是一个轻量级 Web UI，让你从任意浏览器远程访问本地的 [Codex CLI](https://github.com/openai/codex) 实例。它以 `codex app-server` 为后端，复刻了 Codex Desktop 的核心体验，并扩展了若干额外特性。
+**CodeS Plus** 是 [CodeS](https://github.com/Apricity7117/CodeS) 的升级版（fork），由社区独立维护，非 OpenAI 官方客户端。Web 服务和 `codex app-server` 运行在项目所在的电脑上。你可以从浏览器继续已有会话，查看命令输出和文件变更，也可以在手机上处理审批。
 
----
+## 快速开始
 
-## 特性
+准备 Git、[Bun](https://bun.sh/)（`>= 1.4.5`）和支持 `app-server` 的 [Codex CLI](https://github.com/openai/codex)。已有 Codex 环境可以直接沿用。要使用 Plus 版，请从本仓库构建：
 
-- **线程管理** — 显示全部历史线程，告别codex desktop丢历史线程的问题，支持创建/归档/删除/Fork/回滚
-- **线程缓存** — 已加载过的线程内容本地留存，点击线程秒开，省去重复加载的等待
-- **自定义模型** — 支持填入任意模型 id（含非官方模型），在 UI 中直接选用
-- **服务端请求审批** — 弹窗展示 Codex 发起的命令/文件/工具调用，支持批准/拒绝
-- **PWA 支持** — 支持Chrome/Safari安装为桌面应用，浅/深模式适配窗口沉浸
+```bash
+git clone https://github.com/imzlh/codes-plus.git
+cd codes-plus
+bun install --frozen-lockfile
+bun run build
+bun src/cli/index.ts
+```
 
----
+- **本机使用**：浏览器默认自动打开。服务从 `http://localhost:5900` 开始尝试，端口占用时依次递增，以终端打印的 `Local` 地址为准。
+- **手机或局域网使用**：打开终端打印的 `Network` 地址。启动器默认生成 Web 访问密码，登录页需要的密码保存在终端提示的文件中。本机直接访问 `localhost` 通常无需输入密码。
+- **Codex 登录**：Web 访问密码与 Codex 账号分开。需要登录时，在设置里操作，或执行 `bun src/cli/index.ts login`。若启动器找不到 `codex`，会尝试通过 npm 安装 `@openai/codex`；也可用 `CODES_CODEX_COMMAND` 指向已安装的 CLI。
+
+## 升级内容
+
+- **按指令查看工作过程**：运行时实时显示进度和工具调用。最终答复完成后，中间文字和工具按用户指令分段折叠。中途追加的指令单独保留，可以只展开这条指令对应的工作。
+- **切换模型和权限**：点输入框下方的模型名，用滑块调节思考强度；再点面板中的模型名，按名称或 ID 搜索。可在输入框旁切换执行权限、处理审批。发送失败时保留草稿。
+- **管理目标**：输入 `/goal` 回车后填写目标，也可以直接发送 `/goal 整理测试用例`。目标完成后，即使再次提交相同内容也会直接新建，不继承旧预算。只有改换未完成的目标才需要确认。
+- **跟进多个会话**：按项目或日期查找会话，查看运行、完成和错误状态。支持重命名、归档、删除和从指定消息创建分支。子智能体在独立浮窗中打开，父会话和输入框留在原处。
+- **上传和生成图片**：上传时显示进度，可取消或重试。浏览器会尝试将静态 PNG、JPEG、BMP 转为 WebP，仅在体积更小时采用。对 Codex 公开的图片生成调用，界面显示进度、失败或中断状态，成功后可在原位置预览结果。
+- **增量更新**：页面共用一条 SSE 连接接收更新，通过 WebSocket 发送 JSON-RPC 请求。历史会话分页加载，大段工具输出按需读取。打开由终端等其他客户端运行的会话时，可以跟随其进度；已有写入方时界面会切换为只读。
 
 ## 界面预览
 
-### 新建线程与主题
+同一段示例会话：[桌面端](./docs/screenshots/plus-desktop.png)只展开了追加指令的工作过程，[手机端](./docs/screenshots/plus-mobile.png)收起了两段过程，仍可查看最终答复和文件变更。
 
-**浅色主题**
+<p align="center">
+  <img src="./docs/screenshots/plus-desktop.png" alt="CodeS Plus 深色桌面界面，展开第二段工作过程，显示文件编辑和测试命令" width="74%" />
+  <img src="./docs/screenshots/plus-mobile.png" alt="CodeS Plus 浅色手机界面，两段工作过程均已收起，最终答复和文件变更仍然可见" width="24%" />
+</p>
 
-![浅色主题下的新建线程界面](./docs/screenshots/new-thread-light.png)
+## 启动选项
 
-**深色主题**
+在仓库根目录运行 `bun src/cli/index.ts [项目目录] [选项]`。指定项目目录会把它添加到 Codex 项目列表并启动 Web 服务。只想添加目录时，使用 `--open-project`。
 
-![深色主题下的新建线程界面](./docs/screenshots/new-thread-dark.png)
+```bash
+# 在无桌面的主机上启动，指定项目和端口
+bun src/cli/index.ts /path/to/project --port 5999 --no-open
 
-### 对话与实时执行
+# 仅允许本机访问，限制写入范围为工作区，按需审批
+CODES_HOST=127.0.0.1 bun src/cli/index.ts --sandbox-mode workspace-write --approval-policy on-request
 
-**执行中**
+# 查看所有参数和子命令
+bun src/cli/index.ts --help
+```
 
-![对话执行中的界面](./docs/screenshots/thread-running.png)
+| 选项 | 作用 |
+| --- | --- |
+| `-p, --port <端口>` | 指定起始监听端口，默认 `5900` |
+| `--password <密码>` / `--no-password` | 指定 Web 访问密码，或关闭密码保护 |
+| `--no-open` | 启动时不自动打开浏览器 |
+| `--no-login` | 跳过启动时的 Codex 登录状态检查 |
+| `--open-project <目录>` | 添加项目后退出，不启动 Web 服务 |
+| `--sandbox-mode <模式>` | `read-only`、`workspace-write` 或 `danger-full-access` |
+| `--approval-policy <策略>` | `untrusted`、`on-failure`、`on-request` 或 `never` |
 
-**执行完成**
+常用环境变量及[默认配置](./configs/runtime_defaults.json)：
 
-![对话执行完成后的界面](./docs/screenshots/thread-completed.png)
+| 变量 | 用途 | 默认值 |
+| --- | --- | --- |
+| `CODES_HOST` | Web 服务监听地址 | `0.0.0.0` |
+| `CODES_SANDBOX_MODE` | 启动 Codex 时的沙盒模式 | `danger-full-access` |
+| `CODES_APPROVAL_POLICY` | 启动 Codex 时的审批策略 | `never` |
+| `CODES_CODEX_COMMAND` | Codex CLI 路径 | 自动探测 |
+| `CODES_RG_COMMAND` | ripgrep 路径 | 自动探测 |
+| `CODES_TERMINAL_COMMAND` | 打开外部终端的命令模板，`{dir}` 表示目录 | 按平台选择 |
+| `CODEX_HOME` | Codex 状态、登录信息、模型目录和 Web 密码的存放目录 | `~/.codex` |
 
----
+## 更新与重启
 
-## 模型与 Provider 配置
+在 Linux 或 macOS 上通过 Bun 启动时，CodeS Plus 默认用独立后台进程托管 Codex。在 Web 进程中按 Ctrl+C 或向其发送 `SIGINT`、`SIGTERM` 后，服务会关闭事件流，最多等待 5 秒让已接收的请求完成。原来的 Codex 回合仍可在后台执行，遇到审批会等待你处理。
 
-CodeS 通过本地代理（Provider Proxy）将 Codex 的请求转发到第三方 Provider，配置通过启动参数实时注入，**不会修改 `~/.codex/config.toml`**。Provider 必须支持 **Responses API**——这是硬性要求。可以使用 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 等**协议转换代理**将其他 API 转为 Responses API。
+更新源码后，回到**原启动目录**，使用**相同的 `CODEX_HOME`** 和原启动参数：
 
-### 模型目录（codes-model-catalog.json）
+```bash
+bun install --frozen-lockfile
+bun run build
+bun src/cli/index.ts
+```
 
-可在 `~/.codex/codes-model-catalog.json` 中添加任意模型（含非 OpenAI 官方模型），CodeS 会在 UI 中合并自动发现的模型与此处配置的模型一起展示：
+打开原会话即可接收后续输出并处理待审批请求，无需重发原消息。重启 Web 服务不会替换后台的 Codex 进程。要切换 Codex 版本或让新的启动配置生效，请等运行中的回合和待处理请求结束，再到设置中选择「重启 Codex CLI」。
+
+Windows、显式设置 `CODES_DISABLE_APP_SERVER_KEEPER=1`，或同时终止后台进程（例如销毁容器）时，以上后台续跑机制不生效。
+
+## 模型配置
+
+模型菜单合并 Codex 返回的模型、当前服务商可发现的模型和自定义目录。若 Codex 配置中当前服务商的 `wire_api` 为 `responses` 且提供了 `base_url`，CodeS Plus 会尝试从其 `/models` 接口获取模型列表。
+
+要补充未自动发现的模型、修改显示名称或调整顺序，可编辑 `~/.codex/codes-model-catalog.json`（设置 `CODEX_HOME` 时使用该目录）。将下面的 `example-model` 替换为服务商实际支持的模型 ID，并按其能力设置思考档位：
 
 ```json
 {
-  "defaultModel": "gpt-5.6-sol",
-  "defaultReasoningEffort": "high",
+  "defaultModel": "example-model",
+  "defaultReasoningEffort": "medium",
   "models": [
     {
-      "id": "deepseek-v4-pro",
-      "label": "DeepSeek V4 Pro",
-      "reasoningEfforts": ["xhigh", "max"],
-      "defaultReasoningEffort": "max"
-    },
-    {
-      "id": "deepseek-v4-flash",
-      "label": "DeepSeek V4 Flash",
-      "reasoningEfforts": ["high", "xhigh", "max"],
-      "defaultReasoningEffort": "max"
-    },
-    {
-      "id": "claude-opus-5",
-      "label": "Claude Opus 5",
-      "reasoningEfforts": ["xhigh", "max"],
-      "defaultReasoningEffort": "max"
-    },
-    {
-      "id": "claude-sonnet-5",
-      "label": "Claude Sonnet 5",
-      "reasoningEfforts": ["xhigh", "max"],
-      "defaultReasoningEffort": "max"
-    },
-    {
-      "id": "grok-4.5",
-      "label": "Grok 4.5",
-      "reasoningEfforts": ["xhigh", "max"],
-      "defaultReasoningEffort": "max"
-    },
-    {
-      "id": "glm-5.3-flash",
-      "label": "GLM 5.3 Flash",
-      "reasoningEfforts": ["xhigh", "max"],
-      "defaultReasoningEffort": "max"
+      "id": "example-model",
+      "label": "示例模型",
+      "reasoningEfforts": ["low", "medium", "high"],
+      "defaultReasoningEffort": "medium"
     }
   ],
-  "order": [
-    "gpt-5.6-luna",
-    "gpt-5.6-sol",
-    "deepseek-v4-flash",
-    "claude-opus-5",
-    "glm-5.3-flash",
-    "deepseek-v4-pro"
-  ]
+  "order": ["example-model"]
 }
 ```
 
-字段说明：
+顶层 `defaultModel` 和 `defaultReasoningEffort` 指定默认模型与思考强度。单个模型可用 `label` 改名，或用 `hidden: true` 隐藏；`order` 中的模型优先显示。保存后界面会自动刷新目录。目录只影响模型选择，服务商地址和认证仍由 Codex 配置管理。
 
-| 字段 | 说明 |
-|---|---|
-| `defaultModel` | 新线程默认使用的模型 id |
-| `defaultReasoningEffort` | 全局默认思考强度 |
-| `models[].id` | Provider 识别的模型 id |
-| `models[].label` | UI 中显示的名称（可选，默认同 id）|
-| `models[].reasoningEfforts` | 该模型支持的思考强度列表（可选）|
-| `models[].defaultReasoningEffort` | 该模型的默认思考强度（可选）|
-| `models[].hidden` | 设为 `true` 可隐藏自动发现的模型（可选）|
-| `order` | 控制 UI 中模型的显示顺序（可选）|
+## 开发与测试
 
-文件保存后 CodeS 会热重载，无需重启。
-
----
-
-## 前置依赖
-
-- **Node.js** >= 18
-- **OpenAI Codex CLI**（`@openai/codex`）— 首次运行时若未检测到，会自动安装
-
----
-
-## 安装与运行
-
-### 方式一：通过 npm 安装（推荐）
-
-无需克隆仓库或从源码构建，直接安装 npm 包：
+前端使用 Vue 3、Vue Router、Tailwind CSS 和 Vite；Bun 直接运行 TypeScript 服务端，HTTP 和 WebSocket 分别由 Express 和 ws 处理。
 
 ```bash
-npm install -g @voeid/codes
-codes
+# 启动本机开发服务，支持热更新和 Codex 连接
+CODES_VITE_DEV_HOST=127.0.0.1 bun run dev
+
+bun run typecheck  # 检查前端、服务端和构建配置
+bun run test:unit  # 运行 Vitest 单元测试
+bun run build      # 类型检查后生成 dist/ 和预压缩的静态资源
 ```
 
-如果不想全局安装，也可以临时运行：
+开发服务默认端口是 `5173`，可用 `CODES_VITE_DEV_PORT` 修改。开发服务不使用生产 CLI 的密码登录流程。
 
-```bash
-npx --package=@voeid/codes codes
-```
+[项目结构](./PROJECT_SPEC.md) · [CLI 与后台续跑测试](./docs/tests/cli-runtime.md) · [会话和 Git 测试](./docs/tests/threads-git.md) · [界面回归测试](./docs/tests/ui-regressions.md)
 
-> 由于本项目使用 scoped npm 包名，不能使用 `npx codes`；该命令会解析到 npm 上其他同名包。
+## 来源与许可
 
-安装成功后直接运行 `codes`，启动完成后输出：
+[CodeS Plus](https://github.com/imzlh/codes-plus) 从 [Apricity7117/CodeS](https://github.com/Apricity7117/CodeS) 分支而来。上游项目基于 [friuns2/codex-mobile](https://github.com/friuns2/codex-mobile)。感谢原作者和上游贡献者。
 
-```
-CodeS is running!
-  Version:  x.x.x
-  Local:    http://localhost:5900
-  Network:  http://192.168.x.x:5900
-  Generated password file: /Users/xxx/.codex/codes-password
-```
-
-打开浏览器访问对应地址，输入密码文件中的密码即可登录。
-
-> **首次运行**：若系统 PATH 中未检测到 `codex` CLI，会自动执行 `npm install -g @openai/codex` 并引导登录。
-
-### 方式二：从源码构建
-
-适用于开发、调试或使用尚未发布的代码：
-
-```bash
-git clone https://github.com/YOUR_USERNAME/CodeS.git
-cd CodeS
-pnpm install
-pnpm run build
-node dist-cli/index.js
-```
-
-### 方式三：从本地 tgz 包安装
-
-适用于发布前在本地验证安装包：
-
-```bash
-pnpm install
-pnpm run build
-pnpm pack --pack-destination ./release/
-npm install -g ./release/voeid-codes-*.tgz
-codes
-```
-
----
-
-## 命令行选项
-
-```
-codes [项目目录] [选项]
-
-选项：
-  --port <port>                     监听端口（默认 5900，占用时自动 +1）
-  --password <password>             指定访问密码
-  --no-password                     禁用密码保护（仅限本机可信环境）
-  --no-open                         启动后不自动打开浏览器
-  --no-login                        跳过 Codex 登录状态检查
-  --sandbox-mode <mode>             沙盒模式（read-only / workspace-write / danger-full-access）
-  --approval-policy <policy>        审批策略（untrusted / on-failure / on-request / never）
-  --open-project <path>             将项目写入 Codex 全局列表后退出（不启动服务）
-```
-
-**示例：**
-
-```bash
-# 指定端口并关闭密码保护
-codes --port 5999 --no-password
-
-# 以受限沙盒模式启动，需手动审批所有操作
-codes --sandbox-mode workspace-write --approval-policy on-request
-
-# 启动时直接打开某个项目
-codes /path/to/project
-```
-
----
-
-## 子命令
-
-```bash
-# 安装/检查 Codex CLI 并执行 codex login
-codes login
-```
-
----
-
-## 环境变量
-
-可通过 `.env` / `.env.local` 文件或系统环境变量配置：
-
-| 变量名 | 说明 | 默认值 |
-|---|---|---|
-| `CODES_HOST` | Web 服务绑定地址 | `0.0.0.0` |
-| `CODES_SANDBOX_MODE` | 沙盒模式 | `danger-full-access` |
-| `CODES_APPROVAL_POLICY` | 审批策略 | `never` |
-| `CODES_CODEX_COMMAND` | Codex CLI 命令路径 | 自动探测 |
-| `CODES_RG_COMMAND` | ripgrep 路径 | 自动探测 |
-| `CODES_TERMINAL_COMMAND` | 打开终端命令模板（支持 `{dir}` 占位符） | 按平台自动选 |
-| `CODEX_HOME` | Codex 状态目录（auth.json、密码文件等） | `~/.codex` |
-
----
-
-## 从源码开发
-
-```bash
-# 安装依赖
-pnpm install
-
-# 启动开发服务（含 Vite HMR + bridge 中间件）
-pnpm run dev
-
-# 类型检查
-pnpm run typecheck
-
-# 全量构建
-pnpm run build
-
-# 单元测试
-pnpm run test:unit
-```
-
----
-
-## 技术栈
-
-| 层级 | 技术 |
-|---|---|
-| 前端框架 | Vue 3（Composition API）+ Vue Router 4 |
-| 样式 | Tailwind CSS 4 |
-| 构建 | Vite 6 / tsup 8 |
-| 服务器 | Express 5 + ws |
-| Markdown | markdown-it + highlight.js + KaTeX |
-| CLI | Commander 13 |
-
----
-
-## 来源说明
-
-本项目基于 [codex-mobile](https://github.com/friuns2/codex-mobile)（作者：Pavel Voronin、Igor Levochkin，MIT License）修改而来，已在原有基础上进行了大量重构与功能扩展。
-
----
-
-## License
-
-MIT © Pavel Voronin, Igor Levochkin
+[MIT License](./LICENSE) · Copyright 2026 Pavel Voronin, Igor Levochkin

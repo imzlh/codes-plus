@@ -20,7 +20,7 @@
         class="queued-row-drag"
         type="button"
         :aria-label="t('Drag to reorder queued message')"
-        :title="t('Drag to reorder queued message')"
+        :data-tooltip="t('Drag to reorder queued message')"
       >
         <svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" aria-hidden="true">
           <path fill="currentColor" d="M9 5.5A1.5 1.5 0 1 1 6 5.5a1.5 1.5 0 0 1 3 0m0 6.5a1.5 1.5 0 1 1-3 0a1.5 1.5 0 0 1 3 0m-1.5 8A1.5 1.5 0 1 0 7.5 17a1.5 1.5 0 0 0 0 3m10-13A1.5 1.5 0 1 0 17.5 4a1.5 1.5 0 0 0 0 3m1.5 5a1.5 1.5 0 1 1-3 0a1.5 1.5 0 0 1 3 0m-1.5 8a1.5 1.5 0 1 0 0-3a1.5 1.5 0 0 0 0 3" />
@@ -30,11 +30,11 @@
         <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
           d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
       </svg>
-      <span class="queued-row-text">{{ getMessagePreview(msg) }}</span>
+      <span class="queued-row-text" :data-tooltip="getMessagePreview(msg)">{{ getMessagePreview(msg) }}</span>
       <div class="queued-row-actions">
-        <button class="queued-row-edit" type="button" :title="t('Edit queued message')" @click="$emit('edit', msg.id)">{{ t('Edit') }}</button>
-        <button class="queued-row-steer" type="button" :title="t('Send now without interrupting work')" @click="$emit('steer', msg.id)">{{ t('Steer') }}</button>
-        <button class="queued-row-delete" type="button" :aria-label="t('Delete queued message')" :title="t('Delete queued message')" @click="$emit('delete', msg.id)">
+        <button class="queued-row-edit" type="button" :data-tooltip="t('Edit queued message')" @click="$emit('edit', msg.id)">{{ t('Edit') }}</button>
+        <button class="queued-row-steer" type="button" :data-tooltip="t('Send now without interrupting work')" @click="$emit('steer', msg.id)">{{ t('Steer') }}</button>
+        <button class="queued-row-delete" type="button" :aria-label="t('Delete queued message')" :data-tooltip="t('Delete queued message')" @click="$emit('delete', msg.id)">
           <svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" aria-hidden="true">
             <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
               d="M4 7h16M10 11v6M14 11v6M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-12M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3" />
@@ -126,15 +126,24 @@ function getMessagePreview(message: QueuedMessageRow): string {
 @reference "tailwindcss";
 
 .queued-messages {
-  @apply w-full max-w-[min(var(--chat-column-max,45rem),100%)] mx-auto;
+  @apply mx-auto min-w-0;
+  width: var(--composer-rail-width);
+  padding-bottom: var(--queue-overlap, var(--composer-rail-overlap));
+  margin-bottom: calc(-1 * (var(--queue-overlap, var(--composer-rail-overlap)) + var(--composer-stack-gap)));
+  border-radius: var(--codex-radius-2xl) var(--codex-radius-2xl) 0 0;
+  background: var(--codex-subtle-surface);
+  color: var(--codex-text);
 }
 
+.queued-messages[aria-busy="true"] .queued-row-actions { opacity: .55; }
+
 .queued-messages-inner {
-  @apply flex max-h-[30dvh] flex-col gap-px overflow-y-auto rounded-t-2xl border-x border-t border-zinc-300 bg-zinc-50/80 px-3 py-1.5;
+  @apply flex max-h-[30dvh] flex-col gap-px overflow-y-auto overscroll-contain px-2 py-1;
+  border-radius: inherit;
 }
 
 .queued-row {
-  @apply flex min-w-0 items-center gap-2 rounded-lg py-1 text-sm transition;
+  @apply flex min-w-0 shrink-0 items-center gap-1.5 rounded-lg py-0.5 text-sm transition-colors;
 }
 
 .queued-row.is-dragging {
@@ -142,34 +151,46 @@ function getMessagePreview(message: QueuedMessageRow): string {
 }
 
 .queued-row.is-drop-target {
-  @apply bg-zinc-200/70;
+  background: var(--codex-control-hover);
 }
 
-.queued-row-drag {
-  @apply inline-flex h-6 w-6 shrink-0 cursor-grab items-center justify-center rounded-md border-0 bg-transparent text-zinc-400 transition hover:bg-zinc-200 hover:text-zinc-700 active:cursor-grabbing;
+.queued-row button {
+  @apply inline-flex h-8 shrink-0 items-center justify-center rounded-lg border-0 bg-transparent text-xs font-medium transition-colors sm:h-7;
+  color: var(--codex-muted-text);
 }
 
-.queued-row-icon {
-  @apply h-4 w-4 shrink-0 text-zinc-400;
+.queued-row button:hover,
+.queued-row button:focus-visible {
+  background: var(--codex-control-hover);
+  color: var(--codex-text);
 }
+
+.queued-row button:focus-visible { outline: 2px solid var(--codex-focus-ring); }
+
+.queued-row-drag,
+.queued-row-delete {
+  @apply w-8 p-0 sm:w-7;
+}
+
+.queued-row-drag { @apply cursor-grab active:cursor-grabbing; }
+
+.queued-row-icon,
+.queued-row button svg {
+  @apply size-4 shrink-0;
+}
+
+.queued-row-icon { color: var(--codex-muted-text); }
 
 .queued-row-text {
-  @apply min-w-0 flex-1 truncate text-zinc-700;
+  @apply min-w-0 flex-1 truncate;
 }
 
 .queued-row-actions {
-  @apply flex shrink-0 items-center gap-1;
+  @apply flex shrink-0 items-center gap-0.5;
 }
 
-.queued-row-steer {
-  @apply rounded-md border border-zinc-300 bg-white px-2 py-0.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-100;
-}
-
+.queued-row-steer,
 .queued-row-edit {
-  @apply rounded-md border border-zinc-300 bg-white px-2 py-0.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-100;
-}
-
-.queued-row-delete {
-  @apply inline-flex h-6 w-6 items-center justify-center rounded-md border-0 bg-transparent text-zinc-400 transition hover:bg-zinc-200 hover:text-zinc-700;
+  @apply px-2;
 }
 </style>

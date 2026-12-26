@@ -1,78 +1,38 @@
 <template>
-  <div class="runtime-toggle" role="radiogroup" :aria-label="t('Continue in')">
-    <button
-      v-for="option in options"
-      :key="option.value"
-      class="runtime-toggle-option"
-      :class="{ 'is-selected': modelValue === option.value }"
-      type="button"
-      role="radio"
-      :aria-checked="modelValue === option.value"
-      @click="onSelect(option.value)"
-    >
-      <component :is="option.icon" class="runtime-toggle-option-icon" />
-      <span class="runtime-toggle-option-label">{{ option.label }}</span>
-    </button>
-  </div>
+  <ComposerDropdown
+    v-if="allowWorktree"
+    :model-value="modelValue"
+    :options="options"
+    :placeholder="t('Continue in')"
+    :selected-prefix-icon="modelValue === 'worktree' ? IconCodexWorktree : IconCodexLaptop"
+    open-direction="up"
+    @update:model-value="emit('update:modelValue', $event === 'worktree' ? 'worktree' : 'local')"
+  />
+  <span v-else class="runtime-local">
+    <IconCodexLaptop />
+    <span>{{ t('This computer') }}</span>
+  </span>
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
-import { IconCodexFolder, IconCodexWorktree } from '../icons/codex'
+import { IconCodexLaptop, IconCodexWorktree } from '../icons/codex'
+import ComposerDropdown from './ComposerDropdown.vue'
 
 type RuntimeMode = 'local' | 'worktree'
 
 defineProps<{
   modelValue: RuntimeMode
+  allowWorktree: boolean
 }>()
 
 const emit = defineEmits<{
   'update:modelValue': [value: RuntimeMode]
 }>()
 const { t } = useUiLanguage()
-
-const options = [
-  { value: 'local' as const, label: t('Local project'), icon: IconCodexFolder },
-  { value: 'worktree' as const, label: t('New worktree'), icon: IconCodexWorktree },
-]
-
-function onSelect(value: RuntimeMode): void {
-  emit('update:modelValue', value)
-}
+const options = computed(() => [
+  { value: 'local', label: t('This computer') },
+  { value: 'worktree', label: t('New worktree') },
+])
 </script>
-
-<style scoped>
-@reference "tailwindcss";
-
-.runtime-toggle {
-  @apply inline-flex items-center gap-1 rounded-full border border-zinc-200 bg-zinc-100 p-1;
-}
-
-.runtime-toggle-option {
-  @apply inline-flex h-8 items-center gap-1.5 rounded-full border border-transparent bg-transparent px-3 text-sm text-zinc-600 transition;
-}
-
-.runtime-toggle-option:hover {
-  @apply bg-zinc-200/70 text-zinc-900;
-}
-
-.runtime-toggle-option.is-selected {
-  @apply border-zinc-200 bg-white text-zinc-900 shadow-sm;
-}
-
-.runtime-toggle-option:focus-visible {
-  @apply outline-none ring-2 ring-zinc-300 ring-offset-1 ring-offset-white;
-}
-
-.runtime-toggle-option-icon {
-  @apply h-3.5 w-3.5 shrink-0 text-zinc-500;
-}
-
-.runtime-toggle-option.is-selected .runtime-toggle-option-icon {
-  @apply text-zinc-700;
-}
-
-.runtime-toggle-option-label {
-  @apply whitespace-nowrap;
-}
-</style>

@@ -1,10 +1,6 @@
-import type { RpcEnvelope, RpcMethodCatalog } from '../types/codex'
-import { CodexApiError, extractErrorMessage } from './codexErrors'
-
-type RpcRequestBody = {
-  method: string
-  params?: unknown
-}
+import type { RpcMethodCatalog } from '../types/codex'
+import { CodexApiError } from './codexErrors'
+import { createSseNotificationDecoder } from './sseNotificationProjection'
 
 export type RpcNotification = {
   method: string
@@ -14,6 +10,7 @@ export type RpcNotification = {
 
 type ServerRequestReplyBody = {
   id: number
+  runtimeId?: string
   result?: unknown
   error?: {
     code?: number
@@ -27,106 +24,142 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null
 }
 
-export async function rpcCall<T>(method: string, params?: unknown): Promise<T> {
-  const body: RpcRequestBody = { method, params: params ?? null }
+class RpcError extends CodexApiError {
+  constructor(method: string, message: string, readonly rpcCode: number, readonly data: unknown) {
+    const status = asRecord(data)?.status
+    super(message, { code: 'rpc_error', method, status: typeof status === 'number' ? status : undefined })
+  }
+}
 
-  let response: Response
-  try {
-    response = await fetch('/codex-api/rpc', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-    })
-  } catch (error) {
-    throw new CodexApiError(
-      error instanceof Error ? error.message : `RPC ${method} failed before request was sent`,
-      { code: 'network_error', method },
-    )
+type PendingRpc = {
+  method: string
+  frame: string
+  resolve: (value: unknown) => void
+  reject: (error: unknown) => void
+  cleanup: () => void
+}
+
+let nextId = 1
+let activeConnection: RpcConnection | null = null
+
+class RpcConnection {
+  private readonly socket: WebSocket
+  private readonly pending = new Map<number, PendingRpc>()
+  private readonly handshakeTimer: ReturnType<typeof setTimeout>
+
+  constructor() {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    this.socket = new WebSocket(`${protocol}//${window.location.host}/codex-api/rpc`)
+    this.handshakeTimer = setTimeout(() => this.disconnect('RPC connection timed out'), 15_000)
+    this.socket.onopen = () => {
+      clearTimeout(this.handshakeTimer)
+      for (const request of this.pending.values()) this.send(request)
+    }
+    this.socket.onmessage = (event) => this.receive(parseEvent(event))
+    this.socket.onerror = () => this.disconnect('RPC connection failed')
+    this.socket.onclose = () => this.disconnect('RPC connection closed')
   }
 
-  let payload: unknown = null
-  let rawText: string | null = null
-  try {
-    rawText = await response.text()
-    payload = JSON.parse(rawText)
-  } catch {
-    payload = null
+  get closing(): boolean {
+    return this.socket.readyState >= WebSocket.CLOSING
   }
 
-  if (!response.ok) {
-    const detail = extractErrorMessage(payload, '') || rawText?.slice(0, 500) || ''
-    const prefix = `RPC ${method} failed with HTTP ${response.status}`
-    throw new CodexApiError(
-      detail ? `${prefix}: ${detail}` : prefix,
-      {
-        code: 'http_error',
+  private take(id: number): PendingRpc | undefined {
+    const request = this.pending.get(id)
+    this.pending.delete(id)
+    request?.cleanup()
+    return request
+  }
+
+  disconnect(message: string, code: 'network_error' | 'invalid_response' = 'network_error'): void {
+    if (activeConnection !== this) return
+    activeConnection = null
+    clearTimeout(this.handshakeTimer)
+    for (const [id, request] of this.pending) {
+      this.take(id)
+      request.reject(new CodexApiError(message, { code, method: request.method }))
+    }
+    if (!this.closing) this.socket.close()
+  }
+
+  private receive(payload: unknown): void {
+    const reply = asRecord(payload)
+    if (typeof reply?.id !== 'number') {
+      if (typeof reply?.method === 'string' && !('id' in reply)) return
+      this.disconnect('Malformed RPC response', 'invalid_response')
+      return
+    }
+    const request = this.take(reply.id)
+    if (!request) return
+    const { method } = request
+    if (reply.jsonrpc === '2.0' && ('result' in reply) !== ('error' in reply)) {
+      if ('result' in reply) {
+        request.resolve(reply.result)
+        return
+      }
+      const error = asRecord(reply.error)
+      if (typeof error?.code === 'number' && Number.isInteger(error.code) && typeof error.message === 'string') {
+        request.reject(new RpcError(method, error.message, error.code, error.data))
+        return
+      }
+    }
+    request.reject(new CodexApiError(`RPC ${method} returned malformed envelope`, { code: 'invalid_response', method }))
+  }
+
+  private send(request: PendingRpc): void {
+    if (!request.frame) return
+    try {
+      this.socket.send(request.frame)
+      request.frame = ''
+    } catch {
+      this.disconnect('RPC send failed')
+    }
+  }
+
+  call<T>(method: string, params?: unknown, signal?: AbortSignal): Promise<T> {
+    const id = nextId++
+    const frame = JSON.stringify({ jsonrpc: '2.0', id, method, params: params ?? undefined })
+    return new Promise<T>((resolve, reject) => {
+      const abort = () => this.take(id)?.reject(signal?.reason)
+      const timer = setTimeout(() => {
+        this.take(id)?.reject(new CodexApiError(`RPC ${method} timed out`, { code: 'network_error', method }))
+      }, 300_000)
+      const request: PendingRpc = {
         method,
-        status: response.status,
-      },
-    )
-  }
-
-  const envelope = payload as RpcEnvelope<T> | null
-  if (!envelope || typeof envelope !== 'object' || !('result' in envelope)) {
-    throw new CodexApiError(`RPC ${method} returned malformed envelope`, {
-      code: 'invalid_response',
-      method,
-      status: response.status,
+        frame,
+        resolve: (value) => resolve(value as T),
+        reject,
+        cleanup: () => {
+          clearTimeout(timer)
+          signal?.removeEventListener('abort', abort)
+        },
+      }
+      this.pending.set(id, request)
+      signal?.addEventListener('abort', abort, { once: true })
+      if (this.socket.readyState === WebSocket.OPEN) this.send(request)
     })
   }
-  return envelope.result
+}
+
+export async function rpcCall<T>(method: string, params?: unknown, signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted()
+  if (activeConnection?.closing) activeConnection.disconnect('RPC connection closed')
+  try {
+    activeConnection ??= new RpcConnection()
+    return activeConnection.call<T>(method, params, signal)
+  } catch (error) {
+    throw new CodexApiError(error instanceof Error ? error.message : 'RPC connection failed', { code: 'network_error', method })
+  }
 }
 
 export async function fetchRpcMethodCatalog(): Promise<string[]> {
-  const response = await fetch('/codex-api/meta/methods')
-
-  let payload: unknown = null
-  try {
-    payload = await response.json()
-  } catch {
-    payload = null
-  }
-
-  if (!response.ok) {
-    throw new CodexApiError(
-      extractErrorMessage(payload, `Method catalog failed with HTTP ${response.status}`),
-      {
-        code: 'http_error',
-        method: 'meta/methods',
-        status: response.status,
-      },
-    )
-  }
-
-  const catalog = payload as RpcMethodCatalog
-  return Array.isArray(catalog.data) ? catalog.data : []
+  const catalog = await rpcCall<RpcMethodCatalog>('codes/meta/methods')
+  return Array.isArray(catalog?.data) ? catalog.data : []
 }
 
 export async function fetchRpcNotificationCatalog(): Promise<string[]> {
-  const response = await fetch('/codex-api/meta/notifications')
-
-  let payload: unknown = null
-  try {
-    payload = await response.json()
-  } catch {
-    payload = null
-  }
-
-  if (!response.ok) {
-    throw new CodexApiError(
-      extractErrorMessage(payload, `Notification catalog failed with HTTP ${response.status}`),
-      {
-        code: 'http_error',
-        method: 'meta/notifications',
-        status: response.status,
-      },
-    )
-  }
-
-  const catalog = payload as RpcMethodCatalog
-  return Array.isArray(catalog.data) ? catalog.data : []
+  const catalog = await rpcCall<RpcMethodCatalog>('codes/meta/notifications')
+  return Array.isArray(catalog?.data) ? catalog.data : []
 }
 
 function toNotification(value: unknown): RpcNotification | null {
@@ -145,222 +178,142 @@ function toNotification(value: unknown): RpcNotification | null {
   }
 }
 
-function emitReadyNotification(
-  onNotification: (value: RpcNotification) => void,
-  params: unknown = { ok: true },
-): void {
-  onNotification({
-    method: 'ready',
-    params,
-    atIso: new Date().toISOString(),
-  })
+type NotificationListener = (value: RpcNotification) => void
+
+// EventSource has a low per-origin connection limit over HTTP/1.1. The shell,
+// review pane and settings panels all consume the same stream of events.
+const listeners = new Set<NotificationListener>()
+let stopStream: (() => void) | null = null
+let currentReady: RpcNotification | null = null
+
+function broadcast(notification: RpcNotification): void {
+  for (const listener of [...listeners]) {
+    try {
+      listener(notification)
+    } catch (error) {
+      // A failed panel must not prevent other subscribers receiving deltas.
+      console.error('Notification handler failed', error)
+    }
+  }
 }
 
-export function subscribeRpcNotifications(onNotification: (value: RpcNotification) => void): () => void {
-  if (typeof window === 'undefined') {
-    return () => {}
+function parseEvent(event: MessageEvent<string>): unknown {
+  try {
+    return JSON.parse(event.data)
+  } catch {
+    return null
+  }
+}
+
+function openNotificationStream(): () => void {
+  let source: EventSource | null = null
+  let timer: number | undefined
+  let retryDelay = 1000
+  // The bridge sends a heartbeat every 20s, even for an idle conversation.
+  const staleAfterMs = 65_000
+
+  function disconnect(): void {
+    window.clearTimeout(timer)
+    currentReady = null
+    const previous = source
+    source = null
+    previous?.close()
   }
 
-  let cleanup: (() => void) | null = null
-  let closed = false
-  let reconnectTimer: number | null = null
-
-  const clearReconnectTimer = () => {
-    if (reconnectTimer === null) return
-    window.clearTimeout(reconnectTimer)
-    reconnectTimer = null
+  function retry(): void {
+    // Own retries rather than racing the browser's automatic reconnection.
+    disconnect()
+    timer = window.setTimeout(connect, retryDelay)
+    retryDelay = Math.min(retryDelay * 2, 10_000)
   }
 
-  const scheduleReconnect = (attach: () => void, attempt: number) => {
-    if (closed || reconnectTimer !== null) return
-    const delayMs = Math.min(1000 * (2 ** attempt), 10000)
-    reconnectTimer = window.setTimeout(() => {
-      reconnectTimer = null
-      if (closed) return
-      attach()
-    }, delayMs)
-  }
-
-  const handleNotificationPayload = (payload: unknown) => {
-    const notification = toNotification(payload)
-    if (notification) {
-      onNotification(notification)
-    }
-  }
-
-  const attachSse = (attempt = 0) => {
-    if (typeof EventSource === 'undefined' || closed) return
-    cleanup?.()
-    const source = new EventSource('/codex-api/events')
-    let isConnectionClosed = false
-
-    source.onmessage = (event) => {
-      try {
-        handleNotificationPayload(JSON.parse(event.data) as unknown)
-      } catch {
-        // Ignore malformed event payloads and keep stream alive.
-      }
-    }
-
-    source.addEventListener('ready', (event: MessageEvent<string>) => {
-      try {
-        const parsed = event.data ? JSON.parse(event.data) as unknown : { ok: true }
-        emitReadyNotification(onNotification, parsed)
-      } catch {
-        emitReadyNotification(onNotification)
-      }
-    })
-
-    source.onerror = () => {
-      if (closed || isConnectionClosed) return
-      if (source.readyState === EventSource.CLOSED) {
-        isConnectionClosed = true
-        source.close()
-        scheduleReconnect(() => attachSse(attempt + 1), attempt)
-      }
-    }
-
-    cleanup = () => {
-      isConnectionClosed = true
-      source.close()
-    }
-  }
-
-  const attachWebSocket = (attempt = 0) => {
-    if (typeof WebSocket === 'undefined' || closed) {
-      attachSse()
+  function connect(): void {
+    window.clearTimeout(timer)
+    let stream: EventSource
+    try {
+      stream = new EventSource('/codex-api/events?projection=1&deferDiff=1')
+    } catch {
+      retry()
       return
     }
-
-    cleanup?.()
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const socket = new WebSocket(`${protocol}//${window.location.host}/codex-api/ws`)
-    let didOpen = false
-    let intentionallyClosed = false
-    let fallbackTimer: number | null = window.setTimeout(() => {
-      if (didOpen || closed || intentionallyClosed) return
-      intentionallyClosed = true
-      socket.close()
-      attachSse()
-    }, 2500)
-
-    socket.onopen = () => {
-      didOpen = true
-      clearReconnectTimer()
-      if (fallbackTimer !== null) {
-        window.clearTimeout(fallbackTimer)
-        fallbackTimer = null
-      }
+    source = stream
+    const decode = createSseNotificationDecoder()
+    let lastActivity = Date.now()
+    function checkActivity(): void {
+      if (source !== stream) return
+      const remaining = staleAfterMs - (Date.now() - lastActivity)
+      if (!currentReady || remaining <= 0) retry()
+      else timer = window.setTimeout(checkActivity, remaining)
     }
+    // Catch a proxy that accepts the request but never flushes the handshake.
+    timer = window.setTimeout(checkActivity, 15_000)
 
-    socket.onmessage = (event) => {
-      try {
-        handleNotificationPayload(JSON.parse(String(event.data)) as unknown)
-      } catch {
-        // Ignore malformed event payloads and keep stream alive.
-      }
-    }
-
-    socket.onerror = () => {
-      // Wait for close so we do not race duplicate reconnect/fallback paths.
-    }
-
-    socket.onclose = () => {
-      if (fallbackTimer !== null) {
-        window.clearTimeout(fallbackTimer)
-        fallbackTimer = null
-      }
-      if (closed || intentionallyClosed) {
+    stream.addEventListener('ready', (event: MessageEvent<string>) => {
+      if (source !== stream || currentReady) return
+      const params = asRecord(parseEvent(event))
+      if (params?.ok !== true || typeof params.runtimeId !== 'string' || !params.runtimeId) {
+        retry()
         return
       }
-      if (!didOpen) {
-        attachSse()
+      lastActivity = Date.now()
+      retryDelay = 1000
+      currentReady = { method: 'ready', params, atIso: new Date().toISOString() }
+      broadcast(currentReady)
+    })
+    stream.addEventListener('heartbeat', () => { lastActivity = Date.now() })
+    stream.onmessage = (event) => {
+      if (source !== stream || !currentReady) return
+      lastActivity = Date.now()
+      const incoming = toNotification(parseEvent(event))
+      if (!incoming) return
+      const notification = decode(incoming)
+      if (!notification) {
+        retry()
         return
       }
-      scheduleReconnect(() => attachWebSocket(attempt + 1), attempt)
-    }
-
-    cleanup = () => {
-      intentionallyClosed = true
-      if (fallbackTimer !== null) {
-        window.clearTimeout(fallbackTimer)
-        fallbackTimer = null
+      if (notification.method === 'codes/appServer/restarted') {
+        const runtimeId = asRecord(notification.params)?.runtimeId
+        if (typeof runtimeId === 'string') currentReady = { ...currentReady, params: { ok: true, runtimeId } }
       }
-      socket.close()
+      broadcast(notification)
+    }
+    stream.onerror = () => {
+      if (source === stream) retry()
     }
   }
 
-  if (typeof WebSocket !== 'undefined') {
-    attachWebSocket()
-  } else {
-    attachSse()
+  function onOnline(): void {
+    if (!source) connect()
   }
-
+  window.addEventListener('online', onOnline)
+  connect()
   return () => {
-    closed = true
-    clearReconnectTimer()
-    cleanup?.()
+    window.removeEventListener('online', onOnline)
+    disconnect()
+  }
+}
+
+export function subscribeRpcNotifications(onNotification: NotificationListener): () => void {
+  if (typeof window === 'undefined' || typeof EventSource === 'undefined') return () => {}
+
+  // Treat two subscriptions to the same callback as independent lifetimes.
+  const listener: NotificationListener = (notification) => onNotification(notification)
+  listeners.add(listener)
+  stopStream ??= openNotificationStream()
+  if (currentReady) listener(currentReady)
+  return () => {
+    if (listeners.delete(listener) && !listeners.size) {
+      stopStream?.()
+      stopStream = null
+    }
   }
 }
 
 export async function respondServerRequest(body: ServerRequestReplyBody): Promise<void> {
-  let response: Response
-  try {
-    response = await fetch('/codex-api/server-requests/respond', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-    })
-  } catch (error) {
-    throw new CodexApiError(
-      error instanceof Error ? error.message : 'Failed to reply to server request',
-      { code: 'network_error', method: 'server-requests/respond' },
-    )
-  }
-
-  let payload: unknown = null
-  try {
-    payload = await response.json()
-  } catch {
-    payload = null
-  }
-
-  if (!response.ok) {
-    throw new CodexApiError(
-      extractErrorMessage(payload, `Server request reply failed with HTTP ${response.status}`),
-      {
-        code: 'http_error',
-        method: 'server-requests/respond',
-        status: response.status,
-      },
-    )
-  }
+  await rpcCall('codes/serverRequests/respond', body)
 }
 
 export async function fetchPendingServerRequests(): Promise<unknown[]> {
-  const response = await fetch('/codex-api/server-requests/pending')
-
-  let payload: unknown = null
-  try {
-    payload = await response.json()
-  } catch {
-    payload = null
-  }
-
-  if (!response.ok) {
-    throw new CodexApiError(
-      extractErrorMessage(payload, `Pending server requests failed with HTTP ${response.status}`),
-      {
-        code: 'http_error',
-        method: 'server-requests/pending',
-        status: response.status,
-      },
-    )
-  }
-
-  const record = asRecord(payload)
-  const data = record?.data
-  return Array.isArray(data) ? data : []
+  const payload = await rpcCall<{ data: unknown[] }>('codes/serverRequests/pending')
+  return Array.isArray(payload?.data) ? payload.data : []
 }

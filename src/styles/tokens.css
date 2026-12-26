@@ -1,29 +1,32 @@
 :root {
   /* CodeS 中性色主题变量（浅色，保留 --codex-* 历史命名） */
-  --codex-bg: #ffffff;
+  /* Values mirror the Codex desktop theme extracted from ChatGPT 26.1212.32238. */
+  --codex-bg: #f9f9f9;
   --codex-surface-under: #f9f9f9;
-  --codex-sidebar-bg: #f9f9f9;
-  --codex-sidebar-glass-bg: color-mix(in srgb, var(--codex-sidebar-bg) 55%, transparent);
-  --codex-sidebar-glass-filter: blur(20px) saturate(1.08);
+  --codex-sidebar-bg: #ffffff;
+  --codex-sidebar-glass-bg: var(--codex-sidebar-bg);
+  --codex-sidebar-glass-filter: none;
   --codex-surface: #ffffff;
   --codex-panel-surface: #ffffff;
   --codex-popover-surface: #ffffff;
   --codex-subtle-surface: #f3f3f4;
   --codex-selected-surface: rgba(26, 28, 31, 0.08);
   --codex-muted-surface: rgba(26, 28, 31, 0.02);
-  --codex-elevated-surface: rgba(255, 255, 255, 0.7);
+  --codex-elevated-surface: #ffffff;
   --codex-border: rgba(26, 28, 31, 0.08);
   --codex-border-heavy: rgba(26, 28, 31, 0.12);
   --codex-border-light: rgba(26, 28, 31, 0.05);
-  --codex-shadow: 0 2px 4px -1px rgba(0, 0, 0, 0.08);
-  --codex-main-surface-shadow: 0 0 0 0.5px var(--codex-border-heavy), var(--codex-shadow);
+  --codex-shadow: 0 1px 2px -1px rgba(13, 13, 13, 0.08);
+  --codex-main-surface-shadow: none;
+  --codex-elevation-composer: 0 0 0 1px rgba(0, 0, 0, 0.04), 0 2px 8px 0 rgba(0, 0, 0, 0.04), 0 4px 80px 8px rgba(0, 0, 0, 0.024);
   --codex-control-bg: rgba(26, 28, 31, 0.05);
   --codex-control-hover: rgba(26, 28, 31, 0.08);
   --codex-text: #1a1c1f;
-  --codex-muted-text: color-mix(in srgb, var(--codex-text) 65%, transparent);
-  --codex-primary: #18181b;
-  --codex-primary-hover: #27272a;
-  --codex-primary-fg: #fafafa;
+  --codex-activity-text: color-mix(in srgb, var(--codex-text) 50%, transparent);
+  --codex-muted-text: #5d5d5d;
+  --codex-primary: #0d0d0d;
+  --codex-primary-hover: #303030;
+  --codex-primary-fg: #ffffff;
   --codex-primary-subtle-bg: rgba(24, 24, 27, 0.06);
   --codex-primary-subtle-hover: rgba(24, 24, 27, 0.1);
   --codex-primary-subtle-fg: #18181b;
@@ -61,6 +64,8 @@
   --shimmer-text-secondary: var(--codex-muted-text);
   --shimmer-contrast: var(--codex-text);
   --codex-diff-added: #008000;
+  --codex-change-added: #00a240;
+  --codex-change-removed: #ba2623;
   --codex-diff-removed: #5f6368;
   --codex-diff-added-bg: rgba(0, 128, 0, 0.1);
   --codex-diff-added-line-bg: rgba(20, 83, 45, 0.55);
@@ -70,9 +75,10 @@
   --codex-skill-fg: #0000cc;
   --codex-skill-bg: rgba(0, 0, 255, 0.08);
   --codex-skill-border: rgba(0, 0, 255, 0.22);
-  --codex-message-bubble-bg: #f3f3f4;
-  --codex-code-block-bg: #f3f3f4;
-  --codex-code-block-border: rgba(26, 28, 31, 0.05);
+  --codex-message-bubble-bg: #f3f3f3;
+  --codex-code-block-bg: #f3f3f3;
+  --codex-execution-output-bg: #f9f9f9;
+  --codex-code-block-border: rgba(13, 13, 13, 0.05);
   --codex-inline-code-bg: #ededed;
   --codex-file-summary-bg: rgba(255, 255, 255, 0.96);
   --codex-file-summary-hover: #f7f7f7;
@@ -88,31 +94,37 @@
   --codex-text-sm: 12px;
   --codex-text-xs: 11px;
   --codex-chat-font-size: 14px;
-  --codex-chat-line-height: 1.5;
+  --codex-chat-line-height: 1.55;
   --codex-toolbar-height: 46px;
   --codex-nav-row-height: calc(var(--codex-ui-font-size) * 1.5 + 8px);
-  --codex-radius-sm: 7.5px;
-  --codex-radius-md: 10px;
-  --codex-radius-lg: 12.5px;
-  --codex-radius-xl: 15px;
-  --codex-radius-2xl: 20px;
+  --codex-radius-xs: 4px;
+  --codex-radius-sm: 6px;
+  --codex-radius-md: 8px;
+  --codex-radius-lg: 10px;
+  --codex-radius-xl: 12px;
+  --codex-radius-2xl: 16px;
+  --codex-radius-3xl: 20px;
+  --codex-radius-4xl: 24px;
   --codex-code-font-size: 12px;
-  --codex-ui-font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --codex-ui-font-family: -apple-system-body, ui-sans-serif, -apple-system, system-ui, "Segoe UI", "Helvetica", "Apple Color Emoji", "Arial", sans-serif, "Segoe UI Emoji", "Segoe UI Symbol";
+  --codex-ui-font-weight: 430;
+  --codex-spacing: 4px;
   --codex-code-font-family: ui-monospace, "SFMono-Regular", "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
 }
 
 :root.dark {
+  --codex-activity-text: color-mix(in srgb, var(--codex-text) 50%, transparent);
   color-scheme: dark;
 
   /* CodeS 中性色主题变量（深色，保留 --codex-* 历史命名） */
-  --codex-bg: #1e1e1e;
-  --codex-surface-under: #1e1e1e;
-  --codex-sidebar-bg: #1e1e1e;
-  --codex-sidebar-glass-bg: color-mix(in srgb, var(--codex-sidebar-bg) 55%, transparent);
-  --codex-surface: #1e1e1e;
-  --codex-panel-surface: #252526;
-  --codex-popover-surface: #252526;
-  --codex-subtle-surface: #2a2a2a;
+  --codex-bg: #181818;
+  --codex-surface-under: #161616;
+  --codex-sidebar-bg: #161616;
+  --codex-sidebar-glass-bg: var(--codex-sidebar-bg);
+  --codex-surface: #181818;
+  --codex-panel-surface: #212121;
+  --codex-popover-surface: #212121;
+  --codex-subtle-surface: #282828;
   --codex-selected-surface: rgba(250, 250, 250, 0.12);
   --codex-muted-surface: rgba(212, 212, 212, 0.044);
   --codex-elevated-surface: rgba(62, 62, 62, 0.96);
@@ -123,8 +135,8 @@
   --codex-main-surface-shadow: 0 0 0 0.5px var(--codex-border-heavy), var(--codex-shadow);
   --codex-control-bg: rgba(52, 52, 52, 0.96);
   --codex-control-hover: rgba(212, 212, 212, 0.096);
-  --codex-text: #cccccc;
-  --codex-muted-text: #9d9d9d;
+  --codex-text: #dcdcdc;
+  --codex-muted-text: #afafaf;
   --codex-primary: #fafafa;
   --codex-primary-hover: #e4e4e7;
   --codex-primary-fg: #09090b;
@@ -165,6 +177,8 @@
   --shimmer-text-secondary: var(--codex-muted-text);
   --shimmer-contrast: var(--codex-text);
   --codex-diff-added: #369432;
+  --codex-change-added: #40c977;
+  --codex-change-removed: #fa423e;
   --codex-diff-removed: #d4d4d4;
   --codex-diff-added-bg: rgba(54, 148, 50, 0.18);
   --codex-diff-added-line-bg: rgba(20, 83, 45, 0.55);
@@ -176,6 +190,7 @@
   --codex-skill-border: rgba(116, 139, 255, 0.32);
   --codex-message-bubble-bg: #272727;
   --codex-code-block-bg: #323232;
+  --codex-execution-output-bg: #000000;
   --codex-code-block-border: rgba(212, 212, 212, 0.08);
   --codex-inline-code-bg: #3a3a3a;
   --codex-file-summary-bg: #242424;
