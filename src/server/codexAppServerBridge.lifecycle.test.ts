@@ -1679,6 +1679,39 @@ describe('live browser media', () => {
     }
   })
 
+  it('keeps a burst of generated images bounded and ordered on the SSE wire', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'thread/loaded/list' })
+    const { chunks, response } = await request(bridge, 'events?projection=1&deferDiff=1', undefined, { deferTermination: true })
+    const count = 64
+    for (let index = 0; index < count; index += 1) {
+      const bytes = Buffer.concat([Buffer.from(png, 'base64'), Buffer.from([index]), Buffer.alloc(16_384, index)])
+      const image = `data:image/png;base64,${bytes.toString('base64')}`
+      event({
+        ...dynamic,
+        id: `burst-${index}`,
+        contentItems: [{ type: 'inputImage', imageUrl: image }, { type: 'inputText', text: `Burst ${index}` }],
+      })
+    }
+    await vi.advanceTimersByTimeAsync(500)
+    await Promise.resolve()
+    await Promise.resolve()
+
+    const wire = chunks.join('')
+    const notifications = decode(chunks)
+    const completed = notifications
+      .filter(notification => notification.method === 'item/completed')
+      .map(notification => (notification.params.item as Record<string, unknown> | undefined)?.id)
+    // A slow image store must close the stream at the media limit instead of
+    // retaining an unbounded queue. Any rows already delivered stay ordered.
+    expect(response.destroyed || response.writableEnded).toBe(true)
+    const expectedPrefix = Array.from({ length: completed.length }, (_, index) => `burst-${index}`)
+    expect(completed).toEqual(expectedPrefix)
+    expect(completed.length).toBeLessThanOrEqual(8)
+    expect(wire).not.toMatch(/data:image|iVBOR/u)
+    expect(Buffer.byteLength(wire)).toBeLessThan(256 * 1024)
+  })
+
   it('preserves structured tool images across page, incremental, and exact reads while deferring only the long caption', async () => {
     const bridge = createBridge()
     await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
