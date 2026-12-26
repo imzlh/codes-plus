@@ -55,7 +55,7 @@
         </p>
       </div>
       <div class="permission-confirm-actions">
-        <button type="button" autofocus @click="emit('cancel')">{{ t('Cancel') }}</button>
+        <button ref="cancel" type="button" autofocus @click="emit('cancel')">{{ t('Cancel') }}</button>
         <button ref="confirm" type="button" class="permission-confirm-accept" @click="emit('confirm')">
           <IconAlertTriangle :size="16" stroke="1.8" aria-hidden="true" />
           {{ t('Confirm') }}
@@ -76,16 +76,23 @@ const { t } = useUiLanguage()
 const dialog = ref<HTMLDialogElement | null>(null)
 const learnMore = ref<HTMLAnchorElement | null>(null)
 const confirm = ref<HTMLButtonElement | null>(null)
+const cancel = ref<HTMLButtonElement | null>(null)
 const titleId = useId()
 const descriptionId = useId()
 const riskId = useId()
 
 function onKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape' && (event.repeat || isImeComposingKeydown(event))) event.preventDefault()
-  if (event.key !== 'Tab' || event.target !== (event.shiftKey ? learnMore.value : confirm.value)) return
+  if (event.key !== 'Tab') return
+  const focusables = [cancel.value, confirm.value, learnMore.value].filter((element) => element !== null) as HTMLElement[]
+  if (focusables.length < 2) return
+  const active = focusables.indexOf(document.activeElement as HTMLElement)
+  if (active < 0) return
   event.preventDefault()
-  const target = event.shiftKey ? confirm.value : learnMore.value
-  target?.focus()
+  const next = event.shiftKey
+    ? (active <= 0 ? focusables.length - 1 : active - 1)
+    : (active >= focusables.length - 1 ? 0 : active + 1)
+  focusables[next]?.focus()
 }
 
 onMounted(() => dialog.value?.showModal())

@@ -335,8 +335,10 @@ onBeforeUnmount(() => {
 }
 .composer-permission-menu {
   --menu-offset: 0 3px;
-  @apply z-[70] select-none overflow-y-auto overscroll-contain rounded-2xl border p-1.5 text-left outline-none;
+  @apply z-[70] box-border select-none overflow-y-auto overscroll-contain rounded-2xl border p-1.5 text-left outline-none;
   width: max-content;
+  min-width: min(280px, calc(100vw - 24px));
+  max-width: min(360px, calc(100vw - 24px));
   border-color: var(--codex-border);
   color: var(--codex-text);
   background: var(--codex-popover-surface);
