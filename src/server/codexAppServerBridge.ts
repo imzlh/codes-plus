@@ -811,7 +811,7 @@ async function mergeSessionSkillInputsIntoThreadResult(
   }
 }
 
-const API_PERF_LOGGING_ENABLED = readBooleanEnvConfig(ENV_KEYS.apiPerfLogging, false)
+export const API_PERF_LOGGING_ENABLED = readBooleanEnvConfig(ENV_KEYS.apiPerfLogging, false)
 const SSE_PENDING_FRAME_LIMIT = 256
 const SSE_PENDING_BYTES_LIMIT = 512 * 1024
 const SSE_PENDING_MEDIA_LIMIT = 8

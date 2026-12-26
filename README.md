@@ -38,7 +38,7 @@ bun src/cli/index.ts
 - **阅读长对话**：贴近末尾时跟随新内容，向上查看后保留阅读位置。空闲时可平滑回到最新，运行中或开启减少动态效果时立即定位。历史加载不会抢回滚动位置；对话够长且历史完整时，左侧消息刻度可预览和跳转到用户提问。
 - **上传和生成图片**：上传时显示进度，可取消或重试。浏览器会尝试将静态 PNG、JPEG、BMP 转为 WebP，仅在体积更小时采用。使用 Codex 原生图片生成或受支持的生图工具时，可在调用位置查看进度、失败或中断状态，并预览返回的图片。
 - **增量更新**：页面共用一条 SSE 连接接收更新，通过 WebSocket 发送 JSON-RPC 请求。历史会话分页加载，图片附件和大段工具输出按需读取。打开由终端等其他客户端运行的会话时，可以跟随其进度；已有写入方时界面会切换为只读。
-- **流量诊断**：需要排查代理或图片突发流量时，可设置 `CODES_API_PERF_LOGGING=1`。SSE 连接关闭时会记录帧数、实际 wire 大小、媒体队列和关闭原因，并按事件方法统计字节；日志不包含消息正文、图片或其他 payload。默认关闭。
+- **流量诊断**：需要排查应用层流量时，可设置 `CODES_API_PERF_LOGGING=1`。诊断会汇总 SSE、WebSocket JSON-RPC 和本地图片响应的应用层字节数；WebSocket 按已知 RPC 方法分类，图片按 MIME 类型分类，并报告完成/中止情况。日志不包含消息正文、图片、RPC 参数/结果、会话 ID、文件路径、IP 或其他 payload。默认关闭。这里的字节数位于代理、TLS、TCP 处理之前，不等于网卡或反向代理的传输计数；如果要核对网络总流量，还需查看代理或主机网络指标。
 
 ## 界面预览
 
@@ -84,7 +84,7 @@ bun src/cli/index.ts --help
 | `CODES_CODEX_COMMAND` | Codex CLI 路径 | 自动探测 |
 | `CODES_RG_COMMAND` | ripgrep 路径 | 自动探测 |
 | `CODES_TERMINAL_COMMAND` | 打开外部终端的命令模板，`{dir}` 表示目录 | 按平台选择 |
-| `CODES_API_PERF_LOGGING` | 记录 SSE 流量汇总和 API 慢请求诊断 | `false` |
+| `CODES_API_PERF_LOGGING` | 记录 SSE、WebSocket 和本地图片的应用层流量汇总，以及 API 慢请求诊断 | `false` |
 | `CODEX_HOME` | Codex 状态、登录信息、模型目录和 Web 密码的存放目录 | `~/.codex` |
 
 ## 更新与重启

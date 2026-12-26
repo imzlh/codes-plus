@@ -7,6 +7,7 @@ import { createAuthSession } from './authMiddleware.js'
 import { createLocalResourceMiddleware } from './localResourceMiddleware.js'
 import { createRpcWebSocket } from './rpcWs.js'
 import { createFrontendStaticMiddleware } from './frontendStatic.js'
+import { API_PERF_LOGGING_ENABLED } from './codexAppServerBridge.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const distDir = join(__dirname, '..', '..', 'dist')
@@ -46,7 +47,7 @@ export function createServer(options: ServerOptions = {}): ServerInstance {
   const app = express()
   const bridge = createCodexBridgeMiddleware()
   const authSession = options.password ? createAuthSession(options.password) : null
-  const rpc = createRpcWebSocket(bridge.dispatchRpc, authSession?.isRequestAuthorized)
+  const rpc = createRpcWebSocket(bridge.dispatchRpc, authSession?.isRequestAuthorized, { enabled: API_PERF_LOGGING_ENABLED })
 
   // 1. Auth middleware (if password is set)
   if (authSession) {
@@ -57,7 +58,7 @@ export function createServer(options: ServerOptions = {}): ServerInstance {
   app.use(bridge)
 
   // 3. Local file/image browsing endpoints shared with the Vite dev server.
-  const localResources = createLocalResourceMiddleware()
+  const localResources = createLocalResourceMiddleware({ enabled: API_PERF_LOGGING_ENABLED })
   app.use((req, res, next) => localResources(req, res, next))
 
   const hasFrontendAssets = existsSync(spaEntryFile)
@@ -97,6 +98,8 @@ export function createServer(options: ServerOptions = {}): ServerInstance {
     closeEventStreams: () => bridge.closeEventStreams(),
     dispose: () => {
       void rpc.drain(0)
+      localResources.flushTrafficDiagnostics?.()
+      localResources.dispose?.()
       bridge.dispose()
     },
   }

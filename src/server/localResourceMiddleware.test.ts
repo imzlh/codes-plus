@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { encodeBrowsePath } from '../pathUtils.js'
 import { createLocalResourceMiddleware } from './localResourceMiddleware'
 
@@ -20,8 +20,12 @@ afterEach(async () => {
   }
 })
 
-async function createHarness(): Promise<{ baseUrl: string; close: () => Promise<void> }> {
-  const middleware = createLocalResourceMiddleware()
+async function createHarness(options: Parameters<typeof createLocalResourceMiddleware>[0] = {}): Promise<{
+  baseUrl: string
+  close: () => Promise<void>
+  flushTrafficDiagnostics: () => void
+}> {
+  const middleware = createLocalResourceMiddleware(options)
   const server = createServer((req, res) => {
     middleware(req, res, () => {
       res.statusCode = 204
@@ -37,6 +41,7 @@ async function createHarness(): Promise<{ baseUrl: string; close: () => Promise<
   return {
     baseUrl: `http://127.0.0.1:${address.port}`,
     close: () => closeServer(server),
+    flushTrafficDiagnostics: () => middleware.flushTrafficDiagnostics?.(),
   }
 }
 
@@ -84,6 +89,51 @@ describe('createLocalResourceMiddleware', () => {
       expect(response.headers.get('content-type')).toBe('image/png')
       expect(response.headers.get('cache-control')).toBe('private, max-age=300')
       expect(Buffer.from(await response.arrayBuffer())).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+    } finally {
+      await close()
+    }
+  })
+
+  it('counts actual local image response body bytes without logging path or payload', async () => {
+    const imagePath = join(tempDir, 'private-image.webp')
+    const body = Buffer.from([0x52, 0x49, 0x46, 0x46, 0x57, 0x45, 0x42, 0x50, 0x00, 0xff])
+    await writeFile(imagePath, body)
+    const log = vi.fn()
+    const { baseUrl, close, flushTrafficDiagnostics } = await createHarness({ enabled: true, log })
+    try {
+      const response = await fetch(`${baseUrl}/codex-local-image?path=${encodeURIComponent(imagePath)}`)
+      expect(response.status).toBe(200)
+      expect(Buffer.from(await response.arrayBuffer())).toEqual(body)
+      const head = await fetch(`${baseUrl}/codex-local-image?path=${encodeURIComponent(imagePath)}`, { method: 'HEAD' })
+      expect(head.status).toBe(200)
+      const unsupported = await fetch(`${baseUrl}/codex-local-image?path=${encodeURIComponent(join(tempDir, 'private.txt'))}`)
+      expect(unsupported.status).toBe(415)
+      const missing = await fetch(`${baseUrl}/codex-local-image?path=${encodeURIComponent(join(tempDir, 'missing.png'))}`)
+      expect(missing.status).toBe(404)
+      flushTrafficDiagnostics()
+
+      expect(log).toHaveBeenCalledOnce()
+      const summary = String(log.mock.calls[0]?.[0])
+      expect(summary).toContain('local-image requests=1 completed=1 aborted=0 applicationBodyBytes=10')
+      expect(summary).toContain('image/webp:requests=1')
+      expect(summary).toContain('applicationBodyBytes=10')
+      expect(summary).not.toContain(imagePath)
+      expect(summary).not.toContain(body.toString('base64'))
+    } finally {
+      await close()
+    }
+  })
+
+  it('keeps local image traffic diagnostics opt-in', async () => {
+    const imagePath = join(tempDir, 'disabled.png')
+    await writeFile(imagePath, Buffer.from('png-payload'))
+    const log = vi.fn()
+    const { baseUrl, close, flushTrafficDiagnostics } = await createHarness({ log })
+    try {
+      const response = await fetch(`${baseUrl}/codex-local-image?path=${encodeURIComponent(imagePath)}`)
+      await response.arrayBuffer()
+      flushTrafficDiagnostics()
+      expect(log).not.toHaveBeenCalled()
     } finally {
       await close()
     }

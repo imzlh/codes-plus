@@ -17,7 +17,11 @@ afterEach(async () => {
   vi.unstubAllEnvs()
 })
 
-async function listen(dispatch: Parameters<typeof createRpcWebSocket>[0], drainMs = 1_000) {
+async function listen(
+  dispatch: Parameters<typeof createRpcWebSocket>[0],
+  drainMs = 1_000,
+  trafficOptions: Parameters<typeof createRpcWebSocket>[2] = {},
+) {
   const codexHome = mkdtempSync(join(tmpdir(), 'codes-ws-'))
   cleanups.push(() => rmSync(codexHome, { recursive: true, force: true }))
   vi.stubEnv('CODEX_HOME', codexHome)
@@ -26,7 +30,7 @@ async function listen(dispatch: Parameters<typeof createRpcWebSocket>[0], drainM
   app.use(auth.middleware)
   const dispose = vi.fn()
   const runtime = createDrainingHttpServer(app, {
-    rpc: createRpcWebSocket(dispatch, auth.isRequestAuthorized),
+    rpc: createRpcWebSocket(dispatch, auth.isRequestAuthorized, trafficOptions),
     closeEventStreams: () => {}, dispose, drainMs,
   })
   cleanups.push(runtime.shutdown)
@@ -117,5 +121,54 @@ describe('WebSocket JSON-RPC', () => {
     await drained
     expect(dispatch).toHaveBeenCalledOnce()
     expect(dispose).toHaveBeenCalledOnce()
+  })
+
+  it('keeps WebSocket traffic diagnostics disabled by default', async () => {
+    const log = vi.fn()
+    const { connect } = await listen(async () => ({ status: 200, body: { result: { data: [] } } }), 1_000, { log })
+    const client = await connect()
+    client.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'thread/read', params: { secret: 'payload-must-not-log' } }))
+    await response(client)
+    const closed = once(client, 'close')
+    client.close()
+    await closed
+
+    expect(log).not.toHaveBeenCalled()
+  })
+
+  it('logs bounded application byte totals by known RPC method without payload or IDs', async () => {
+    const log = vi.fn()
+    const dispatch = vi.fn(async (payload: unknown) => ({
+      status: 200 as const,
+      body: { result: { echoed: payload, marker: 'result-must-not-log'.repeat(64) } },
+    }))
+    const { connect } = await listen(dispatch, 1_000, { enabled: true, log })
+    const client = await connect()
+    const privateId = 'private-id-' + 'I'.repeat(10_000)
+    const privateValue = 'private-prompt-' + 'P'.repeat(10_000)
+    const frame = [
+      { jsonrpc: '2.0', id: privateId, method: 'thread/read', params: { threadId: 'real-thread-secret', query: privateValue } },
+      { jsonrpc: '2.0', id: 2, method: 'thread/read/secret-user-path', params: { path: '/private/user/path' } },
+    ]
+    const inboundText = JSON.stringify(frame)
+    client.send(inboundText)
+    const reply = await response(client)
+    const closed = once(client, 'close')
+    client.close()
+    await closed
+
+    expect(log).toHaveBeenCalledTimes(1)
+    const summary = String(log.mock.calls[0]?.[0])
+    expect(summary).toContain('rpc-ws applicationBytesIn=')
+    expect(summary).toContain(`applicationBytesIn=${Buffer.byteLength(inboundText)}`)
+    expect(summary).toContain('framesIn=1')
+    expect(summary).toContain('thread/read:in=1')
+    expect(summary).toContain('other:in=1')
+    expect(summary).toContain(`applicationBytesOut=${Buffer.byteLength(JSON.stringify(reply))}`)
+    expect(summary).not.toContain(privateId)
+    expect(summary).not.toContain(privateValue)
+    expect(summary).not.toContain('real-thread-secret')
+    expect(summary).not.toContain('/private/user/path')
+    expect(summary).not.toContain('result-must-not-log')
   })
 })

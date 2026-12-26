@@ -13,11 +13,20 @@ import {
 
 export type LocalResourceNext = (error?: unknown) => void
 
-export type LocalResourceMiddleware = (
+export type LocalResourceMiddleware = ((
   req: IncomingMessage,
   res: ServerResponse,
   next: LocalResourceNext,
-) => void
+) => void) & {
+  flushTrafficDiagnostics?: () => void
+  dispose?: () => void
+}
+
+export type LocalResourceTrafficOptions = {
+  enabled?: boolean
+  intervalMs?: number
+  log?: (line: string) => void
+}
 
 const IMAGE_CONTENT_TYPES: Record<string, string> = {
   '.avif': 'image/avif',
@@ -48,6 +57,83 @@ const LOCAL_FILE_CONTENT_TYPES: Record<string, string> = {
   '.txt': 'text/plain; charset=utf-8',
   '.webp': 'image/webp',
   '.xml': 'application/xml; charset=utf-8',
+}
+
+const MAX_LOCAL_IMAGE_TRAFFIC_BUCKETS = 8
+
+function getResponseChunkByteLength(chunk: unknown, encoding?: BufferEncoding): number {
+  if (typeof chunk === 'string') return Buffer.byteLength(chunk, encoding)
+  if (chunk instanceof Uint8Array) return chunk.byteLength
+  if (ArrayBuffer.isView(chunk)) return chunk.byteLength
+  if (chunk instanceof ArrayBuffer) return chunk.byteLength
+  return 0
+}
+
+function createLocalImageTrafficCollector(options: LocalResourceTrafficOptions) {
+  const log = options.log ?? console.info
+  const buckets = new Map<string, { requests: number; completed: number; aborted: number; applicationBodyBytes: number }>()
+  let requests = 0
+  let completed = 0
+  let aborted = 0
+  let applicationBodyBytes = 0
+
+  function record(bucketName: string, bytes: number, wasCompleted: boolean): void {
+    requests++
+    applicationBodyBytes += bytes
+    if (wasCompleted) completed++
+    else aborted++
+    let key = bucketName
+    if (key !== 'other' && !buckets.has(key) && buckets.size >= MAX_LOCAL_IMAGE_TRAFFIC_BUCKETS - 1) key = 'other'
+    const bucket = buckets.get(key) ?? { requests: 0, completed: 0, aborted: 0, applicationBodyBytes: 0 }
+    bucket.requests++
+    bucket.applicationBodyBytes += bytes
+    if (wasCompleted) bucket.completed++
+    else bucket.aborted++
+    buckets.set(key, bucket)
+  }
+
+  function flush(): void {
+    if (!requests) return
+    const details = [...buckets.entries()]
+      .map(([contentType, stats]) => `${contentType}:requests=${stats.requests},completed=${stats.completed},aborted=${stats.aborted},applicationBodyBytes=${stats.applicationBodyBytes}`)
+      .join(';')
+    log(`[codex-api-perf] local-image requests=${requests} completed=${completed} aborted=${aborted} applicationBodyBytes=${applicationBodyBytes} buckets=${details || 'other'}`)
+    requests = 0
+    completed = 0
+    aborted = 0
+    applicationBodyBytes = 0
+    buckets.clear()
+  }
+
+  const timer = setInterval(flush, Math.max(1_000, options.intervalMs ?? 60_000))
+  timer.unref()
+  return { record, flush, dispose: () => clearInterval(timer) }
+}
+
+function trackLocalImageResponse(res: ServerResponse, bucket: string, record: (bucket: string, bytes: number, completed: boolean) => void): void {
+  let applicationBodyBytes = 0
+  let recorded = false
+  const originalWrite = res.write.bind(res)
+  const originalEnd = res.end.bind(res)
+  res.write = ((chunk: unknown, encoding?: unknown, callback?: unknown) => {
+    const resolvedEncoding = typeof encoding === 'string' ? encoding as BufferEncoding : undefined
+    applicationBodyBytes += getResponseChunkByteLength(chunk, resolvedEncoding)
+    return originalWrite(chunk as never, encoding as never, callback as never)
+  }) as typeof res.write
+  res.end = ((chunk?: unknown, encoding?: unknown, callback?: unknown) => {
+    const resolvedEncoding = typeof encoding === 'string' ? encoding as BufferEncoding : undefined
+    applicationBodyBytes += getResponseChunkByteLength(chunk, resolvedEncoding)
+    return originalEnd(chunk as never, encoding as never, callback as never)
+  }) as typeof res.end
+
+  const finish = (completed: boolean) => {
+    if (recorded) return
+    recorded = true
+    if (res.statusCode !== 200) return
+    record(bucket, applicationBodyBytes, completed)
+  }
+  res.once('finish', () => finish(true))
+  res.once('close', () => finish(false))
 }
 
 function getLocalFileContentType(localPath: string): string | undefined {
@@ -97,7 +183,11 @@ function streamLocalFile(
   stream.pipe(res)
 }
 
-async function handleLocalImage(url: URL, res: ServerResponse): Promise<void> {
+async function handleLocalImage(
+  url: URL,
+  res: ServerResponse,
+  trackResponse?: (res: ServerResponse, bucket: string) => void,
+): Promise<void> {
   const localPath = normalizeLocalImagePath(url.searchParams.get('path') ?? '')
   if (!localPath || !isAbsolute(localPath)) {
     setJson(res, 400, { error: 'Expected absolute local file path.' })
@@ -110,6 +200,7 @@ async function handleLocalImage(url: URL, res: ServerResponse): Promise<void> {
     return
   }
 
+  trackResponse?.(res, contentType)
   streamLocalFile(res, localPath, {
     contentType,
     cacheControl: 'private, max-age=300',
@@ -231,8 +322,9 @@ async function handleLocalEditPut(req: IncomingMessage, url: URL, res: ServerRes
   }
 }
 
-export function createLocalResourceMiddleware(): LocalResourceMiddleware {
-  return (req, res, next) => {
+export function createLocalResourceMiddleware(options: LocalResourceTrafficOptions = {}): LocalResourceMiddleware {
+  const traffic = options.enabled ? createLocalImageTrafficCollector(options) : null
+  const middleware = ((req, res, next) => {
     if (!req.url) {
       next()
       return
@@ -243,7 +335,9 @@ export function createLocalResourceMiddleware(): LocalResourceMiddleware {
 
     const run = async (): Promise<boolean> => {
       if ((method === 'GET' || method === 'HEAD') && url.pathname === '/codex-local-image') {
-        await handleLocalImage(url, res)
+        await handleLocalImage(url, res, traffic && method === 'GET'
+          ? (response, bucket) => trackLocalImageResponse(response, bucket, traffic.record)
+          : undefined)
         return true
       }
       if ((method === 'GET' || method === 'HEAD') && url.pathname === '/codex-local-file') {
@@ -276,5 +370,11 @@ export function createLocalResourceMiddleware(): LocalResourceMiddleware {
       .catch((error: unknown) => {
         next(error)
       })
+  }) as LocalResourceMiddleware
+
+  if (traffic) {
+    middleware.flushTrafficDiagnostics = traffic.flush
+    middleware.dispose = traffic.dispose
   }
+  return middleware
 }
