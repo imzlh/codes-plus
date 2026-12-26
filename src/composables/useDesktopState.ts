@@ -2131,6 +2131,8 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
   const liveTokenUsageThreadIds = new Set<string>()
 
   const threadTitleById = ref<Record<string, string>>({})
+  let threadTitleCacheLoaded = false
+  let threadTitleCachePromise: Promise<void> | null = null
 
   const installedSkills = ref<SkillInfo[]>([])
   const accountRateLimitSnapshots = ref<UiRateLimitSnapshot[]>([])
@@ -7016,15 +7018,26 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
   }
 
   async function loadThreadTitleCacheIfNeeded(): Promise<void> {
-    if (Object.keys(threadTitleById.value).length > 0) return
-    try {
-      const cache = await getThreadTitleCache()
-      if (Object.keys(cache.titles).length > 0) {
-        threadTitleById.value = { ...cache.titles, ...threadTitleById.value }
-      }
-    } catch {
-      // Title cache is optional; keep UI functional.
+    if (threadTitleCacheLoaded) return
+    if (!threadTitleCachePromise) {
+      const request = (async () => {
+        try {
+          const cache = await getThreadTitleCache()
+          if (Object.keys(cache.titles).length > 0) {
+            // Live names may arrive while the cache is loading. Keep those
+            // newer values while hydrating every other cached thread title.
+            threadTitleById.value = { ...cache.titles, ...threadTitleById.value }
+          }
+          threadTitleCacheLoaded = true
+        } catch {
+          // Title cache is optional; keep UI functional.
+        } finally {
+          threadTitleCachePromise = null
+        }
+      })()
+      threadTitleCachePromise = request
     }
+    await threadTitleCachePromise
   }
 
   async function loadWorkspaceRootsStateForThreadList(): Promise<WorkspaceRootsState | null> {
@@ -7041,7 +7054,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     if (!trimmed) return
     const truncated = trimmed.length > 300 ? trimmed.slice(0, 300) : trimmed
     try {
-      const title = await generateThreadTitle(truncated, cwd)
+      const title = await generateThreadTitle(threadId, truncated, cwd)
       if (!title || threadTitleById.value[threadId]) return
       threadTitleById.value = { ...threadTitleById.value, [threadId]: title }
       applyThreadFlags()

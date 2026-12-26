@@ -7,6 +7,7 @@ import { createSseNotificationDecoder } from '../api/sseNotificationProjection'
 import { createCodexBridgeMiddleware, formatSsePerfSummary } from './codexAppServerBridge'
 
 const keeperMode = vi.hoisted(() => ({ enabled: false }))
+const titleGenerationControls = vi.hoisted(() => ({ deferCompletion: false, rejectNameForThreadId: '' }))
 vi.mock('node:child_process', () => ({ spawn: () => new FakeCli() }))
 const files = vi.hoisted(() => new Map<string, string>())
 const watchDirectory = vi.hoisted(() => vi.fn((_directory: string, _options: unknown, _notify: (event: string, name: string) => void) =>
@@ -89,6 +90,7 @@ class FakeCli extends EventEmitter {
   kill = vi.fn()
   methods: string[] = []
   requests: Array<{ method: string; params?: unknown }> = []
+  finishGeneratedTitle: (() => void) | null = null
 
   constructor() {
     super()
@@ -105,10 +107,23 @@ class FakeCli extends EventEmitter {
       }
       if (method === 'turn/start') {
         this.send({ id, result: { turn: { id: 'title-turn' } } })
-        const titleJson = '```json\n' + JSON.stringify({ title: 'Generated title' }) + '\n```'
-        this.send({ method: 'item/agentMessage/delta', params: { threadId: 'title-thread', turnId: 'title-turn', itemId: 'title-item', delta: titleJson } })
-        this.send({ method: 'item/completed', params: { threadId: 'title-thread', turnId: 'title-turn', item: { type: 'agentMessage', id: 'title-item', text: titleJson } } })
-        this.send({ method: 'turn/completed', params: { threadId: 'title-thread', turn: { id: 'title-turn', status: 'completed' } } })
+        const finish = () => {
+          const titleJson = '```json\n' + JSON.stringify({ title: 'Generated title' }) + '\n```'
+          this.send({ method: 'item/agentMessage/delta', params: { threadId: 'title-thread', turnId: 'title-turn', itemId: 'title-item', delta: titleJson } })
+          this.send({ method: 'item/completed', params: { threadId: 'title-thread', turnId: 'title-turn', item: { type: 'agentMessage', id: 'title-item', text: titleJson } } })
+          this.send({ method: 'turn/completed', params: { threadId: 'title-thread', turn: { id: 'title-turn', status: 'completed' } } })
+        }
+        if (titleGenerationControls.deferCompletion) this.finishGeneratedTitle = finish
+        else finish()
+      }
+      if (method === 'thread/name/set') {
+        const targetId = params && typeof params === 'object' && !Array.isArray(params)
+          ? (params as Record<string, unknown>).threadId : undefined
+        if (targetId === titleGenerationControls.rejectNameForThreadId) {
+          this.send({ id, error: { code: -32603, message: 'Could not set thread name' } })
+        } else {
+          this.send({ id, result: {} })
+        }
       }
       if (method === 'thread/delete') this.send({ id, result: {} })
     })
@@ -176,6 +191,8 @@ function eventDeltas(chunks: string[]): string[] {
 beforeEach(() => {
   vi.useFakeTimers()
   vi.stubGlobal('__codexRemoteSharedBridge__', undefined)
+  titleGenerationControls.deferCompletion = false
+  titleGenerationControls.rejectNameForThreadId = ''
 })
 
 afterEach(() => {
@@ -557,7 +574,7 @@ describe('shared bridge RPC dispatch', () => {
     expect(await bridge.dispatchRpc({ method: 'thread/read', params: { includeTurns: true } })).toEqual({
       status: 400, code: -32602, body: { error: 'Missing threadId' },
     })
-    const title = await bridge.dispatchRpc({ method: 'generate-thread-title', params: { prompt: 'Implement the dark mode settings panel', cwd: '/tmp/project' } })
+    const title = await bridge.dispatchRpc({ method: 'generate-thread-title', params: { threadId: 'target-thread', prompt: 'Implement the dark mode settings panel', cwd: '/tmp/project' } })
     expect(title).toEqual({ status: 200, body: { result: { title: 'Generated title' } } })
     const turnRequest = children[0].requests.find(request => request.method === 'turn/start')
     const threadRequest = children[0].requests.find(request => request.method === 'thread/start')
@@ -576,10 +593,54 @@ describe('shared bridge RPC dispatch', () => {
         additionalProperties: false,
       },
     })
+    const titleSet = children[0].requests.find(request => request.method === 'thread/name/set')
+    expect(titleSet?.params).toEqual({ threadId: 'target-thread', name: 'Generated title' })
     expect(notifications.mock.calls.some(([event]) => event.params?.threadId === 'title-thread')).toBe(false)
-    const http = await request(bridge, 'rpc', undefined, { method: 'POST', body: { method: 'generate-thread-title', params: { prompt: 'Implement the dark mode settings panel', cwd: '/tmp/project' } } })
+    const http = await request(bridge, 'rpc', undefined, { method: 'POST', body: { method: 'generate-thread-title', params: { threadId: 'target-thread', prompt: 'Implement the dark mode settings panel', cwd: '/tmp/project' } } })
     expect(JSON.parse(http.chunks[0])).toEqual(title.body)
-    expect(children[0].methods).toEqual(['initialize', 'initialized', 'thread/start', 'turn/start', 'thread/delete', 'thread/start', 'turn/start', 'thread/delete'])
+    expect(children[0].methods).toEqual([
+      'initialize', 'initialized', 'thread/start', 'turn/start', 'thread/name/set', 'thread/delete',
+      'thread/start', 'turn/start', 'thread/name/set', 'thread/delete',
+    ])
+  })
+
+  it('does not report a title as generated when Codex rejects thread/name/set', async () => {
+    titleGenerationControls.rejectNameForThreadId = 'reject-title-name'
+    const bridge = createBridge()
+    const response = await bridge.dispatchRpc({
+      method: 'generate-thread-title',
+      params: { threadId: 'reject-title-name', prompt: 'Add a settings search field', cwd: '/tmp/project' },
+    })
+
+    expect(response).toEqual({ status: 200, body: { result: { title: '' } } })
+    expect(children[0].requests.filter(request => request.method === 'thread/name/set')).toEqual([{
+      method: 'thread/name/set', params: { threadId: 'reject-title-name', name: 'Generated title' },
+    }])
+    expect(children[0].methods.at(-1)).toBe('thread/delete')
+  })
+
+  it('keeps a manual rename when it arrives while automatic title generation is running', async () => {
+    titleGenerationControls.deferCompletion = true
+    const bridge = createBridge()
+    const generation = bridge.dispatchRpc({
+      method: 'generate-thread-title',
+      params: { threadId: 'manually-renamed', prompt: 'Add a settings search field', cwd: '/tmp/project' },
+    })
+    for (let i = 0; i < 20 && !children[0]?.methods.includes('turn/start'); i++) await Promise.resolve()
+    const child = children[0]
+    expect(child.methods).toContain('turn/start')
+    expect(child.finishGeneratedTitle).toBeTypeOf('function')
+
+    const manualRename = bridge.dispatchRpc({
+      method: 'thread/name/set', params: { threadId: 'manually-renamed', name: 'Manual title' },
+    })
+    expect(await manualRename).toMatchObject({ status: 200, body: { result: {} } })
+    child.finishGeneratedTitle?.()
+
+    expect(await generation).toEqual({ status: 200, body: { result: { title: '' } } })
+    expect(child.requests.filter(request => request.method === 'thread/name/set')).toEqual([{
+      method: 'thread/name/set', params: { threadId: 'manually-renamed', name: 'Manual title' },
+    }])
   })
 
   it('retains the upstream error code while keeping the HTTP error body compatible', async () => {

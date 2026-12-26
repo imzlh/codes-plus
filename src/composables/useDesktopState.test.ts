@@ -5973,6 +5973,50 @@ describe('destructive session deletion state', () => {
     state.stopRealtimeSync()
   })
 
+  it('hydrates the complete title cache when a live name arrived before thread list loading', async () => {
+    const { emit } = installRealtimeWindow()
+    const groups: UiProjectGroup[] = [{
+      projectName: '/tmp/alpha',
+      threads: [thread('cached-title-a', '/tmp/alpha'), thread('cached-title-b', '/tmp/alpha')],
+    }]
+    setupRefreshMocks(groups)
+    gatewayMocks.getThreadTitleCache.mockResolvedValue({
+      titles: { 'cached-title-a': 'Old cached A', 'cached-title-b': 'Cached B' },
+      order: ['cached-title-a', 'cached-title-b'],
+    })
+    const state = useDesktopState()
+    state.startRealtimeSync()
+    emit('thread/name/updated', { threadId: 'cached-title-a', threadName: 'Live A' })
+
+    await state.refreshAll({ includeSelectedThreadMessages: false, awaitAncillaryRefreshes: true })
+
+    const titles = state.projectGroups.value.flatMap(group => group.threads).map(row => [row.id, row.title])
+    expect(titles).toEqual([['cached-title-a', 'Live A'], ['cached-title-b', 'Cached B']])
+    expect(gatewayMocks.getThreadTitleCache).toHaveBeenCalledExactlyOnceWith()
+    state.stopRealtimeSync()
+  })
+
+  it('retries title cache hydration after a transient cache read failure', async () => {
+    installTestWindow()
+    const groups: UiProjectGroup[] = [{
+      projectName: '/tmp/alpha',
+      threads: [thread('retry-title-cache', '/tmp/alpha')],
+    }]
+    setupRefreshMocks(groups)
+    gatewayMocks.getThreadTitleCache
+      .mockRejectedValueOnce(new Error('temporary title cache read failure'))
+      .mockResolvedValueOnce({ titles: { 'retry-title-cache': 'Recovered title' }, order: ['retry-title-cache'] })
+    const state = useDesktopState()
+
+    await state.refreshAll({ includeSelectedThreadMessages: false, awaitAncillaryRefreshes: true })
+    expect(state.projectGroups.value[0]?.threads[0]?.title).toBe('retry-title-cache')
+    expect(gatewayMocks.getThreadTitleCache).toHaveBeenCalledTimes(1)
+
+    await state.refreshAll({ includeSelectedThreadMessages: false, awaitAncillaryRefreshes: true })
+    expect(state.projectGroups.value[0]?.threads[0]?.title).toBe('Recovered title')
+    expect(gatewayMocks.getThreadTitleCache).toHaveBeenCalledTimes(2)
+  })
+
   it('deletes a thread session and removes it from loaded groups', async () => {
     installTestWindow()
     const initialGroups: UiProjectGroup[] = [

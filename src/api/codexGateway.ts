@@ -3260,9 +3260,9 @@ export function persistPinnedThreadIds(threadIds: string[]): Promise<void> {
   return pendingPinUpdate
 }
 
-export async function generateThreadTitle(prompt: string, cwd: string | null): Promise<string> {
+export async function generateThreadTitle(threadId: string, prompt: string, cwd: string | null): Promise<string> {
   try {
-    const result = await callRpc<{ title?: string }>('generate-thread-title', { prompt, cwd })
+    const result = await callRpc<{ title?: string }>('generate-thread-title', { threadId, prompt, cwd })
     return result.title?.trim() ?? ''
   } catch {
     return ''

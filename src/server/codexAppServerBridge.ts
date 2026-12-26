@@ -4766,6 +4766,8 @@ type ExternalThreadListener = {
   itemsChanged?: Parameters<typeof watchExternalThreadEvents>[3]
 }
 
+type ThreadTitleGenerationRevision = { revision: number; active: number }
+
 class AppServerProcess {
   readonly runtimeTurns = new RuntimeTurns(getCodexHomeDir())
   private readonly externalThreadListeners = new Set<ExternalThreadListener>()
@@ -4788,6 +4790,7 @@ class AppServerProcess {
   private readonly keeperAcks = new Map<number, { resolve: () => void; reject: (error: Error) => void }>()
   private readonly notificationListeners = new Map<(value: { method: string; params: unknown }) => void, boolean>()
   private readonly ephemeralTitleThreadIds = new Set<string>()
+  private readonly titleGenerationRevisions = new Map<string, ThreadTitleGenerationRevision>()
   private readonly pendingServerRequests = new Map<number, PendingServerRequest>()
   private readonly activeTurns = new Map<string, string>()
   private keeperTextHandoff: KeeperTextHandoff | null = new KeeperTextHandoff()
@@ -5046,6 +5049,10 @@ class AppServerProcess {
       if (typeof id === 'number') this.pendingServerRequests.delete(id)
     }
     const nThreadId = this.extractThreadIdFromParams(notification.params)
+    if (notification.method === 'thread/name/updated' && nThreadId) {
+      const active = this.titleGenerationRevisions.get(nThreadId)
+      if (active) active.revision += 1
+    }
     const projected = this.toolNotificationPreview.project(notification, nThreadId)
     if (!projected) return
     notification = projected
@@ -5423,9 +5430,11 @@ class AppServerProcess {
     return this.call(method, params)
   }
 
-  async generateThreadTitle(prompt: string, cwd: string | null): Promise<string> {
+  async generateThreadTitle(targetThreadId: string, prompt: string, cwd: string | null): Promise<string> {
+    const targetId = targetThreadId.trim()
     const text = prompt.trim()
-    if (!text) return ''
+    if (!targetId || !text) return ''
+    const revision = this.beginThreadTitleGeneration(targetId)
 
     const outputSchema = {
       type: 'object',
@@ -5515,7 +5524,17 @@ class AppServerProcess {
       }))
       turnId = readNonEmptyString(asRecord(turn?.turn)?.id) || turnId
       await completed
-      return turnFailed ? '' : parseGeneratedThreadTitle(generated)
+      if (turnFailed) return ''
+      const title = parseGeneratedThreadTitle(generated)
+      if (!title || this.currentThreadTitleGenerationRevision(targetId) !== revision) return ''
+      await this.initializeForRecovery()
+      if (this.currentThreadTitleGenerationRevision(targetId) !== revision) return ''
+      // The generated title must be part of the Codex thread itself. A local
+      // title cache alone is lost when the session index is read again.
+      // Send synchronously after recovery and the final revision check so a
+      // concurrent manual rename can be ordered around this single write.
+      await this.call('thread/name/set', { threadId: targetId, name: title })
+      return title
     } catch {
       return ''
     } finally {
@@ -5525,7 +5544,36 @@ class AppServerProcess {
         try { await this.rpc('thread/delete', { threadId }) } catch { /* ephemeral cleanup is best effort */ }
         this.ephemeralTitleThreadIds.delete(threadId)
       }
+      this.endThreadTitleGeneration(targetId)
     }
+  }
+
+  noteThreadTitleMutation(params: unknown): void {
+    const threadId = readNonEmptyString(asRecord(params)?.threadId)
+    if (!threadId) return
+    const state = this.titleGenerationRevisions.get(threadId)
+    if (state) state.revision += 1
+  }
+
+  private beginThreadTitleGeneration(threadId: string): number {
+    let state = this.titleGenerationRevisions.get(threadId)
+    if (!state) {
+      state = { revision: 0, active: 0 }
+      this.titleGenerationRevisions.set(threadId, state)
+    }
+    state.active += 1
+    return state.revision
+  }
+
+  private currentThreadTitleGenerationRevision(threadId: string): number {
+    return this.titleGenerationRevisions.get(threadId)?.revision ?? -1
+  }
+
+  private endThreadTitleGeneration(threadId: string): void {
+    const state = this.titleGenerationRevisions.get(threadId)
+    if (!state) return
+    state.active -= 1
+    if (state.active <= 0) this.titleGenerationRevisions.delete(threadId)
   }
 
   async getUpstreamUserAgent(): Promise<string> {
@@ -6402,9 +6450,10 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
       case 'generate-thread-title':
         {
           const body = asRecord(params)
+          const threadId = readNonEmptyString(body?.threadId)
           const prompt = readNonEmptyString(body?.prompt)
           const cwd = body?.cwd === null || body?.cwd === undefined ? null : readNonEmptyString(body.cwd) || null
-          return { title: await appServer.generateThreadTitle(prompt, cwd) }
+          return { title: await appServer.generateThreadTitle(threadId, prompt, cwd) }
         }
       case 'account/rateLimits/read':
         if (!(await hasUsableCodexAuth())) return null
@@ -6469,6 +6518,8 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
           ? projectDiffPage(sanitized, deferredDiffs) : sanitized
       }
     }
+
+    if (method === 'thread/name/set') appServer.noteThreadTitleMutation(params)
 
     let rpcResult: unknown
     try {
