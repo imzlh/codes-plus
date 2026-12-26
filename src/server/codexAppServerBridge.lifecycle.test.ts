@@ -1699,9 +1699,14 @@ describe('live browser media', () => {
 
     const wire = chunks.join('')
     const notifications = decode(chunks)
-    const completed = notifications
-      .filter(notification => notification.method === 'item/completed')
-      .map(notification => (notification.params.item as Record<string, unknown> | undefined)?.id)
+    const completed = notifications.flatMap(notification => {
+      if (!notification || notification.method !== 'item/completed'
+        || !notification.params || typeof notification.params !== 'object') return []
+      const item = (notification.params as { item?: unknown }).item
+      if (!item || typeof item !== 'object' || !('id' in item)) return []
+      const id = (item as { id?: unknown }).id
+      return typeof id === 'string' ? [id] : []
+    })
     // A slow image store must close the stream at the media limit instead of
     // retaining an unbounded queue. Any rows already delivered stay ordered.
     expect(response.destroyed || response.writableEnded).toBe(true)
