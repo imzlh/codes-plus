@@ -1,21 +1,39 @@
 <template>
-  <button
-    ref="trigger"
-    class="thread-composer-model-summary-trigger"
-    type="button"
-    :disabled="disabled"
-    :aria-label="[t('Select model'), currentModelLabel, reasoningEffortLabel(effort), fast ? t('Fast mode') : ''].filter(Boolean).join(', ')"
-    :data-tooltip="isOpen ? undefined : currentModelLabel"
-    :aria-expanded="isOpen"
-    :aria-controls="isOpen ? menuId : undefined"
-    aria-haspopup="dialog"
-    @click="isOpen ? close() : open()"
-    @keydown.down.prevent="open()"
-  >
-    <IconCodexLightningBolt v-if="fast" class="speed-icon" aria-hidden="true" />
-    <span class="trigger-model">{{ compactLabel(currentModelLabel) }}</span>
-    <span v-if="effort" class="trigger-effort">{{ reasoningEffortLabel(effort) }}</span>
-  </button>
+  <div class="thread-composer-model-summary" role="group" :aria-label="t('Model and reasoning settings')">
+    <button
+      ref="modelTrigger"
+      class="thread-composer-model-summary-trigger model-trigger"
+      type="button"
+      :disabled="disabled"
+      :aria-label="t('Select model') + ': ' + currentModelLabel"
+      :data-tooltip="isOpen ? undefined : currentModelLabel"
+      :aria-expanded="isOpen && view === 'models'"
+      :aria-controls="isOpen ? menuId : undefined"
+      aria-haspopup="dialog"
+      @click="toggleView('models', modelTrigger)"
+      @keydown.down.prevent="open('models', modelTrigger)"
+    >
+      <IconCodexLightningBolt v-if="fast" class="speed-icon" aria-hidden="true" />
+      <span class="trigger-model">{{ compactLabel(currentModelLabel) }}</span>
+    </button>
+    <button
+      v-if="hasPowerPanel"
+      ref="effortTrigger"
+      class="thread-composer-model-summary-trigger effort-trigger"
+      type="button"
+      :disabled="disabled"
+      :aria-label="[t('Reasoning effort'), reasoningEffortLabel(effort), fast ? t('Fast mode') : ''].join(', ')"
+      :data-tooltip="isOpen ? undefined : t('Reasoning effort')"
+      :aria-expanded="isOpen && view === 'reasoning'"
+      :aria-controls="isOpen ? menuId : undefined"
+      aria-haspopup="dialog"
+      @click="toggleView('reasoning', effortTrigger)"
+      @keydown.down.prevent="open('reasoning', effortTrigger)"
+    >
+      <span v-if="effort" class="trigger-effort">{{ reasoningEffortLabel(effort) }}</span>
+      <span v-else class="effort-placeholder">{{ t('Reasoning effort') }}</span>
+    </button>
+  </div>
 
   <OverlayTransition kind="menu">
     <div
@@ -164,11 +182,14 @@ const props = defineProps<{
 const emit = defineEmits<{ model: [id: string]; effort: [value: string]; speed: [value: SpeedMode] }>()
 type View = 'reasoning' | 'models'
 const menuId = useId()
-const trigger = ref<HTMLButtonElement | null>(null)
+const modelTrigger = ref<HTMLButtonElement | null>(null)
+const effortTrigger = ref<HTMLButtonElement | null>(null)
+const focusRestoreTarget = ref<HTMLButtonElement | null>(null)
 const menu = ref<HTMLElement | null>(null)
+const popoverAnchor = ref<HTMLElement | null>(null)
 const search = ref<HTMLInputElement | null>(null)
 const list = ref<HTMLElement | null>(null)
-const { floatingStyles, placement } = useComposerPopover(trigger, menu, 'top-end', false)
+const { floatingStyles, placement } = useComposerPopover(popoverAnchor, menu, 'top-end', false)
 const view = ref<View | null>(null)
 const isOpen = computed(() => view.value !== null)
 const query = ref('')
@@ -202,8 +223,15 @@ const supportsFast = computed(() => modelSupportsFastMode(current.value))
 const fast = computed(() => supportsFast.value && props.selectedSpeedMode === 'fast')
 const hasPowerPanel = computed(() => hasSlider.value || supportsFast.value)
 
-function open(requested: View = 'reasoning') {
+function open(requested: View = 'models', restoreTarget?: HTMLButtonElement | null) {
   if (props.disabled) return
+  if (restoreTarget) {
+    focusRestoreTarget.value = restoreTarget
+    popoverAnchor.value = restoreTarget
+  } else if (!focusRestoreTarget.value) {
+    focusRestoreTarget.value = modelTrigger.value
+    popoverAnchor.value = modelTrigger.value
+  }
   query.value = ''
   view.value = requested === 'reasoning' && hasPowerPanel.value ? 'reasoning' : 'models'
   void nextTick(() => {
@@ -213,10 +241,16 @@ function open(requested: View = 'reasoning') {
   })
 }
 
+function toggleView(requested: View, restoreTarget: HTMLButtonElement | null) {
+  if (view.value === requested) close()
+  else open(requested, restoreTarget)
+}
+
 function close(restoreFocus = false) {
   view.value = null
   query.value = ''
-  if (restoreFocus) trigger.value?.focus({ preventScroll: true })
+  if (restoreFocus) (focusRestoreTarget.value ?? modelTrigger.value)?.focus({ preventScroll: true })
+  focusRestoreTarget.value = null
 }
 
 function clearSearch() {
@@ -241,11 +275,7 @@ function revealModel() {
 
 function selectModel(id: string) {
   if (id !== props.selectedModel) emit('model', id)
-  // The parent resolves the new model's compatible effort before the slider opens.
-  void nextTick(() => {
-    if (hasPowerPanel.value) open('reasoning')
-    else close(true)
-  })
+  close(true)
 }
 
 function commitEffort(value: string) {
@@ -289,7 +319,7 @@ function onKeydown(event: KeyboardEvent) {
 
 function dismissOutside(event: Event) {
   const target = event.target
-  if (!(target instanceof Node) || trigger.value?.contains(target) || menu.value?.contains(target)) return
+  if (!(target instanceof Node) || modelTrigger.value?.contains(target) || effortTrigger.value?.contains(target) || menu.value?.contains(target)) return
   close()
 }
 
@@ -317,13 +347,20 @@ defineExpose({ open, isOpen })
 </script>
 
 <style scoped>
+.thread-composer-model-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  min-width: 0;
+  max-width: 256px;
+}
 .thread-composer-model-summary-trigger {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   height: 28px;
   min-width: 0;
-  max-width: 256px;
   padding-inline: 8px;
   color: var(--codex-text);
   font-size: 13px;
@@ -335,6 +372,9 @@ defineExpose({ open, isOpen })
 .thread-composer-model-summary-trigger:is(:hover:not(:disabled), [aria-expanded="true"]) {
   background: var(--codex-control-hover);
 }
+.model-trigger { max-width: 200px; }
+.effort-trigger { flex: none; max-width: 112px; padding-inline: 7px; }
+.effort-placeholder { color: var(--codex-muted-text); font-size: 12px; }
 .trigger-model, .trigger-effort, .power-model > span, .model-option > span {
   min-width: 0;
   overflow: hidden;
@@ -467,16 +507,21 @@ defineExpose({ open, isOpen })
 .model-empty { color: var(--codex-muted-text); }
 @media (prefers-reduced-motion: no-preference) {
   .model-picker { interpolate-size: allow-keywords; }
-  .model-panel, .power-panel { animation: panel-in .15s cubic-bezier(.2,.8,.2,1); }
-  .model-panel { --offset: 6px; }
-  .power-panel { --offset: -6px; }
+  .model-panel, .power-panel { animation: panel-in .32s cubic-bezier(.23,1,.32,1) both; }
+  .model-panel { --offset: -10px; }
+  .power-panel { --offset: 10px; }
+  .model-picker[data-side="top"] .model-panel { --offset: 10px; }
+  .model-picker[data-side="top"] .power-panel { --offset: -10px; }
   @keyframes panel-in {
-    from { opacity: .65; transform: translateX(var(--offset)); }
+    from { opacity: 0; translate: 0 var(--offset); }
   }
 }
 @media (max-width: 768px) { .model-search input { font-size: 16px; } }
 @container (max-width: 32rem) {
+  .thread-composer-model-summary { max-width: 100%; gap: 1px; }
   .thread-composer-model-summary-trigger { padding-inline: 4px; gap: 4px; }
+  .model-trigger { max-width: 140px; }
+  .effort-trigger { max-width: 100px; }
   .trigger-effort { flex: 0 1 auto; }
 }
 </style>

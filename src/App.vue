@@ -1660,7 +1660,11 @@ function onSelectThread(threadId: string): void {
 function openAgentPanel(id: string): void {
   if (!selectedThreadId.value || selectedThreadId.value !== routeThreadId.value) return
   if (id === selectedThreadId.value) return closeAgentPanel()
-  const query = { ...route.query, agent: id || null }
+  // Keep an explicitly empty `agent` query for the sibling list state. Vue
+  // Router serializes `agent: ''` as `?agent`, while `null` removes the query
+  // entirely and closes the floating panel. The panel uses the presence of
+  // this key to distinguish its list view from the parent conversation.
+  const query = { ...route.query, agent: id }
   if (isAgentPanelOpen.value) void router.replace({ query })
   else void router.push({ query })
 }
