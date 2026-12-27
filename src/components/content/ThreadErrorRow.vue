@@ -8,10 +8,21 @@
   >
     <div class="turn-error-content">
       <p class="turn-error-summary">{{ summaryText }}</p>
-      <details v-if="error.additionalDetails" class="turn-error-details">
-        <summary>{{ t('Error details') }}</summary>
-        <p>{{ error.additionalDetails }}</p>
-      </details>
+      <div v-if="error.additionalDetails" class="turn-error-details">
+        <button
+          type="button"
+          class="turn-error-details-toggle"
+          :aria-expanded="detailsExpanded"
+          :aria-controls="detailsId"
+          @click="detailsExpanded = !detailsExpanded"
+        >
+          <span>{{ t('Error details') }}</span>
+          <IconCodexChevronRight class="turn-error-details-chevron" />
+        </button>
+        <div :id="detailsId" class="turn-error-details-content" :hidden="!detailsExpanded">
+          <p>{{ error.additionalDetails }}</p>
+        </div>
+      </div>
       <div v-if="action && !readOnly" class="turn-error-actions">
         <button
           v-if="action === 'select-model'"
@@ -37,9 +48,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, useId } from 'vue'
 import type { UiTurnError } from '../../types/codex'
 import { useUiLanguage } from '../../composables/useUiLanguage'
+import { IconCodexChevronRight } from '../icons/codex'
 import { classifyThreadError, threadErrorAction, threadErrorSummaryKey } from './threadErrorPresentation'
 
 const props = withDefaults(defineProps<{
@@ -55,6 +67,8 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useUiLanguage()
+const detailsId = useId()
+const detailsExpanded = ref(false)
 
 const errorKind = computed(() => classifyThreadError(props.error))
 const action = computed(() => threadErrorAction(props.error, props.live, props.allowRetry))
@@ -74,7 +88,7 @@ const summaryText = computed(() => {
 }
 
 .turn-error-content {
-  @apply flex min-w-0 flex-col items-start gap-2;
+  @apply flex min-w-0 flex-col items-start gap-1;
 }
 
 .turn-error-summary {
@@ -94,13 +108,35 @@ const summaryText = computed(() => {
   @apply w-full max-w-full text-sm leading-5;
 }
 
-.turn-error-details summary {
-  @apply w-fit cursor-pointer;
+.turn-error-details-toggle {
+  @apply inline-flex w-fit cursor-pointer items-center gap-1 border-0 bg-transparent p-0 text-left text-sm leading-5;
   color: var(--codex-muted-text);
 }
 
-.turn-error-details p {
-  @apply m-0 mt-1 whitespace-pre-wrap break-words;
+.turn-error-details-toggle:hover,
+.turn-error-details-toggle:focus-visible {
+  color: var(--codex-text);
+}
+
+.turn-error-details-toggle:focus-visible {
+  outline: 2px solid var(--codex-focus-ring);
+  outline-offset: 2px;
+}
+
+.turn-error-details-chevron {
+  @apply size-3.5 shrink-0 transition-transform duration-150;
+}
+
+.turn-error-details-toggle[aria-expanded='true'] .turn-error-details-chevron {
+  transform: rotate(90deg);
+}
+
+.turn-error-details-content {
+  @apply mt-1 max-w-full;
+}
+
+.turn-error-details-content p {
+  @apply m-0 whitespace-pre-wrap break-words;
   color: var(--codex-muted-text);
   overflow-wrap: anywhere;
 }
@@ -124,5 +160,9 @@ const summaryText = computed(() => {
 
 .turn-error-action:focus-visible {
   box-shadow: 0 0 0 2px var(--codex-focus-ring);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .turn-error-details-chevron { transition: none; }
 }
 </style>

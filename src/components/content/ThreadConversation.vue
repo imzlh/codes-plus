@@ -46,6 +46,7 @@
         class="conversation-item"
         :class="{
           'has-unanswered-changes': unansweredChanges(entry),
+          'has-inline-turn-error': isLiveErrorEntry(entry),
           'conversation-item-arriving': entry === visibleEntries.at(-1) && arrivingEntryKey === entryStateKey(entry),
         }"
         :data-role="entryRole(entry)"
@@ -325,13 +326,19 @@
         <div v-if="unansweredChanges(entry)" class="message-row">
           <ThreadFileChangeSummary :summary="unansweredChanges(entry)" :cwd="cwd" read-only @open-diff="openDiffViewer" />
         </div>
+        <div v-if="isLiveErrorEntry(entry) && liveOverlay?.error" class="message-row conversation-item-inline-error-row">
+          <ThreadErrorRow :error="liveOverlay.error" live />
+        </div>
       </li>
       <li v-if="retryHistoryEdit" class="conversation-item" data-role="user">
         <div class="message-row" data-role="user">
           <slot name="history-editor" />
         </div>
       </li>
-      <li v-if="liveOverlay && (liveState.label || liveOverlay.errorText || liveOverlay.error || showLiveChanges)" class="conversation-item conversation-item-overlay">
+      <li
+        v-if="liveOverlay && (liveState.label || showLiveChanges || (!liveOverlay.error && liveOverlay.errorText) || (liveOverlay.error && !liveErrorOwnerEntryKey))"
+        class="conversation-item conversation-item-overlay"
+      >
         <div class="message-row">
           <div class="message-stack">
             <article class="live-overlay-inline" aria-live="polite">
@@ -347,11 +354,7 @@
                   <ThreadFileChangeSummary :summary="turnChanges.live" live @open-diff="openDiffViewer" />
                 </template>
               </p>
-              <ThreadErrorRow
-                v-if="liveOverlay.error"
-                :error="liveOverlay.error"
-                live
-              />
+              <ThreadErrorRow v-if="liveOverlay.error" :error="liveOverlay.error" live />
               <div v-else-if="liveOverlay.errorText" class="live-overlay-error">
                 <span>{{ liveOverlay.errorText }}</span>
               </div>
@@ -463,7 +466,7 @@ import ThreadAutomationPrompt from './ThreadAutomationPrompt.vue'
 import ThreadErrorRow from './ThreadErrorRow.vue'
 import ThreadWorkedTurn from './ThreadWorkedTurn.vue'
 import ThreadActivityGroup from './ThreadActivityGroup.vue'
-import { activityGroupNeedsDisclosure, buildConversationEntries, groupOwnsLiveActivity, isActivityInProgress, liveActivityState } from './threadWorkedGrouping'
+import { activityGroupNeedsDisclosure, buildConversationEntries, groupOwnsLiveActivity, isActivityInProgress, liveActivityState, liveTurnErrorEntryIndex } from './threadWorkedGrouping'
 import type { ConversationEntry, WorkedActivityGroup } from './threadWorkedGrouping'
 import { useThreadDisclosures } from './threadDisclosureState'
 import { useConversationScroll } from './useConversationScroll'
@@ -742,6 +745,16 @@ const parentAgentActivityMessage = computed(() => {
 const transcript = computed(() => buildConversationEntries(
   displayMessages.value.filter((message) => !isParentAgentActivity(message)), props.liveOverlay,
 ))
+const liveErrorOwnerEntryKey = computed(() => {
+  const error = props.liveOverlay?.error
+  if (!error) return ''
+  const index = liveTurnErrorEntryIndex(transcript.value, error.turnId || props.liveOverlay?.turnId || '')
+  return index >= 0 ? entryStateKey(transcript.value[index]) : ''
+})
+function isLiveErrorEntry(entry: ConversationEntry): boolean {
+  return !!props.liveOverlay?.error && !!liveErrorOwnerEntryKey.value
+    && liveErrorOwnerEntryKey.value === entryStateKey(entry)
+}
 const {
   viewKey, autoFollowOutput, renderWindowStart, hasMoreAbove, isLoadingMore, historyFailed, loadMoreAbove,
   showJumpToLatestButton, jumpToLatest, jumpToEntry, prepareForSubmit, pauseForDisclosure,
@@ -1895,6 +1908,8 @@ onBeforeUnmount(() => {
 }
 
 .conversation-item.has-unanswered-changes { @apply flex-col; }
+.conversation-item.has-inline-turn-error { @apply flex-col; }
+.conversation-item-inline-error-row { @apply mt-5; }
 
 .message-row {
   @apply relative w-full min-w-0 max-w-[min(48rem,100%)] mx-auto flex;

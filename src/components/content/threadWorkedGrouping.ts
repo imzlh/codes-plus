@@ -21,6 +21,21 @@ export type ConversationEntry = {
   groups: WorkedActivityGroup[]
 }
 
+/** A live retry error belongs to the last visible item in its turn. Steering
+ * can split that turn into several entries, so select the last matching one. */
+export function liveTurnErrorEntryIndex(entries: readonly ConversationEntry[], turnId: string): number {
+  if (!entries.length) return -1
+  const target = turnId.trim()
+  if (target) {
+    for (let index = entries.length - 1; index >= 0; index--) {
+      if (entries[index].groups.some(group => group.messages.some(message => message.turnId?.trim() === target))) return index
+    }
+    return -1
+  }
+  // A live status notification may arrive before its matching transcript item.
+  return entries.length - 1
+}
+
 export type LiveActivityState = {
   groupId: string
   label: string

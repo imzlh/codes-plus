@@ -4,6 +4,7 @@ import {
   activityGroupNeedsDisclosure,
   buildConversationEntries,
   groupOwnsLiveActivity,
+  liveTurnErrorEntryIndex,
   liveActivityState,
 } from './threadWorkedGrouping'
 import { publicReasoningSummary } from '../../utils/turnActivity'
@@ -90,6 +91,21 @@ function ids(entries: ReturnType<typeof buildConversationEntries>): string[] {
 }
 
 describe('buildConversationEntries', () => {
+  it('anchors a live turn error to the last transcript segment, including re-steered segments', () => {
+    const entries = buildConversationEntries([
+      userMessage('question', 'turn-1', 'Inspect the project'),
+      commandMessage('first-work'),
+      userMessage('steer', 'turn-1', 'Continue'),
+      commandMessage('second-work'),
+      assistantMessage('answer', 'Done.', { phase: 'final_answer' }),
+      workedMessage(),
+    ])
+    expect(liveTurnErrorEntryIndex(entries, 'turn-1')).toBe(entries.length - 1)
+    expect(liveTurnErrorEntryIndex(entries, 'unknown-turn')).toBe(-1)
+    expect(liveTurnErrorEntryIndex(entries, '')).toBe(entries.length - 1)
+    expect(liveTurnErrorEntryIndex([], 'turn-1')).toBe(-1)
+  })
+
   it('keeps a file edit visible without a patch and avoids a redundant disclosure for one file', () => {
     const edit: UiMessage = {
       id: 'patch', role: 'system', text: '', messageType: 'fileChange', turnId: 'turn-1', fileChangeStatus: 'inProgress', fileChanges: [],
