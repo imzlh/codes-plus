@@ -7915,6 +7915,102 @@ describe('history message editing', () => {
 })
 
 describe('new thread activity', () => {
+  it('shows explicit Codex names over cached titles but keeps a newer rename while the list is stale', async () => {
+    const { emit } = installRealtimeWindow()
+    const id = 'title-conflict'
+    const listed = {
+      id, cwd: '/tmp/project', preview: 'Original prompt', path: null, createdAt: 1, updatedAt: 2,
+      cliVersion: 'test', source: 'cli' as const, gitInfo: null, modelProvider: 'openai', turns: [],
+      name: 'Generated title',
+    }
+    setupRefreshMocks(normalizeThreadGroupsV2({ data: [listed], nextCursor: null }))
+    gatewayMocks.getThreadTitleCache.mockResolvedValueOnce({ titles: { [id]: 'Old cached title' }, order: [id] })
+    const state = useDesktopState()
+    const refresh = { includeSelectedThreadMessages: false, awaitAncillaryRefreshes: true }
+    await state.refreshAll(refresh)
+    expect(state.selectedThread.value?.title).toBe('Generated title')
+    state.startRealtimeSync()
+    emit('thread/name/updated', { threadId: id, threadName: 'New name' })
+    await state.refreshAll(refresh)
+    expect(state.selectedThread.value?.title).toBe('New name')
+    state.stopRealtimeSync()
+  })
+
+  it('adopts missed renames on reconnect without losing names received during the list read', async () => {
+    const { emit } = installRealtimeWindow()
+    const page = (title: string) => ({
+      groups: [{ projectName: '/tmp/project', threads: ['missed', 'live', 'duplicate'].map(id => ({
+        ...thread(id, '/tmp/project'), title, hasExplicitTitle: true,
+      })) }],
+      nextCursor: null,
+    })
+    setupRefreshMocks(page('Original').groups)
+    gatewayMocks.getThreadDetail.mockResolvedValue({ messages: [], inProgress: false, activeTurnId: '', turnIndexByTurnId: {} })
+    const state = useDesktopState()
+    const refresh = { includeSelectedThreadMessages: false, awaitAncillaryRefreshes: true }
+    await state.refreshAll(refresh)
+    state.startRealtimeSync()
+    emit('ready', { runtimeId: 'first' })
+    const rename = (threadId: string, threadName: string) => emit('thread/name/updated', { threadId, threadName })
+    for (const id of ['missed', 'live', 'duplicate']) rename(id, 'Generated')
+    let finish!: (value: ReturnType<typeof page>) => void
+    gatewayMocks.getThreadGroupsPage.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    emit('ready', { runtimeId: 'first' })
+    await vi.advanceTimersByTimeAsync(0)
+    rename('live', 'New rename')
+    rename('duplicate', 'Generated')
+    finish(page('Changed offline'))
+    await vi.advanceTimersByTimeAsync(0)
+    const rows = state.projectGroups.value.flatMap(group => group.threads)
+    expect(Object.fromEntries(rows.map(row => [row.id, row.title]))).toEqual({
+      missed: 'Changed offline', live: 'New rename', duplicate: 'Generated',
+    })
+    state.stopRealtimeSync()
+  })
+
+  it('keeps the live title through a stale pre-reconnect read and a nameless page until an older page confirms it', async () => {
+    const { emit } = installRealtimeWindow()
+    const groups = (title?: string) => [{ projectName: '/tmp/project', threads: [{
+      ...thread('older', '/tmp/project'), title: title ?? 'Preview', hasExplicitTitle: Boolean(title),
+    }] }]
+    setupRefreshMocks(groups())
+    gatewayMocks.getThreadGroupsPage.mockResolvedValueOnce({ groups: groups(), nextCursor: 'older' })
+    gatewayMocks.getThreadDetail.mockResolvedValue({ messages: [], inProgress: false, activeTurnId: '', turnIndexByTurnId: {} })
+    const state = useDesktopState()
+    const refresh = { includeSelectedThreadMessages: false, awaitAncillaryRefreshes: true }
+    await state.refreshAll(refresh)
+    state.startRealtimeSync()
+    emit('ready', {})
+    emit('thread/name/updated', { threadId: 'older', threadName: 'Generated' })
+    let finish!: () => void
+    gatewayMocks.getThreadGroupsPage
+      .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ groups: groups('Stale'), nextCursor: 'older' }) }))
+      .mockResolvedValueOnce({ groups: groups(), nextCursor: 'older' })
+      .mockResolvedValueOnce({ groups: groups('Changed offline'), nextCursor: null })
+    const stale = state.refreshAll(refresh)
+    await vi.advanceTimersByTimeAsync(0)
+    emit('ready', {})
+    finish()
+    await stale
+    await vi.advanceTimersByTimeAsync(0)
+    expect(state.selectedThread.value?.title).toBe('Generated')
+    expect(state.hasMoreThreadHistory.value).toBe(true)
+    await state.loadMoreThreadHistory()
+    expect(state.selectedThread.value?.title).toBe('Changed offline')
+    state.stopRealtimeSync()
+  })
+
+  it('does not request a title for an unaccepted first turn', async () => {
+    installTestWindow()
+    setupRefreshMocks([])
+    gatewayMocks.startThread.mockResolvedValueOnce({ threadId: 'unaccepted', model: 'gpt-5.4' })
+    gatewayMocks.startThreadTurn.mockRejectedValueOnce(new Error('Turn failed'))
+    const state = useDesktopState()
+    await state.sendMessageToNewThread('Not accepted', '/tmp/app')
+    await vi.waitFor(() => expect(state.isSendingMessage.value).toBe(false))
+    expect(gatewayMocks.generateThreadTitle).not.toHaveBeenCalled()
+  })
+
   it.each([true, false])('starts a single first turn before activating its goal (goal accepted: %s)', async (accepted) => {
     installTestWindow()
     setupRefreshMocks([])
@@ -7938,6 +8034,7 @@ describe('new thread activity', () => {
     }
     expect(state.selectedThreadInProgress.value).toBe(true)
     expect(state.isSendingMessage.value).toBe(false)
+    expect(gatewayMocks.generateThreadTitle).toHaveBeenCalledExactlyOnceWith(id, objective, '/tmp/app')
     expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(1)
     expect(gatewayMocks.startThreadTurn.mock.calls[0].slice(0, 2)).toEqual([id, objective])
     expect(gatewayMocks.startThreadTurn.mock.invocationCallOrder[0]).toBeLessThan(goalMocks.setThreadGoal.mock.invocationCallOrder[0])

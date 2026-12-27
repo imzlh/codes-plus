@@ -1397,8 +1397,11 @@ function normalizeCommandStatus(value: unknown): CommandExecutionData['status'] 
   return 'completed'
 }
 
-function pickThreadName(summary: Thread, preview: string): string {
+function pickThreadTitle(summary: Thread, preview: string): Pick<UiThread, 'title' | 'hasExplicitTitle'> {
   const rawSummary = summary as Record<string, unknown>
+  for (const name of [rawSummary.name, rawSummary.title]) {
+    if (typeof name === 'string' && name.trim()) return { title: name.trim(), hasExplicitTitle: true }
+  }
   const rawSource = rawSummary.source && typeof rawSummary.source === 'object'
     ? rawSummary.source as Record<string, unknown>
     : null
@@ -1407,9 +1410,7 @@ function pickThreadName(summary: Thread, preview: string): string {
     : null
   const spawn = rawSubAgentSource?.thread_spawn ?? rawSubAgentSource?.threadSpawn
   const rawSubAgent = spawn && typeof spawn === 'object' ? spawn as Record<string, unknown> : rawSubAgentSource
-  const direct = [
-    rawSummary.name,
-    rawSummary.title,
+  const fallbacks = [
     preview,
     rawSummary.agentNickname,
     rawSubAgent?.agentNickname,
@@ -1417,12 +1418,12 @@ function pickThreadName(summary: Thread, preview: string): string {
     rawSubAgent?.agentPath,
     rawSubAgent?.agent_path,
   ]
-  for (const candidate of direct) {
+  for (const candidate of fallbacks) {
     if (typeof candidate === 'string' && candidate.trim().length > 0) {
-      return candidate.trim()
+      return { title: candidate.trim() }
     }
   }
-  return ''
+  return { title: 'Untitled thread' }
 }
 
 function isRunningStatus(value: unknown): boolean {
@@ -1556,7 +1557,7 @@ function toUiThread(summary: Thread): UiThread {
 
   return {
     id: summary.id,
-    title: pickThreadName(summary, preview) || 'Untitled thread',
+    ...pickThreadTitle(summary, preview),
     projectName: toHistoryProjectName(cwd),
     path,
     cwd,

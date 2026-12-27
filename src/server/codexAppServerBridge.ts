@@ -1812,6 +1812,12 @@ function parseGeneratedThreadTitle(text: string): string {
   return title.replace(/\s+/gu, ' ').trim().slice(0, 80)
 }
 
+function titleAnswerText(value: unknown): string {
+  const item = asRecord(value)
+  if (item?.type !== 'agentMessage' || (item.phase && item.phase !== 'final_answer')) return ''
+  return readNonEmptyString(item.text)
+}
+
 function readThreadArchiveFallbackName(threadReadResult: unknown): string {
   const record = asRecord(threadReadResult)
   const thread = asRecord(record?.thread)
@@ -4788,7 +4794,8 @@ class AppServerProcess {
   private readonly pending = new Map<number, { method: string; resolve: (value: unknown) => void; reject: (reason?: unknown) => void }>()
   private readonly keeperAcks = new Map<number, { resolve: () => void; reject: (error: Error) => void }>()
   private readonly notificationListeners = new Map<(value: { method: string; params: unknown }) => void, boolean>()
-  private readonly ephemeralTitleThreadIds = new Set<string>()
+  private readonly ephemeralTitleThreadIds = new Map<string, (status: string) => void>()
+  private readonly releasedTitleThreadIds = new Map<string, true>()
   private readonly titleGenerationRevisions = new Map<string, ThreadTitleGenerationRevision>()
   private readonly pendingServerRequests = new Map<number, PendingServerRequest>()
   private readonly activeTurns = new Map<string, string>()
@@ -5048,9 +5055,23 @@ class AppServerProcess {
       if (typeof id === 'number') this.pendingServerRequests.delete(id)
     }
     const nThreadId = this.extractThreadIdFromParams(notification.params)
+    // thread/started can precede the thread/start receipt, and the last
+    // notLoaded/closed events can follow unsubscribe. A title is not a
+    // conversation: don't persist, replay or publish any of its events.
+    const incoming = asRecord(notification.params)
+    if (this.ephemeralTitleThreadIds.has(nThreadId) || this.releasedTitleThreadIds.has(nThreadId)
+      || asRecord(incoming?.thread)?.ephemeral === true || incoming?.ephemeral === true) {
+      if (notification.method === 'thread/closed' || notification.method === 'thread/deleted') {
+        this.ephemeralTitleThreadIds.delete(nThreadId)
+        this.releasedTitleThreadIds.delete(nThreadId)
+      }
+      for (const [listener, includeEphemeralTitles] of this.notificationListeners) {
+        if (includeEphemeralTitles) listener(notification)
+      }
+      return
+    }
     if (notification.method === 'thread/name/updated' && nThreadId) {
-      const active = this.titleGenerationRevisions.get(nThreadId)
-      if (active) active.revision += 1
+      this.noteThreadTitleMutation(nThreadId, readNonEmptyString(incoming?.threadName) || null)
     }
     const projected = this.toolNotificationPreview.project(notification, nThreadId)
     if (!projected) return
@@ -5092,12 +5113,7 @@ class AppServerProcess {
       }
       this.invalidateLiveStateCache(nThreadId)
     }
-    const ephemeralThread = asRecord(params?.thread)?.ephemeral === true || params?.ephemeral === true
-    const hiddenEphemeralTitle = Boolean((nThreadId && this.ephemeralTitleThreadIds.has(nThreadId)) || ephemeralThread)
-    for (const [listener, includeEphemeralTitles] of this.notificationListeners) {
-      if (hiddenEphemeralTitle && !includeEphemeralTitles) continue
-      listener(notification)
-    }
+    for (const listener of this.notificationListeners.keys()) listener(notification)
   }
 
   private extractThreadIdFromParams(params: unknown): string {
@@ -5374,7 +5390,7 @@ class AppServerProcess {
     })
   }
 
-  private async call(method: string, params: unknown): Promise<unknown> {
+  private async call(method: string, params: unknown, keeperScope?: 'title'): Promise<unknown> {
     if (!this.process) throw new Error('codex app-server is not running')
     const id = this.nextId++
 
@@ -5386,6 +5402,7 @@ class AppServerProcess {
         id,
         method,
         params,
+        ...(this.usesKeeper && keeperScope && { codesKeeper: keeperScope }),
       } satisfies JsonRpcCall)
     })
   }
@@ -5429,10 +5446,21 @@ class AppServerProcess {
     return this.call(method, params)
   }
 
-  async generateThreadTitle(targetThreadId: string, prompt: string, cwd: string | null): Promise<string> {
+  async generateThreadTitle(
+    targetThreadId: string, prompt: string, cwd: string | null, settings: unknown, signal: AbortSignal,
+  ): Promise<string> {
     const targetId = targetThreadId.trim()
     const text = prompt.trim()
-    if (!targetId || !text) return ''
+    if (signal.aborted || !targetId || !text) return ''
+    // The first turn can override the model from thread/start. Both are
+    // already available locally; a title should never require a history read.
+    const current = asRecord(settings)
+    const snapshot = asRecord(this.getLastThreadReadSnapshot(targetId))
+    const target = asRecord(snapshot?.thread)
+    if (readNonEmptyString(target?.name)) return ''
+    const model = readNonEmptyString(current?.model) || readNonEmptyString(snapshot?.model) || readNonEmptyString(target?.model)
+    const modelProvider = readNonEmptyString(current?.modelProvider) || readNonEmptyString(snapshot?.modelProvider)
+      || readNonEmptyString(target?.modelProvider)
     const revision = this.beginThreadTitleGeneration(targetId)
 
     const outputSchema = {
@@ -5445,89 +5473,72 @@ class AppServerProcess {
     }
     let threadId = ''
     let turnId = ''
-    let itemId = ''
     let generated = ''
-    let turnFailed = false
-    let settled = false
-    let resolveCompletion: (() => void) | null = null
-    const completed = new Promise<void>((resolve) => { resolveCompletion = resolve })
-    const finish = (): void => {
-      if (settled) return
-      settled = true
-      resolveCompletion?.()
-    }
+    let finish!: (status: string) => void
+    const completed = new Promise<string>((resolve) => { finish = resolve })
     const unsubscribe = this.onNotification((notification) => {
       const params = asRecord(notification.params)
-      const notificationThreadId = readNonEmptyString(params?.threadId) || readNonEmptyString(params?.thread_id)
-        || readNonEmptyString(asRecord(params?.thread)?.id)
-      if (!params || notificationThreadId !== threadId) return
-      const notificationTurnId = readNonEmptyString(params.turnId) || readNonEmptyString(params.turn_id)
-        || readNonEmptyString(asRecord(params.turn)?.id)
-      if (notification.method === 'turn/started' && notificationTurnId) {
-        turnId = turnId || notificationTurnId
+      if (!threadId || params?.threadId !== threadId) return
+      if (notification.method === 'thread/closed' || notification.method === 'thread/deleted') {
+        finish('closed')
         return
       }
+      const turn = asRecord(params.turn)
+      const notificationTurnId = readNonEmptyString(params.turnId) || readNonEmptyString(turn?.id)
       if (turnId && notificationTurnId && notificationTurnId !== turnId) return
-      if (notification.method === 'item/agentMessage/delta') {
-        const nextItemId = readNonEmptyString(params.itemId)
-        if (nextItemId && (!itemId || nextItemId === itemId)) {
-          itemId = itemId || nextItemId
-          generated += typeof params.delta === 'string' ? params.delta : ''
-        }
-        return
-      }
       if (notification.method === 'item/completed') {
-        const item = asRecord(params.item)
-        if (readNonEmptyString(item?.type) !== 'agentMessage') return
-        const nextItemId = readNonEmptyString(item?.id)
-        if (nextItemId && itemId && nextItemId !== itemId) return
-        itemId = itemId || nextItemId
-        const itemText = readNonEmptyString(item?.text)
-        if (itemText) generated = itemText
-        return
-      }
-      if (notification.method === 'turn/completed') {
-        const turn = asRecord(params.turn)
-        const items = Array.isArray(turn?.items) ? turn.items : []
-        const finalItem = items
-          .map(item => asRecord(item))
-          .find(item => readNonEmptyString(item?.type) === 'agentMessage' && readNonEmptyString(item?.text))
-        if (finalItem) generated = readNonEmptyString(finalItem.text)
-        const status = readNonEmptyString(turn?.status)
-        turnFailed = status.length > 0 && !['completed', 'success'].includes(status)
-        finish()
+        generated = titleAnswerText(params.item) || generated
+      } else if (notification.method === 'turn/completed') {
+        if (Array.isArray(turn?.items)) {
+          for (const item of turn.items) generated = titleAnswerText(item) || generated
+        }
+        finish(readNonEmptyString(turn?.status))
       }
     }, { includeEphemeralTitles: true })
-    let timer: ReturnType<typeof setTimeout> | null = setTimeout(finish, 30_000)
-    timer.unref?.()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const abort = () => finish('aborted')
+    signal.addEventListener('abort', abort)
+    let owner: ChildProcessWithoutNullStreams | null = null
     try {
-      const titlePrompt = [
-        'Generate a concise title for this conversation request.',
-        'Return only JSON matching the provided schema. Use a short, descriptive title and do not perform the requested work.',
-        `User request:\n${text.slice(0, 300)}`,
-      ].join('\n')
-      const started = asRecord(await this.rpc('thread/start', {
+      await this.initializeForRecovery()
+      if (signal.aborted) return ''
+      owner = this.process
+      const started = asRecord(await this.call('thread/start', {
         cwd: cwd?.trim() || null,
+        ...(model && { model }),
+        ...(modelProvider && { modelProvider }),
         ephemeral: true,
+        config: { thread_unload_delay_secs: 0 },
+        isolatedDynamicTools: true,
+        dynamicTools: [],
+        environments: [],
+        baseInstructions: 'Write a concise conversation title in the language of the user request.',
+        developerInstructions: 'Summarize the request without performing it. Return only JSON matching the title schema.',
         approvalPolicy: 'never',
         sandbox: 'read-only',
-      }))
+      }, 'title'))
+      if (this.process !== owner) return ''
       const thread = asRecord(started?.thread)
       threadId = readNonEmptyString(thread?.id) || readNonEmptyString(started?.threadId)
       if (!threadId) return ''
-      this.ephemeralTitleThreadIds.add(threadId)
-      const turn = asRecord(await this.rpc('turn/start', {
+      this.ephemeralTitleThreadIds.set(threadId, finish)
+      if (signal.aborted || this.currentThreadTitleGenerationRevision(targetId) !== revision) return ''
+      const turn = asRecord(await this.call('turn/start', {
         threadId,
-        input: [{ type: 'text', text: titlePrompt, text_elements: [] }],
+        input: [{ type: 'text', text: text.slice(0, 300), text_elements: [] }],
         outputSchema,
       }))
-      turnId = readNonEmptyString(asRecord(turn?.turn)?.id) || turnId
-      await completed
-      if (turnFailed) return ''
+      turnId = readNonEmptyString(asRecord(turn?.turn)?.id)
+      timer = setTimeout(() => finish('timeout'), 120_000)
+      timer.unref?.()
+      const status = await completed
+      if (this.process !== owner) return ''
+      if ((status === 'timeout' || status === 'aborted') && turnId) {
+        try { await this.call('turn/interrupt', { threadId, turnId }) } catch { /* already finished or disconnected */ }
+      }
+      if (status !== 'completed') return ''
       const title = parseGeneratedThreadTitle(generated)
       if (!title || this.currentThreadTitleGenerationRevision(targetId) !== revision) return ''
-      await this.initializeForRecovery()
-      if (this.currentThreadTitleGenerationRevision(targetId) !== revision) return ''
       // The generated title must be part of the Codex thread itself. A local
       // title cache alone is lost when the session index is read again.
       // Send synchronously after recovery and the final revision check so a
@@ -5537,21 +5548,36 @@ class AppServerProcess {
     } catch {
       return ''
     } finally {
-      if (timer) { clearTimeout(timer); timer = null }
+      signal.removeEventListener('abort', abort)
+      clearTimeout(timer)
       unsubscribe()
       if (threadId) {
-        try { await this.rpc('thread/delete', { threadId }) } catch { /* ephemeral cleanup is best effort */ }
-        this.ephemeralTitleThreadIds.delete(threadId)
+        // Ephemeral threads cannot be deleted. Release our subscription so
+        // Codex can unload the thread, without starting a new runtime on exit.
+        if (this.process === owner) {
+          try { await this.call('thread/unsubscribe', { threadId }) } catch { /* already disconnected */ }
+        }
+        if (this.ephemeralTitleThreadIds.delete(threadId)) {
+          // Bound the IDs retained if a connection drops before thread/closed.
+          rememberThreadValue(this.releasedTitleThreadIds, threadId, true, 256)
+        }
       }
       this.endThreadTitleGeneration(targetId)
     }
   }
 
-  noteThreadTitleMutation(params: unknown): void {
-    const threadId = readNonEmptyString(asRecord(params)?.threadId)
+  noteThreadTitleMutation(threadId: string, name?: string | null): void {
     if (!threadId) return
     const state = this.titleGenerationRevisions.get(threadId)
     if (state) state.revision += 1
+    // An accepted rename can precede a delayed title request. Update the
+    // snapshot on both acknowledgement and notification, in either order.
+    if (name === undefined) return
+    const snapshot = asRecord(this.getLastThreadReadSnapshot(threadId))
+    const thread = asRecord(snapshot?.thread)
+    if (thread && thread.name !== name) {
+      this.lastThreadReadSnapshotByThreadId.set(threadId, { ...snapshot, thread: { ...thread, name } })
+    }
   }
 
   private beginThreadTitleGeneration(threadId: string): number {
@@ -5587,7 +5613,7 @@ class AppServerProcess {
   }
 
   private assertIdle(): void {
-    if (this.activeTurns.size > 0 || this.pendingServerRequests.size > 0 || this.pending.size > 0
+    if (this.activeTurns.size > 0 || this.ephemeralTitleThreadIds.size > 0 || this.pendingServerRequests.size > 0 || this.pending.size > 0
       || this.keeperAcks.size > 0 || this.chatgptAuthRefreshPromise) {
       throw new Error(CODEX_RESTART_BUSY_MESSAGE)
     }
@@ -5680,6 +5706,8 @@ class AppServerProcess {
 
   private clearRuntimeCaches(): void {
     if (this.keeperTextHandoff) this.keeperTextHandoff = new KeeperTextHandoff()
+    this.ephemeralTitleThreadIds.clear()
+    this.releasedTitleThreadIds.clear()
     this.streamEventsByThreadId.clear()
     this.lastThreadReadSnapshotByThreadId.clear()
     this.toolNotificationPreview.clear()
@@ -5706,6 +5734,7 @@ class AppServerProcess {
         : failure)
     }
     this.pending.clear()
+    for (const finish of this.ephemeralTitleThreadIds.values()) finish('disconnected')
     if (!this.usesKeeper) {
       this.pendingServerRequests.clear()
       this.activeTurns.clear()
@@ -6328,6 +6357,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
   const mediaProjections = new WeakMap<BridgeNotification, Promise<BridgeNotification>>()
   const eventStreams = new Set<() => void>()
   let eventStreamsClosed = false
+  const titleGeneration = new AbortController()
   let stopExternalThreadEvents: (() => void) | null = null
   const threadSettingsCache = new Map<string, unknown>()
   const unsubscribeThreadQueueChanges = subscribeThreadQueueChanges((threadId, queue) => {
@@ -6452,7 +6482,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
           const threadId = readNonEmptyString(body?.threadId)
           const prompt = readNonEmptyString(body?.prompt)
           const cwd = body?.cwd === null || body?.cwd === undefined ? null : readNonEmptyString(body.cwd) || null
-          return { title: await appServer.generateThreadTitle(threadId, prompt, cwd) }
+          return { title: await appServer.generateThreadTitle(threadId, prompt, cwd, threadSettingsCache.get(threadId), titleGeneration.signal) }
         }
       case 'account/rateLimits/read':
         if (!(await hasUsableCodexAuth())) return null
@@ -6518,11 +6548,13 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
       }
     }
 
-    if (method === 'thread/name/set') appServer.noteThreadTitleMutation(params)
+    const rename = method === 'thread/name/set' ? asRecord(params) : null
+    if (rename) appServer.noteThreadTitleMutation(readNonEmptyString(rename.threadId))
 
     let rpcResult: unknown
     try {
       rpcResult = await callRpcWithArchiveRecovery(appServer, method, params ?? null)
+      if (rename) appServer.noteThreadTitleMutation(readNonEmptyString(rename.threadId), readNonEmptyString(rename.name))
       if (method === 'thread/delete') {
         const threadId = readNonEmptyString(asRecord(params)?.threadId)
         if (threadId) deferredDiffs.clear(threadId)
@@ -7989,6 +8021,9 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
   }
   middleware.closeEventStreams = () => {
     eventStreamsClosed = true
+    // The Web server drains in-flight RPCs here, before detaching from the
+    // keeper. Let this bridge release its temporary threads during the drain.
+    titleGeneration.abort()
     for (const endStream of eventStreams) endStream()
   }
   middleware.getRuntimeId = () => appServer.getRuntimeId()

@@ -1576,6 +1576,7 @@ function areThreadFieldsEqual(first: UiThread, second: UiThread): boolean {
   return (
     first.id === second.id &&
     first.title === second.title &&
+    first.hasExplicitTitle === second.hasExplicitTitle &&
     first.projectName === second.projectName &&
     first.path === second.path &&
     first.cwd === second.cwd &&
@@ -2130,7 +2131,9 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
   const threadTokenUsageByThreadId = ref<Record<string, UiThreadTokenUsage>>(loadThreadTokenUsageMap())
   const liveTokenUsageThreadIds = new Set<string>()
 
-  const threadTitleById = ref<Record<string, string>>({})
+  const liveThreadTitles = new Map<string, string>()
+  let titlesToReconcile = new Set<string>()
+  let cachedThreadTitles: Record<string, string> = {}
   let threadTitleCacheLoaded = false
   let threadTitleCachePromise: Promise<void> | null = null
 
@@ -3378,16 +3381,12 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     return request
   }
 
-  function applyCachedTitlesToGroups(groups: UiProjectGroup[]): UiProjectGroup[] {
-    const titles = threadTitleById.value
-    if (Object.keys(titles).length === 0) return groups
-    return groups.map((group) => ({
-      projectName: group.projectName,
-      threads: group.threads.map((thread) => {
-        const cached = titles[thread.id]
-        return cached ? { ...thread, title: cached } : thread
-      }),
-    }))
+  function applyLiveThreadTitle(threadId: string, title: string): void {
+    titlesToReconcile.delete(threadId)
+    if (liveThreadTitles.get(threadId) === title) return
+    liveThreadTitles.set(threadId, title)
+    applyThreadFlags()
+    void persistThreadTitle(threadId, title)
   }
 
   function getThreadPendingRequests(threadId: string): UiServerRequest[] {
@@ -3415,8 +3414,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
   }
 
   function applyThreadFlags(): void {
-    const withTitles = applyCachedTitlesToGroups(sourceGroups.value)
-    const flaggedGroups: UiProjectGroup[] = withTitles.map((group) => ({
+    const flaggedGroups: UiProjectGroup[] = sourceGroups.value.map((group) => ({
       projectName: group.projectName,
       threads: group.threads.map((thread) => {
         const runtimeStatus = threadRuntimeById.value[thread.id] ?? thread.runtimeStatus ?? (thread.inProgress ? 'working' : 'idle')
@@ -3430,9 +3428,14 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
           unreadCutoffIso.value,
         )
         const unread = !isSelected && !inProgress && (unreadByEvent || unreadByTime)
+        // Live renames can race a list response. The disk cache, however,
+        // is only a fallback for threads without a name in Codex.
+        const title = liveThreadTitles.get(thread.id)
+          ?? (thread.hasExplicitTitle ? thread.title : cachedThreadTitles[thread.id] || thread.title)
 
         return {
           ...thread,
+          title,
           runtimeStatus,
           inProgress,
           unread,
@@ -6222,11 +6225,8 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       const params = asRecord(notification.params)
       const threadId = readString(params?.threadId)
       const threadName = readString(params?.threadName)
-      if (threadId && threadName) {
-        threadTitleById.value = { ...threadTitleById.value, [threadId]: threadName }
-        applyThreadFlags()
-        void persistThreadTitle(threadId, threadName)
-      }
+      if (threadId && threadName) applyLiveThreadTitle(threadId, threadName)
+      return
     }
 
     if (notification.method === 'account/rateLimits/updated') {
@@ -7023,11 +7023,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       const request = (async () => {
         try {
           const cache = await getThreadTitleCache()
-          if (Object.keys(cache.titles).length > 0) {
-            // Live names may arrive while the cache is loading. Keep those
-            // newer values while hydrating every other cached thread title.
-            threadTitleById.value = { ...cache.titles, ...threadTitleById.value }
-          }
+          cachedThreadTitles = cache.titles
           threadTitleCacheLoaded = true
         } catch {
           // Title cache is optional; keep UI functional.
@@ -7049,16 +7045,14 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
   }
 
   async function requestThreadTitleGeneration(threadId: string, prompt: string, cwd: string | null): Promise<void> {
-    if (threadTitleById.value[threadId]) return
+    if (liveThreadTitles.has(threadId) || cachedThreadTitles[threadId]) return
     const trimmed = prompt.trim()
     if (!trimmed) return
     const truncated = trimmed.length > 300 ? trimmed.slice(0, 300) : trimmed
     try {
       const title = await generateThreadTitle(threadId, truncated, cwd)
-      if (!title || threadTitleById.value[threadId]) return
-      threadTitleById.value = { ...threadTitleById.value, [threadId]: title }
-      applyThreadFlags()
-      void persistThreadTitle(threadId, title)
+      if (!title || liveThreadTitles.has(threadId)) return
+      applyLiveThreadTitle(threadId, title)
     } catch {
       // Title generation is best-effort.
     }
@@ -7141,7 +7135,10 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     clearThreadGoalState(removedIds)
     for (const id of removedIds) subagentProgress.value.delete(id)
     threadRuntimeById.value = omitKeys(threadRuntimeById.value, removedIds)
-    if (!archived) threadTitleById.value = omitKeys(threadTitleById.value, removedIds)
+    if (!archived) {
+      for (const id of removedIds) liveThreadTitles.delete(id)
+      cachedThreadTitles = omitKeys(cachedThreadTitles, removedIds)
+    }
     applyThreadFlags()
   }
 
@@ -7234,7 +7231,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
         return thread.id.trim().length > 0 && rows.findIndex((candidate) => candidate.id === thread.id) === index
       })
     if (normalizedThreads.length === 0) return
-    adoptThreadListProgress(normalizedThreads, new Map(threadProgressRevisionById))
+    adoptThreadListState(normalizedThreads, new Map(threadProgressRevisionById))
 
     const incomingGroups = normalizedThreads.map((thread) => ({
       projectName: thread.projectName,
@@ -7244,9 +7241,13 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     applyThreadGroups(loadedThreadListGroups, loadedThreadListRootsState)
   }
 
-  function adoptThreadListProgress(threads: UiThread[], revisions: ReadonlyMap<string, number>): void {
+  function adoptThreadListState(threads: UiThread[], revisions: ReadonlyMap<string, number>, pendingTitles?: Set<string>): void {
     const next = { ...threadRuntimeById.value }
     for (const thread of threads) {
+      if (pendingTitles === titlesToReconcile && thread.hasExplicitTitle && pendingTitles.delete(thread.id)
+        && liveThreadTitles.has(thread.id)) {
+        liveThreadTitles.set(thread.id, thread.title)
+      }
       // A response requested before a turn/status notification must not undo
       // that newer state. A submitted local turn may also precede thread/list.
       if (threadProgressRevisionById.get(thread.id) !== revisions.get(thread.id)) continue
@@ -7278,6 +7279,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     const requestEpoch = runtimeStateEpoch
     const sortRevision = threadSortRevision
     const progressRevisions = new Map(threadProgressRevisionById)
+    const pendingTitles = titlesToReconcile
     isLoadingMoreThreadHistory.value = true
 
     try {
@@ -7291,7 +7293,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       isThreadListFullyLoaded.value = page.nextCursor === null
       const groups = withoutRemovedThreads(page.groups, removedIds)
       loadedThreadListGroups = mergeThreadGroupPages(loadedThreadListGroups, groups)
-      adoptThreadListProgress(flattenThreads(groups), progressRevisions)
+      adoptThreadListState(flattenThreads(groups), progressRevisions, pendingTitles)
       applyThreadGroups(loadedThreadListGroups, loadedThreadListRootsState)
     } catch {
       return
@@ -7326,6 +7328,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     const requestEpoch = runtimeStateEpoch
     const sortRevision = threadSortRevision
     const progressRevisions = new Map(threadProgressRevisionById)
+    const pendingTitles = titlesToReconcile
     const loadPromise = (async () => {
     const removedIds = trackThreadRemovals()
     if (!hasLoadedThreads.value) {
@@ -7351,7 +7354,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       isThreadListFullyLoaded.value = threadListNextCursor === null
       hydrateWorkspaceRootsStateIfNeeded(loadedThreadListRootsState)
 
-      adoptThreadListProgress(flattenThreads(groups), progressRevisions)
+      adoptThreadListState(flattenThreads(groups), progressRevisions, pendingTitles)
       applyThreadGroups(loadedThreadListGroups, loadedThreadListRootsState)
       const flatThreads = flattenThreads(projectGroups.value)
       pruneThreadScopedState(flatThreads)
@@ -8037,9 +8040,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
 
     try {
       await renameThread(threadId, normalizedName)
-      threadTitleById.value = { ...threadTitleById.value, [threadId]: normalizedName }
-      applyThreadFlags()
-      void persistThreadTitle(threadId, normalizedName)
+      applyLiveThreadTitle(threadId, normalizedName)
       return true
     } catch (unknownError) {
       error.value = unknownError instanceof Error ? unknownError.message : 'Unknown application error'
@@ -8051,7 +8052,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     const sourceThreadId = threadId.trim()
     if (!sourceThreadId) return ''
 
-    const sourceThread = flattenThreads(sourceGroups.value).find((row) => row.id === sourceThreadId)
+    const sourceThread = allThreads.value.find((row) => row.id === sourceThreadId)
     const sourceCwd = sourceThread?.cwd?.trim() ?? ''
     const sourceTitle = sourceThread?.title?.trim() ?? 'Forked chat'
     const selectedModel = readModelIdForThread(sourceThreadId)
@@ -8110,7 +8111,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       }
     }
 
-    const sourceThread = flattenThreads(sourceGroups.value).find((row) => row.id === normalizedThreadId) ?? null
+    const sourceThread = allThreads.value.find((row) => row.id === normalizedThreadId) ?? null
 
     try {
       error.value = ''
@@ -8527,11 +8528,12 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       setTurnActivityForThread(threadId, { label: 'Thinking', details: [], replaceDetails: true })
       setTurnErrorForThread(threadId, null)
       setThreadInProgress(threadId, true)
-      const capturedThreadId = threadId
-      const capturedCwd = targetCwd || null
-      const capturedPrompt = nextText
       const objective = options.goalObjective?.trim()
       const startTurnPromise = startTurnForThread(threadId, nextText, imageUrls, skills, fileAttachments, runConfig)
+        .then(() => {
+          // The first turn belongs to this thread even if saving its goal fails.
+          void requestThreadTitleGeneration(threadId, nextText, targetCwd || null)
+        })
       if (options.awaitTurnStart === true || objective) {
         try {
           await startTurnPromise
@@ -8554,7 +8556,6 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
             isSendingMessage.value = false
           })
       }
-      void requestThreadTitleGeneration(capturedThreadId, capturedPrompt, capturedCwd)
       return threadId
     } catch (unknownError) {
       if (unknownError instanceof ThreadGoalSubmissionError) throw unknownError
@@ -9119,6 +9120,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
           return
         }
         if (isRestartingCodexCli.value) return
+        titlesToReconcile = new Set(liveThreadTitles.keys())
         continuationRevision += 1
         pauseTurnChanges(selectedThreadId.value)
         pauseTurnChanges(agentThreadId.value)

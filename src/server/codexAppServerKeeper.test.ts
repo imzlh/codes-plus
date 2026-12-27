@@ -156,6 +156,64 @@ describe.skipIf(process.platform === 'win32')('owned app-server keeper', { timeo
     ])
   })
 
+  it('releases abandoned title turns without exposing them on reconnect or interrupting the conversation', async () => {
+    const first = spawnProxy()
+    const ready = await first.initialize()
+    const threadId = 'title-thread'
+    const turnId = 'title-turn'
+    const main = { threadId: 'main-thread', turnId: 'main-turn' }
+    first.send({ id: 2, method: 'thread/start', params: { ephemeral: true }, codesKeeper: 'title' })
+    await first.waitFor({ id: 2 })
+    expect(calls().find(call => call.method === 'thread/start')).not.toHaveProperty('codesKeeper')
+    const titleDelta = { method: 'item/agentMessage/delta', params: { threadId, turnId, delta: 'private' } }
+    const mainDelta = { method: 'item/agentMessage/delta', params: { ...main, delta: 'public' } }
+    first.send({ id: 3, method: 'fixture/events', params: {
+      online: [
+        { method: 'turn/started', params: { threadId: main.threadId, turn: { id: main.turnId } } },
+        { method: 'turn/started', params: { threadId, turn: { id: turnId } } },
+        titleDelta,
+      ],
+      offline: [titleDelta, mainDelta],
+    } })
+    await first.waitFor({ id: 3 })
+    expect(first.frames).toContainEqual(expect.objectContaining(titleDelta))
+    await first.disconnect()
+    await vi.waitFor(() => expect(calls()).toContainEqual(expect.objectContaining({ method: 'thread/unsubscribe' })))
+    expect(calls().filter(call => call.method === 'turn/interrupt' || call.method === 'thread/unsubscribe')).toMatchObject([
+      { method: 'turn/interrupt', params: { threadId, turnId } },
+      { method: 'thread/unsubscribe', params: { threadId } },
+    ])
+    expect(signal(Number(ready.codexPid), 'SIGUSR2')).toBe(true)
+    await vi.waitFor(() => expect(calls()).toContainEqual({ offlineSent: true }))
+    const second = spawnProxy()
+    expect(await second.initialize()).toMatchObject({ runtimeId: ready.runtimeId, activeTurns: [main], activeTools: [] })
+    second.send({ id: 2, method: 'fixture/events', params: { online: [
+      titleDelta,
+      { method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'interrupted' } } },
+      { method: 'thread/closed', params: { threadId } },
+    ] } })
+    await second.waitFor({ id: 2 })
+    expect(second.frames.filter(frame => frame.method)).toMatchObject([mainDelta])
+  })
+
+  it('releases a title created after the requesting Web process disconnected', async () => {
+    const first = spawnProxy()
+    const ready = await first.initialize()
+    first.send({ id: 2, method: 'thread/start', params: { ephemeral: true, hold: true }, codesKeeper: 'title' })
+    await first.waitFor({ method: 'thread/started' })
+    await first.disconnect()
+    const second = spawnProxy()
+    expect(await second.initialize()).toMatchObject({ runtimeId: ready.runtimeId })
+    expect(signal(Number(ready.codexPid), 'SIGUSR2')).toBe(true)
+    await vi.waitFor(() => expect(calls()).toContainEqual(expect.objectContaining({
+      method: 'thread/unsubscribe', params: { threadId: 'title-thread' },
+    })))
+    second.send({ id: 2, method: 'fixture/pid' })
+    expect(await second.waitFor({ id: 2 })).toMatchObject({ result: ready.codexPid })
+    expect(second.frames.some(frame => frame.method)).toBe(false)
+    expect(calls().some(call => call.method === 'turn/interrupt')).toBe(false)
+  })
+
   it('restores only missing running tool descriptions and replays offline starts exactly once', async () => {
     const first = spawnProxy()
     const ready = await first.initialize()

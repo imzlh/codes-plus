@@ -96,6 +96,8 @@ export type UiThreadRuntimeStatus = 'notLoaded' | 'idle' | 'working' | 'awaiting
 export type UiThread = {
   id: string
   title: string
+  /** Codex supplied a name, rather than a preview or other fallback. */
+  hasExplicitTitle?: boolean
   projectName: string
   path: string
   cwd: string

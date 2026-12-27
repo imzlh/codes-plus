@@ -5,6 +5,7 @@ import { PassThrough, Readable } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createSseNotificationDecoder } from '../api/sseNotificationProjection'
 import { createCodexBridgeMiddleware, formatSsePerfSummary } from './codexAppServerBridge'
+import { RuntimeTurns } from './runtimeTurns'
 
 const keeperMode = vi.hoisted(() => ({ enabled: false }))
 const titleGenerationControls = vi.hoisted(() => ({ deferCompletion: false, rejectNameForThreadId: '' }))
@@ -102,8 +103,13 @@ class FakeCli extends EventEmitter {
       if (method === 'initialize') this.send({ id, result: { userAgent: 'test' } })
       if (method === 'thread/loaded/list') this.send({ id, result: { data: ['live'] } })
       if (method === 'thread/start') {
+        if (!params?.ephemeral) {
+          const { model, modelProvider } = params ?? {}
+          this.send({ id, result: { thread: { id: 'new-chat', model, modelProvider }, model, modelProvider } })
+          return
+        }
         this.send({ method: 'thread/started', params: { threadId: 'title-thread', thread: { id: 'title-thread', ephemeral: true } } })
-        this.send({ id, result: { thread: { id: 'title-thread' } } })
+        this.send({ id, result: { thread: { id: 'title-thread', ephemeral: true }, isolatedDynamicTools: true } })
       }
       if (method === 'turn/start') {
         this.send({ id, result: { turn: { id: 'title-turn' } } })
@@ -125,7 +131,11 @@ class FakeCli extends EventEmitter {
           this.send({ id, result: {} })
         }
       }
-      if (method === 'thread/delete') this.send({ id, result: {} })
+      if (method === 'turn/interrupt') this.send({ id, result: {} })
+      if (method === 'thread/unsubscribe') this.send({ id, result: { status: 'unsubscribed' } })
+      if (method === 'thread/delete') this.send(params?.threadId === 'title-thread'
+        ? { id, error: { code: -32602, message: 'thread is not persisted and cannot be deleted' } }
+        : { id, result: {} })
     })
   }
 
@@ -578,12 +588,17 @@ describe('shared bridge RPC dispatch', () => {
     expect(title).toEqual({ status: 200, body: { result: { title: 'Generated title' } } })
     const turnRequest = children[0].requests.find(request => request.method === 'turn/start')
     const threadRequest = children[0].requests.find(request => request.method === 'thread/start')
-    expect(threadRequest?.params).toEqual({ cwd: '/tmp/project', ephemeral: true, approvalPolicy: 'never', sandbox: 'read-only' })
+    expect(threadRequest?.params).toMatchObject({
+      cwd: '/tmp/project', ephemeral: true, approvalPolicy: 'never', sandbox: 'read-only',
+      config: { thread_unload_delay_secs: 0 },
+      isolatedDynamicTools: true, dynamicTools: [], environments: [],
+      baseInstructions: expect.any(String), developerInstructions: expect.any(String),
+    })
     expect(turnRequest?.params).toMatchObject({
       threadId: 'title-thread',
       input: [{
         type: 'text',
-        text: 'Generate a concise title for this conversation request.\nReturn only JSON matching the provided schema. Use a short, descriptive title and do not perform the requested work.\nUser request:\nImplement the dark mode settings panel',
+        text: 'Implement the dark mode settings panel',
         text_elements: [],
       }],
       outputSchema: {
@@ -599,8 +614,125 @@ describe('shared bridge RPC dispatch', () => {
     const http = await request(bridge, 'rpc', undefined, { method: 'POST', body: { method: 'generate-thread-title', params: { threadId: 'target-thread', prompt: 'Implement the dark mode settings panel', cwd: '/tmp/project' } } })
     expect(JSON.parse(http.chunks[0])).toEqual(title.body)
     expect(children[0].methods).toEqual([
-      'initialize', 'initialized', 'thread/start', 'turn/start', 'thread/name/set', 'thread/delete',
-      'thread/start', 'turn/start', 'thread/name/set', 'thread/delete',
+      'initialize', 'initialized', 'thread/start', 'turn/start', 'thread/name/set', 'thread/unsubscribe',
+      'thread/start', 'turn/start', 'thread/name/set', 'thread/unsubscribe',
+    ])
+  })
+
+  it('keeps title events out of runtime tracking, replay and SSE even when closure follows unsubscribe', async () => {
+    titleGenerationControls.deferCompletion = true
+    const start = vi.spyOn(RuntimeTurns.prototype, 'start')
+    const finish = vi.spyOn(RuntimeTurns.prototype, 'finish')
+    try {
+      const bridge = createBridge()
+      const { chunks } = await request(bridge, 'events')
+      const generation = bridge.dispatchRpc({ method: 'generate-thread-title', params: { threadId: 'live', prompt: '搜索设置' } })
+      await vi.advanceTimersByTimeAsync(1)
+      const child = children[0]
+      const replay = async () => JSON.parse((await request(bridge, 'thread-stream-events?threadId=title-thread')).chunks[0]).events
+      child.send({ method: 'turn/started', params: { threadId: 'title-thread', turn: { id: 'title-turn' } } })
+      expect(await replay()).toEqual([])
+      expect(await bridge.dispatchRpc({ method: 'codes/appServer/restart' })).toMatchObject({ status: 409 })
+      child.finishGeneratedTitle?.()
+      expect(await generation).toMatchObject({ body: { result: { title: 'Generated title' } } })
+      expect(child.methods.at(-1)).toBe('thread/unsubscribe')
+      await vi.advanceTimersByTimeAsync(60_000)
+      child.send({ method: 'thread/status/changed', params: { threadId: 'title-thread', status: { type: 'notLoaded' } } })
+      child.send({ method: 'thread/closed', params: { threadId: 'title-thread' } })
+      const rename = { method: 'thread/name/updated', params: { threadId: 'live', threadName: 'Generated title' } }
+      child.send(rename)
+      expect(eventNotifications(chunks)).toMatchObject([rename])
+      expect(await replay()).toEqual([])
+      expect(start).not.toHaveBeenCalled()
+      expect(finish).not.toHaveBeenCalled()
+    } finally {
+      start.mockRestore()
+      finish.mockRestore()
+    }
+  })
+
+  it.each([false, true])('uses the chat model and provider for an isolated title without reading history (turn override: %s)', async (override) => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'thread/start', params: { model: 'selected', modelProvider: 'custom' } })
+    const child = children[0]
+    if (override) child.send({ method: 'thread/settings/updated', params: {
+      threadId: 'new-chat', threadSettings: { model: 'turn-model', modelProvider: 'custom' },
+    } })
+    await bridge.dispatchRpc({ method: 'generate-thread-title', params: { threadId: 'new-chat', prompt: '搜索设置' } })
+    expect(child.requests.filter(request => request.method === 'thread/start').at(-1)?.params).toMatchObject({
+      ephemeral: true, modelProvider: 'custom', model: override ? 'turn-model' : 'selected',
+    })
+    expect(child.methods).not.toContain('thread/read')
+    expect(child.requests.at(-1)).toEqual({ method: 'thread/unsubscribe', params: { threadId: 'title-thread' } })
+  })
+
+  it('waits for a slow final answer instead of saving commentary or abandoning the title after 30 seconds', async () => {
+    titleGenerationControls.deferCompletion = true
+    const bridge = createBridge()
+    const generation = bridge.dispatchRpc({ method: 'generate-thread-title', params: { threadId: 'live', prompt: '搜索设置' } })
+    await vi.advanceTimersByTimeAsync(31_000)
+    const child = children[0]
+    child.send({ method: 'item/completed', params: { threadId: 'title-thread', turnId: 'title-turn',
+      item: { type: 'agentMessage', id: 'preface', phase: 'commentary', text: '{"title":"Wrong"}' },
+    } })
+    child.finishGeneratedTitle?.()
+    expect(await generation).toMatchObject({ body: { result: { title: 'Generated title' } } })
+    expect(child.methods).not.toContain('turn/interrupt')
+  })
+
+  it.each([false, true])('settles abandoned titles immediately and leaves a replacement runtime alone (keeper: %s)', async (keeper) => {
+    keeperMode.enabled = keeper
+    titleGenerationControls.deferCompletion = true
+    const bridge = createBridge()
+    const generation = bridge.dispatchRpc({ method: 'generate-thread-title', params: { threadId: 'live', prompt: '搜索设置' } })
+    await vi.advanceTimersByTimeAsync(1)
+    expect(children[0].finishGeneratedTitle).toBeTypeOf('function')
+    children[0].emit(keeper ? 'close' : 'exit', 1)
+    await bridge.dispatchRpc({ method: 'thread/loaded/list' })
+    expect(await generation).toMatchObject({ body: { result: { title: '' } } })
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(children[1].methods).toEqual(['initialize', 'initialized', 'thread/loaded/list'])
+  })
+
+  it('drains the departing Web instance’s title without interrupting the conversation or another bridge', async () => {
+    keeperMode.enabled = true
+    titleGenerationControls.deferCompletion = true
+    const bridge = createBridge()
+    const other = createBridge()
+    const generation = bridge.dispatchRpc({ method: 'generate-thread-title', params: { threadId: 'live', prompt: '搜索设置' } })
+    await vi.advanceTimersByTimeAsync(1)
+    const child = children[0]
+    child.send({ method: 'turn/started', params: { threadId: 'live', turn: { id: 'real-turn' } } })
+    other.closeEventStreams()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(child.methods.at(-1)).toBe('turn/start')
+    bridge.closeEventStreams()
+    bridge.closeEventStreams()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(child.requests.slice(-2)).toEqual([
+      { method: 'turn/interrupt', params: { threadId: 'title-thread', turnId: 'title-turn' } },
+      { method: 'thread/unsubscribe', params: { threadId: 'title-thread' } },
+    ])
+    expect(await generation).toMatchObject({ body: { result: { title: '' } } })
+    expect(child.methods).not.toContain('thread/name/set')
+    expect(child.kill).not.toHaveBeenCalled()
+  })
+
+  it('on timeout cancels only the ephemeral title turn without saving partial JSON', async () => {
+    titleGenerationControls.deferCompletion = true
+    const bridge = createBridge()
+    const generation = bridge.dispatchRpc({ method: 'generate-thread-title', params: { threadId: 'live', prompt: '搜索设置' } })
+    await vi.advanceTimersByTimeAsync(1)
+    const child = children[0]
+    child.send({ method: 'item/agentMessage/delta', params: {
+      threadId: 'title-thread', turnId: 'title-turn', itemId: 'partial', delta: '{"title":"Wrong"}',
+    } })
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(await generation).toMatchObject({ body: { result: { title: '' } } })
+    expect(child.methods).not.toContain('thread/name/set')
+    expect(child.requests.slice(-2)).toEqual([
+      { method: 'turn/interrupt', params: { threadId: 'title-thread', turnId: 'title-turn' } },
+      { method: 'thread/unsubscribe', params: { threadId: 'title-thread' } },
     ])
   })
 
@@ -616,7 +748,22 @@ describe('shared bridge RPC dispatch', () => {
     expect(children[0].requests.filter(request => request.method === 'thread/name/set')).toEqual([{
       method: 'thread/name/set', params: { threadId: 'reject-title-name', name: 'Generated title' },
     }])
-    expect(children[0].methods.at(-1)).toBe('thread/delete')
+    expect(children[0].methods.at(-1)).toBe('thread/unsubscribe')
+  })
+
+  it.each(['notification', 'acknowledgement'])('skips a delayed title request after a manual rename %s', async (source) => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'thread/start', params: { model: 'selected' } })
+    const child = children[0]
+    if (source === 'notification') {
+      child.send({ method: 'thread/name/updated', params: { threadId: 'new-chat', threadName: 'Keep this' } })
+    } else {
+      await bridge.dispatchRpc({ method: 'thread/name/set', params: { threadId: 'new-chat', name: 'Keep this' } })
+    }
+    const before = child.methods.slice()
+    const title = await bridge.dispatchRpc({ method: 'generate-thread-title', params: { threadId: 'new-chat', prompt: '搜索设置' } })
+    expect(title).toMatchObject({ body: { result: { title: '' } } })
+    expect(child.methods).toEqual(before)
   })
 
   it('keeps a manual rename when it arrives while automatic title generation is running', async () => {

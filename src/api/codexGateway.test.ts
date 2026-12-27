@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { rpcCall } from './codexRpcClient'
+import { getThreadTitleCache } from './codexGateway'
 import { CodexApiError } from './codexErrors'
 import { normalizeThreadItemV2 } from './normalizers/v2'
 import type { UserInput } from './appServerDtos'
@@ -68,6 +69,22 @@ describe('workspace directories', () => {
     expect((await current).order).toEqual(['/new', '/old'])
     expect((await getWorkspaceRootsState()).order).toEqual(['/new', '/old'])
     expect(fetch).toHaveBeenCalledTimes(3)
+  })
+})
+
+describe('thread title cache', () => {
+  it('distinguishes an empty cache from an unavailable title snapshot', async () => {
+    const empty = { titles: {}, order: [] }
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ error: 'no snapshot' }))
+      .mockRejectedValueOnce(new TypeError('offline'))
+      .mockResolvedValueOnce(Response.json({ data: empty })))
+
+    await expect(getThreadTitleCache()).rejects.toThrow()
+    await expect(getThreadTitleCache()).rejects.toThrow()
+    await expect(getThreadTitleCache()).rejects.toThrow('offline')
+    await expect(getThreadTitleCache()).resolves.toEqual(empty)
   })
 })
 

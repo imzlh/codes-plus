@@ -19,6 +19,7 @@ const IDLE_REAP_MS = 30_000
 export const CODEX_RESTART_BUSY_MESSAGE = 'Codex CLI is busy. Finish the running turns and pending requests before restarting.'
 
 type Row = Record<string, unknown>
+type TitleThread = { owner: number; turnId: string; released: boolean }
 type KeeperConfig = {
   socketPath: string
   codexCommand: string
@@ -319,7 +320,8 @@ async function serveKeeper(config: KeeperConfig): Promise<void> {
   let shuttingDown = false
   let idleTimer: ReturnType<typeof setTimeout> | undefined
   const peers = new Set<Socket>()
-  const pendingRpcs = new Map<number, { id: number; owner: number; method: string }>()
+  const pendingRpcs = new Map<number, { id: number; owner: number; method: string; titleStart: boolean }>()
+  const titles = new Map<string, TitleThread>()
   const pendingRequests = new Map<number, string>()
   const pendingReplies = new Set<number>()
   const initializeWaiters = new Map<number, number>()
@@ -329,7 +331,17 @@ async function serveKeeper(config: KeeperConfig): Promise<void> {
   let bufferedBytes = 0
 
   function hasWork(): boolean {
+    for (const title of titles.values()) if (!title.released || title.turnId) return true
     return activeTurns.size > 0 || pendingRpcs.size > 0 || pendingRequests.size > 0 || pendingReplies.size > 0
+  }
+  function releaseTitle(threadId: string, title: TitleThread): void {
+    if (title.turnId) {
+      sendUpstream(encode({ jsonrpc: '2.0', id: nextUpstreamId++, method: 'turn/interrupt', params: { threadId, turnId: title.turnId } }))
+    }
+    if (!title.released) {
+      title.released = true
+      sendUpstream(encode({ jsonrpc: '2.0', id: nextUpstreamId++, method: 'thread/unsubscribe', params: { threadId } }))
+    }
   }
   function clearActiveTools(threadId: string, turnId?: string): void {
     if (turnId) {
@@ -505,6 +517,27 @@ async function serveKeeper(config: KeeperConfig): Promise<void> {
         return
       }
       const params = asRow(row.params)
+      const thread = asRow(params?.thread)
+      const threadId = params?.threadId ?? params?.thread_id ?? thread?.id
+      if (validKeeperId(threadId)) {
+        if (method === 'thread/started' && thread?.ephemeral === true && !titles.has(threadId)) {
+          send(client, wire)
+          return
+        }
+        const title = titles.get(threadId)
+        if (title) {
+          if (method === 'turn/started') {
+            const turnId = asRow(params?.turn)?.id
+            if (validKeeperId(turnId)) title.turnId = turnId
+            if (title.owner !== attachment || !client) releaseTitle(threadId, title)
+          }
+          if (method === 'turn/completed') title.turnId = ''
+          if (method === 'thread/closed' || method === 'thread/deleted') titles.delete(threadId)
+          if (title.owner === attachment) send(client, wire)
+          scheduleIdleReap()
+          return
+        }
+      }
       const key = turnKey(params)
       if (key && method === 'turn/started') activeTurns.add(key)
       if (key && method === 'turn/completed') activeTurns.delete(key)
@@ -521,6 +554,15 @@ async function serveKeeper(config: KeeperConfig): Promise<void> {
     const route = pendingRpcs.get(id)
     if (!route) return
     pendingRpcs.delete(id)
+    if (route.titleStart) {
+      const result = asRow(row.result)
+      const threadId = asRow(result?.thread)?.id ?? result?.threadId
+      if (validKeeperId(threadId)) {
+        const title = { owner: route.owner, turnId: '', released: false }
+        titles.set(threadId, title)
+        if (route.owner !== attachment || !client) releaseTitle(threadId, title)
+      }
+    }
     if (route.method === 'initialize') {
       initializeId = undefined
       if ('result' in row) initializeResult = row.result
@@ -576,7 +618,14 @@ async function serveKeeper(config: KeeperConfig): Promise<void> {
     if (row.method === 'initialize') initializeId = id
     const requestId = row.id
     const owner = attachment
-    pendingRpcs.set(id, { id: requestId, owner, method: row.method })
+    const params = asRow(row.params)
+    const titleStart = row.method === 'thread/start' && row.codesKeeper === 'title' && params?.ephemeral === true
+    if (titleStart) delete row.codesKeeper
+    if (row.method === 'thread/unsubscribe' && validKeeperId(params?.threadId)) {
+      const title = titles.get(params.threadId)
+      if (title) title.released = true
+    }
+    pendingRpcs.set(id, { id: requestId, owner, method: row.method, titleStart })
     sendUpstream(encode({ ...row, id }), (error) => {
       if (!error) return
       pendingRpcs.delete(id)
@@ -600,6 +649,7 @@ async function serveKeeper(config: KeeperConfig): Promise<void> {
       peers.delete(socket)
       if (client !== socket) return
       client = null
+      for (const [threadId, title] of titles) if (title.owner === attachment) releaseTitle(threadId, title)
       initializeWaiters.delete(attachment)
       scheduleIdleReap()
     })

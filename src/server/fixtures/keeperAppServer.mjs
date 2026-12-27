@@ -25,6 +25,13 @@ for await (const line of createInterface({ input: process.stdin })) {
 
   if (method === 'initialize') {
     send({ id, result: { userAgent: 'fake-codex' } })
+  } else if (method === 'thread/start' && request.params?.ephemeral) {
+    const thread = { id: 'title-thread', ephemeral: true }
+    send({ method: 'thread/started', params: { thread } })
+    if (request.params.hold) process.once('SIGUSR2', () => send({ id, result: { thread } }))
+    else send({ id, result: { thread } })
+  } else if (method === 'thread/unsubscribe' || method === 'turn/interrupt') {
+    send({ id, result: {} })
   } else if (method === 'turn/start') {
     send({ id, result: { turn: { id: turnId } } })
     send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } })

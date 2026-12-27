@@ -3213,14 +3213,13 @@ export type ThreadTitleCache = { titles: Record<string, string>; order: string[]
 export type ThreadPinnedState = { threadIds: string[] }
 
 export async function getThreadTitleCache(): Promise<ThreadTitleCache> {
-  try {
-    const response = await fetch('/codex-api/thread-titles')
-    if (!response.ok) return { titles: {}, order: [] }
-    const envelope = (await response.json()) as { data?: ThreadTitleCache }
-    return envelope.data ?? { titles: {}, order: [] }
-  } catch {
-    return { titles: {}, order: [] }
+  const response = await fetch('/codex-api/thread-titles')
+  if (!response.ok) throw new Error('Failed to load thread titles')
+  const { data } = (await response.json()) as { data?: ThreadTitleCache }
+  if (!data || !asRecord(data.titles) || !Array.isArray(data.order)) {
+    throw new Error('Invalid thread title cache')
   }
+  return data
 }
 
 export async function persistThreadTitle(id: string, title: string): Promise<void> {
