@@ -904,8 +904,8 @@ function onSettingsPanelKeydown(event: KeyboardEvent): void {
 
 .settings-workspace {
   @apply relative overflow-hidden outline-none;
-  width: min(1000px, 94vw);
-  height: min(800px, 88dvh);
+  width: min(1200px, 92vw);
+  height: min(784px, 85dvh);
   border-radius: var(--codex-radius-3xl);
   background: var(--codex-surface-under);
   box-shadow: 0 0 0 1px var(--codex-border), 0 16px 64px rgb(0 0 0 / 25%);

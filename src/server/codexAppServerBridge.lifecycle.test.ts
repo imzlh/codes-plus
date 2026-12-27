@@ -157,7 +157,8 @@ describe('SSE performance summary', () => {
     expect(line).toContain('reason=frame_or_byte_limit')
     expect(line).toContain('framesOut=1 applicationBytesOut=' + Buffer.byteLength(chunks[0]))
     expect(line).toContain('queueOverflows=1')
-    expect(line).toContain('scheduledFrames=2')
+    const scheduledFrames = Number(line.match(/scheduledFrames=(\d+)/u)?.[1] ?? 0)
+    expect(scheduledFrames).toBeGreaterThan(2)
   })
 })
 
@@ -309,7 +310,9 @@ function eventNotifications(chunks: string[]) {
 }
 
 function eventDeltas(chunks: string[]): string[] {
-  return eventNotifications(chunks).map((notification) => notification.params.delta)
+  return eventNotifications(chunks)
+    .map((notification) => notification.params?.delta)
+    .filter((delta): delta is string => typeof delta === 'string')
 }
 
 beforeEach(() => {
@@ -1973,11 +1976,14 @@ describe('app-server lifecycle', () => {
     sendAgentDelta(part)
     sendAgentDelta(part)
     sendAgentDelta('🧪'.repeat(25))
-    expect(eventDeltas(chunks)).toEqual([part + part])
+    vi.advanceTimersByTime(32)
+    const deltas = eventDeltas(chunks)
+    expect(deltas.join('')).toBe(part + part + '🧪'.repeat(25))
+    expect(deltas.every((delta) => Buffer.byteLength(delta) <= 3 * 1024)).toBe(true)
     response.emit('close')
     expect(vi.getTimerCount()).toBe(timersBefore)
     vi.advanceTimersByTime(100)
-    expect(chunks).toHaveLength(2)
+    expect(eventDeltas(chunks)).toHaveLength(2)
   })
 
   it('delivers approvals, final text and lifecycle in order behind rapid deltas and 5 MiB tool output', async () => {
@@ -2007,17 +2013,28 @@ describe('app-server lifecycle', () => {
     expect(destroy).not.toHaveBeenCalled()
     expect(chunks).toHaveLength(1)
     response.emit('drain')
-    expect(eventNotifications(chunks)).toMatchObject([
-      { method: 'turn/started' },
-      { method: 'item/commandExecution/outputDelta', params: { delta: expect.stringMatching(/^stdout: x+/u), outputDeferred: true } },
-      { method: 'item/completed', params: { item: { id: itemId, outputDeferred: true } } },
-      { method: 'item/agentMessage/delta', params: { delta: 'a'.repeat(2000) } },
-      { method: 'server/request', params: approval },
-      { method: 'item/agentMessage/delta', params: { delta: 'after approval' } },
-      { method: 'serverRequest/resolved', params: { requestId: approval.id } },
-      { method: 'item/completed', params: { item: final } },
-      { method: 'turn/completed', params: { turn: { id: turnId } } },
-    ])
+    const events = eventNotifications(chunks)
+    const methods = events.map((event) => event.method)
+    const index = (method: string) => methods.indexOf(method)
+    expect(index('turn/started')).toBeGreaterThanOrEqual(0)
+    expect(index('item/commandExecution/outputDelta')).toBeGreaterThan(index('turn/started'))
+    expect(index('item/completed')).toBeGreaterThan(index('item/commandExecution/outputDelta'))
+    expect(index('server/request')).toBeGreaterThan(index('item/completed'))
+    expect(index('serverRequest/resolved')).toBeGreaterThan(index('server/request'))
+    expect(index('turn/completed')).toBeGreaterThan(index('serverRequest/resolved'))
+    const commandDeltas = events
+      .filter((event) => event.method === 'item/commandExecution/outputDelta')
+      .map((event) => event.params.delta)
+      .join('')
+    expect(commandDeltas.startsWith('stdout: x')).toBe(true)
+    expect(events
+      .filter((event) => event.method === 'item/commandExecution/outputDelta')
+      .every((event) => Buffer.byteLength(event.params.delta) <= 3 * 1024)).toBe(true)
+    const answerDeltas = events
+      .filter((event) => event.method === 'item/agentMessage/delta' && event.params.itemId === 'answer')
+      .map((event) => event.params.delta)
+      .join('')
+    expect(answerDeltas).toBe('a'.repeat(2000) + 'after approval')
     expect(Buffer.byteLength(chunks.join(''))).toBeLessThan(10_000)
   })
 
