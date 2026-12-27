@@ -1,14 +1,17 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch, type Ref } from 'vue'
 import { captureReadingPosition, readReadingPosition, restoreReadingPosition, saveReadingPosition } from './threadReadingPosition'
-import { conversationScrollProximity, shouldFollowTranscriptChange } from './conversationScrollIntent'
+import {
+  CONVERSATION_HISTORY_LOAD_DELAY_MS,
+  shouldRequestEarlierHistory,
+  conversationScrollProximity,
+  shouldFollowTranscriptChange,
+} from './conversationScrollIntent'
 import type { ConversationEntry } from './threadWorkedGrouping'
 import { transcriptItemKey } from '../../utils/turnActivity'
 
 const WINDOW = 50
 const PAGE = 30
-const LOAD_ABOVE = 64
 const AT_BOTTOM = 10
-const SHOW_JUMP = 112
 
 interface ScrollProps {
   activeThreadId: string
@@ -63,6 +66,7 @@ export function useConversationScroll(
   let animation = 0
   let interaction = 0
   let loadRevision = 0
+  let topLoadTimer: ReturnType<typeof setTimeout> | undefined
   let layoutAnchorRevision: number | undefined
   let touch: Touch | undefined
 
@@ -70,6 +74,21 @@ export function useConversationScroll(
     interaction++
     if (animation) cancelAnimationFrame(animation)
     animation = 0
+    if (topLoadTimer !== undefined) {
+      clearTimeout(topLoadTimer)
+      topLoadTimer = undefined
+    }
+  }
+
+  function scheduleLoadMoreAbove(list: HTMLElement): void {
+    if (!shouldRequestEarlierHistory(list.scrollTop, hasMoreAbove.value)
+      || isLoadingMore.value || props.isLoadingPersistedAbove || topLoadTimer !== undefined) return
+    const revision = interaction
+    topLoadTimer = setTimeout(() => {
+      topLoadTimer = undefined
+      if (list !== container.value || revision !== interaction || props.isLoading || !hasMoreAbove.value) return
+      void loadMoreAbove()
+    }, CONVERSATION_HISTORY_LOAD_DELAY_MS)
   }
 
   function pauseFollowing(): void {
@@ -89,7 +108,7 @@ export function useConversationScroll(
     lastTop = list.scrollTop
     lastGap = bottom(list) - lastTop
     nearBottomOutput.value = conversationScrollProximity(lastGap).nearBottom
-    showJumpToLatestButton.value = lastGap > SHOW_JUMP
+    showJumpToLatestButton.value = !conversationScrollProximity(lastGap).nearBottom
   }
 
   function pinToBottom(list: HTMLElement): void {
@@ -118,14 +137,14 @@ export function useConversationScroll(
     disclosurePausedFollow = false
     recordPosition(list)
     autoFollowOutput.value = conversationScrollProximity(lastGap).pinnedToBottom
-    if (upward && lastTop <= LOAD_ABOVE && !autoFollowOutput.value) void loadMoreAbove()
+    if (upward && !autoFollowOutput.value) scheduleLoadMoreAbove(list)
   }
 
   function onGesture(event: Event, delta: number): void {
     const list = container.value
     if (!list || event.defaultPrevented || !delta || consumedByChild(event, list, delta)) return
     interrupt()
-    if (delta < 0 && list.scrollTop <= 0 && hasMoreAbove.value) void loadMoreAbove()
+    if (delta < 0) scheduleLoadMoreAbove(list)
     if (delta > 0) {
       const proximity = conversationScrollProximity(bottom(list) - list.scrollTop)
       nearBottomOutput.value = proximity.nearBottom
