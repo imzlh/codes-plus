@@ -58,18 +58,18 @@
             v-slot="{ group }"
             :message="entry.worked"
             :groups="entry.groups"
-            :expanded="isWorkedEntryExpanded(entry)"
-            :animate="autoFollowOutput || hasWorkedPreference(entry)"
-            @toggle-worked="toggleWorkedEntry(entry)"
+            :expanded="disclosures.isWorkedEntryExpanded(entry)"
+            :animate="autoFollowOutput || disclosures.hasWorkedPreference(entry)"
+            @toggle-worked="disclosures.toggleWorkedEntry(entry)"
           >
             <ThreadActivityGroup
               :key="group.id"
               :group="group"
-              :expanded="isActivityGroupExpanded(group)"
+              :expanded="disclosures.isActivityGroupExpanded(group)"
               :plain="!activityGroupNeedsDisclosure(group)"
               :live="groupOwnsLiveActivity(group, liveState, liveOverlay)"
               :text-animations-enabled="isTextAnimationEnabled"
-              @toggle="toggleActivityGroup(entry, group)"
+              @toggle="disclosures.toggleActivityGroup(entry, group)"
             >
               <template v-if="groupOwnsLiveActivity(group, liveState, liveOverlay) && turnChanges.live" #progress>
                 <span class="changes-separator" aria-hidden="true">·</span>
@@ -94,8 +94,8 @@
                     :thread-id="activeThreadId"
                     :live="group.messages.length === 1 && groupOwnsLiveActivity(group, liveState, liveOverlay) && isActivityInProgress(message)"
                     :text-animations-enabled="isTextAnimationEnabled"
-                    :disclosure="itemDisclosure(message)"
-                    @toggle="toggleItem(entry, group, message)"
+                    :disclosure="disclosures.itemDisclosure(message)"
+                    @toggle="disclosures.toggleItem(entry, group, message)"
                   >
                     <template v-if="group.messages.length === 1 && groupOwnsLiveActivity(group, liveState, liveOverlay) && turnChanges.live" #progress>
                       <span class="changes-separator" aria-hidden="true">·</span>
@@ -222,10 +222,10 @@
                           :data="message.toolCall"
                           :message="message"
                           :thread-id="activeThreadId"
-                          :expanded="isItemExpanded(message)"
-                          :expanded-details="itemDetails.get(messageStateKey(message))"
-                          @toggle="toggleItem(entry, group, message)"
-                          @toggle-detail="toggleItemDetail(message, $event)"
+                          :expanded="disclosures.isItemExpanded(message)"
+                          :expanded-details="disclosures.itemDetails.get(messageStateKey(message))"
+                          @toggle="disclosures.toggleItem(entry, group, message)"
+                          @toggle-detail="disclosures.toggleItemDetail(message, $event)"
                           @select-thread="emit('selectThread', $event)"
                         />
                         <ThreadPlanCard
@@ -545,10 +545,7 @@ const { floatingStyles: fileLinkContextMenuStyle } = useFloating(fileLinkContext
 const { t, uiLanguage } = useUiLanguage()
 
 /**
- * Expansion state belongs to the active conversation. Item ids are normally
- * UUIDs, but restored/synthetic rows can reuse ids while a component is being
- * switched between threads. Namespacing here also covers the short render
- * window before the activeThreadId watcher clears the old state.
+ * Restored/synthetic rows can reuse ids across both threads and turns.
  */
 function interactionStateKey(id: string, turnKey = ''): string {
   return JSON.stringify([props.activeThreadId, turnKey, id])
@@ -746,15 +743,12 @@ const transcript = computed(() => buildConversationEntries(
   displayMessages.value.filter((message) => !isParentAgentActivity(message)), props.liveOverlay,
 ))
 const {
-  autoFollowOutput, renderWindowStart, hasMoreAbove, isLoadingMore, historyFailed, loadMoreAbove,
+  viewKey, autoFollowOutput, renderWindowStart, hasMoreAbove, isLoadingMore, historyFailed, loadMoreAbove,
   showJumpToLatestButton, jumpToLatest, jumpToEntry, prepareForSubmit, pauseForDisclosure,
   onConversationScroll, onConversationWheel, onConversationTouchStart, onConversationTouchMove,
   onConversationPointerDown, onConversationKeydown,
 } = useConversationScroll(props, conversationListRef, transcript, entryStateKey, preserveDisclosureFocus)
-const {
-  isItemExpanded, itemDisclosure, itemDetails, isActivityGroupExpanded, isWorkedEntryExpanded, hasWorkedPreference,
-  toggleItem, toggleItemDetail, toggleActivityGroup, toggleWorkedEntry, pruneDisclosures,
-} = useThreadDisclosures(messageStateKey, pauseForDisclosure)
+const disclosures = computed(() => useThreadDisclosures(messageStateKey, pauseForDisclosure, viewKey.value))
 const visibleEntries = computed(() => transcript.value.slice(renderWindowStart.value))
 // Animate a live addition once, never a re-mounted history page, an earlier
 // entry revealed by rollback, or another delta for the current message.
@@ -1750,10 +1744,9 @@ function preserveDisclosureFocus(container: HTMLElement, threadId: string): void
   })
 }
 
-watch([() => props.messages, () => props.activeThreadId], ([messages, id], [, previousId]) => {
-  if (id !== previousId) pruneDisclosures([])
-  else if (!props.isLoading) pruneDisclosures(messages)
-})
+watch([() => props.messages, () => props.isLoading, disclosures], ([messages, loading, state]) => {
+  if (!loading) state.pruneDisclosures(messages)
+}, { immediate: true })
 
 watch(
   () => props.messages.some((message) => message.text.includes('```')),
@@ -1881,6 +1874,10 @@ onBeforeUnmount(() => {
     animation: message-arrive 150ms cubic-bezier(.2, .75, .25, 1);
   }
 
+  .message-card.message-rail-highlight {
+    animation: message-rail-highlight 1400ms ease-out;
+  }
+
   .live-overlay-label,
   .live-overlay-error {
     transition: opacity 110ms ease-out;
@@ -1890,6 +1887,11 @@ onBeforeUnmount(() => {
 
 @keyframes message-arrive {
   from { opacity: .55; transform: translateY(3px); }
+}
+
+@keyframes message-rail-highlight {
+  0%, 35% { background-color: color-mix(in srgb, var(--codex-text) 14%, var(--codex-message-bubble-bg)); }
+  100% { background-color: var(--codex-message-bubble-bg); }
 }
 
 .conversation-item.has-unanswered-changes { @apply flex-col; }

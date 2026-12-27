@@ -4,11 +4,30 @@ import { activityGroupNeedsDisclosure, type ConversationEntry, type WorkedActivi
 
 export type ItemDisclosure = { outputScrollTop: number }
 
-export function useThreadDisclosures(messageKey: (message: UiMessage) => string, pauseFollowing: () => void) {
-  const expandedItems = shallowReactive(new Map<string, ItemDisclosure>())
-  const itemDetails = reactive(new Map<string, Set<string>>())
-  const groupExpansion = reactive(new Map<string, boolean>())
-  const workedExpansion = reactive(new Map<string, boolean>())
+function createDisclosureState() {
+  return {
+    expandedItems: shallowReactive(new Map<string, ItemDisclosure>()),
+    itemDetails: reactive(new Map<string, Set<string>>()),
+    groupExpansion: reactive(new Map<string, boolean>()),
+    workedExpansion: reactive(new Map<string, boolean>()),
+  }
+}
+
+// Restore the same disclosure tree before the scroll bookmark is applied.
+// Keep only keys, preferences and offsets, never message bodies or callbacks.
+const disclosures = new Map<string, ReturnType<typeof createDisclosureState>>()
+
+function readDisclosures(key: string) {
+  if (!key) return createDisclosureState()
+  const state = disclosures.get(key) ?? createDisclosureState()
+  disclosures.delete(key)
+  disclosures.set(key, state)
+  if (disclosures.size > 32) disclosures.delete(disclosures.keys().next().value!)
+  return state
+}
+
+export function useThreadDisclosures(messageKey: (message: UiMessage) => string, pauseFollowing: () => void, key = '') {
+  const { expandedItems, itemDetails, groupExpansion, workedExpansion } = readDisclosures(key)
 
   function itemDisclosure(message: UiMessage): ItemDisclosure | undefined {
     return expandedItems.get(messageKey(message))

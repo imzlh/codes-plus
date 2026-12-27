@@ -11,6 +11,7 @@ const SHOW_JUMP = 112
 interface ScrollProps {
   activeThreadId: string
   readOnly?: boolean
+  writerLocked?: boolean
   isLoading: boolean
   hasMorePersistedAbove?: boolean
   isLoadingPersistedAbove?: boolean
@@ -43,6 +44,10 @@ export function useConversationScroll(
   entryKey: (entry: ConversationEntry) => string,
   preserveFocus: (list: HTMLElement, threadId: string) => void,
 ) {
+  // A locked main thread still belongs to the same reading surface. Only
+  // the independent, read-only agent panel needs its own bookmark.
+  const viewKey = computed(() => props.activeThreadId
+    ? JSON.stringify([!!props.readOnly && !props.writerLocked, props.activeThreadId]) : '')
   const autoFollowOutput = ref(true)
   const showJumpToLatestButton = ref(false)
   const isLoadingMore = ref(false)
@@ -50,6 +55,8 @@ export function useConversationScroll(
   const renderWindowStart = ref(0)
   const hasMoreAbove = computed(() => renderWindowStart.value > 0 || !!props.hasMorePersistedAbove)
   let lastTop = 0
+  let lastGap = 0
+  let disclosurePausedFollow = false
   let animation = 0
   let interaction = 0
   let loadRevision = 0
@@ -62,20 +69,29 @@ export function useConversationScroll(
     animation = 0
   }
 
-  function pauseForDisclosure(): void {
+  function pauseFollowing(): void {
     interrupt()
     autoFollowOutput.value = false
+    disclosurePausedFollow = false
+  }
+
+  function pauseForDisclosure(): void {
+    const wasFollowing = autoFollowOutput.value || disclosurePausedFollow
+    pauseFollowing()
+    disclosurePausedFollow = wasFollowing
   }
 
   function recordPosition(list: HTMLElement): void {
     lastTop = list.scrollTop
-    showJumpToLatestButton.value = bottom(list) - lastTop > SHOW_JUMP
+    lastGap = bottom(list) - lastTop
+    showJumpToLatestButton.value = lastGap > SHOW_JUMP
   }
 
   function pinToBottom(list: HTMLElement): void {
     const end = bottom(list)
     if (list.scrollTop !== end) list.scrollTop = end
     lastTop = list.scrollTop
+    lastGap = 0
     showJumpToLatestButton.value = false
   }
 
@@ -93,8 +109,9 @@ export function useConversationScroll(
     // empty list, on its own, must never stop the next answer following.
     const upward = list.scrollTop < lastTop
     interrupt()
+    disclosurePausedFollow = false
     recordPosition(list)
-    autoFollowOutput.value = bottom(list) - lastTop <= AT_BOTTOM
+    autoFollowOutput.value = lastGap <= AT_BOTTOM
     if (upward && lastTop <= LOAD_ABOVE && !autoFollowOutput.value) void loadMoreAbove()
   }
 
@@ -139,7 +156,7 @@ export function useConversationScroll(
   }
 
   // Jump requests from other controls, a running turn, or reduced motion
-  // are immediate. Animate only deliberate short navigation in an idle list.
+  // are immediate. The virtual window omits rows above, never below us.
   function moveTo(list: HTMLElement, target: number, animate: boolean, follow: boolean): void {
     interrupt()
     const distance = target - list.scrollTop
@@ -170,16 +187,14 @@ export function useConversationScroll(
   function jumpToLatest(event?: MouseEvent): void {
     const list = container.value
     if (!list) return
-    const end = bottom(list)
-    const animate = !!event && !props.turnRunning && !props.liveOverlay && end - list.scrollTop <= 2 * list.clientHeight
-    moveTo(list, end, animate, true)
+    moveTo(list, bottom(list), !!event && !props.turnRunning && !props.liveOverlay, true)
   }
 
   async function jumpToEntry(index: number, instant = false): Promise<void> {
     const list = container.value
     const entry = transcript.value[index]
     if (!list || !entry) return
-    pauseForDisclosure()
+    pauseFollowing()
     const revision = interaction
     const key = entryKey(entry)
     if (index < renderWindowStart.value) {
@@ -193,8 +208,9 @@ export function useConversationScroll(
     const row = list.querySelector<HTMLElement>('[data-entry-key="' + CSS.escape(key) + '"]')
     if (!row) return
     const delta = row.getBoundingClientRect().top - list.getBoundingClientRect().top
-    const target = Math.min(bottom(list), Math.max(0, list.scrollTop + delta))
-    moveTo(list, target, !instant && Math.abs(delta) < list.clientHeight, false)
+    const end = bottom(list)
+    const target = Math.min(end, Math.max(0, list.scrollTop + delta))
+    moveTo(list, target, !instant && Math.abs(delta) < list.clientHeight, end - target <= AT_BOTTOM)
   }
 
   // The sender only runs this callback after a successful local submission.
@@ -234,7 +250,7 @@ export function useConversationScroll(
   async function loadMoreAbove(): Promise<void> {
     const list = container.value
     if (!list || !hasMoreAbove.value || isLoadingMore.value || props.isLoadingPersistedAbove) return
-    pauseForDisclosure()
+    pauseFollowing()
     const revision = ++loadRevision
     isLoadingMore.value = true
     historyFailed.value = false
@@ -261,24 +277,21 @@ export function useConversationScroll(
     }
   }
 
-  function positionKey(threadId: string): string {
-    return JSON.stringify([props.readOnly === true, threadId])
-  }
-
-  function remember(threadId: string): void {
+  function remember(key: string): void {
     const list = container.value
-    if (!list || !threadId) return
-    saveReadingPosition(positionKey(threadId), autoFollowOutput.value ? null : captureReadingPosition(list, renderWindowStart.value))
+    if (!list || !key) return
+    saveReadingPosition(key, autoFollowOutput.value ? null : captureReadingPosition(list, renderWindowStart.value))
   }
 
-  function openThread(threadId: string): void {
+  function openThread(key: string): void {
     interrupt()
+    disclosurePausedFollow = false
     touch = undefined
     loadRevision++
     isLoadingMore.value = false
     historyFailed.value = false
     showJumpToLatestButton.value = false
-    const saved = readReadingPosition(positionKey(threadId))
+    const saved = readReadingPosition(key)
     autoFollowOutput.value = !saved
     const latest = Math.max(0, transcript.value.length - WINDOW)
     renderWindowStart.value = Math.min(saved?.renderStart ?? latest, latest)
@@ -293,16 +306,26 @@ export function useConversationScroll(
     })
   }
 
-  watch([() => props.activeThreadId, () => props.isLoading, transcript], ([id, loading, rows], [previousId, wasLoading, previous]) => {
-    if (id !== previousId || loading !== wasLoading) {
-      if (wasLoading === false && previousId) remember(previousId)
-      openThread(id)
+  watch([viewKey, () => props.isLoading, transcript], ([key, loading, rows], [previousKey, wasLoading, previous]) => {
+    if (key !== previousKey || loading !== wasLoading) {
+      if (wasLoading === false && previousKey) remember(previousKey)
+      openThread(key)
       return
     }
     if (loading || !previous) return
     const list = container.value
-    if (list) preserveFocus(list, id)
+    if (list) preserveFocus(list, props.activeThreadId)
     const latest = Math.max(0, rows.length - WINDOW)
+    // Reparenting focused tools to Worked can transiently shrink the list
+    // before the replacement is inserted. Respect pre-existing movement,
+    // but don't mistake that in-patch clamp for a user scrolling upward.
+    if (list && autoFollowOutput.value && (rows.length !== previous.length || rows.at(-1)?.id !== previous.at(-1)?.id)) {
+      onConversationScroll()
+      const revision = interaction
+      if (autoFollowOutput.value) void nextTick(() => {
+        if (list === container.value && revision === interaction && autoFollowOutput.value) pinToBottom(list)
+      })
+    }
     if (autoFollowOutput.value) {
       renderWindowStart.value = latest
     } else {
@@ -322,6 +345,18 @@ export function useConversationScroll(
     if (!list || typeof ResizeObserver === 'undefined' || typeof MutationObserver === 'undefined') return
     const resize = new ResizeObserver(() => {
       if (container.value !== list) return
+      // The browser can apply a wheel/selection scroll before it dispatches
+      // the scroll event. A concurrent delta must not pull that reader back.
+      if (autoFollowOutput.value && list.scrollTop < lastTop - 1 && bottom(list) - list.scrollTop > AT_BOTTOM) {
+        onConversationScroll()
+        return
+      }
+      // Closing an expanded result can put us back at the end without any
+      // scrollTop change. Don't stay detached with a hidden jump button.
+      if (disclosurePausedFollow && lastGap > AT_BOTTOM && bottom(list) - list.scrollTop <= AT_BOTTOM) {
+        autoFollowOutput.value = true
+        disclosurePausedFollow = false
+      }
       if (autoFollowOutput.value) pinToBottom(list)
       else recordPosition(list)
     })
@@ -352,14 +387,14 @@ export function useConversationScroll(
   })
 
   onBeforeUnmount(() => {
-    remember(props.activeThreadId)
+    remember(viewKey.value)
     interrupt()
     loadRevision++
     layoutAnchorRevision = undefined
   })
 
   return {
-    autoFollowOutput, renderWindowStart, hasMoreAbove, isLoadingMore, historyFailed, loadMoreAbove,
+    viewKey, autoFollowOutput, renderWindowStart, hasMoreAbove, isLoadingMore, historyFailed, loadMoreAbove,
     showJumpToLatestButton, jumpToLatest, jumpToEntry, prepareForSubmit, pauseForDisclosure,
     onConversationScroll, onConversationWheel, onConversationTouchStart, onConversationTouchMove,
     onConversationPointerDown, onConversationKeydown,

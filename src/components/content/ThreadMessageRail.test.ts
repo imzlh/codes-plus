@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildThreadMessageRailIndex,
   buildThreadMessageRailPrompt,
   findNextThreadMessageRailIndex,
 } from './threadMessageRail'
@@ -28,6 +29,26 @@ function answer(id: string, turnId: string, text: string, phase = 'final_answer'
 }
 
 describe('thread message rail previews and navigation', () => {
+  it('keeps long answers and folded steps with the right prompt even when only an answer is mounted', () => {
+    const entries = [
+      entry('prompt', [user('u1', 'first', 'Inspect the sidebar.')]),
+      entry('steps', [answer('status', 'first', 'Inspecting…', 'commentary')]),
+      entry('steer', [user('u2', 'first', 'Check the composer too.')]),
+      entry('steps2', [answer('status2', 'first', 'Inspecting…', 'commentary')]),
+      entry('output', [answer('a1', 'first', 'First answer')]),
+      entry('prompt', [user('u1', 'second', 'Check opening a second conversation.')]),
+      entry('output', [answer('a1', 'second', 'Second answer')]),
+      entry('output', [answer('a1', 'third', 'Unrelated answer with no prompt')]),
+    ]
+    const { prompts, ownerByKey } = buildThreadMessageRailIndex(entries, 'thread')
+    expect(prompts.map(({ index, position }) => [index, position])).toEqual([[0, 1], [2, 2], [5, 3]])
+    expect(ownerByKey.get(JSON.stringify(['thread', 'id:first', 'steps']))).toBe(0)
+    expect(ownerByKey.get(JSON.stringify(['thread', 'id:first', 'steps2']))).toBe(2)
+    expect(ownerByKey.get(JSON.stringify(['thread', 'id:first', 'output']))).toBe(2)
+    expect(ownerByKey.get(JSON.stringify(['thread', 'id:second', 'output']))).toBe(5)
+    expect(ownerByKey.has(JSON.stringify(['thread', 'id:third', 'output']))).toBe(false)
+  })
+
   it('previews the latest final answer before the next prompt without exposing work output', () => {
     const entries = [
       entry('prompt-1', [user('user-1', 'turn-1', 'Inspect the sidebar width.')]),

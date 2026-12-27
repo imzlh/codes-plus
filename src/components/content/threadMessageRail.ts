@@ -9,14 +9,38 @@ export type ThreadMessageRailPrompt = {
   preview: string
   answer: string
 }
+type RailAnchor = Pick<ThreadMessageRailPrompt, 'index' | 'position' | 'key'>
 export type ThreadMessageRailTranslate = (
   message: string,
   params?: Record<string, string | number>,
 ) => string
 
 function promptMessage(entry: ConversationEntry): UiMessage | undefined {
-  return entry.groups.flatMap(group => group.messages).find(message =>
-    message.role === 'user' && message.messageType === 'userMessage' && !message.automation && !message.isUnhandled)
+  // User prompts are standalone entries, never children of Worked.
+  const message = entry.groups[0]?.messages[0]
+  return message?.role === 'user' && message.messageType === 'userMessage' && !message.automation && !message.isUnhandled
+    ? message : undefined
+}
+
+/** A long reply or tool row can fill the viewport without its prompt being mounted. */
+export function buildThreadMessageRailIndex(entries: readonly ConversationEntry[], activeThreadId: string) {
+  const prompts: RailAnchor[] = []
+  const ownerByKey = new Map<string, number>()
+  let owner = -1
+  let turn = ''
+  entries.forEach((entry, index) => {
+    const first = entry.worked ?? entry.groups[0]?.messages[0]
+    const turnKey = first ? activityTurnKey(first) : ''
+    if (turn !== turnKey || first?.role === 'user') owner = -1
+    turn = turnKey
+    const key = JSON.stringify([activeThreadId, turnKey, entry.id])
+    if (promptMessage(entry)) {
+      prompts.push({ index, position: prompts.length + 1, key })
+      owner = index
+    }
+    if (owner >= 0) ownerByKey.set(key, owner)
+  })
+  return { prompts, ownerByKey }
 }
 
 function cleanPreview(value: string, limit: number): string {
@@ -40,8 +64,9 @@ export function buildThreadMessageRailPrompt(
     || (message.images?.length ? translate('Image message') : translate('User message'))
   let answer = ''
 
-  for (const next of entries.slice(index + 1)) {
-    if (promptMessage(next)) break
+  for (let i = index + 1; i < entries.length; i++) {
+    const next = entries[i]
+    if (next.groups[0]?.messages[0]?.role === 'user') break
     const nextFirst = next.worked ?? next.groups[0]?.messages[0]
     if ((nextFirst ? activityTurnKey(nextFirst) : '') !== turnKey) break
     for (const candidate of next.groups.flatMap(group => group.messages)) {

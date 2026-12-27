@@ -15,13 +15,13 @@
           :aria-label="t('Jump to user message {position}', { position: item.position })"
           :aria-current="visibleIndices.has(item.index) ? 'location' : undefined"
           :aria-describedby="previewIndex === item.index ? previewId : undefined"
-          :tabindex="focusIndex === item.index ? 0 : -1"
+          :tabindex="tabIndex === item.index ? 0 : -1"
           @click="jump(item.index)"
           @pointerenter="onPointerEnter(item.index)"
           @focus="onFocus(item.index)"
           @blur="onBlur"
           @pointerdown="onPointerDown"
-        ><span class="thread-message-tick-line" :style="{ '--rail-scale': lineScale(item.index) }" aria-hidden="true" /></button>
+        ><span class="thread-message-tick-line" :style="{ '--rail-scale': lineScale(item.position) }" aria-hidden="true" /></button>
       </div>
       <div v-if="previewPrompt" :id="previewId" class="thread-message-preview" role="tooltip">
         <p class="thread-message-preview-prompt">{{ previewPrompt.preview }}</p>
@@ -36,9 +36,9 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import type { ConversationEntry } from './threadWorkedGrouping'
 import {
+  buildThreadMessageRailIndex,
   buildThreadMessageRailPrompt,
   findNextThreadMessageRailIndex,
-  type ThreadMessageRailPrompt,
 } from './threadMessageRail'
 
 const props = defineProps<{
@@ -53,7 +53,7 @@ const emit = defineEmits<{ jump: [index: number, instant?: boolean] }>()
 const { t } = useUiLanguage()
 const rail = ref<HTMLElement | null>(null)
 const ticks = ref<HTMLDivElement | null>(null)
-const visibleIndices = ref(new Set<number>())
+const visibleKeys = ref(new Set<string>())
 const focusIndex = ref(-1)
 const hoverIndex = ref(-1)
 const previewIndex = ref(-1)
@@ -62,9 +62,6 @@ const hasRoom = ref(false)
 const overflow = ref(false)
 const previewId = 'thread-prompt-preview-' + Math.random().toString(36).slice(2, 10)
 const tickElements = new Map<number, HTMLButtonElement>()
-let visibilityObserver: IntersectionObserver | undefined
-let rowResizeObserver: ResizeObserver | undefined
-let listResizeObserver: ResizeObserver | undefined
 let previewTimer: ReturnType<typeof setTimeout> | undefined
 let closeTimer: ReturnType<typeof setTimeout> | undefined
 let highlightTimer: ReturnType<typeof setTimeout> | undefined
@@ -72,16 +69,30 @@ let highlightedCard: HTMLElement | undefined
 let pointerStart: { id: number; y: number; moved: boolean; index: number } | undefined
 let suppressClickUntil = 0
 
-const prompts = computed(() => {
-  const list: ThreadMessageRailPrompt[] = []
-  props.entries.forEach((_entry, index) => {
-    const item = buildThreadMessageRailPrompt(props.entries, index, list.length + 1, props.activeThreadId, t)
-    if (item) list.push(item)
-  })
-  return list
+const transcript = computed(() => buildThreadMessageRailIndex(
+  props.readOnly || props.isLoading || !props.isComplete ? [] : props.entries, props.activeThreadId,
+))
+const prompts = computed(() => transcript.value.prompts)
+const visibleIndices = computed(() => {
+  const indices = new Set<number>()
+  for (const key of visibleKeys.value) {
+    const index = transcript.value.ownerByKey.get(key)
+    if (index !== undefined) indices.add(index)
+  }
+  return indices
 })
-const activeIndex = computed(() => hoverIndex.value >= 0 ? hoverIndex.value : focusIndex.value)
-const previewPrompt = computed(() => prompts.value.find(item => item.index === previewIndex.value))
+const currentIndex = computed(() => visibleIndices.value.size
+  ? Math.max(...visibleIndices.value) : prompts.value.at(-1)?.index ?? -1)
+const tabIndex = computed(() => focusIndex.value >= 0 ? focusIndex.value : currentIndex.value)
+const activePosition = computed(() => {
+  const index = hoverIndex.value >= 0 ? hoverIndex.value : focusIndex.value
+  return index >= 0 ? prompts.value.find(item => item.index === index)?.position : undefined
+})
+const previewPrompt = computed(() => {
+  if (previewIndex.value < 0) return
+  const item = prompts.value.find(item => item.index === previewIndex.value)
+  if (item) return buildThreadMessageRailPrompt(props.entries, item.index, item.position, props.activeThreadId, t)
+})
 const previewTop = computed(() => {
   const element = tickElements.get(previewIndex.value)
   return element && rail.value ? element.getBoundingClientRect().top - rail.value.getBoundingClientRect().top + element.offsetHeight / 2 : 0
@@ -103,9 +114,9 @@ function updateGeometry(): void {
   const left = firstRow?.getBoundingClientRect().left ?? Number.POSITIVE_INFINITY
   hasRoom.value = left - container.getBoundingClientRect().left >= 48
 }
-function lineScale(index: number): number {
-  if (activeIndex.value < 0) return 6 / 26
-  const distance = Math.abs(index - activeIndex.value)
+function lineScale(position: number): number {
+  if (activePosition.value === undefined) return 6 / 26
+  const distance = Math.abs(position - activePosition.value)
   return (distance === 0 ? 26 : distance === 1 ? 20 : distance === 2 ? 14 : distance === 3 ? 10 : 6) / 26
 }
 function setTick(index: number, element: unknown): void {
@@ -229,6 +240,7 @@ function onRailKeydown(event: KeyboardEvent): void {
   tickElements.get(item.index)?.focus({ preventScroll: true })
 }
 function onGlobalKeydown(event: KeyboardEvent): void {
+  if (!shown.value) return
   if (event.key === 'Escape' && !event.defaultPrevented && previewIndex.value >= 0
     && !document.querySelector('[aria-modal="true"]:not([inert])')) {
     const escapeTarget = event.target
@@ -253,8 +265,7 @@ function onGlobalKeydown(event: KeyboardEvent): void {
   if (document.querySelector('[aria-modal="true"]:not([inert])')) return
   const activeRailIndex = document.activeElement instanceof HTMLElement && rail.value?.contains(document.activeElement)
     ? focusIndex.value : -1
-  const visibleFallbackIndex = prompts.value.reduce((at, item) => visibleIndices.value.has(item.index) ? item.index : at,
-    prompts.value.at(-1)?.index ?? -1)
+  const visibleFallbackIndex = currentIndex.value
   const direction = event.key === 'ArrowDown' ? 1 : -1
   const baseIndex = activeRailIndex >= 0 ? activeRailIndex
     : prompts.value.some(item => item.index === lastNavigationPromptIndex.value)
@@ -268,42 +279,58 @@ function onGlobalKeydown(event: KeyboardEvent): void {
   ensureTickVisible(item.index)
   jump(item.index)
 }
-function bindObservers(): void {
-  visibilityObserver?.disconnect()
-  rowResizeObserver?.disconnect()
-  listResizeObserver?.disconnect()
-  visibleIndices.value = new Set()
-  const container = props.container
-  if (!container) return
-  if (typeof ResizeObserver !== 'undefined') {
-    listResizeObserver = new ResizeObserver(updateGeometry)
-    listResizeObserver.observe(container)
-    rowResizeObserver = new ResizeObserver(updateGeometry)
-    for (const row of container.querySelectorAll<HTMLElement>('[data-entry-key]')) rowResizeObserver.observe(row)
-  }
-  if (typeof IntersectionObserver === 'undefined') { updateGeometry(); return }
-  visibilityObserver = new IntersectionObserver(changes => {
-    const next = new Set(visibleIndices.value)
-    for (const change of changes) {
-      const key = (change.target as HTMLElement).dataset.entryKey
-      const prompt = prompts.value.find(item => item.key === key)
-      if (prompt) change.isIntersecting ? next.add(prompt.index) : next.delete(prompt.index)
+// Virtual pages can mount older rows without changing the transcript. Track
+// the list's direct children so streaming text never rebuilds these observers.
+watch([() => props.container, () => prompts.value.length >= 4, () => props.activeThreadId],
+  ([container, enabled], _, onCleanup) => {
+    visibleKeys.value.clear()
+    if (!enabled || !container) {
+      updateGeometry()
+      return
     }
-    visibleIndices.value = next
-    const last = prompts.value.reduce((at, item) => next.has(item.index) ? item.index : at, -1)
-    if (last >= 0 && focusIndex.value < 0 && hoverIndex.value < 0) ensureTickVisible(last)
-  }, { root: container, rootMargin: '-16px 0px -16px 0px', threshold: 0 })
-  const keys = new Set(prompts.value.map(item => item.key))
-  for (const row of container.querySelectorAll<HTMLElement>('[data-entry-key]'))
-    if (keys.has(row.dataset.entryKey ?? '')) visibilityObserver.observe(row)
-  updateGeometry()
-}
-watch([() => props.entries, () => props.container, () => props.isComplete, () => props.isLoading, () => props.activeThreadId],
-  async () => {
-    await nextTick()
-    bindObservers()
-    if (focusIndex.value >= 0 && !prompts.value.some(item => item.index === focusIndex.value)) focusIndex.value = -1
+    const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(updateGeometry)
+    const visibility = typeof IntersectionObserver === 'undefined' ? undefined : new IntersectionObserver(changes => {
+      for (const { target, isIntersecting } of changes) {
+        if (!(target instanceof HTMLElement) || target.parentElement !== container) continue
+        const key = target.dataset.entryKey
+        if (!key) continue
+        if (isIntersecting) visibleKeys.value.add(key)
+        else visibleKeys.value.delete(key)
+      }
+    }, { root: container, rootMargin: '-16px 0px 0px 0px' })
+    const observe = (row: Node) => {
+      if (!(row instanceof HTMLElement)) return
+      resize?.observe(row)
+      if (row.dataset.entryKey) visibility?.observe(row)
+    }
+    resize?.observe(container)
+    for (const child of container.children) observe(child)
+    const changes = new MutationObserver(records => {
+      for (const record of records) {
+        for (const row of record.removedNodes) {
+          if (!(row instanceof HTMLElement)) continue
+          resize?.unobserve(row)
+          visibility?.unobserve(row)
+          if (row.dataset.entryKey) visibleKeys.value.delete(row.dataset.entryKey)
+        }
+        for (const row of record.addedNodes) observe(row)
+      }
+      updateGeometry()
+    })
+    changes.observe(container, { childList: true })
+    updateGeometry()
+    onCleanup(() => {
+      changes.disconnect()
+      visibility?.disconnect()
+      resize?.disconnect()
+    })
   }, { immediate: true, flush: 'post' })
+watch([shown, currentIndex], ([visible, index]) => {
+  if (visible && focusIndex.value < 0 && hoverIndex.value < 0) ensureTickVisible(index)
+}, { flush: 'post' })
+watch(prompts, items => {
+  if (focusIndex.value >= 0 && !items.some(item => item.index === focusIndex.value)) focusIndex.value = -1
+})
 watch(() => props.activeThreadId, () => {
   focusIndex.value = -1
   hoverIndex.value = -1
@@ -313,9 +340,6 @@ watch(() => props.activeThreadId, () => {
 onMounted(() => window.addEventListener('keydown', onGlobalKeydown))
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeydown)
-  visibilityObserver?.disconnect()
-  rowResizeObserver?.disconnect()
-  listResizeObserver?.disconnect()
   if (previewTimer) clearTimeout(previewTimer)
   if (closeTimer) clearTimeout(closeTimer)
   if (highlightTimer) clearTimeout(highlightTimer)
@@ -341,8 +365,6 @@ onBeforeUnmount(() => {
 .thread-message-preview { @apply pointer-events-auto absolute left-9 z-30 w-80 max-w-[min(20rem,calc(100vw-2rem))] -translate-y-1/2 rounded-xl border p-2 shadow-lg; top:v-bind('previewTop + "px"'); color:var(--codex-text); background:var(--codex-elevated-surface); border-color:var(--codex-border-heavy); box-shadow:var(--codex-shadow),0 10px 24px rgba(0,0,0,.12); }
 .thread-message-preview-prompt { @apply m-0 overflow-hidden text-ellipsis whitespace-nowrap px-2 py-1 text-sm font-medium; max-width:300px; }
 .thread-message-preview-answer { @apply m-0 mt-1 overflow-hidden px-2 text-sm leading-5; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3; }
-:deep(.message-rail-highlight) { animation:thread-message-rail-highlight 1400ms ease-out both; }
-@keyframes thread-message-rail-highlight { 0%,35% { background-color:color-mix(in srgb,var(--codex-text) 14%,var(--codex-message-bubble-bg)); } 100% { background-color:color-mix(in srgb,var(--codex-text) 5%,var(--codex-message-bubble-bg)); } }
 @media (max-width:767px) { .thread-message-rail { @apply left-3; } }
-@media (prefers-reduced-motion:reduce) { .thread-message-tick-line { transition:none; } :deep(.message-rail-highlight) { animation:none; } }
+@media (prefers-reduced-motion:reduce) { .thread-message-tick-line { transition:none; } }
 </style>

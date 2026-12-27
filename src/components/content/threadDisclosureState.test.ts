@@ -22,6 +22,29 @@ function completed(messages: UiMessage[]) {
 }
 
 describe('transcript disclosure state', () => {
+  it('restores an expanded command inside Worked when returning to the same transcript only', () => {
+    const commandRow = command('check')
+    const entry = completed([commandRow, command('check-2')])
+    const group = entry.groups[0]
+    const first = useThreadDisclosures(transcriptItemKey, vi.fn(), 'main:thread-a')
+    first.toggleWorkedEntry(entry)
+    first.toggleActivityGroup(entry, group)
+    first.toggleItem(entry, group, commandRow)
+    first.itemDisclosure(commandRow)!.outputScrollTop = 1178
+
+    for (const key of ['main:thread-b', 'panel:thread-a']) {
+      const other = useThreadDisclosures(transcriptItemKey, vi.fn(), key)
+      expect(other.isWorkedEntryExpanded(entry)).toBe(false)
+      expect(other.isItemExpanded(commandRow)).toBe(false)
+    }
+    const restored = useThreadDisclosures(transcriptItemKey, vi.fn(), 'main:thread-a')
+    expect(restored.isWorkedEntryExpanded(entry)).toBe(true)
+    expect(restored.isActivityGroupExpanded(group)).toBe(true)
+    expect(restored.itemDisclosure(commandRow)?.outputScrollTop).toBe(1178)
+    restored.pruneDisclosures([])
+    expect(useThreadDisclosures(transcriptItemKey, vi.fn(), 'main:thread-a').isWorkedEntryExpanded(entry)).toBe(false)
+  })
+
   it('keeps each side of a steering prompt independent through replay and pruning', () => {
     const state = useThreadDisclosures(transcriptItemKey, vi.fn())
     const first = command('before')
