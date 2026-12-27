@@ -777,7 +777,7 @@ import {
 import {
   buildExportFileName,
   buildThreadMarkdown,
-  resolveExportImages,
+  resolveExportMessages,
 } from './app/threadExport'
 import { isActiveWriterError, ThreadGoalSubmissionError, useDesktopState } from './composables/useDesktopState'
 import { useMobile } from './composables/useMobile'
@@ -796,6 +796,7 @@ import {
   createProjectlessThreadDirectory,
   fetchThreadGeneratedImage,
   fetchThreadUserImage,
+  getThreadItem,
   getGitBranchState,
   getGitRepositoryStatus,
   getWorktreeBranchOptions,
@@ -1060,7 +1061,7 @@ const undoneTurnsByThreadId = ref<Record<string, UndoneTurnState[]>>({})
 const isHistoryActionInFlight = ref(false)
 const historyImageRead = shallowRef<AbortController>()
 const historyImageError = ref(false)
-let exportImageRead: AbortController | undefined
+let exportRead: AbortController | undefined
 const isRouteSyncInProgress = ref(false)
 const directoryTryInFlightKey = ref('')
 let hasPendingRouteSync = false
@@ -1273,7 +1274,7 @@ const isSelectedThreadInProgress = computed(() => !isHomeRoute.value && selected
 function cancelHistoryReads(): void {
   historyImageRead.value?.abort()
   historyImageError.value = false
-  exportImageRead?.abort()
+  exportRead?.abort()
 }
 watch([selectedThreadId, routeThreadId], cancelHistoryReads, { flush: 'sync' })
 watch([isSelectedThreadInProgress, selectedThreadWriterLocked, () => draftSubmissions.isPending(selectedThreadId.value)], () => {
@@ -3045,14 +3046,15 @@ async function onExportChat(): Promise<void> {
   const thread = selectedThread.value
   if (!thread || routeThreadId.value !== thread.id || filteredMessages.value.length === 0) return
   const exportedAt = new Date()
-  exportImageRead?.abort()
+  exportRead?.abort()
   const controller = new AbortController()
-  exportImageRead = controller
-  const exportMessages = await resolveExportImages(filteredMessages.value, {
+  exportRead = controller
+  const exportMessages = await resolveExportMessages(filteredMessages.value, {
     user: (turnId, itemId, image) => fetchThreadUserImage(thread.id, turnId, itemId, image, controller.signal),
     generated: (turnId, itemId) => fetchThreadGeneratedImage(thread.id, turnId, itemId, controller.signal),
+    item: (turnId, itemId) => getThreadItem(thread.id, turnId, itemId, controller.signal),
   }, controller.signal)
-  if (exportImageRead === controller) exportImageRead = undefined
+  if (exportRead === controller) exportRead = undefined
   if (!exportMessages || controller.signal.aborted) return
   const markdown = buildThreadMarkdown(thread, exportMessages, exportedAt)
   const fileName = buildExportFileName(thread.title, exportedAt)

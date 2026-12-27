@@ -383,8 +383,10 @@ export class ThreadHistoryReader {
       return {
         threadId,
         data: turn.items.flatMap((item) => {
-          const { id } = checkedItem(item, threadId, turnId, 'thread/turns/list')
-          return wanted.delete(id) ? [{ turnId, item }] : []
+          // A full turn can include unrelated records without an item ID.
+          const id = record(item)?.id
+          if (typeof id !== 'string' || !wanted.delete(id)) return []
+          return [{ turnId, item: checkedItem(item, threadId, turnId, 'thread/turns/list') }]
         }),
       }
     })

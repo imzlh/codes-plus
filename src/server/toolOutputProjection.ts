@@ -1,6 +1,7 @@
 import { isImageGenerationTool, readToolImageGeneration } from '../utils/toolImageGeneration.js'
 
 const OUTPUT_PREVIEW_BYTES = 4 * 1024
+const HISTORY_PREVIEW_BYTES = 64 * 1024
 const MAX_OUTPUT_DELTAS = 32
 const MAX_THREADS = 128
 const MAX_TURNS_PER_THREAD = 8
@@ -220,6 +221,54 @@ export function projectThreadToolItems(result: unknown): unknown {
   const thread = object(response?.thread)
   if (!response || !thread || !Array.isArray(thread.turns)) return result
   return { ...response, thread: { ...thread, turns: thread.turns.map(projectTurnToolItems) } }
+}
+
+function compactHistoryItem(item: JsonObject, last: boolean): JsonObject {
+  if (item.type === 'reasoning' && !last && Array.isArray(item.summary) && item.summary.length) {
+    return { ...item, summary: [] }
+  }
+  if (item.type !== 'commandExecution' || !string(item.command) || !Array.isArray(item.commandActions)) return item
+  const commandActions = item.commandActions.map(value => {
+    const action = object(value)
+    if (!action || action.command !== item.command) return value
+    const { command, ...rest } = action
+    return rest
+  })
+  return { ...item, commandActions }
+}
+
+/** Project persisted items before merging live-only tools that are not yet readable by ID. */
+export function projectHistoryToolItems(result: unknown): unknown {
+  const response = object(result)
+  const thread = object(response?.thread)
+  if (!response || !thread || !Array.isArray(thread.turns)) return result
+  if (!string(thread.id).trim()) return projectThreadToolItems(result)
+
+  // One long turn can contain hundreds of tool results. Prefer the visible
+  // tail, while preserving the actual order and the upstream read cache.
+  let remaining = HISTORY_PREVIEW_BYTES
+  const turns = thread.turns.slice()
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const turn = object(turns[i])
+    if (!turn || !Array.isArray(turn.items)) continue
+    const summary = turn.itemsView === 'summary'
+    const items = turn.items.slice()
+    for (let j = items.length - 1; j >= 0; j--) {
+      const raw = object(items[j])
+      if (!raw) continue
+      const item = compactHistoryItem(raw, j === items.length - 1)
+      items[j] = item
+      if (!Object.hasOwn(outputFields, string(item.type))) continue
+      const readable = (item.type === 'functionCallOutput' || item.status === 'completed' || item.status === 'failed')
+        && string(turn.id).trim() && string(item.id).trim() && !isImageGenerationTool(item)
+      const limit = readable ? Math.min(OUTPUT_PREVIEW_BYTES, remaining) : OUTPUT_PREVIEW_BYTES
+      const preview = projectItem(item, limit, false, summary)
+      if (readable) remaining -= preview.bytes
+      items[j] = preview.value
+    }
+    turns[i] = { ...turn, items }
+  }
+  return { ...response, thread: { ...thread, turns } }
 }
 
 type ItemBudget = { bytes: number; deltas: number; deferred: boolean; completed: boolean }

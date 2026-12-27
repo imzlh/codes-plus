@@ -24,7 +24,7 @@ import { createSseSnapshotEncoder, projectBrowserNotification } from './sseNotif
 import { API_PERF_LOGGING_ENABLED, logApiPerf } from './apiPerfDiagnostics.js'
 import { DeferredDiffStore } from './deferredDiffStore.js'
 import { projectDiffNotification, projectDiffPage } from './deferredDiffProjection.js'
-import { hasToolImages, projectThreadToolItems, resolveToolImages, splitToolImages, ToolNotificationPreview } from './toolOutputProjection.js'
+import { hasToolImages, projectHistoryToolItems, projectThreadToolItems, resolveToolImages, splitToolImages, ToolNotificationPreview } from './toolOutputProjection.js'
 import { ThreadHistoryReader } from './threadHistory.js'
 import { getWorkspaceRootRealPaths } from './workspaceRoots.js'
 import {
@@ -5178,8 +5178,8 @@ class AppServerProcess {
     const withSkills = await mergeSessionSkillInputsIntoThreadResult(recovered, this.runtimeTurns, {
       includeTokenUsage: !beforeTurnId && !mode,
     })
-    const visible = beforeTurnId || mode === 'review' ? withSkills : this.withActiveToolItems(threadId, withSkills)
-    return projectThreadToolItems(visible)
+    const projected = projectHistoryToolItems(withSkills)
+    return beforeTurnId || mode === 'review' ? projected : this.withActiveToolItems(threadId, projected)
   }
 
   async readThreadItems(threadId: string, turnId: string, itemIds: string[], deferImages = true): Promise<unknown> {

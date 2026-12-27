@@ -164,7 +164,7 @@
       <div class="tool-call-details">
         <section v-if="detailText" class="tool-call-detail">
           <h4 class="tool-call-detail-label">{{ detailLabel }}</h4>
-          <pre v-if="data.kind === 'mcp'" class="tool-call-input">{{ detailText }}</pre>
+          <pre v-if="hasArguments" class="tool-call-input">{{ detailText }}</pre>
           <p v-else class="tool-call-text">{{ detailText }}</p>
         </section>
         <section v-if="extraQuery" class="tool-call-detail">
@@ -178,10 +178,10 @@
             <li v-for="(step, index) in progress" :key="index">{{ step }}</li>
           </ol>
         </section>
-        <details v-if="hasOutput" class="tool-call-output" :open="outputExpanded" @toggle="onOutputToggle">
-          <summary>{{ t('View output') }}</summary>
-          <ThreadToolOutput v-if="outputExpanded" :message="message" :thread-id="threadId" :output="data.output" />
-        </details>
+        <section v-if="hasOutput" class="tool-call-detail">
+          <h4 v-if="hasContext" class="tool-call-detail-label">{{ t('Output') }}</h4>
+          <ThreadToolOutput :message="message" :thread-id="threadId" :output="data.output" />
+        </section>
       </div>
     </ThreadDisclosure>
   </article>
@@ -216,7 +216,6 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{ selectThread: [threadId: string]; toggle: []; toggleDetail: [detail: string] }>()
 const { t, uiLanguage } = useUiLanguage()
 const detailsId = useId()
-const outputExpanded = computed(() => props.expandedDetails?.has('output') ?? false)
 
 const kindIcon = computed(() => ({
   mcp: IconCodexMcp,
@@ -546,9 +545,10 @@ function parentActivityLabel(agent: CollabDisplayRow): string {
 
 const collabRows = computed<CollabDisplayRow[]>(() => rowsForToolCall(props.data))
 
+const hasArguments = computed(() => props.data.kind === 'mcp' || props.message?.messageType === 'dynamicToolCall')
 const detailText = computed(() => {
   const value = props.data.detail?.trim() ?? ''
-  if (props.data.kind !== 'mcp') return value
+  if (!hasArguments.value) return value
   const input = value.startsWith('Input:') ? value.slice('Input:'.length).trimStart() : value
   return input === '{}' || input === 'null' ? '' : input
 })
@@ -557,7 +557,7 @@ const extraQuery = computed(() => {
   return query !== detailText.value ? query : ''
 })
 const detailLabel = computed(() => {
-  if (props.data.kind === 'mcp') return t('Input')
+  if (hasArguments.value) return t('Input')
   if (props.data.kind === 'collab') return t('Prompt')
   if (props.data.kind === 'webSearch') return t('Search query')
   return t('Details')
@@ -572,14 +572,9 @@ const summary = computed(() => props.data.kind === 'webSearch'
   : '')
 const progress = computed(() => props.data.progress ?? [])
 const hasOutput = computed(() => Boolean(props.message?.outputDeferred || props.data.output))
-const hasDetails = computed(() => Boolean(
-  detailText.value || extraQuery.value || actionLabel.value || progress.value.length || hasOutput.value,
-))
+const hasContext = computed(() => Boolean(detailText.value || extraQuery.value || actionLabel.value || progress.value.length))
+const hasDetails = computed(() => hasContext.value || hasOutput.value)
 const groupRows = computed<UiSubAgentGroup[]>(() => props.data.subagentGroup ?? [])
-
-function onOutputToggle(event: Event): void {
-  if ((event.currentTarget as HTMLDetailsElement).open !== outputExpanded.value) emit('toggleDetail', 'output')
-}
 
 function collabRowStatus(agent: CollabDisplayRow): string {
   if (agent.status === 'pendingInit') return t('pending init')
@@ -722,9 +717,7 @@ function shortId(value: string): string {
 .tool-call-input { max-height: 240px; margin: 0; overflow: auto; color: var(--codex-text); font: 12px/1.5 var(--codex-code-font-family); white-space: pre-wrap; overflow-wrap: anywhere; }
 .tool-call-text, .tool-call-action { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .tool-call-progress { display: grid; gap: 3px; margin: 0; padding-inline-start: 16px; font-size: 12px; }
-.tool-call-output { font-size: 12px; }
-.tool-call-output summary { width: fit-content; cursor: pointer; }
-.tool-call-output :deep(.thread-tool-output) { margin-top: 6px; }
+.tool-call-detail { min-width: 0; }
 .tool-call-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 @media (prefers-reduced-motion: reduce) { .tool-call-chevron { transition: none; } }
 @media (max-width: 640px) { .tool-call-summary { display: none; } }

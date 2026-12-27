@@ -1279,6 +1279,22 @@ describe('live tools in paged history', () => {
     expect(await page()).toEqual([rows[0].item, rows[1].item, { ...completed, outputDeferred: true }, follow])
   })
 
+  it('limits persisted results without dropping a live-only result before a steer, and can read an older result back', async () => {
+    const { bridge, emit, page, rows } = await openTurn()
+    const live = { ...command, status: 'completed', aggregatedOutput: 'not in history yet' }
+    const steer = { type: 'userMessage', id: 'steer', content: [{ type: 'text', text: 'continue' }] }
+    const first = { type: 'functionCallOutput', id: 'first', output: 'first complete output' }
+    emit('item/completed', { ...live, rawResponse: 'private' })
+    emit('item/started', steer)
+    rows.push({ item: steer }, { item: first })
+    for (let i = 0; i < 20; i++) rows.push({ item: { type: 'functionCallOutput', id: 'out-' + i, output: 'x'.repeat(4095) } })
+    expect((await page()).slice(2, 5)).toEqual([live, steer, { ...first, output: '', outputDeferred: true }])
+    const exact = await bridge.dispatchRpc({ method: 'thread/items/read', params: {
+      threadId: 'live', turnId: 'current', itemIds: ['first'],
+    } })
+    expect(exact).toMatchObject({ status: 200, body: { result: { data: [{ turnId: 'current', item: first }] } } })
+  })
+
   it('keeps parallel calls in start order while snapshots lag, without copying attachments or other turns', async () => {
     const { emit, page, rows, current, turn } = await openTurn()
     const parallel = { ...command, id: 'parallel' }

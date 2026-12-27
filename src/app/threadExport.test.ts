@@ -1,6 +1,63 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { UiMessage } from '../types/codex'
-import { buildThreadMarkdown, resolveExportImages } from './threadExport'
+import { buildThreadMarkdown, resolveExportMessages } from './threadExport'
+
+describe('exported tool results', () => {
+  const thread = { id: 'thread', title: 'Export' }
+  const command: UiMessage = {
+    id: 'item', turnId: 'one', messageType: 'commandExecution', role: 'system', text: 'bun test', outputDeferred: true,
+    commandExecution: { command: 'bun test', cwd: '/repo', status: 'completed', exitCode: 0, aggregatedOutput: '',
+      terminalInteractions: [{ processId: '1', stdin: 'yes' }] },
+  }
+  const tool: UiMessage = {
+    id: 'item', turnId: 'two', messageType: 'functionCallOutput', role: 'system', text: 'Search', outputDeferred: true,
+    toolCall: { name: 'Search', kind: 'generic', status: 'completed', output: 'preview' },
+  }
+
+  it('hydrates deferred outputs in transcript order without replacing metadata or changing live messages', async () => {
+    const item = vi.fn(async (turnId: string) => {
+      if (turnId === 'two') return { ...tool, outputDeferred: false, toolCall: { ...tool.toolCall!, output: '  indented result' } }
+      await Promise.resolve()
+      return { ...command, outputDeferred: false, commandExecution: {
+        ...command.commandExecution!, aggregatedOutput: 'all tests passed', terminalInteractions: [],
+      } }
+    })
+    const existing = { ...tool, turnId: 'three', outputDeferred: false }
+    const output = await resolveExportMessages([command, tool, existing], { user: vi.fn(), generated: vi.fn(), item }, new AbortController().signal)
+    expect(item.mock.calls).toEqual([['one', 'item'], ['two', 'item']])
+    const markdown = buildThreadMarkdown(thread, output!)
+    expect(markdown).toMatch(/stdin: yes\nall tests passed[\s\S]*\n  indented result[\s\S]*\npreview/)
+    expect(markdown).not.toMatch(/unavailable|no output/)
+    expect(command.commandExecution?.aggregatedOutput).toBe('')
+    expect(tool.toolCall?.output).toBe('preview')
+  })
+
+  it('distinguishes unavailable output from an empty result, and keeps previews on read failures', async () => {
+    const item = vi.fn().mockRejectedValueOnce(new Error('private-error'))
+      .mockResolvedValueOnce({ ...command, outputDeferred: false })
+    const running = { ...command, id: 'live', commandExecution: { ...command.commandExecution!, status: 'inProgress' as const } }
+    const output = await resolveExportMessages([command, tool, running], { user: vi.fn(), generated: vi.fn(), item }, new AbortController().signal)
+    const markdown = buildThreadMarkdown(thread, output!)
+    expect(item).toHaveBeenCalledTimes(2)
+    expect(markdown).toContain('[Full output unavailable]')
+    expect(markdown).toContain('[Full output unavailable; preview only]\npreview')
+    expect(markdown).not.toMatch(/no output|private-error/)
+  })
+
+  it('cancels a large export without scheduling more reads or producing a partial download', async () => {
+    const messages = Array.from({ length: 300 }, (_, i) => ({ ...tool, id: String(i) }))
+    const controller = new AbortController()
+    const item = vi.fn(async () => {
+      await Promise.resolve()
+      controller.abort()
+      throw controller.signal.reason
+    })
+    const pending = resolveExportMessages(messages, { user: vi.fn(), generated: vi.fn(), item }, controller.signal)
+    await expect(pending).resolves.toBeNull()
+    expect(item.mock.calls.length).toBeGreaterThan(0)
+    expect(item.mock.calls.length).toBeLessThanOrEqual(4)
+  })
+})
 
 describe('exported user attachments', () => {
   const thread = { id: 'thread', title: 'Export' }
@@ -14,7 +71,7 @@ describe('exported user attachments', () => {
   it('reads only deferred images and keeps readable placeholders without serializing private metadata', async () => {
     const readImage = vi.fn().mockResolvedValueOnce('/first')
       .mockRejectedValueOnce(new Error('unavailable: private-key')).mockResolvedValueOnce('/last')
-    const output = await resolveExportImages(messages, { user: readImage, generated: vi.fn() }, new AbortController().signal)
+    const output = await resolveExportMessages(messages, { user: readImage, generated: vi.fn(), item: vi.fn() }, new AbortController().signal)
     expect(readImage.mock.calls).toEqual([
       ['first', 'user', { index: 3, sourceKey: 'private-key' }],
       ['second', 'user', { index: 3 }], ['second', 'user', { index: 4 }],
@@ -29,7 +86,7 @@ describe('exported user attachments', () => {
   it('retains native generated images on demand and marks an inaccessible result', async () => {
     const native: UiMessage = { id: 'result', role: 'system', turnId: 'turn', text: 'Image generation', generatedImageRef: true }
     const generated = vi.fn().mockResolvedValueOnce('/generated.png').mockRejectedValueOnce(new Error('private-error'))
-    const output = await resolveExportImages([native, { ...native, id: 'missing' }], { user: vi.fn(), generated }, new AbortController().signal)
+    const output = await resolveExportMessages([native, { ...native, id: 'missing' }], { user: vi.fn(), generated, item: vi.fn() }, new AbortController().signal)
     expect(generated.mock.calls).toEqual([['turn', 'result'], ['turn', 'missing']])
     const markdown = buildThreadMarkdown(thread, output!)
     expect(markdown).toContain('Images:\n- /generated.png')
@@ -43,7 +100,7 @@ describe('exported user attachments', () => {
       controller.abort()
       throw controller.signal.reason
     })
-    await expect(resolveExportImages(messages, { user: readImage, generated: vi.fn() }, controller.signal)).resolves.toBeNull()
+    await expect(resolveExportMessages(messages, { user: readImage, generated: vi.fn(), item: vi.fn() }, controller.signal)).resolves.toBeNull()
     expect(readImage).toHaveBeenCalledOnce()
   })
 })

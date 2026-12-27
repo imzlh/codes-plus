@@ -17,6 +17,7 @@ type TranscriptTurn = { turnId: string }
 type Rollout = {
   offset: number
   created: boolean
+  childAgent?: boolean
   skippingLine?: boolean
   imagePrefix?: string
   stopped?: boolean
@@ -81,6 +82,8 @@ function applyLines(raw: string, threadId: string, state: Rollout, historyBefore
     }
     if ((row?.thread_id != null && row.thread_id !== threadId) || (payload?.thread_id != null && payload.thread_id !== threadId)) continue
     if (row?.type === 'session_meta' && state.created && !state.activity) {
+      const parent = payload?.parent_thread_id ?? payload?.source?.subagent?.thread_spawn?.parent_thread_id
+      state.childAgent = typeof parent === 'string' && parent.trim() !== '' && parent !== threadId
       state.activity = { threadId, turnId: '', status: { type: 'idle' } }
     }
     const responseTurnId = row?.type === 'response_item' ? payload?.internal_chat_message_metadata_passthrough?.turn_id : undefined
@@ -262,7 +265,8 @@ export function watchExternalThreadEvents(
       const transcriptChanged = onTranscriptChanged && changed === current
       if (!activityChanged && !transcriptChanged) return
       state.lastSent = key
-      const newThread = state.created
+      // Child agents update the open agent pane, but have no independent sidebar row.
+      const newThread = state.created && !state.childAgent
       state.created = false
       if ((turnId && turnId === state.localTurnId) || isLocalTurn?.(threadId, turnId)) {
         state.localTurnId = turnId

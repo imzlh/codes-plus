@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  projectHistoryToolItems,
   projectThreadToolItems,
   projectToolItem,
   ToolNotificationPreview,
@@ -18,6 +19,61 @@ function projectCommandDelta(preview: ToolNotificationPreview, delta: string, th
 }
 
 describe('tool output projection', () => {
+  it('keeps history activity markers, current progress and distinct commands while dropping redundant text', () => {
+    const earlier = { type: 'reasoning', id: 'past', startedAtMs: 1, summary: ['earlier progress'] }
+    const tail = { type: 'reasoning', id: 'tail', summary: ['current progress'] }
+    const command = { type: 'commandExecution', id: 'tool', status: 'completed', command: 'cat file && ls', commandActions: [
+      { type: 'unknown', command: 'cat file && ls' }, { type: 'unknown', command: 'cat file' }, { type: 'listFiles', command: 'ls', path: '.' },
+    ] }
+    const page = { thread: { id: 'thread', turns: [{ id: 'turn', items: [earlier, command, tail] }] } }
+    const original = structuredClone(page)
+    expect(projectHistoryToolItems(page)).toEqual({ thread: { id: 'thread', turns: [{ id: 'turn', items: [
+      { ...earlier, summary: [] },
+      { ...command, commandActions: [{ type: 'unknown' }, ...command.commandActions.slice(1)] },
+      tail,
+    ] }] } })
+    expect(page).toEqual(original)
+    expect(projectThreadToolItems(page)).toEqual(original)
+  })
+
+  it('bounds history output previews across turns, giving newer results priority without trimming the transcript', () => {
+    const text = '调试结果🧪'.repeat(512)
+    const entries = Array.from({ length: 20 }, (_, i) => ({ type: 'functionCallOutput', id: 'history-' + i, output: text }))
+    const command = { type: 'commandExecution', id: 'failed', status: 'failed', exitCode: 1, command: 'bun test', aggregatedOutput: 'failed' }
+    const answer = { type: 'agentMessage', id: 'answer', text }
+    const page = { thread: { id: 'thread', turns: [
+      { id: 'one', items: [command, ...entries.slice(0, 10), answer] },
+      { id: 'two', items: entries.slice(10) },
+    ] } }
+    const projected = projectHistoryToolItems(page) as { thread: { turns: { items: Record<string, unknown>[] }[] } }
+    const items = projected.thread.turns.flatMap(turn => turn.items)
+    expect(items.map(item => item.id)).toEqual(page.thread.turns.flatMap(turn => turn.items.map(item => item.id)))
+    expect(items[0]).toEqual({ ...command, aggregatedOutput: '', outputDeferred: true })
+    expect(items[11]).toEqual(answer)
+    const outputs = items.filter(item => item.type === 'functionCallOutput')
+    expect(outputs.every(item => item.outputDeferred && text.startsWith(String(item.output)))).toBe(true)
+    expect(outputs.at(-1)?.output).toBeTruthy()
+    expect(outputs.reduce((sum, item) => item.output ? sum + jsonBytes(String(item.output)) : sum, 0)).toBeLessThanOrEqual(64 * 1024)
+    expect(page.thread.turns[0].items[0]).toMatchObject({ aggregatedOutput: 'failed' })
+    expect(entries[0].output).toEqual(text)
+  })
+
+  it('keeps running output, generated image captions and unaddressable items when previews fill the page', () => {
+    const command = { type: 'commandExecution', id: 'running', status: 'inProgress', aggregatedOutput: 'still processing' }
+    const image = { type: 'functionCallOutput', id: 'paint', name: 'generate_image', output: 'Caption' }
+    const missingId = { type: 'functionCallOutput', output: 'not reloadable' }
+    const mcp = { type: 'mcpToolCall', id: 'mcp', status: 'completed', result: { content: [{ text: 'value' }] } }
+    const dynamic = { type: 'dynamicToolCall', id: 'dynamic', status: 'completed', contentItems: [{ text: 'result' }] }
+    const entries = Array.from({ length: 20 }, (_, i) => ({ type: 'functionCallOutput', id: 'old-' + i, output: 'x'.repeat(4095) }))
+    const page = { thread: { id: 'thread', turns: [{ id: 'turn', items: [command, image, missingId, mcp, dynamic, ...entries] }] } }
+    const projected = projectHistoryToolItems(page) as { thread: { turns: { items: Record<string, unknown>[] }[] } }
+    const items = projected.thread.turns[0].items
+    expect(items.slice(0, 3)).toEqual([command, { ...image, status: 'completed' }, missingId])
+    expect(items[3]).toMatchObject({ result: null, outputDeferred: true })
+    expect(items[4]).toMatchObject({ contentItems: [], outputDeferred: true })
+    expect(projectThreadToolItems(page)).toMatchObject({ thread: { turns: [{ items: expect.arrayContaining([mcp, dynamic]) }] } })
+  })
+
   it('projects large nested turn items while retaining a deferred marker', () => {
     const projected = projectThreadToolItems({
       thread: {

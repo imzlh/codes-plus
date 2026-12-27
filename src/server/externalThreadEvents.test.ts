@@ -65,6 +65,26 @@ it('discovers a new day and emits just public lifecycle fields, without deltas o
   expect(emit).toHaveBeenCalledTimes(2)
 })
 
+it.each([
+  { kind: 'child', metadata: { parent_thread_id: 'parent' }, listed: false },
+  { kind: 'spawned agent', metadata: { source: { subagent: { thread_spawn: { parent_thread_id: 'parent' } } } }, listed: false },
+  { kind: 'fork', metadata: { forked_from_id: 'original' }, listed: true },
+])('keeps external $kind activity and only announces top-level conversations to the sidebar', async ({ metadata, listed }) => {
+  mkdirSync(directory, { recursive: true })
+  stop = watchExternalThreadEvents(home, emit, undefined, changed)
+  writeFileSync(rollout, row('session_meta', { id: threadId, ...metadata }))
+  await expectCount(1)
+  expect(emit).toHaveBeenLastCalledWith(event, {
+    threadId, turnId: '', status: { type: 'idle' }, ...(listed ? { newThread: true } : {}),
+  })
+  appendFileSync(rollout, lifecycle('task_started') + row('event_msg', { type: 'agent_message', message: 'progress' }))
+  await expectCount(2)
+  expect(emit).toHaveBeenLastCalledWith(event, {
+    threadId, turnId: 'turn-1', status: { type: 'active' }, activeTurnStartedAtMs: 1798027200000,
+  })
+  expect(changed.mock.calls).toEqual([[threadId, 'turn-1']])
+})
+
 it('reports a task_complete error as a system error instead of an idle completion', async () => {
   mkdirSync(directory, { recursive: true })
   stop = watchExternalThreadEvents(home, emit)

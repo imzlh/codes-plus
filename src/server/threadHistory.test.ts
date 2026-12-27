@@ -193,6 +193,22 @@ describe('ThreadHistoryReader', () => {
     await expect(reader.readItems('thread', 'current', ['reused'], true)).rejects.toThrow('invalid entry')
   })
 
+  it('reads an exact output alongside unaddressable history rows and still validates the requested owner', async () => {
+    const server = fakeServer(1)
+    const command = { id: 'command', type: 'commandExecution', aggregatedOutput: 'full' }
+    const reader = new ThreadHistoryReader(async (method, raw) => {
+      if (method !== 'thread/turns/list' || (raw as Record<string, unknown>).itemsView !== 'full') return server.rpc(method, raw)
+      return { data: [{ id: 'turn-0', items: [
+        { type: 'contextCompaction' }, command, { ...command, id: 'wrong', turnId: 'turn-1' },
+      ] }] }
+    })
+    await reader.readPage('thread', 1, '')
+    await expect(reader.readItems('thread', 'turn-0', ['command'], true)).resolves.toMatchObject({
+      data: [{ turnId: 'turn-0', item: command }],
+    })
+    await expect(reader.readItems('thread', 'turn-0', ['wrong'], true)).rejects.toThrow('invalid entry')
+  })
+
   it('returns an empty page for a thread that has not materialized', async () => {
     const rpc = async (method: string, raw: unknown): Promise<unknown> => {
       const params = raw as Record<string, unknown>

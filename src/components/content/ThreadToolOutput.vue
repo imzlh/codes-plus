@@ -1,6 +1,6 @@
 <template>
   <div class="thread-tool-output">
-    <p v-if="!showFull && deferred && preview" class="output-note">{{ t('Output preview') }}</p>
+    <p v-if="previewOnly && output" class="output-note">{{ t('Output preview') }}</p>
     <pre
       v-if="displayedOutput || placeholder"
       ref="outputPre"
@@ -9,113 +9,98 @@
       dir="ltr"
       @scroll="rememberOutputPosition"
     >{{ displayedOutput || placeholder }}</pre>
-    <p v-if="!showFull && !deferred && hasLongOutput" class="output-note">
-      {{ t('Showing last {count} characters', { count: preview.length }) }}
-    </p>
-    <div v-if="!isCommand && showFull && pageCount > 1" class="output-pages">
+    <div v-if="!isCommand && !previewOnly && pageCount > 1" class="output-pages">
       <button type="button" :disabled="page === 0" @click="page = 0">{{ t('First page') }}</button>
       <button type="button" :disabled="page === 0" @click="page--">{{ t('Previous page') }}</button>
       <span aria-live="polite">{{ t('Page {page} of {total}', { page: page + 1, total: pageCount }) }}</span>
       <button type="button" :disabled="page === pageCount - 1" @click="page++">{{ t('Next page') }}</button>
       <button type="button" :disabled="page === pageCount - 1" @click="page = pageCount - 1">{{ t('Last page') }}</button>
     </div>
-    <p v-if="isCommand && loading" class="output-note" role="status">{{ t('Loading full output…') }}</p>
+    <p v-if="loading" class="output-note" role="status">{{ t('Loading full output…') }}</p>
     <p v-if="loadFailed" class="output-note" role="status">{{ t('Could not load full output') }}</p>
     <button
-      v-if="showOutputToggle"
+      v-if="loadFailed || (inlineNote && !loading)"
       class="output-toggle"
       type="button"
-      :disabled="loading"
       aria-live="polite"
-      @click="toggleFullOutput"
-    >{{ toggleLabel }}</button>
+      @click="loadFailed ? retry++ : expandedNote = !expandedNote"
+    >{{ t(loadFailed ? 'Retry' : previewOnly ? 'Show full output' : 'Show preview') }}</button>
   </div>
 </template>
 
 <script lang="ts">
 import { getThreadItem } from '../../api/codexGateway'
 
-const commandOutputCache = new Map<string, string>()
-const pendingCommandLoads = new Map<string, Promise<string>>()
-const MAX_CACHED_COMMAND_CHARS = 8 * 1024 * 1024
-let cachedCommandChars = 0
+// A tool may move between standalone, grouped and Worked rows while a read
+// is in flight. Reuse that read, and keep only a bounded set of completed text.
+const outputCache = new Map<string, string>()
+const pendingLoads = new Map<string, Promise<string>>()
+const MAX_CACHED_CHARS = 8 * 1024 * 1024
+let cachedChars = 0
 
-function readCommandOutput(key: string, threadId: string, turnId: string, itemId: string): Promise<string> {
-  const pending = pendingCommandLoads.get(key)
+function readOutput(key: string, threadId: string, turnId: string, itemId: string, type?: string): Promise<string> {
+  const pending = pendingLoads.get(key)
   if (pending) return pending
   const request = getThreadItem(threadId, turnId, itemId).then((result) => {
-    const output = result.commandExecution?.aggregatedOutput
-    if (result.messageType !== 'commandExecution' || typeof output !== 'string') {
+    const output = result.commandExecution?.aggregatedOutput ?? result.toolCall?.output
+    if (result.messageType !== type || typeof output !== 'string') {
       throw new Error('Unexpected thread item type')
     }
-    if (output.length > MAX_CACHED_COMMAND_CHARS) return output
-    commandOutputCache.set(key, output)
-    cachedCommandChars += output.length
-    while (commandOutputCache.size > 64 || cachedCommandChars > MAX_CACHED_COMMAND_CHARS) {
-      const oldest = commandOutputCache.keys().next().value!
-      cachedCommandChars -= commandOutputCache.get(oldest)!.length
-      commandOutputCache.delete(oldest)
+    if (output.length > MAX_CACHED_CHARS) return output
+    outputCache.set(key, output)
+    cachedChars += output.length
+    while (outputCache.size > 64 || cachedChars > MAX_CACHED_CHARS) {
+      const oldest = outputCache.keys().next().value!
+      cachedChars -= outputCache.get(oldest)!.length
+      outputCache.delete(oldest)
     }
     return output
-  }).finally(() => pendingCommandLoads.delete(key))
-  pendingCommandLoads.set(key, request)
+  }).finally(() => pendingLoads.delete(key))
+  pendingLoads.set(key, request)
   return request
 }
 </script>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import type { UiMessage } from '../../types/codex'
+import { isImageGeneration } from '../../utils/turnActivity'
 import type { ItemDisclosure } from './threadDisclosureState'
 
-const PREVIEW_LIMIT = 12_000
 const PAGE_SIZE = 32_000
 
 const props = defineProps<{ output?: string; message?: UiMessage; threadId?: string; disclosure?: ItemDisclosure }>()
 const { t } = useUiLanguage()
 const outputPre = ref<HTMLPreElement | null>(null)
 const loaded = ref<string | null>(null)
-const showFull = ref(false)
+const expandedNote = ref(false)
 const loading = ref(false)
 const loadFailed = ref(false)
+const retry = ref(0)
 const page = ref(0)
-let activeLoad: AbortController | null = null
 
 const isCommand = computed(() => Boolean(props.message?.commandExecution))
 const running = computed(() => props.message?.commandExecution?.status === 'inProgress'
   || props.message?.toolCall?.status === 'inProgress')
 const deferred = computed(() => props.message?.outputDeferred === true)
-const cacheKey = computed(() => JSON.stringify([props.threadId, props.message?.turnId, props.message?.id]))
-const rawOutput = computed(() => props.output ?? '')
-const hasLongOutput = computed(() => rawOutput.value.length > PREVIEW_LIMIT)
-const preview = computed(() => {
-  const value = rawOutput.value
-  return value.slice(textBoundary(value, Math.max(0, value.length - PREVIEW_LIMIT)))
-})
-const fullOutput = computed(() => loaded.value ?? rawOutput.value)
+const cacheKey = computed(() => JSON.stringify([props.threadId, props.message?.turnId, props.message?.id, props.message?.messageType]))
+// Unlike a tool disclosure, an image caption is mounted in the transcript
+// before any interaction. Its full text must remain opt-in.
+const inlineNote = computed(() => !!props.message && isImageGeneration(props.message) && deferred.value)
+const previewOnly = computed(() => inlineNote.value && !expandedNote.value)
+const fullOutput = computed(() => loaded.value ?? props.output ?? '')
 const pageCount = computed(() => Math.max(1, Math.ceil(fullOutput.value.length / PAGE_SIZE)))
 const displayedOutput = computed(() => {
   if (isCommand.value) return fullOutput.value
-  if (!showFull.value) return preview.value
+  if (previewOnly.value) return props.output
   const value = fullOutput.value
   return value.slice(textBoundary(value, page.value * PAGE_SIZE), textBoundary(value, (page.value + 1) * PAGE_SIZE))
 })
 const placeholder = computed(() => {
-  if (!isCommand.value && !showFull.value) return ''
-  if (isCommand.value && (loading.value || loadFailed.value)) return ''
+  if (previewOnly.value || loading.value || loadFailed.value) return ''
   if (running.value) return t('Running…')
-  return deferred.value && !showFull.value ? '' : t('(no output)')
-})
-const toggleLabel = computed(() => {
-  if (loading.value) return t('Loading full output…')
-  if (loadFailed.value) return t('Retry')
-  if (showFull.value) return t(deferred.value ? 'Show preview' : 'Show tail only')
-  return t('Show full output')
-})
-const showOutputToggle = computed(() => {
-  if (isCommand.value) return loadFailed.value
-  return (deferred.value && !running.value) || (!deferred.value && hasLongOutput.value)
+  return t('(no output)')
 })
 
 // Keep adjacent pages contiguous without splitting a UTF-16 surrogate pair.
@@ -123,11 +108,6 @@ function textBoundary(value: string, offset: number): number {
   const prev = value.charCodeAt(offset - 1)
   const next = value.charCodeAt(offset)
   return prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff ? offset - 1 : offset
-}
-
-function cancelLoad(): void {
-  activeLoad?.abort()
-  activeLoad = null
 }
 
 function rememberOutputPosition(): void {
@@ -139,76 +119,37 @@ onMounted(() => {
   if (position && outputPre.value) outputPre.value.scrollTop = position
 })
 
-function resetOutput(): void {
-  cancelLoad()
-  loaded.value = isCommand.value && deferred.value && !running.value ? commandOutputCache.get(cacheKey.value) ?? null : null
-  showFull.value = isCommand.value
+watch(cacheKey, () => { expandedNote.value = false })
+watch([cacheKey, deferred, running, previewOnly, retry], async ([key], _, onCleanup) => {
+  loaded.value = null
   loading.value = false
   loadFailed.value = false
   page.value = 0
-  if (isCommand.value && deferred.value && !running.value && loaded.value === null) {
-    void loadFullOutput()
-  }
-}
-
-async function toggleFullOutput(): Promise<void> {
-  if (loading.value) return
-  if (!isCommand.value && showFull.value) {
-    showFull.value = false
-    return
-  }
-  if (!deferred.value || loaded.value !== null) {
-    page.value = 0
-    showFull.value = true
-    return
-  }
-
-  await loadFullOutput()
-}
-
-async function loadFullOutput(): Promise<void> {
+  if (!deferred.value || running.value || previewOnly.value) return
   const { threadId, message } = props
   if (!threadId || !message?.turnId || !message.id) {
     loadFailed.value = true
     return
   }
 
-  const controller = new AbortController()
-  activeLoad = controller
+  loaded.value = outputCache.get(key) ?? null
+  if (loaded.value !== null) return
+  let active = true
+  onCleanup(() => { active = false })
   loading.value = true
-  loadFailed.value = false
   try {
-    let output: string
-    if (isCommand.value) {
-      output = await readCommandOutput(cacheKey.value, threadId, message.turnId, message.id)
-    } else {
-      const result = await getThreadItem(threadId, message.turnId, message.id, controller.signal)
-      if (result.messageType !== message.messageType || typeof result.toolCall?.output !== 'string') {
-        throw new Error('Unexpected thread item type')
-      }
-      output = result.toolCall.output
-    }
-    if (activeLoad !== controller) return
-    loaded.value = output
-    page.value = 0
-    showFull.value = true
+    const output = await readOutput(key, threadId, message.turnId, message.id, message.messageType)
+    if (active) loaded.value = output
   } catch {
-    if (activeLoad === controller) loadFailed.value = true
+    if (active) loadFailed.value = true
   } finally {
-    if (activeLoad === controller) {
-      activeLoad = null
-      loading.value = false
-    }
+    if (active) loading.value = false
   }
-}
-
-watch([cacheKey, () => props.message?.messageType, deferred, () => isCommand.value && running.value],
-  resetOutput, { immediate: true })
+}, { immediate: true })
 watch(pageCount, (count) => { page.value = Math.min(page.value, count - 1) })
-watch([page, showFull], () => {
+watch([page, previewOnly], () => {
   if (outputPre.value) outputPre.value.scrollTop = 0
 }, { flush: 'post' })
-onBeforeUnmount(cancelLoad)
 </script>
 
 <style scoped>
