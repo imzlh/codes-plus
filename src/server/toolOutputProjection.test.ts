@@ -19,6 +19,29 @@ function projectCommandDelta(preview: ToolNotificationPreview, delta: string, th
 }
 
 describe('tool output projection', () => {
+  it('compacts repeated shell wrapper commands from command actions', () => {
+    const command = {
+      type: 'commandExecution',
+      id: 'shell-command',
+      command: "/bin/bash -lc 'rg TODO src && git status --short'",
+      commandActions: [
+        { type: 'search', command: 'rg TODO src && git status --short', query: 'TODO' },
+        { type: 'unknown', command: "/bin/bash -lc 'rg TODO src && git status --short'" },
+        { type: 'listFiles', command: 'git status --short', path: '.' },
+      ],
+    }
+    expect(projectHistoryToolItems({ thread: { id: 'thread', turns: [{ id: 'turn', items: [command] }] } })).toEqual({
+      thread: { id: 'thread', turns: [{ id: 'turn', items: [{
+        ...command,
+        commandActions: [
+          { type: 'search', query: 'TODO' },
+          { type: 'unknown' },
+          { type: 'listFiles', command: 'git status --short', path: '.' },
+        ],
+      }] }] },
+    })
+  })
+
   it('keeps history activity markers, current progress and distinct commands while dropping redundant text', () => {
     const earlier = { type: 'reasoning', id: 'past', startedAtMs: 1, summary: ['earlier progress'] }
     const tail = { type: 'reasoning', id: 'tail', summary: ['current progress'] }

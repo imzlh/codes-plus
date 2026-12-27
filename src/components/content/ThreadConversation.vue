@@ -301,6 +301,22 @@
         </div>
       </li>
       <li
+        v-if="reconnectChangesForEntry(entry)"
+        class="conversation-item conversation-item-turn-diff"
+        data-role="system"
+        data-message-type="turnDiff"
+        :data-turn-key="activityTurnKey(entry.groups[0].messages[0])"
+        :data-entry-key="entryStateKey(entry) + ':reconnect-turn-diff'"
+      >
+        <div class="message-row">
+          <ThreadFileChangeSummary
+            v-bind="changeCardProps(reconnectChangesForEntry(entry)!, true)"
+            @open-diff="openDiffViewer"
+            @undo="undoChanges"
+          />
+        </div>
+      </li>
+      <li
         v-for="row in answerChangeRows(entry)"
         :key="'turn-diff:' + transcriptItemKey(row.message)"
         class="conversation-item conversation-item-turn-diff"
@@ -494,7 +510,7 @@ import { activityGroupNeedsDisclosure, buildConversationEntries, groupOwnsLiveAc
 import type { ConversationEntry, WorkedActivityGroup } from './threadWorkedGrouping'
 import { useThreadDisclosures } from './threadDisclosureState'
 import { useConversationScroll } from './useConversationScroll'
-import { activityTurnKey, isImageGeneration, transcriptItemKey } from '../../utils/turnActivity'
+import { activityTurnKey, isFinalAnswer, isImageGeneration, transcriptItemKey } from '../../utils/turnActivity'
 import {
   buildPlanCopyText,
   planStepStatusIcon,
@@ -924,14 +940,34 @@ const turnChanges = computed(() => summarizeTurnChanges(
   props.messages,
   liveTranscriptTurnId(props.liveOverlay),
 ))
+const reconnectTurnDiff = computed<TurnFileChangeSummary | null>(() => {
+  const liveTurnId = liveTranscriptTurnId(props.liveOverlay)
+  if (!props.liveOverlay?.error?.willRetry || !liveTurnId) return null
+  return turnChanges.value.live
+})
+
+const hasReconnectTurnEntry = computed(() => Boolean(
+  reconnectTurnDiff.value
+  && transcript.value.some(entry => reconnectChangesForEntry(entry) !== null),
+))
+
 const showLiveChangesDock = computed(() => Boolean(
   turnChanges.value.live
   && liveTranscriptTurnId(props.liveOverlay)
+  && !hasReconnectTurnEntry.value
   && !props.isLoading
   && !props.writerLocked
   && props.pendingRequests.length === 0
   && !props.sleepCountdownVisible
 ))
+
+function reconnectChangesForEntry(entry: ConversationEntry): TurnFileChangeSummary | null {
+  const summary = reconnectTurnDiff.value
+  const liveTurnId = liveTranscriptTurnId(props.liveOverlay)
+  if (!summary || !liveTurnId || !isLiveErrorEntry(entry) || activityTurnKey(entry.groups[0]?.messages[0]) !== 'id:' + liveTurnId) return null
+  if (entry.groups.flatMap(group => group.messages).some(isFinalAnswer)) return null
+  return summary
+}
 
 function unansweredChanges(entry: ConversationEntry): TurnFileChangeSummary | null {
   const last = entry.groups.at(-1)?.messages.at(-1)
@@ -951,12 +987,12 @@ const undoErrors = ref(new Map<string, string>())
 const blockUndo = computed(() => props.turnRunning || props.isLoading || props.pendingRequests.length > 0
   || Boolean(props.liveOverlay && (!props.liveOverlay.errorText || props.liveOverlay.error?.willRetry)))
 
-function changeCardProps(summary: TurnFileChangeSummary) {
+function changeCardProps(summary: TurnFileChangeSummary, forceReadOnly = false) {
   const key = interactionStateKey('undo', summary.turnId)
   return {
     summary,
     cwd: props.cwd,
-    readOnly: props.readOnly || !props.activeThreadId.trim(),
+    readOnly: forceReadOnly || props.readOnly || !props.activeThreadId.trim(),
     turnRunning: blockUndo.value || Boolean(undoingKey.value),
     undoPending: undoingKey.value === key,
     undone: undoneKeys.value.has(key),

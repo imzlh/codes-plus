@@ -25,7 +25,7 @@ import { createSseSnapshotEncoder, projectBrowserNotification } from './sseNotif
 import { API_PERF_LOGGING_ENABLED, logApiPerf } from './apiPerfDiagnostics.js'
 import { DeferredDiffStore } from './deferredDiffStore.js'
 import { projectDiffNotification, projectDiffPage } from './deferredDiffProjection.js'
-import { hasToolImages, projectHistoryToolItems, projectThreadToolItems, resolveToolImages, splitToolImages, ToolNotificationPreview } from './toolOutputProjection.js'
+import { compactCommandActions, hasToolImages, projectHistoryToolItems, projectThreadToolItems, resolveToolImages, splitToolImages, ToolNotificationPreview } from './toolOutputProjection.js'
 import { ThreadHistoryReader } from './threadHistory.js'
 import { hiddenTurnItem, withoutPrivateFields } from './publicItem.js'
 import { getWorkspaceRootRealPaths } from './workspaceRoots.js'
@@ -1192,7 +1192,9 @@ function publicHistoryItem(item: Record<string, unknown>, turnId: string, increm
     }
     return progress
   }
-  const visible = withoutPrivateFields(item)
+  const visible = item.type === 'commandExecution'
+    ? compactCommandActions(withoutPrivateFields(item))
+    : withoutPrivateFields(item)
   if (item.type !== 'userMessage' || !Array.isArray(item.content)) return visible
   const content = []
   let changed = false

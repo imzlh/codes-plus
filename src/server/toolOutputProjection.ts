@@ -227,15 +227,38 @@ export function projectThreadToolItems(result: unknown): unknown {
 // script for every action, while keeping distinct subcommands and metadata.
 export function compactCommandActions(item: JsonObject): JsonObject {
   if (item.type !== 'commandExecution' || !string(item.command) || !Array.isArray(item.commandActions)) return item
+  const command = string(item.command)
+  const embeddedCommand = unwrapShellCommand(command)
   let commandActions: unknown[] | undefined
   for (const [index, value] of item.commandActions.entries()) {
     const action = object(value)
-    if (!action || action.command !== item.command) continue
-    const { command, ...rest } = action
+    if (!action || typeof action.command !== 'string' || (action.command !== command && action.command !== embeddedCommand)) continue
+    const { command: _actionCommand, ...rest } = action
     commandActions ??= item.commandActions.slice()
     commandActions[index] = rest
   }
   return commandActions ? { ...item, commandActions } : item
+}
+
+/**
+ * Codex records the shell wrapper as the commandExecution command while its
+ * action metadata often repeats only the payload passed to the shell. Treat
+ * that payload as the parent command for projection purposes so a long script
+ * is not sent twice in every history page.
+ */
+function unwrapShellCommand(command: string): string {
+  const shell = '(?:(?:/usr)?/bin/)?(?:ba|z|da)?sh(?:\.exe)?'
+  const match = command.match(new RegExp('^' + shell + '\\s+-c(?:\\s+|$)([\\s\\S]*)$', 'u'))
+    ?? command.match(new RegExp('^' + shell + '\\s+-lc(?:\\s+|$)([\\s\\S]*)$', 'u'))
+  const payload = match?.[1]?.trim() ?? ''
+  if (!payload) return ''
+  if (payload.length >= 2 && payload.startsWith('"') && payload.endsWith('"')) {
+    return payload.slice(1, -1).replace(/\\"/gu, '"').replace(/\\\\/gu, '\\')
+  }
+  if (payload.length >= 2 && payload.startsWith("'") && payload.endsWith("'")) {
+    return payload.slice(1, -1).split("'\''").join("'")
+  }
+  return payload
 }
 
 function compactHistoryItem(item: JsonObject, last: boolean): JsonObject {
