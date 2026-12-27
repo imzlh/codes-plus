@@ -223,18 +223,26 @@ export function projectThreadToolItems(result: unknown): unknown {
   return { ...response, thread: { ...thread, turns: thread.turns.map(projectTurnToolItems) } }
 }
 
+// An action without a command uses its parent. Avoid repeating a long inline
+// script for every action, while keeping distinct subcommands and metadata.
+export function compactCommandActions(item: JsonObject): JsonObject {
+  if (item.type !== 'commandExecution' || !string(item.command) || !Array.isArray(item.commandActions)) return item
+  let commandActions: unknown[] | undefined
+  for (const [index, value] of item.commandActions.entries()) {
+    const action = object(value)
+    if (!action || action.command !== item.command) continue
+    const { command, ...rest } = action
+    commandActions ??= item.commandActions.slice()
+    commandActions[index] = rest
+  }
+  return commandActions ? { ...item, commandActions } : item
+}
+
 function compactHistoryItem(item: JsonObject, last: boolean): JsonObject {
   if (item.type === 'reasoning' && !last && Array.isArray(item.summary) && item.summary.length) {
     return { ...item, summary: [] }
   }
-  if (item.type !== 'commandExecution' || !string(item.command) || !Array.isArray(item.commandActions)) return item
-  const commandActions = item.commandActions.map(value => {
-    const action = object(value)
-    if (!action || action.command !== item.command) return value
-    const { command, ...rest } = action
-    return rest
-  })
-  return { ...item, commandActions }
+  return compactCommandActions(item)
 }
 
 /** Project persisted items before merging live-only tools that are not yet readable by ID. */

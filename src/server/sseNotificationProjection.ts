@@ -2,6 +2,8 @@ import {
   MAX_SNAPSHOT_PARTS, SNAPSHOT_DELTA, SNAPSHOT_METHOD, SseSnapshots, row,
   type SnapshotPart, type SseNotification,
 } from '../utils/sseSnapshots.js'
+import { hiddenTurnItem, withoutPrivateFields } from './publicItem.js'
+import { compactCommandActions } from './toolOutputProjection.js'
 
 const unusedMethods = new Set([
   'rawResponseItem/completed', 'rawResponse/completed', 'item/reasoning/textDelta',
@@ -16,6 +18,17 @@ export function projectBrowserNotification(event: SseNotification): SseNotificat
   if (method === 'app/list/updated') return { ...event, params: {} }
   const params = row(event.params)
   if (!params) return event
+  // Process capture is separate from the command output displayed in chat.
+  // The hook status line consumes run metadata, not the hook's output log.
+  if (method === 'process/exited' && (params.stdout || params.stderr)) {
+    return { ...event, params: { ...params, stdout: '', stderr: '' } }
+  }
+  if (method === 'hook/started' || method === 'hook/completed') {
+    const run = row(params.run)
+    if (run && Array.isArray(run.entries) && run.entries.length) {
+      return { ...event, params: { ...params, run: { ...run, entries: [] } } }
+    }
+  }
   if (method === 'turn/started' || method === 'turn/completed') {
     const turn = row(params.turn)
     if (turn && Array.isArray(turn.items) && turn.items.length) {
@@ -30,14 +43,18 @@ export function projectBrowserNotification(event: SseNotification): SseNotificat
     }
   }
   if (method === 'item/started' || method === 'item/completed') {
-    const item = row(params.item)
-    if (item?.type === 'reasoning') {
-      return { ...event, params: { ...params, item: { type: item.type, id: item.id } } }
+    const original = row(params.item)
+    if (!original) return event
+    if (hiddenTurnItem(original)) return null
+    if (original.type === 'reasoning') {
+      return { ...event, params: { ...params, item: { type: original.type, id: original.id } } }
     }
-    if (method === 'item/started' && item?.type === 'fileChange' && Array.isArray(item.changes) && item.changes.length) {
+    const item = compactCommandActions(withoutPrivateFields(original))
+    if (method === 'item/started' && item.type === 'fileChange' && Array.isArray(item.changes) && item.changes.length) {
       const changes = [{ path: row(item.changes[0])?.path }]
       return { ...event, params: { ...params, item: { ...item, changes } } }
     }
+    if (item !== original) return { ...event, params: { ...params, item } }
   }
   return event
 }

@@ -87,6 +87,66 @@ describe('browser SSE projection', () => {
     expect(stream.bytes).toBeLessThan(large.length + 4096)
   })
 
+  it('sends a long command once without dropping independent actions or rewriting approval data', () => {
+    const stream = connection()
+    const command = 'bun -e ' + large
+    const child = { type: 'unknown', command: 'rg -n needle' }
+    const read = { type: 'read', name: 'a.ts', path: 'src/a.ts' }
+    const commandActions = [{ type: 'unknown', command }, child, { ...read, command }]
+    const item = { id: 'cmd', type: 'commandExecution', command, commandActions }
+    const compact = { ...item, commandActions: [{ type: 'unknown' }, child, read] }
+    for (const [method, status] of [['item/started', 'inProgress'], ['item/completed', 'completed']]) {
+      const event = notification(method, { ...ids, item: { ...item, status } })
+      const expected = notification(method, { ...ids, item: { ...compact, status } })
+      expect(stream.decode(stream.encode(event))).toStrictEqual(expected)
+      if (method === 'item/completed') {
+        const reopened = connection()
+        expect(reopened.decode(reopened.encode(event))).toStrictEqual(expected)
+      }
+    }
+    expect(stream.bytes).toBeLessThan(large.length + 2048)
+    expect(commandActions.map(action => action.command)).toEqual([command, child.command, command])
+    stream.roundTrip(notification('server/request', {
+      id: 8, method: 'item/commandExecution/requestApproval', params: { ...ids, command, commandActions },
+    }))
+  })
+
+  it('keeps exit status and hook descriptions without transmitting their buffered logs', () => {
+    const stream = connection()
+    const exit = { processHandle: 'task', exitCode: 1, stdoutCapReached: true, stderrCapReached: false }
+    const process = { ...exit, stdout: large, stderr: large }
+    expect(stream.decode(stream.encode(notification('process/exited', process)))).toStrictEqual(
+      notification('process/exited', { ...exit, stdout: '', stderr: '' }),
+    )
+    expect(process.stdout).toBe(large)
+    const run = { eventName: 'stop', handlerType: 'command', statusMessage: 'checking', entries: [{ text: large }] }
+    for (const method of ['hook/started', 'hook/completed']) {
+      expect(stream.decode(stream.encode(notification(method, { ...ids, run })))).toStrictEqual(
+        notification(method, { ...ids, run: { ...run, entries: [] } }),
+      )
+    }
+    expect(run.entries).toHaveLength(1)
+    expect(stream.bytes).toBeLessThan(2048)
+    stream.roundTrip(notification('item/commandExecution/outputDelta', { ...ids, itemId: 'cmd', delta: 'stdout' }))
+  })
+
+  it('excludes private item snapshots while preserving the public lifecycle and tool arguments', () => {
+    const stream = connection()
+    const reply = { id: 'a', type: 'agentMessage', text: 'Answer', phase: 'final_answer' }
+    for (const method of ['item/started', 'item/completed']) {
+      for (const item of [{ ...reply, hidden: true }, { ...reply, moderation: { display: { mode: 'hide' } } },
+        { type: 'rawResponseItem', id: 'raw', text: large }]) {
+        expect(stream.project(notification(method, { ...ids, item }))).toBeNull()
+      }
+      const event = notification(method, { ...ids, item: { ...reply, rawReasoning: large, raw_response: large } })
+      expect(stream.decode(stream.encode(event))).toStrictEqual(notification(method, { ...ids, item: reply }))
+    }
+    expect(stream.bytes).toBeLessThan(2048)
+    stream.roundTrip(notification('item/completed', { ...ids, item: {
+      id: 'tool', type: 'mcpToolCall', arguments: { rawResponse: 'part of the user input' },
+    } }))
+  })
+
   it('requires a matching base and sends a standalone snapshot on a new connection', () => {
     const stream = connection()
     stream.roundTrip(turnDiff(large))
