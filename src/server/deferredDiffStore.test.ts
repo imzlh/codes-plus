@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { DeferredDiffStore } from './deferredDiffStore'
+import { DeferredDiffStore, MAX_DEFERRED_DIFF_ENTRIES } from './deferredDiffStore'
 
 const chunk = 32 * 1024
 const mib = 1024 * 1024
@@ -41,13 +41,13 @@ describe('deferred diff storage', () => {
     vi.useFakeTimers()
     const store = new DeferredDiffStore()
     const diff = 'a'.repeat(chunk + 1)
-    const refs = Array.from({ length: 512 }, (_, i) => store.put('t', 'r', String(i), diff)!)
+    const refs = Array.from({ length: MAX_DEFERRED_DIFF_ENTRIES - 1 }, (_, i) => store.put('t', 'r', String(i), diff)!)
     for (const ref of refs) store.read({ ref, offset: 0 })
-    expect(store.put('other', 'r', 'item', 'new')).toBeUndefined()
+    expect(store.put('other', 'r', 'item', diff)).toBeUndefined()
     expect(refs.every(ref => store.has(ref))).toBe(true)
     vi.advanceTimersByTime(16_000)
     store.read({ ref: refs[0], offset: chunk })
-    expect(store.put('other', 'r', 'item', 'new')).toBeDefined()
+    expect(store.put('other', 'r', 'item', diff)).toBeDefined()
     expect(store.has(refs[0])).toBe(true)
     expect(store.has(refs[1])).toBe(false)
   })
@@ -63,13 +63,13 @@ describe('deferred diff storage', () => {
     store.read({ ref: first, offset: 0 })
     store.read({ ref: first, offset: chunk * 2 })
     vi.advanceTimersByTime(10_000)
-    const flood = (label: string) => {
-      for (let i = 0; i < 600; i++) store.put('a', 'b', 'c', label + i)
+    const flood = (label: string, count = 1_600) => {
+      for (let i = 0; i < count; i++) store.put('a', 'b', 'c', label + i)
     }
     flood('first-')
     expect(store.read({ ref: first, offset: chunk * 2 }).text).toBe('x'.repeat(chunk))
     vi.advanceTimersByTime(16_000)
-    flood('second-')
+    flood('second-', 3_500)
     expect(store.has(first)).toBe(false)
     expect(store.read({ ref: stable, offset: 0 }).text).toBe('+stable')
   })

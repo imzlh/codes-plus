@@ -25,6 +25,59 @@ function contents(store: DeferredDiffStore, change: Pick<UiFileChange, 'diff' | 
 }
 
 describe('on-demand large patches', () => {
+  it('keeps live patches small when parallel tools evict snapshot bases, without changing history previews', () => {
+    const store = new DeferredDiffStore()
+    const encode = createSseNotificationProjection()
+    const decode = createSseNotificationDecoder()
+    const body = 'x'.repeat(176 * 1024)
+    const history = { thread: { id: 'thread', turns: [{ id: 't', diff: patch(body) }] } }
+    expect(projectDiffPage(history, store)).toBe(history)
+    // 34 independently updated snapshots exceed the per-connection cache.
+    for (const version of ['a', 'b']) {
+      let bytes = 0
+      for (let index = 0; index < 17; index++) {
+        const threadId = 'thread-' + index
+        const diff = patch(body + version)
+        for (const input of [
+          event('turn/diff/updated', { threadId, diff }),
+          event('item/fileChange/patchUpdated', { threadId, itemId, changes: [update(diff)] }),
+        ]) {
+          const frame = JSON.stringify(encode(projectDiffNotification(input, store)))
+          bytes += Buffer.byteLength(frame)
+          const decoded = decode(JSON.parse(frame))!
+          const params = decoded.params as { fileChanges?: UiFileChange[]; changes: UiFileChange[] }
+          expect(contents(store, (params.fileChanges ?? params.changes)[0])).toBe(diff)
+        }
+      }
+      expect(bytes).toBeLessThan(16 * 1024)
+    }
+  })
+
+  it('retains the complete preamble of a Git patch too large for snapshot deltas', () => {
+    const store = new DeferredDiffStore()
+    const diff = 'Summary of edits\n' + patch('x'.repeat(9 * 1024 * 1024)) + patch('end', 'last.txt')
+    const projected = projectDiffNotification(event('turn/diff/updated', { diff }), store)
+    expect(JSON.stringify(projected).length).toBeLessThan(1024)
+    const files = (projected.params as { fileChanges: UiFileChange[] }).fileChanges
+    expect(files.map(file => file.path)).toEqual(['app.ts', 'last.txt'])
+    expect(files.map(file => contents(store, file)).join('')).toBe(diff)
+  })
+
+  it('keeps hundreds of live file references addressable within the bounded byte budget', () => {
+    const store = new DeferredDiffStore()
+    const changes = Array.from({ length: 650 }, (_, index) => {
+      const path = 'src/file-' + index + '.ts'
+      return update(patch('x'.repeat(32 * 1024), path), path)
+    })
+    const projected = projectDiffNotification(event('turn/diff/updated', {
+      diff: changes.map(change => change.diff).join(''),
+    }), store)
+    const files = (projected.params as { fileChanges: UiFileChange[] }).fileChanges
+    expect(files).toHaveLength(changes.length)
+    expect(files.every(file => file.diff === '' && !!file.diffRef)).toBe(true)
+    expect(files.map(file => contents(store, file))).toEqual(changes.map(change => change.diff))
+  })
+
   it('keeps interleaved turn and file snapshots small, including patches beyond the SSE cache', () => {
     const store = new DeferredDiffStore()
     const encode = createSseNotificationProjection()
@@ -110,10 +163,14 @@ describe('on-demand large patches', () => {
     expect(mixed.params).toMatchObject({ changes: [{ diffRef: expect.any(String) }, small] })
     const changes = Array.from({ length: 32 }, (_, i) => ({ ...small, path: 'file-' + i }))
     const batch = projectDiffNotification(input(changes), store)
-    expect(JSON.stringify(batch).length).toBeLessThan(16_384)
+    expect(JSON.stringify(batch).length).toBeLessThan(24_576)
     const deferred = (batch.params as { changes: UiFileChange[] }).changes
+    expect(deferred.reduce((sum, change) => sum + Buffer.byteLength(change.diff), 0)).toBeLessThanOrEqual(16 * 1024)
+    expect(deferred.filter(change => !change.diffRef)).toHaveLength(2)
     expect(deferred.map(change => contents(store, change))).toEqual(changes.map(change => change.diff))
-    expect(new Set(deferred.map(change => change.diffRef)).size).toBe(changes.length)
+    const refs = deferred.flatMap(change => change.diffRef ? [change.diffRef] : [])
+    expect(refs.length).toBeGreaterThan(0)
+    expect(new Set(refs).size).toBe(refs.length)
   })
 
   it('passes through small, cleared, unparseable and unrelated notifications', () => {
@@ -123,9 +180,13 @@ describe('on-demand large patches', () => {
       event('turn/diff/updated', { diff: patch('small') }),
       event('turn/diff/updated', { diff: '' }),
       event('turn/diff/updated', { diff: bad }),
-      event('turn/diff/updated', { diff: 'unrecognized\n' + patch(bad) }),
       event('item/completed', { item: { id: itemId, type: 'agentMessage', text: bad } }),
       event('item/fileChange/patchUpdated', { itemId, changes: [{ path: 'x', kind: { type: 'other' }, diff: bad }] }),
     ]) expect(projectDiffNotification(input, store)).toBe(input)
+    const preamble = 'unrecognized\n' + patch(bad)
+    const preambleStore = new DeferredDiffStore()
+    const projected = projectDiffNotification(event('turn/diff/updated', { diff: preamble }), preambleStore)
+    const files = (projected.params as { fileChanges: UiFileChange[] }).fileChanges
+    expect(files.map(file => contents(preambleStore, file)).join('')).toBe(preamble)
   })
 })

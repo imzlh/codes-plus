@@ -3,7 +3,8 @@ import { countFileChangeLines } from '../utils/fileChangeCounts.js'
 import { row, type SseNotification } from '../utils/sseSnapshots.js'
 import type { DeferredDiffStore } from './deferredDiffStore.js'
 
-const INLINE_BUDGET = 192 * 1024
+const HISTORY_INLINE_BUDGET = 192 * 1024
+const LIVE_INLINE_BUDGET = 16 * 1024
 const SMALL_FILE_BUDGET = 16 * 1024
 type Row = Record<string, unknown>
 type Source = { record: Row; turnId: string; itemId: string; turnDiff: boolean }
@@ -17,7 +18,12 @@ function diffBytes(value: unknown): number {
 }
 
 /** Budget a whole event or history page, rather than each file independently. */
-function project(threadId: string, sources: Source[], store: DeferredDiffStore): Map<Row, Row> {
+function project(
+  threadId: string,
+  sources: Source[],
+  store: DeferredDiffStore,
+  budget = HISTORY_INLINE_BUDGET,
+): Map<Row, Row> {
   const replacements = new Map<Row, Row>()
   let bytes = 0
   for (const { record, turnDiff } of sources) {
@@ -26,7 +32,7 @@ function project(threadId: string, sources: Source[], store: DeferredDiffStore):
       for (const change of record.changes) bytes += diffBytes(row(change)?.diff)
     }
   }
-  if (bytes <= INLINE_BUDGET) return replacements
+  if (bytes <= budget) return replacements
 
   // Keep small edits immediately readable beside a large file. A patch made
   // of many moderate edits still needs to fit the same overall budget.
@@ -35,19 +41,47 @@ function project(threadId: string, sources: Source[], store: DeferredDiffStore):
     const { record, turnDiff } = source
     let changes: unknown[] = []
     if (turnDiff && typeof record.diff === 'string') {
-      const files = parseTurnDiff(record.diff)
+      const diff = record.diff
+      let start = diff.search(/^diff --git /mu)
+      if (start < 0 && /^--- .+\r?\n\+\+\+ /u.test(diff)) start = 0
+      const body = start > 0 ? diff.slice(start) : diff
+      const files = parseTurnDiff(body)
       // The UI parser may skip unknown or incomplete blocks. Never discard
-      // them in transit by replacing a partial parse with a summary.
-      if (files.reduce((size, file) => size + file.diff.length, 0) === record.diff.length) changes = files
+      // them in transit by replacing a partial parse with a summary. A
+      // leading preamble stays attached to the first real file.
+      if (files.reduce((size, file) => size + file.diff.length, 0) === body.length) {
+        changes = files
+        if (start > 0 && files.length) {
+          files[0].diff = diff.slice(0, start) + files[0].diff
+        }
+      }
     } else if (Array.isArray(record.changes)) changes = record.changes
     const sizes = changes.map(change => diffBytes(row(change)?.diff))
     for (const size of sizes) if (size < SMALL_FILE_BUDGET) smallBytes += size
     return { ...source, changes, sizes, pending: new Map<number, Row & { diffRef: string }>() }
   })
-  const minimum = smallBytes > INLINE_BUDGET ? 512 : SMALL_FILE_BUDGET
-  for (const { turnId, itemId, turnDiff, changes, sizes, pending } of groups) {
+  const selectedSmall = new Set<string>()
+  if (budget === LIVE_INLINE_BUDGET && smallBytes > budget) {
+    let excess = smallBytes - budget
+    const candidates = groups.flatMap((group, groupIndex) => group.sizes
+      .map((size, index) => ({ groupIndex, index, size }))
+      .filter(candidate => candidate.size > 0 && candidate.size < SMALL_FILE_BUDGET))
+      .sort((first, second) => second.size - first.size || second.groupIndex - first.groupIndex || second.index - first.index)
+    for (const candidate of candidates) {
+      selectedSmall.add(candidate.groupIndex + ':' + candidate.index)
+      excess -= candidate.size
+      if (excess <= 0) break
+    }
+  }
+  const effectiveMinimum = budget === LIVE_INLINE_BUDGET
+    ? SMALL_FILE_BUDGET
+    : smallBytes > budget ? 512 : SMALL_FILE_BUDGET
+  for (const [groupIndex, group] of groups.entries()) {
+    const { turnId, itemId, turnDiff, changes, sizes, pending } = group
     for (const [index, value] of changes.entries()) {
-      if (sizes[index] < minimum) continue
+      if (budget === LIVE_INLINE_BUDGET) {
+        if (sizes[index] < effectiveMinimum && !selectedSmall.has(groupIndex + ':' + index)) continue
+      } else if (sizes[index] < effectiveMinimum) continue
       const change = row(value)
       if (!change || !id(change.path) || typeof change.diff !== 'string' || !change.diff.trim()) continue
       const operation = turnDiff ? change.operation : row(change.kind)?.type
@@ -89,7 +123,8 @@ export function projectDiffNotification(notification: SseNotification, store: De
   const turnDiff = method === 'turn/diff/updated'
   const itemId = turnDiff ? turnId + ':diff' : completed ? record.id : params.itemId
   if (!id(itemId)) return notification
-  const replacement = project(threadId, [{ record, turnId, itemId, turnDiff }], store).get(record)
+  const replacement = project(threadId, [{ record, turnId, itemId, turnDiff }], store,
+    LIVE_INLINE_BUDGET).get(record)
   if (!replacement) return notification
   return { ...notification, params: completed ? { ...params, item: replacement } : replacement }
 }

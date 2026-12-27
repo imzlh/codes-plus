@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 
-const MAX_ENTRIES = 512
+export const MAX_DEFERRED_DIFF_ENTRIES = 2048
 const MAX_BYTES = 64 * 1024 * 1024
 const MAX_DIFF_BYTES = 32 * 1024 * 1024
 const CHUNK_LENGTH = 32 * 1024
@@ -83,7 +83,7 @@ export class DeferredDiffStore {
 
   private makeRoom(scope: string, bytes: number): boolean {
     let remaining = this.size + bytes
-    if (remaining <= MAX_BYTES && this.entries.size < MAX_ENTRIES) return true
+    if (remaining <= MAX_BYTES && this.entries.size < MAX_DEFERRED_DIFF_ENTRIES) return true
     const now = Date.now()
     const victims: [string, Entry][] = []
     // First reclaim superseded revisions in LRU order. Only then consider
