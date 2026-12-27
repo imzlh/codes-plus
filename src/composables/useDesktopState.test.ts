@@ -4040,6 +4040,39 @@ describe('live transcript continuity', () => {
     state.stopRealtimeSync()
   })
 
+  it.each([['Checking files'], ['Check', 'ing files'], ['Check', 'ing files!']])(
+    'does not append a replay of the same assistant item after steering (%#)', (...chunks) => {
+      const { state, emit } = startThreadStream()
+      const item = { id: 'reply', type: 'agentMessage', phase: 'commentary', text: '', startedAtMs: 12345 }
+      const send = (delta: string) => emit('item/agentMessage/delta', { itemId: item.id, delta })
+      emit('item/started', { item })
+      send('Checking files')
+      emit('item/completed', userItem('steer', 'Continue'))
+      emit('item/started', { item })
+      for (const delta of chunks) send(delta)
+      const replay = chunks.join('')
+      expect(state.messages.value).toMatchObject([{ id: 'reply', text: replay }, { id: 'steer' }])
+      send('Checking files')
+      expect(state.messages.value[0]?.text).toBe(replay + 'Checking files')
+      state.stopRealtimeSync()
+    },
+  )
+
+  it('keeps genuine repeats around a late first header and fresh deltas with a common prefix', () => {
+    const { state, emit } = startThreadStream()
+    const item = { id: 'reply', type: 'agentMessage', phase: 'commentary', text: '' }
+    const send = (delta: string) => emit('item/agentMessage/delta', { itemId: item.id, delta, phase: item.phase })
+    send('ha')
+    emit('item/started', { item })
+    send('ha')
+    expect(state.messages.value[0]?.text).toBe('haha')
+    emit('item/started', { item })
+    send('ha')
+    send('!')
+    expect(state.messages.value[0]?.text).toBe('hahaha!')
+    state.stopRealtimeSync()
+  })
+
   it('joins an initial commentary prefix arriving after its first delta without a history read', () => {
     const { state, emit } = startThreadStream()
     emit('item/agentMessage/delta', { itemId: 'reply', delta: 'cking' })
@@ -9422,6 +9455,7 @@ describe('manual interruption state', () => {
     inProgress: false,
     activeTurnId: '',
     runtimeStatus: 'interrupted',
+    lastInterruptedTurnId: turnId,
   }
 
   async function openRunningThread() {
@@ -9434,6 +9468,89 @@ describe('manual interruption state', () => {
     await state.refreshThreadGoal(threadId)
     return state
   }
+
+  async function manualStopInTab() {
+    const { emit } = installRealtimeWindow()
+    const tab = new Map<string, string>()
+    vi.stubGlobal('window', { ...window, sessionStorage: {
+      getItem: (key: string) => tab.get(key) ?? null,
+      setItem: (key: string, value: string) => tab.set(key, value),
+      removeItem: (key: string) => tab.delete(key),
+    } })
+    goalMocks.getThreadGoal.mockResolvedValue(null)
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(running).mockResolvedValue(interrupted)
+    const reload = async () => {
+      const state = useDesktopState()
+      state.primeSelectedThread(threadId)
+      await state.refreshThreadGoal(threadId)
+      expect(state.selectedManualInterruptedTurnId.value).toBe('')
+      await state.loadMessages(threadId)
+      return state
+    }
+    const state = await reload()
+    state.startRealtimeSync()
+    const end = () => emit('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } })
+    return { state, end, emit, reload, tab }
+  }
+
+  it.each([true, false])('restores only this tab’s confirmed stop after reload (event first: %s)', async eventFirst => {
+    const { state, end, reload, tab } = await manualStopInTab()
+    let accept!: () => void
+    gatewayMocks.interruptThreadTurn.mockImplementationOnce(() => new Promise<void>(resolve => { accept = resolve }))
+    const pending = state.interruptSelectedThreadTurn()
+    if (eventFirst) end()
+    else { accept(); await pending }
+    expect((await reload()).selectedManualInterruptedTurnId.value).toBe('')
+    if (eventFirst) accept()
+    else end()
+    await pending
+    state.stopRealtimeSync()
+    const reopened = await reload()
+    expect(reopened.selectedManualInterruptedTurnId.value).toBe(turnId)
+    expect(gatewayMocks.resumeThread).not.toHaveBeenCalled()
+    expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
+    tab.clear()
+    expect((await reload()).selectedManualInterruptedTurnId.value).toBe('')
+  })
+
+  it.each(['turn/started', 'thread/reverted', 'thread/deleted', 'writer', 'restart'])('forgets a manual stop after %s', async event => {
+    const { state, end, emit, reload } = await manualStopInTab()
+    await state.interruptSelectedThreadTurn()
+    end()
+    expect(state.selectedManualInterruptedTurnId.value).toBe(turnId)
+    if (event === 'writer') state.lockThreadForActiveWriter(threadId, new Error('thread already has an active writer'))
+    else if (event === 'restart') {
+      gatewayMocks.getThreadDetail.mockResolvedValueOnce({ ...interrupted, interruptedByRestartTurnId: turnId })
+      await state.reloadThreadMessages(threadId)
+      expect(state.selectedInterruptedTurnId.value).toBe(turnId)
+    } else emit(event, { threadId, turn: { id: 'other', status: 'inProgress' } })
+    expect(state.selectedManualInterruptedTurnId.value).toBe('')
+    state.stopRealtimeSync()
+    expect((await reload()).selectedManualInterruptedTurnId.value).toBe('')
+  })
+
+  it.each(['reload', 'click', 'resume'])('never continues over a newer turn at %s', async stage => {
+    const { state, end, reload } = await manualStopInTab()
+    await state.interruptSelectedThreadTurn()
+    end()
+    state.stopRealtimeSync()
+    const next = { ...interrupted, lastInterruptedTurnId: 'other', turnIndexByTurnId: { [turnId]: 0, other: 1 } }
+    if (stage === 'reload') gatewayMocks.getThreadDetail.mockResolvedValueOnce(next)
+    const reopened = await reload()
+    if (stage !== 'reload') {
+      expect(reopened.selectedManualInterruptedTurnId.value).toBe(turnId)
+      if (stage === 'resume') {
+        gatewayMocks.getThreadDetail.mockResolvedValueOnce(interrupted)
+        gatewayMocks.resumeThread.mockResolvedValueOnce({ ...interrupted, historyExcluded: true, model: 'gpt-5.4', reasoningEffort: 'medium' })
+      }
+      gatewayMocks.getThreadDetail.mockResolvedValueOnce(next)
+    }
+    await expect(reopened.continueInterruptedTurn('Continue')).resolves.toBe(false)
+    expect(reopened.selectedManualInterruptedTurnId.value).toBe('')
+    expect(gatewayMocks.resumeThread).toHaveBeenCalledTimes(stage === 'resume' ? 1 : 0)
+    expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
+    expect((await reload()).selectedManualInterruptedTurnId.value).toBe('')
+  })
 
   it('promotes only the requested interrupted turn after the real interrupt SSE', async () => {
     const state = await openRunningThread()
@@ -9482,6 +9599,48 @@ describe('manual interruption state', () => {
     resolveInterrupt()
     await interrupt
     expect(state.selectedManualInterruptedTurnId.value).toBe(turnId)
+    state.stopRealtimeSync()
+  })
+
+  it.each(['idle', 'interrupted'])('keeps a stopped turn when %s and a truncated page beat the interrupt receipt', async first => {
+    const state = await openRunningThread()
+    const { emit } = installRealtimeWindow()
+    state.startRealtimeSync()
+    const command = { type: 'commandExecution', id: 'cmd', command: 'ls', status: 'inProgress' }
+    emit('item/started', { threadId, turnId, item: command })
+    emit('item/commandExecution/outputDelta', { threadId, turnId, itemId: command.id, delta: 'file.ts' })
+    emit('item/completed', { threadId, turnId, item: {
+      type: 'userMessage', id: 'steer', content: [{ type: 'text', text: 'Check mobile too' }],
+    } })
+    emit('item/started', { threadId, turnId, item: { type: 'agentMessage', id: 'partial', phase: 'commentary', text: '' } })
+    emit('item/agentMessage/delta', { threadId, turnId, itemId: 'partial', delta: 'Checking mobile' })
+    const transcript = () => state.messages.value.map(message => message.text)
+    const expected = ['Do the task', 'ls', 'Check mobile too', 'Checking mobile']
+    expect(transcript()).toEqual(expected)
+
+    let accept!: () => void
+    gatewayMocks.interruptThreadTurn.mockImplementationOnce(() => new Promise<void>(resolve => { accept = resolve }))
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce({
+      messages: [], inProgress: false, activeTurnId: '', runtimeStatus: 'idle', hasMoreOlder: false, turnIndexByTurnId: {},
+    })
+    const stop = state.interruptSelectedThreadTurn()
+    const interrupt = () => emit('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted', items: [] } })
+    if (first === 'idle') {
+      emit('thread/status/changed', { threadId, status: { type: 'idle' } })
+      await vi.advanceTimersByTimeAsync(750)
+    } else {
+      interrupt()
+      await state.reloadThreadMessages(threadId)
+    }
+    expect(gatewayMocks.getThreadDetail).toHaveBeenCalledTimes(2)
+    expect(transcript()).toEqual(expected)
+    expect(state.selectedManualInterruptedTurnId.value).toBe('')
+    accept()
+    await stop
+    if (first === 'idle') interrupt()
+    expect(state.selectedManualInterruptedTurnId.value).toBe(turnId)
+    expect(transcript()).toEqual(expected)
+    expect(state.messages.value[1].commandExecution).toMatchObject({ status: 'interrupted', aggregatedOutput: 'file.ts' })
     state.stopRealtimeSync()
   })
 

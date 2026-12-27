@@ -1070,6 +1070,105 @@ describe('live tools in paged history', () => {
   const compaction = { type: 'contextCompaction', id: 'compact', startedAtMs: 100, completedAtMs: null }
   const generation = { type: 'imageGeneration', id: 'draw', status: 'inProgress', startedAtMs: 100 }
 
+  it('reuses evicted reply bytes for a public partial answer on the same insertion', async () => {
+    const { current, emit, page, rows } = await openTurn()
+    emit('item/started', { id: 'old', type: 'agentMessage', phase: 'commentary', text: '字'.repeat(21845) })
+    for (let i = 0; i < 159; i++) emit('item/started', { id: 'anchor-' + i, type: 'userMessage' })
+    const reply = { id: 'recent', type: 'agentMessage', phase: 'partial_answer', text: '最新' }
+    emit('item/started', { ...reply, rawReasoning: 'private' })
+    emit('item/started', { ...reply, id: 'hidden', hidden: true })
+    current.status = 'interrupted'
+    children[0].send({ method: 'turn/completed', params: { threadId: 'live', turn: { id: current.id, status: current.status } } })
+    expect(await page()).toEqual([...rows.map(row => row.item), reply])
+  })
+
+  it('never restores truncated replies or text after deletion, and keeps persisted moderation authoritative', async () => {
+    const { current, emit, page, rows } = await openTurn()
+    const ids = { threadId: 'live', turnId: 'current' }
+    const send = (method: string, params: object) => children[0].send({ method, params: { ...ids, ...params } })
+    const reply = { id: 'partial', type: 'agentMessage', phase: 'final_answer', text: 'Only public text' }
+    emit('item/started', reply)
+    emit('item/started', { ...reply, id: 'large', text: 'prefix' })
+    send('item/agentMessage/delta', { itemId: 'large', delta: '字'.repeat(24000) })
+    send('item/agentMessage/delta', { itemId: 'large', delta: 'suffix' })
+    current.status = 'interrupted'
+    send('turn/completed', { turn: { id: current.id, status: current.status } })
+    const initial = rows.map(row => row.item)
+    expect(await page()).toEqual([...initial, reply])
+    rows.push({ item: { ...reply, hidden: true } })
+    expect(await page()).toEqual(initial)
+    rows.pop()
+    send('thread/deleted', {})
+    expect(await page()).toEqual(initial)
+  })
+
+  it.each([
+    { deltas: [], result: 'Checking files' },
+    { deltas: ['Check'], result: 'Checking files' },
+    { deltas: ['Check', 'ing files!'], result: 'Checking files!' },
+    { deltas: [' now'], result: 'Checking files now' },
+    { deltas: ['Check', ' again'], result: 'Checking filesCheck again' },
+  ])('restores the live text after a repeated start followed by $deltas', async ({ deltas, result }) => {
+    const { current, emit, page } = await openTurn()
+    const ids = { threadId: 'live', turnId: current.id }
+    const reply = { id: 'partial', type: 'agentMessage', phase: 'commentary', text: '' }
+    const send = (delta: string) => children[0].send({ method: 'item/agentMessage/delta', params: { ...ids, itemId: reply.id, delta } })
+    emit('item/started', reply)
+    send('Checking files')
+    emit('item/started', reply)
+    for (const delta of deltas) send(delta)
+    current.status = 'interrupted'
+    children[0].send({ method: 'turn/completed', params: { ...ids, turn: { id: current.id, status: current.status } } })
+    expect((await page()).at(-1)).toEqual({ ...reply, text: result })
+  })
+
+  it('restores only missing public assistant text at its original position after an interrupted page reload', async () => {
+    const { current, emit, page, rows, turn } = await openTurn()
+    const ids = { threadId: 'live', turnId: 'current' }
+    const send = (method: string, params: object) => children[0].send({ method, params: { ...ids, ...params } })
+    const answer = { id: 'reply', type: 'agentMessage', phase: 'commentary', text: '' }
+    const steer = { type: 'userMessage', id: 'steer', content: [{ type: 'text', text: 'Continue' }] }
+    const initial = rows.map(row => row.item)
+    const delta = (itemId: string, delta: string) => send('item/agentMessage/delta', { itemId, delta })
+    emit('item/started', { ...answer, rawReasoning: 'private' })
+    delta(answer.id, 'a'.repeat(42))
+    emit('item/started', steer)
+    rows.push({ item: steer })
+    // Codex may restart this same item after steering. Keep its original
+    // position, without concatenating a repeated stream onto itself.
+    emit('item/started', answer)
+    for (let i = 0; i < 420; i++) delta(answer.id, 'a')
+    delta(answer.id, 'b')
+    const after = { ...answer, id: 'after', phase: 'final_answer' }
+    emit('item/started', after)
+    delta(after.id, 'Next')
+    for (const item of [{ hidden: true }, { moderation: { display: { mode: 'hide' } } }, { type: 'reasoning' }]) {
+      emit('item/started', { ...answer, id: 'blocked', ...item })
+      delta('blocked', 'private')
+    }
+    emit('item/started', { ...answer, id: 'finished' })
+    delta('finished', 'private')
+    emit('item/completed', { ...answer, id: 'finished', hidden: true })
+    send('item/agentMessage/delta', { itemId: 'after', turnId: 'another', delta: 'private' })
+    expect(await page()).toEqual([...initial, steer])
+    current.status = 'interrupted'
+    send('turn/completed', { turn: { id: current.id, status: current.status } })
+    const expected = [...initial, { ...answer, text: 'a'.repeat(420) + 'b' }, steer, { ...after, text: 'Next' }]
+    expect(await page()).toEqual(expected)
+    expect(await page({ mode: 'review' })).toEqual([])
+    turn('turn/started', 'subsequent')
+    expect(await page()).toEqual(expected)
+    rows.push({ item: { ...after, text: 'Authoritative' } })
+    expect(await page()).toEqual([...expected.slice(0, -1), rows.at(-1)?.item])
+    send('thread/reverted', {})
+    expect(await page()).toEqual([...expected.slice(0, -1), rows.at(-1)?.item])
+    current.id = 'a-different-interruption'
+    expect(await page()).toEqual([])
+    current.id = 'current'
+    current.status = 'completed'
+    expect(await page()).toEqual(rows.map(row => row.item))
+  })
+
   it('saves an offline tool image once and restores it before the next user steer even if history still shows it running', async () => {
     const { bridge, emit, page, rows } = await openTurn()
     const start = { id: 'paint', type: 'dynamicToolCall', tool: 'imagegen', namespace: 'image_gen', status: 'inProgress' }

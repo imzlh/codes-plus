@@ -66,6 +66,7 @@ import { readTurnDiffUpdate, toTurnDiffMessage, type TurnDiffUpdate } from './tu
 import { findFinalAnswerIndex, findWorkedAnswerIndex, isFinalAnswer, normalizeCommandActions, publicReasoningSummary, transcriptItemKey } from '../utils/turnActivity'
 import { formatTurnDuration, readTimestampMs } from '../utils/turnDuration'
 import { isImageGenerationTool } from '../utils/toolImageGeneration'
+import { consumeReplyReplay } from '../utils/replyReplay'
 import type { ThreadGoal, ThreadGoalDisplay, ThreadGoalEdit, ThreadGoalPatch } from '../api/threadGoal'
 import {
   GOAL_BUDGET_NOT_UPDATED_ERROR,
@@ -140,6 +141,8 @@ const COLLABORATION_MODE_STORAGE_KEY = 'codex-web-local.collaboration-mode-by-co
 const LEGACY_COLLABORATION_MODE_STORAGE_KEY = 'codex-web-local.collaboration-mode.v1'
 const LIVE_PLAN_MESSAGES_STORAGE_KEY = 'codex-web-local.live-plan-messages.v1'
 const THREAD_GOAL_BINDING_STORAGE_KEY = 'codes.threadGoalBindings.v1'
+const MANUAL_STOPS_STORAGE_KEY = 'codes.manualStops.v1'
+const MANUAL_STOPS_LIMIT = 64
 const NEW_THREAD_COLLABORATION_MODE_CONTEXT = '__new-thread__'
 const EVENT_SYNC_DEBOUNCE_MS = 220
 const EXTERNAL_TURN_READ_INTERVAL_MS = 500
@@ -164,6 +167,17 @@ type ThreadGoalBinding = {
 }
 
 type ThreadGoalTurnTiming = { startedAt: number | null; completedAt: number | null; status: string }
+
+type ManualStop = { turnId: string; accepted: boolean; interrupted: boolean }
+
+function readConfirmedStops(): Map<string, string> {
+  try {
+    const saved = JSON.parse(window.sessionStorage.getItem(MANUAL_STOPS_STORAGE_KEY) ?? '[]')
+    return new Map<string, string>(saved.slice(-MANUAL_STOPS_LIMIT))
+  } catch {
+    return new Map()
+  }
+}
 
 type TurnChanges = {
   turnId: string
@@ -1986,7 +2000,8 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
   type Compaction = { turnId: string; itemId: string; manual: boolean; startedAtMs: number; acknowledged?: boolean }
   const compactions = ref<Record<string, Compaction>>({})
   const interruptedByRestartByThreadId = ref<Record<string, string>>({})
-  const manualInterruptByThreadId = ref<Record<string, { turnId: string; accepted: boolean; interrupted: boolean }>>({})
+  const manualInterruptByThreadId = ref<Record<string, ManualStop>>({})
+  const confirmedStops = readConfirmedStops()
   let supersededRestartByThreadId: Record<string, string> = {}
   const continuingThreads = ref(new Map<string, number>())
   const isContinuingInterruptedTurn = computed(() => continuingThreads.value.has(selectedThreadId.value))
@@ -2177,6 +2192,9 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
   const earlyCommands = new Map<string, { order: number; output: string; outputDeferred: boolean }>()
   const pendingStreamDeltas = new WeakMap<Promise<void>, Set<string>>()
   const streamSnapshots = new WeakMap<UiMessage[], Map<string, string>>()
+  // null marks the first start. Only a second empty start for that same
+  // unfinished reply can introduce a replay of the text already displayed.
+  const replyReplayByTurn = new Map<string, Map<string, number | null>>()
 
   function rememberPendingStream(threadId: string, target: Pick<UiMessage, 'id' | 'turnId'>): void {
     const request = loadMessagePromiseByThreadId.get(threadId)
@@ -2960,6 +2978,24 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     resumedThreadById.value = omitKey(resumedThreadById.value, threadId)
   }
 
+  function setManualStop(threadId: string, stop?: ManualStop): void {
+    if (stop) manualInterruptByThreadId.value[threadId] = stop
+    else delete manualInterruptByThreadId.value[threadId]
+    // Remember only the IDs after both the RPC and the terminal event. A
+    // history row alone cannot distinguish our click from another writer's.
+    const turnId = stop?.accepted && stop.interrupted ? stop.turnId : undefined
+    if (confirmedStops.get(threadId) === turnId) return
+    confirmedStops.delete(threadId)
+    if (turnId) {
+      confirmedStops.set(threadId, turnId)
+      if (confirmedStops.size > MANUAL_STOPS_LIMIT) confirmedStops.delete(confirmedStops.keys().next().value!)
+    }
+    try {
+      if (confirmedStops.size) window.sessionStorage.setItem(MANUAL_STOPS_STORAGE_KEY, JSON.stringify([...confirmedStops]))
+      else window.sessionStorage.removeItem(MANUAL_STOPS_STORAGE_KEY)
+    } catch { /* Private browsing may disable storage. The live stop still works. */ }
+  }
+
   function updateActiveTurnMetadata(
     threadId: string,
     turnId: string,
@@ -2970,8 +3006,8 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     if (changes && turnId && changes.turnId !== turnId) forgetTurnChanges(threadId)
     if (turnId) supersedeInterruptedTurn(threadId)
     const interruption = manualInterruptByThreadId.value[threadId]
-    if (turnId && interruption && (turnId !== interruption.turnId || interruption.interrupted)) {
-      manualInterruptByThreadId.value = omitKey(manualInterruptByThreadId.value, threadId)
+    if (turnId && (turnId !== interruption?.turnId || interruption.interrupted)) {
+      setManualStop(threadId)
     }
     // Sparse snapshots must not erase metadata reported for this same turn.
     // A new turn never inherits its predecessor's effort or timestamp.
@@ -3009,7 +3045,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     pending.turnId = turnId
     pending.awaitingReceipt = false
     const interruption = manualInterruptByThreadId.value[threadId]
-    if (interruption?.interrupted) manualInterruptByThreadId.value = omitKey(manualInterruptByThreadId.value, threadId)
+    if (interruption?.interrupted) setManualStop(threadId)
     if (optimistic) {
       const message = optimisticUserMessagesByThreadId.value[threadId]?.find((entry) => entry.id === optimistic.id)
       if (message) message.turnId = turnId
@@ -3700,7 +3736,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
   function lockThreadForActiveWriter(threadId: string, cause: unknown, firstReadFailed = false): boolean {
     if (!threadId || threadId === NEW_THREAD_COLLABORATION_MODE_CONTEXT || !isActiveWriterError(cause)) return false
     pauseTurnChanges(threadId)
-    delete manualInterruptByThreadId.value[threadId]
+    setManualStop(threadId)
     delete compactions.value[threadId]
     const reason = cause instanceof Error ? cause.message : String(cause)
     const pending = pendingTurnRequestByThreadId.value[threadId]
@@ -4479,6 +4515,13 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     const previous = liveAgentMessagesByThreadId.value[threadId] ?? []
     const existing = previous.find((message) => sameTranscriptItem(message, nextMessage))
       ?? persistedMessagesByThreadId.value[threadId]?.find((message) => sameTranscriptItem(message, nextMessage))
+    if (started && nextMessage.turnId) {
+      const turn = turnStateKey(threadId, nextMessage.turnId)
+      const offsets = replyReplayByTurn.get(turn) ?? new Map<string, number | null>()
+      const repeated = offsets.has(nextMessage.id) && !nextMessage.text && existing?.text
+      offsets.set(nextMessage.id, repeated ? 0 : null)
+      replyReplayByTurn.set(turn, offsets)
+    }
     const messageWithContext: UiMessage = {
       ...nextMessage,
       text: started && existing?.text ? joinStreamSuffix(nextMessage.text, existing.text)
@@ -5717,6 +5760,20 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       || (item?.type === 'imageView' && item.generatedImage === true) || isImageGenerationTool(item)
   }
 
+  function interruptPendingCommands(threadId: string, turnId: string): void {
+    // Idle can move the live commands into history before turn/completed.
+    // Preserve streamed output; a late item/completed still owns the result.
+    for (const source of [liveCommandsByThreadId, persistedMessagesByThreadId]) {
+      const rows = source.value[threadId]
+      if (!rows) continue
+      const pending = (row: UiMessage) => row.turnId === turnId && row.commandExecution?.status === 'inProgress'
+      if (!rows.some(pending)) continue
+      source.value[threadId] = rows.map(row => pending(row)
+        ? { ...row, commandExecution: { ...row.commandExecution!, status: 'interrupted' } }
+        : row)
+    }
+  }
+
   function stopPendingImageGeneration(threadId: string, turnId: string, outcome: 'completed' | 'failed' | 'interrupted'): void {
     if (!turnId) return
     // A turn can finish before its image. Only that provisional interruption
@@ -6081,6 +6138,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
   function rememberCompletedItem(threadId: string, turnId: string, itemId: string): void {
     if (!threadId || !turnId || !itemId) return
     const key = turnStateKey(threadId, turnId)
+    replyReplayByTurn.get(key)?.delete(itemId)
     const ids = completedItemIdsByTurn.get(key) ?? new Set<string>()
     ids.add(itemId)
     completedItemIdsByTurn.set(key, ids)
@@ -6088,11 +6146,15 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
 
   function clearCompletedItems(threadId: string, turnId?: string): void {
     if (turnId) {
+      replyReplayByTurn.delete(turnStateKey(threadId, turnId))
       completedItemIdsByTurn.delete(turnStateKey(threadId, turnId))
       return
     }
     unconfirmedImages.delete(threadId)
     const prefix = threadId + '\u0000'
+    for (const key of replyReplayByTurn.keys()) {
+      if (key.startsWith(prefix)) replyReplayByTurn.delete(key)
+    }
     for (const key of completedItemIdsByTurn.keys()) {
       if (key.startsWith(prefix)) completedItemIdsByTurn.delete(key)
     }
@@ -6332,6 +6394,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       const turnId = readString(asRecord(notification.params)?.turnId)
       if (!turnId || compactions.value[lifecycleThreadId]?.turnId === turnId) delete compactions.value[lifecycleThreadId]
       if (notification.method === 'thread/reverted') {
+        setManualStop(lifecycleThreadId)
         setThreadTokenUsage(lifecycleThreadId, null)
         pendingThreadReplacementRefresh.add(lifecycleThreadId)
         threadProgressRevisionById.set(lifecycleThreadId, ++nextThreadProgressRevision)
@@ -6598,16 +6661,10 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     if (completedTurn) {
       const compact = compactions.value[completedTurn.threadId]
       if (compact?.turnId === completedTurn.turnId) delete compactions.value[completedTurn.threadId]
+      if (completedTurn.interrupted) interruptPendingCommands(completedTurn.threadId, completedTurn.turnId)
       const manualInterruption = manualInterruptByThreadId.value[completedTurn.threadId]
       if (manualInterruption?.turnId === completedTurn.turnId) {
-        if (completedTurn.interrupted) {
-          manualInterruptByThreadId.value = {
-            ...manualInterruptByThreadId.value,
-            [completedTurn.threadId]: { ...manualInterruption, interrupted: true },
-          }
-        } else {
-          manualInterruptByThreadId.value = omitKey(manualInterruptByThreadId.value, completedTurn.threadId)
-        }
+        setManualStop(completedTurn.threadId, completedTurn.interrupted ? { ...manualInterruption, interrupted: true } : undefined)
       }
     }
     const shouldRetryWithFallback = completedTurn && canRetryPendingTurn(completedThreadId, completedTurn.turnId, turnError)
@@ -6758,7 +6815,16 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       const existing = liveAgentMessagesByThreadId.value[liveThreadId]?.find((message) => sameTranscriptItem(message, target))
         ?? persistedMessagesByThreadId.value[liveThreadId]?.find((message) => sameTranscriptItem(message, target))
       if (!existing?.text) rememberPendingStream(liveThreadId, target)
-      const nextText = appendStreamDelta(existing?.text ?? '', liveAgentMessageDelta.delta,
+      let delta = liveAgentMessageDelta.delta
+      const offsets = replyReplayByTurn.get(turnStateKey(liveThreadId, target.turnId))
+      const offset = offsets?.get(target.id)
+      if (existing && offsets && offset != null) {
+        const replay = consumeReplyReplay(existing.text, offset, delta)
+        offsets.set(target.id, replay.offset)
+        delta = replay.delta
+        if (!delta) return
+      }
+      const nextText = appendStreamDelta(existing?.text ?? '', delta,
         existing && streamSnapshot(liveThreadId, existing))
       upsertLiveAgentMessage(liveThreadId, {
         id: liveAgentMessageDelta.messageId,
@@ -7118,6 +7184,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       for (const threadId of removedIds) pending.add(threadId)
     }
     for (const threadId of removedIds) {
+      setManualStop(threadId)
       forgetTurnChanges(threadId)
       threadSummaryLoadById.delete(threadId)
     }
@@ -7383,12 +7450,10 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     const boundaryMatches = !replace && start > 0 && Object.entries(nextIndices)
       .some(([turnId, index]) => index === start && previousIndices[turnId] === start)
     const activeId = keepActive ? activeTurnIdByThreadId.value[threadId] : page.activeTurnId
-    // A successful local stop can race a history page captured before the
-    // interrupted turn settled. Codex omits partial assistant items from that
-    // page, so keep the accepted turn's local index to preserve its confirmed
-    // user prompt and the live response until the refreshed page catches up.
-    const interruption = manualInterruptByThreadId.value[threadId]
-    const interruptedTurnId = interruption?.accepted ? interruption.turnId : ''
+    // Idle or interrupted SSE can refresh the history before the stop RPC
+    // returns. Keep the local turn while that request is pending too: a stale
+    // page may omit both the confirmed prompt and the unfinished response.
+    const interruptedTurnId = manualInterruptByThreadId.value[threadId]?.turnId
     if (!replace && interruptedTurnId && previousIndices[interruptedTurnId] !== undefined
       && nextIndices[interruptedTurnId] === undefined) {
       nextIndices[interruptedTurnId] = previousIndices[interruptedTurnId]
@@ -7716,6 +7781,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       }
       if (!inProgress) {
         clearCompletedTurnLiveState(threadId)
+        reconcileManualStop(threadId, detail, latestPageTurnId)
       }
       const cursorTurn = activeTurnId || interrupted?.turnId
       if (cursorTurn && (!keepActive || !liveTurnId || cursorTurn === liveTurnId)) {
@@ -8187,6 +8253,27 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     delete interruptedByRestartByThreadId.value[threadId]
   }
 
+  function matchesManualStop(turnId: string, detail: Awaited<ReturnType<typeof getThreadDetail>>): boolean {
+    return detail.lastInterruptedTurnId === turnId && detail.interruptedByRestartTurnId !== turnId
+      && !detail.inProgress && !detail.activeTurnId
+  }
+
+  function reconcileManualStop(threadId: string, detail: Awaited<ReturnType<typeof getThreadDetail>>, latest: string): void {
+    const turnId = confirmedStops.get(threadId)
+    if (!turnId) return
+    const current = manualInterruptByThreadId.value[threadId]
+    if (matchesManualStop(turnId, detail)) {
+      if (!current) setManualStop(threadId, { turnId, accepted: true, interrupted: true })
+      return
+    }
+    // A stale page can precede our local stop. Only discard that live stop
+    // when there is evidence of a newer turn or a separate restart recovery.
+    const indices = turnIndexByTurnIdByThreadId.value[threadId]
+    if (detail.interruptedByRestartTurnId === turnId || latest && (!current || indices[latest] > indices[turnId])) {
+      setManualStop(threadId)
+    }
+  }
+
   function matchesInterruptedTurn(threadId: string, detail: Awaited<ReturnType<typeof getThreadDetail>>): boolean {
     if (detail.lastInterruptedTurnId && detail.lastInterruptedTurnId === interruptedByRestartByThreadId.value[threadId]
       && !detail.inProgress && !detail.activeTurnId) return true
@@ -8213,10 +8300,11 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     try {
       const verify = async () => {
         const [detail, goal] = await Promise.all([getThreadDetail(threadId), refreshThreadGoal(threadId, { silent: true })])
-        const manual = manualTurnId === turnId
-        const validManual = manual && !detail.inProgress && !detail.activeTurnId
-          && (detail.runtimeStatus === 'idle' || detail.runtimeStatus === 'interrupted' || detail.runtimeStatus === 'ready')
-        return canContinue() && goal === null && (validManual || matchesInterruptedTurn(threadId, detail))
+        if (!canContinue() || goal !== null) return false
+        if (!manualTurnId) return matchesInterruptedTurn(threadId, detail)
+        if (matchesManualStop(turnId, detail)) return true
+        if (detail.inProgress || detail.activeTurnId || Object.keys(detail.turnIndexByTurnId).length) setManualStop(threadId)
+        return false
       }
       if (!await verify() || !canContinue()) return false
       if (!resumedThreadById.value[threadId]) {
@@ -8752,17 +8840,11 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
         }
         if (activeTurnIdByThreadId.value[threadId] !== turnId) return
       }
-      manualInterruptByThreadId.value = {
-        ...manualInterruptByThreadId.value,
-        [threadId]: { turnId, accepted: false, interrupted: false },
-      }
+      setManualStop(threadId, { turnId, accepted: false, interrupted: false })
       await interruptThreadTurn(threadId, turnId)
       const currentInterruption = manualInterruptByThreadId.value[threadId]
       if (currentInterruption?.turnId !== turnId) return
-      manualInterruptByThreadId.value = {
-        ...manualInterruptByThreadId.value,
-        [threadId]: { ...currentInterruption, accepted: true },
-      }
+      setManualStop(threadId, { ...currentInterruption, accepted: true })
       if (activeTurnIdByThreadId.value[threadId] !== turnId) return
       resumedThreadById.value = { ...resumedThreadById.value, [threadId]: true }
       // Codex does not persist the in-progress assistant item when a turn is
@@ -8779,7 +8861,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       queueTranscriptRefresh(threadId, turnId)
     } catch (unknownError) {
       if (manualInterruptByThreadId.value[threadId]?.turnId === turnId) {
-        manualInterruptByThreadId.value = omitKey(manualInterruptByThreadId.value, threadId)
+        setManualStop(threadId)
       }
       if (activeTurnIdByThreadId.value[threadId] !== turnId) return
       if (lockThreadForActiveWriter(threadId, unknownError)) return
@@ -8792,6 +8874,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
   }
 
   function truncateThreadHistory(threadId: string, turnId: string): void {
+    setManualStop(threadId)
     threadProgressRevisionById.set(threadId, ++nextThreadProgressRevision)
     setThreadTokenUsage(threadId, null)
     const messages = persistedMessagesByThreadId.value[threadId] ?? []
@@ -9210,6 +9293,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     for (const id of pendingIdleTurns.value.keys()) clearPendingIdle(id)
     pendingThreadReplacementRefresh.clear()
     lastSettledTurnByThreadId.clear()
+    replyReplayByTurn.clear()
     completedItemIdsByTurn.clear()
     unconfirmedImages.clear()
     earlyCommands.clear()

@@ -39,6 +39,7 @@ import { handleSkillsRoutes } from './skillsRoutes.js'
 import { TelegramThreadBridge } from './telegramThreadBridge.js'
 import { searchThreadSummaries } from './threadSearch.js'
 import { getSpawnInvocation } from '../utils/commandInvocation.js'
+import { consumeReplyReplay } from '../utils/replyReplay.js'
 import {
   activeToolDescription, CODEX_RESTART_BUSY_MESSAGE, endsContextCompaction,
   getCodeSAppServerKeeperKey, getCodeSAppServerSocketPath, supportsAppServerKeeper,
@@ -4593,6 +4594,7 @@ const THREAD_RUNTIME_CACHE_LIMIT = 32
 const CAPTURED_ITEM_LIMIT = 160
 const STREAM_EVENT_BYTES_LIMIT = 1024 * 1024
 const CAPTURED_ITEM_BYTES_LIMIT = 128 * 1024
+const INTERRUPTED_TEXT_BYTES = 64 * 1024
 const KEEPER_ACTIVE_TURN_LIMIT = 64
 const KEEPER_ACTIVE_TOOL_LIMIT = 32
 const KEEPER_TEXT_BYTES = 64 * 1024
@@ -4685,7 +4687,10 @@ type CapturedItem = {
   turnId: string
   data: Record<string, unknown>
   completed: boolean
+  replayOffset?: number | null
 }
+
+type CapturedTurn = { items: Map<string, CapturedItem>; textBytes: number }
 
 function rememberThreadValue<T>(map: Map<string, T>, key: string, value: T, limit = THREAD_RUNTIME_CACHE_LIMIT): void {
   map.delete(key)
@@ -4724,7 +4729,13 @@ export function mergeActiveToolItems(
 
   const sequence = [...captured].filter(item => item.turnId === activeTurnId)
   if (!sequence.some(item => MERGEABLE_ITEM_TYPES.has(readNonEmptyString(item.data.type)))) return result
-  const items = current.items
+  const items = mergeCapturedItems(current.items, sequence, 'activeTools')
+  if (items === current.items) return result
+  const nextTurns = [...turns.slice(0, -1), { ...current, items }]
+  return { ...page, thread: { ...thread, turns: nextTurns } }
+}
+
+function mergeCapturedItems(items: unknown[], sequence: CapturedItem[], kind: 'activeTools' | 'interruptedReplies'): unknown[] {
   const positions = new Map(items.map((item, index) => [asRecord(item)?.id, index]))
   const additions = new Map<number, unknown[]>()
   let updated: unknown[] | undefined
@@ -4735,7 +4746,9 @@ export function mergeActiveToolItems(
     const { data, completed } = sequence[i]
     const index = positions.get(data.id)
     if (index !== undefined) anchor = Math.min(anchor, index)
-    if (!MERGEABLE_ITEM_TYPES.has(readNonEmptyString(data.type))) continue
+    if (kind === 'interruptedReplies') {
+      if (index !== undefined || data.type !== 'agentMessage' || typeof data.text !== 'string' || !data.text.trim()) continue
+    } else if (!MERGEABLE_ITEM_TYPES.has(readNonEmptyString(data.type))) continue
     if (index !== undefined) {
       const snapshot = asRecord(items[index])
       if (completed && snapshot?.status === 'inProgress' && snapshot.type === data.type) {
@@ -4755,15 +4768,14 @@ export function mergeActiveToolItems(
     group.push(data)
     additions.set(anchor, group)
   }
-  if (!updated && !additions.size) return result
+  if (!updated && !additions.size) return items
   const merged: unknown[] = []
   for (let i = 0; i <= items.length; i++) {
     const group = additions.get(i)
     if (group) merged.push(...group.reverse())
     if (i < items.length) merged.push((updated ?? items)[i])
   }
-  const nextTurns = [...turns.slice(0, -1), { ...current, items: merged }]
-  return { ...page, thread: { ...thread, turns: nextTurns } }
+  return merged
 }
 
 type ExternalThreadListener = {
@@ -4804,7 +4816,8 @@ class AppServerProcess {
   private readonly lastThreadReadSnapshotByThreadId = new Map<string, unknown>()
   private readonly toolNotificationPreview = new ToolNotificationPreview()
   private readonly historyReader = new ThreadHistoryReader((method, params) => this.rpc(method, params))
-  private readonly capturedItemsByThreadId = new Map<string, Map<string, CapturedItem>>()
+  private readonly capturedItemsByThreadId = new Map<string, CapturedTurn>()
+  private readonly interruptedReplies = new Map<string, { threadId: string; sequence: CapturedItem[] }>()
   private readonly liveStateCache = new Map<string, { data: unknown; turnCount: number; sessionSize: number }>()
   private chatgptAuthRefreshPromise: Promise<ChatgptAuthTokensRefreshResponse> | null = null
 
@@ -4995,7 +5008,7 @@ class AppServerProcess {
           const turnId = keeperId(row?.turnId)
           const item = activeToolDescription(row?.item)
           if (!threadId || !turnId || !item || this.activeTurns.get(threadId) !== turnId) continue
-          const existing = this.capturedItemsByThreadId.get(threadId)?.get(String(item.id))
+          const existing = this.capturedItemsByThreadId.get(threadId)?.items.get(String(item.id))
           if (existing?.turnId === turnId) continue
           this.captureItemFromNotification({
             method: 'item/started',
@@ -5096,7 +5109,9 @@ class AppServerProcess {
     if (nThreadId) {
       this.keeperTextHandoff?.observe(nThreadId, notification.method, notification.params)
       this.captureItemFromNotification(notification, nThreadId)
-      if (notification.method === 'thread/reverted') this.clearThreadHistoryCache(nThreadId)
+      if (notification.method === 'thread/reverted' || notification.method === 'thread/deleted') {
+        this.clearThreadHistoryCache(nThreadId, notification.method === 'thread/reverted')
+      }
       if (notification.method === 'turn/started' || notification.method === 'turn/completed') {
         const turnId = readNonEmptyString(asRecord(asRecord(notification.params)?.turn)?.id)
         if (notification.method === 'turn/started') {
@@ -5105,6 +5120,7 @@ class AppServerProcess {
           this.runtimeTurns.start(nThreadId, turnId, this.upstreamProcessPid ?? this.process?.pid)
         } else {
           if (this.activeTurns.get(nThreadId) === turnId) {
+            if (asRecord(params?.turn)?.status === 'interrupted') this.rememberInterruptedReplies(nThreadId, turnId)
             this.activeTurns.delete(nThreadId)
             this.capturedItemsByThreadId.delete(nThreadId)
           }
@@ -5173,13 +5189,17 @@ class AppServerProcess {
   }
 
   async readThreadTurnPage(threadId: string, limit: number, beforeTurnId = '', mode: 'review' | 'read' | '' = ''): Promise<unknown> {
+    const generation = this.streamEventsByThreadId.get(threadId)
     const page = await this.historyReader.readPage(threadId, limit, beforeTurnId, mode === 'review')
     const recovered = await mergeSessionRuntimeOnly(page, this.runtimeTurns)
     const withSkills = await mergeSessionSkillInputsIntoThreadResult(recovered, this.runtimeTurns, {
       includeTokenUsage: !beforeTurnId && !mode,
     })
     const projected = projectHistoryToolItems(withSkills)
-    return beforeTurnId || mode === 'review' ? projected : this.withActiveToolItems(threadId, projected)
+    if (mode === 'review') return projected
+    const restored = generation === this.streamEventsByThreadId.get(threadId)
+      ? this.restoreInterruptedReplies(threadId, projected) : projected
+    return beforeTurnId ? restored : this.withActiveToolItems(threadId, restored)
   }
 
   async readThreadItems(threadId: string, turnId: string, itemIds: string[], deferImages = true): Promise<unknown> {
@@ -5217,12 +5237,17 @@ class AppServerProcess {
     this.liveStateCache.delete(threadId)
   }
 
-  clearThreadHistoryCache(threadId: string): void {
+  clearThreadHistoryCache(threadId: string, reverted = false): void {
     this.keeperTextHandoff?.forget(threadId)
     this.lastThreadReadSnapshotByThreadId.delete(threadId)
     this.historyReader.invalidate(threadId)
     this.toolNotificationPreview.clear(threadId)
     this.capturedItemsByThreadId.delete(threadId)
+    // A revert can discard a later turn without removing an earlier stop.
+    // Only restore to an interrupted ID that still exists in fresh history.
+    if (!reverted) {
+      for (const [id, entry] of this.interruptedReplies) if (entry.threadId === threadId) this.interruptedReplies.delete(id)
+    }
     this.liveStateCache.delete(threadId)
     this.streamEventsByThreadId.delete(threadId)
   }
@@ -5231,13 +5256,35 @@ class AppServerProcess {
     const params = asRecord(notification.params)
     if (!params) return
     if (endsContextCompaction(notification.method, params)) {
-      const items = this.capturedItemsByThreadId.get(threadId)
+      const items = this.capturedItemsByThreadId.get(threadId)?.items
       if (!items) return
       const turnId = params.turnId ?? params.turn_id ?? asRecord(params.turn)?.id
       for (const [id, captured] of items) {
         if (turnId && turnId !== captured.turnId) continue
         if (captured.data.type === 'contextCompaction'
           || (captured.data.type === 'imageGeneration' && notification.method !== 'thread/compacted')) items.delete(id)
+      }
+      return
+    }
+    if (notification.method === 'item/agentMessage/delta') {
+      const turn = this.capturedItemsByThreadId.get(threadId)
+      const capture = turn?.items.get(readNonEmptyString(params.itemId))
+      if (!turn || !capture || capture.turnId !== params.turnId || this.activeTurns.get(threadId) !== params.turnId || capture.data.type !== 'agentMessage'
+        || typeof capture.data.text !== 'string' || typeof params.delta !== 'string') return
+      let delta = params.delta
+      if (capture.replayOffset != null) {
+        const replay = consumeReplyReplay(capture.data.text, capture.replayOffset, delta)
+        capture.replayOffset = replay.offset
+        delta = replay.delta
+        if (!delta) return
+      }
+      const bytes = Buffer.byteLength(delta)
+      if (turn.textBytes + bytes <= INTERRUPTED_TEXT_BYTES) {
+        turn.textBytes += bytes
+        capture.data.text += delta
+      } else {
+        turn.textBytes -= Buffer.byteLength(capture.data.text)
+        delete capture.data.text
       }
       return
     }
@@ -5263,27 +5310,79 @@ class AppServerProcess {
     if (!turnId || this.activeTurns.get(threadId) !== turnId) return
 
     if (isCompleted && markerOnly) {
-      this.capturedItemsByThreadId.get(threadId)?.delete(itemId)
+      this.capturedItemsByThreadId.get(threadId)?.items.delete(itemId)
       return
     }
-    const threadItems = this.capturedItemsByThreadId.get(threadId) ?? new Map<string, CapturedItem>()
+    const turn = this.capturedItemsByThreadId.get(threadId) ?? { items: new Map<string, CapturedItem>(), textBytes: 0 }
+    const threadItems = turn.items
     const existing = threadItems.get(itemId)
     if (existing && existing.completed && !isCompleted) return
-    // Keep only the identity of messages: text and uploads belong to history.
-    const data = anchorOnly ? { type: itemType, id: itemId } : item
+    const data: Record<string, unknown> = anchorOnly ? { type: itemType, id: itemId } : item
     if (!anchorOnly && Buffer.byteLength(JSON.stringify(data)) > CAPTURED_ITEM_BYTES_LIMIT) {
       if (isCompleted) threadItems.delete(itemId)
       return
     }
-    const captured = { turnId, data, completed: isCompleted }
+    // Release the displaced text before budgeting the incoming reply.
+    const evicted = !existing && threadItems.size >= CAPTURED_ITEM_LIMIT ? threadItems.keys().next().value : undefined
+    const displaced = evicted === undefined ? existing : threadItems.get(evicted)
+    if (evicted !== undefined) threadItems.delete(evicted)
+    if (displaced?.data.type === 'agentMessage' && typeof displaced.data.text === 'string') {
+      turn.textBytes -= Buffer.byteLength(displaced.data.text)
+    }
+    const captured: CapturedItem = { turnId, data, completed: isCompleted }
+    if (itemType === 'agentMessage') {
+      const prior = existing?.data.type === 'agentMessage' ? existing.data : undefined
+      const previous = typeof prior?.text === 'string' ? prior.text : ''
+      if (!isCompleted && !hiddenTurnItem(item) && (!item.threadId || item.threadId === threadId)
+        && (!item.turnId || item.turnId === turnId)
+        && (item.phase == null || item.phase === 'commentary' || item.phase === 'partial_answer' || item.phase === 'final_answer')) {
+        const initial = typeof item.text === 'string' ? item.text : ''
+        const text = initial || previous
+        if (!initial && previous) captured.replayOffset = 0
+        const bytes = Buffer.byteLength(text)
+        if ((initial || !prior || typeof prior.text === 'string') && turn.textBytes + bytes <= INTERRUPTED_TEXT_BYTES) {
+          turn.textBytes += bytes
+          data.text = text
+        }
+        if (item.phase) data.phase = item.phase
+      }
+    }
     // Updating a Map entry preserves the position of its first item/started.
-    if (existing) threadItems.set(itemId, captured)
-    else rememberThreadValue(threadItems, itemId, captured, CAPTURED_ITEM_LIMIT)
-    rememberThreadValue(this.capturedItemsByThreadId, threadId, threadItems)
+    threadItems.set(itemId, captured)
+    rememberThreadValue(this.capturedItemsByThreadId, threadId, turn)
+  }
+
+  // Codex does not persist the unfinished assistant item. Keep a bounded
+  // in-memory copy of public text plus ID anchors, never tool bodies or inputs.
+  private rememberInterruptedReplies(threadId: string, turnId: string): void {
+    const turn = this.capturedItemsByThreadId.get(threadId)
+    if (!turn?.textBytes) return
+    const sequence = [...turn.items.values()].filter(item => item.turnId === turnId).map(item => {
+      const { type, id } = item.data
+      return type === 'agentMessage' ? item : { ...item, data: { type, id } }
+    })
+    if (sequence.some(item => typeof item.data.text === 'string' && item.data.text.trim())) {
+      rememberThreadValue(this.interruptedReplies, turnId, { threadId, sequence })
+    }
+  }
+
+  private restoreInterruptedReplies(threadId: string, result: unknown): unknown {
+    if (!this.interruptedReplies.size) return result
+    const page = asRecord(result)
+    const thread = asRecord(page?.thread)
+    if (!thread || thread.id !== threadId || !Array.isArray(thread.turns)) return result
+    const turns = thread.turns.map(value => {
+      const turn = asRecord(value)
+      if (turn?.status !== 'interrupted' || !Array.isArray(turn.items)) return value
+      const entry = this.interruptedReplies.get(readNonEmptyString(turn.id))
+      if (!entry || entry.threadId !== threadId) return value
+      return { ...turn, items: mergeCapturedItems(turn.items, entry.sequence, 'interruptedReplies') }
+    })
+    return { ...page, thread: { ...thread, turns } }
   }
 
   withActiveToolItems(threadId: string, page: unknown): unknown {
-    return mergeActiveToolItems(page, this.activeTurns.get(threadId), this.capturedItemsByThreadId.get(threadId)?.values())
+    return mergeActiveToolItems(page, this.activeTurns.get(threadId), this.capturedItemsByThreadId.get(threadId)?.items.values())
   }
 
   private async sendServerRequestReply(requestId: number, reply: ServerRequestReply): Promise<void> {
@@ -5712,6 +5811,7 @@ class AppServerProcess {
     this.lastThreadReadSnapshotByThreadId.clear()
     this.toolNotificationPreview.clear()
     this.capturedItemsByThreadId.clear()
+    this.interruptedReplies.clear()
     this.liveStateCache.clear()
     this.historyReader.invalidate()
   }
@@ -6557,7 +6657,10 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
       if (rename) appServer.noteThreadTitleMutation(readNonEmptyString(rename.threadId), readNonEmptyString(rename.name))
       if (method === 'thread/delete') {
         const threadId = readNonEmptyString(asRecord(params)?.threadId)
-        if (threadId) deferredDiffs.clear(threadId)
+        if (threadId) {
+          appServer.clearThreadHistoryCache(threadId)
+          deferredDiffs.clear(threadId)
+        }
       }
     } catch (error) {
       if (method === 'account/rateLimits/read' && isUnauthenticatedRateLimitError(error)) return null
