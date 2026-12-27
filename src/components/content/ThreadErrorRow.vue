@@ -1,28 +1,46 @@
 <template>
   <article
     class="turn-error-row"
-    :class="{ 'stream-error': live && error.willRetry, 'system-error': !live || !error.willRetry }"
+    :class="retrying ? 'stream-error' : 'system-error'"
     :data-will-retry="error.willRetry ? 'true' : 'false'"
     :data-error-kind="errorKind"
     :role="error.willRetry ? 'status' : 'alert'"
   >
     <div class="turn-error-content">
-      <p class="turn-error-summary">{{ summaryText }}</p>
-      <div v-if="error.additionalDetails" class="turn-error-details">
+      <component
+        :is="hasDetails ? 'button' : 'div'"
+        v-if="retrying"
+        class="stream-error-heading"
+        :class="{ 'turn-error-details-toggle': hasDetails }"
+        :type="hasDetails ? 'button' : undefined"
+        :aria-expanded="hasDetails ? detailsExpanded : undefined"
+        :aria-controls="hasDetails ? detailsId : undefined"
+        :onClick="hasDetails ? toggleDetails : undefined"
+      >
+        <svg class="stream-error-icon" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round">
+          <path d="M1.3 5.2a10.4 10.4 0 0 1 13.4 0M3.25 7.7a7.5 7.5 0 0 1 9.5 0M5.35 10.28a3.75 3.75 0 0 1 5.3 0" />
+          <circle cx="8" cy="12.85" r=".925" fill="currentColor" stroke="none" />
+        </svg>
+        <span class="turn-error-summary">{{ t(summary.key) }}<span v-if="summary.progress" class="tabular-nums">{{ ' ' + summary.progress }}</span></span>
+        <IconCodexChevronRight v-if="hasDetails" class="turn-error-details-chevron" />
+      </component>
+      <template v-else>
+        <p class="turn-error-summary">{{ t(summary.key) }}</p>
         <button
+          v-if="hasDetails"
           type="button"
           class="turn-error-details-toggle"
           :aria-expanded="detailsExpanded"
           :aria-controls="detailsId"
-          @click="detailsExpanded = !detailsExpanded"
+          @click="toggleDetails"
         >
           <span>{{ t('Error details') }}</span>
           <IconCodexChevronRight class="turn-error-details-chevron" />
         </button>
-        <div :id="detailsId" class="turn-error-details-content" :hidden="!detailsExpanded">
-          <p>{{ error.additionalDetails }}</p>
-        </div>
-      </div>
+      </template>
+      <ThreadDisclosure v-if="hasDetails" :id="detailsId" :expanded="detailsExpanded" class="turn-error-details">
+        <p class="turn-error-details-content">{{ error.additionalDetails }}</p>
+      </ThreadDisclosure>
       <div v-if="action && !readOnly" class="turn-error-actions">
         <button
           v-if="action === 'select-model'"
@@ -52,7 +70,8 @@ import { computed, ref, useId } from 'vue'
 import type { UiTurnError } from '../../types/codex'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import { IconCodexChevronRight } from '../icons/codex'
-import { classifyThreadError, threadErrorAction, threadErrorSummaryKey } from './threadErrorPresentation'
+import ThreadDisclosure from './ThreadDisclosure.vue'
+import { classifyThreadError, threadErrorAction, threadErrorSummary } from './threadErrorPresentation'
 
 const props = withDefaults(defineProps<{
   error: UiTurnError
@@ -69,14 +88,16 @@ const emit = defineEmits<{
 const { t } = useUiLanguage()
 const detailsId = useId()
 const detailsExpanded = ref(false)
+const hasDetails = computed(() => !!props.error.additionalDetails?.trim())
+const retrying = computed(() => props.live && props.error.willRetry)
+
+function toggleDetails() {
+  detailsExpanded.value = !detailsExpanded.value
+}
 
 const errorKind = computed(() => classifyThreadError(props.error))
 const action = computed(() => threadErrorAction(props.error, props.live, props.allowRetry))
-const summaryText = computed(() => {
-  const summary = threadErrorSummaryKey(props.error, props.live)
-  const progress = props.error.willRetry && /^Reconnecting(?:\.\.\.)?\s+(\d+\/\d+)$/u.exec(props.error.message)?.[1]
-  return progress ? t(summary) + ' ' + progress : t(summary)
-})
+const summary = computed(() => threadErrorSummary(props.error, props.live))
 </script>
 
 <style scoped>
@@ -96,8 +117,45 @@ const summaryText = computed(() => {
   overflow-wrap: anywhere;
 }
 
-.stream-error .turn-error-summary {
-  color: var(--codex-description-text, var(--codex-muted-text));
+.stream-error {
+  @apply py-0;
+}
+
+.stream-error .turn-error-content {
+  @apply gap-0;
+}
+
+.stream-error-heading {
+  @apply inline-flex min-w-0 max-w-full items-center gap-1;
+}
+
+.stream-error-icon {
+  @apply me-1 size-4 shrink-0;
+  color: var(--codex-activity-text);
+}
+
+.stream-error .turn-error-summary,
+.stream-error .turn-error-details-content {
+  @apply min-w-0;
+  font-size: var(--codex-chat-font-size, 14px);
+  line-height: calc(var(--codex-chat-font-size, 14px) + 8px);
+  color: color-mix(in srgb, var(--codex-muted-text) 80%, transparent);
+}
+
+.stream-error-heading:is(:hover, :focus-visible).turn-error-details-toggle .turn-error-summary {
+  color: var(--codex-text);
+}
+
+.stream-error-heading .turn-error-details-chevron {
+  @apply size-3 opacity-0;
+}
+
+.stream-error-heading:is(:hover, :focus-visible, [aria-expanded='true']) .turn-error-details-chevron {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .stream-error-heading .turn-error-details-chevron { opacity: 1; }
 }
 
 .system-error .turn-error-summary {
@@ -124,7 +182,7 @@ const summaryText = computed(() => {
 }
 
 .turn-error-details-chevron {
-  @apply size-3.5 shrink-0 transition-transform duration-150;
+  @apply size-3.5 shrink-0 transition-[transform,opacity] duration-150;
 }
 
 .turn-error-details-toggle[aria-expanded='true'] .turn-error-details-chevron {
@@ -132,11 +190,7 @@ const summaryText = computed(() => {
 }
 
 .turn-error-details-content {
-  @apply mt-1 max-w-full;
-}
-
-.turn-error-details-content p {
-  @apply m-0 whitespace-pre-wrap break-words;
+  @apply m-0 mt-1 max-w-full whitespace-pre-wrap break-words;
   color: var(--codex-muted-text);
   overflow-wrap: anywhere;
 }

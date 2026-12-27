@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { UiFileChange, UiMessage } from '../../types/codex'
 import { transcriptItemKey } from '../../utils/turnActivity'
 import {
+  answerTurnDiffRows,
   aggregateFileChanges,
   buildDiffViewerLines,
   buildFileChangeCopyText,
@@ -50,6 +51,21 @@ function message(options: Partial<UiMessage> = {}): UiMessage {
 }
 
 describe('thread file change utilities', () => {
+  it('projects completed answer changes as ordered transcript rows after their answer items', () => {
+    const first = { ...message({ id: 'answer-a', role: 'assistant', phase: 'final_answer', turnId: 'a' }), fileChanges: [fileChange({ path: 'a.ts', diff: '+a', addedLineCount: 1 })] }
+    const unrelated = { ...message({ id: 'note', role: 'assistant', turnId: 'a' }), messageType: 'agentMessage' }
+    const second = { ...message({ id: 'answer-b', role: 'assistant', phase: 'final_answer', turnId: 'b' }), fileChanges: [fileChange({ path: 'b.ts', diff: '+b', addedLineCount: 1 })] }
+    const firstSummary = readFileChangeMessageSummary(first)!
+    const secondSummary = readFileChangeMessageSummary(second)!
+    const rows = answerTurnDiffRows([first, unrelated, second], {
+      [transcriptItemKey(second)]: secondSummary,
+      [transcriptItemKey(first)]: firstSummary,
+    })
+    expect(rows.map(row => [row.message.id, row.summary.changes[0].path])).toEqual([
+      ['answer-a', 'a.ts'], ['answer-b', 'b.ts'],
+    ])
+  })
+
   it('detects completed file change messages and builds message summaries', () => {
     const completed = message({ fileChanges: [fileChange({ diff: '+new', addedLineCount: 1 })] })
     expect(isFileChangeMessage(completed)).toBe(true)

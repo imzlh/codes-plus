@@ -28,6 +28,21 @@ export type TurnFileChangeSummary = {
   turnId?: string
 }
 
+export type AnswerTurnDiffRow = { message: UiMessage; summary: TurnFileChangeSummary }
+
+/** Preserve assistant transcript order when projecting completed turn diffs as their own rows. */
+export function answerTurnDiffRows(
+  messages: readonly UiMessage[],
+  byAnswer: Readonly<Record<string, TurnFileChangeSummary>>,
+): AnswerTurnDiffRow[] {
+  const rows: AnswerTurnDiffRow[] = []
+  for (const message of messages) {
+    const summary = byAnswer[transcriptItemKey(message)]
+    if (summary) rows.push({ message, summary })
+  }
+  return rows
+}
+
 export type FileChangeDeltaTone = 'add' | 'remove' | 'neutral'
 
 export type FileChangeDeltaPart = {

@@ -21,6 +21,12 @@ export type ConversationEntry = {
   groups: WorkedActivityGroup[]
 }
 
+/** Reconnecting pauses the progress indicator, but the turn is still open. */
+export function liveTranscriptTurnId(live?: UiLiveOverlay | null): string | undefined {
+  if (live?.error?.willRetry) return live.error.turnId?.trim() || live.turnId?.trim()
+  return live?.errorText ? undefined : live?.turnId?.trim()
+}
+
 /** A live retry error belongs to the last visible item in its turn. Steering
  * can split that turn into several entries, so select the last matching one. */
 export function liveTurnErrorEntryIndex(entries: readonly ConversationEntry[], turnId: string): number {
@@ -128,6 +134,7 @@ export function buildConversationEntries(messages: readonly UiMessage[], live?: 
   const ordered = new Map<string, UiMessage>()
   for (const message of messages) ordered.set(transcriptItemKey(message), message)
   const source = [...ordered.values()].filter(showMessageInThread)
+  const liveTurnId = liveTranscriptTurnId(live)
   for (let start = 0; start < source.length;) {
     const key = activityTurnKey(source[start])
     let end = start + 1
@@ -138,8 +145,7 @@ export function buildConversationEntries(messages: readonly UiMessage[], live?: 
     const items = turn.filter((message) => message.messageType !== 'worked')
     // An active thread may still only have the *previous* turn in its history.
     // A missing turn ID must not make that history live or unfold older work.
-    const streaming = !!live?.turnId?.trim() && !live.errorText
-      && live.turnId.trim() === turn[0].turnId?.trim() && end === source.length
+    const streaming = !!liveTurnId && liveTurnId === turn[0].turnId?.trim() && end === source.length
     const answer = findFinalAnswerIndex(items)
     // Lack of a marker in a completed snapshot can mean cancellation. Only a
     // confirmed live final may synthesize one before turn/completed arrives.

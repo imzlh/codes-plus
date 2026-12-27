@@ -10,15 +10,16 @@ export function classifyThreadError(error: UiTurnError): ThreadErrorKind {
   return 'generic'
 }
 
-export function threadErrorSummaryKey(error: UiTurnError, live: boolean): string {
+export function threadErrorSummary(error: UiTurnError, live: boolean): { key: string; progress?: string } {
   const kind = classifyThreadError(error)
   if (live && error.willRetry) {
-    if (kind === 'server-overloaded') return 'Server is busy, reconnecting'
-    return /^Reconnecting(?:\.\.\.)?(?:\s|$)/u.test(error.message) ? 'Reconnecting' : error.message
+    const progress = /^Reconnecting(?:\.\.\.)?\s+(\d+\/\d+)$/u.exec(error.message)?.[1]
+    if (kind === 'server-overloaded') return { key: 'Server is busy, reconnecting', progress }
+    return progress ? { key: 'Reconnecting', progress } : { key: error.message }
   }
-  if (kind === 'server-overloaded') return 'Server is busy. Please try again.'
-  if (kind === 'model-unavailable') return 'This model isn’t available'
-  return error.message
+  if (kind === 'server-overloaded') return { key: 'Server is busy. Please try again.' }
+  if (kind === 'model-unavailable') return { key: 'This model isn’t available' }
+  return { key: error.message }
 }
 
 export function threadErrorAction(error: UiTurnError, live: boolean, allowRetry = true): ThreadErrorAction {

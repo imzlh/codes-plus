@@ -422,6 +422,28 @@ describe('buildConversationEntries', () => {
     expect(interrupted.every((entry) => !entry.worked)).toBe(true)
   })
 
+  it('keeps the steered work disclosures in place while a streaming answer reconnects', () => {
+    const items = [
+      userMessage('ask', 'turn-1', 'Review the change'),
+      commandMessage('read'),
+      userMessage('steer', 'turn-1', 'Check the tests too'),
+      assistantMessage('note', 'Checking tests.', { phase: 'commentary' }),
+      commandMessage('test'),
+      assistantMessage('answer', 'The change', { phase: 'final_answer', messageType: 'agentMessage.live' }),
+    ]
+    const active = buildConversationEntries(items, overlay())
+    expect(active.filter(entry => entry.worked)).toHaveLength(2)
+    const error = { turnId: 'turn-1', message: 'Reconnecting 1/5', willRetry: true }
+    const retry = overlay({ errorText: error.message, error })
+    const entries = buildConversationEntries(items, retry)
+    expect(entries).toEqual(active)
+    expect(liveTurnErrorEntryIndex(entries, error.turnId)).toBe(entries.length - 1)
+    expect(liveActivityState(entries, retry, false)).toEqual({ groupId: '', label: '' })
+
+    const failed = overlay({ errorText: 'Failed', error: { message: 'Failed', willRetry: false } })
+    expect(buildConversationEntries(items, failed).some(entry => entry.worked)).toBe(false)
+  })
+
   it('does not reopen an older Worked turn when an active overlay has no turn id', () => {
     const entries = buildConversationEntries([
       commandMessage('old-command'),

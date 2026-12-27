@@ -40,9 +40,8 @@
           </div>
         </div>
       </li>
+      <template v-for="entry in visibleEntries" :key="entryStateKey(entry)">
       <li
-        v-for="entry in visibleEntries"
-        :key="entryStateKey(entry)"
         class="conversation-item"
         :class="{
           'has-unanswered-changes': unansweredChanges(entry),
@@ -72,10 +71,6 @@
               :text-animations-enabled="isTextAnimationEnabled"
               @toggle="disclosures.toggleActivityGroup(entry, group)"
             >
-              <template v-if="groupOwnsLiveActivity(group, liveState, liveOverlay) && turnChanges.live" #progress>
-                <span class="changes-separator" aria-hidden="true">·</span>
-                <ThreadFileChangeSummary :summary="turnChanges.live" live @open-diff="openDiffViewer" />
-              </template>
               <div v-if="group.kind === 'image'" class="viewed-images">
                 <ThreadImageThumbnail
                   v-for="(src, index) in viewedImages(group.messages)"
@@ -98,10 +93,6 @@
                     :disclosure="disclosures.itemDisclosure(message)"
                     @toggle="disclosures.toggleItem(entry, group, message)"
                   >
-                    <template v-if="group.messages.length === 1 && groupOwnsLiveActivity(group, liveState, liveOverlay) && turnChanges.live" #progress>
-                      <span class="changes-separator" aria-hidden="true">·</span>
-                      <ThreadFileChangeSummary :summary="turnChanges.live" live @open-diff="openDiffViewer" />
-                    </template>
                   </ThreadCommandExecution>
                   <div
                     v-else-if="message.messageType === 'fileChange'"
@@ -128,10 +119,6 @@
                         />
                         <span v-else>{{ row.label }}</span>
                       </component>
-                      <template v-if="isLiveFileRow(group) && turnChanges.live">
-                        <span class="changes-separator" aria-hidden="true">·</span>
-                        <ThreadFileChangeSummary :summary="turnChanges.live" live @open-diff="openDiffViewer" />
-                      </template>
                     </div>
                   </div>
                   <div
@@ -157,10 +144,6 @@
                         :animate="isTextAnimationEnabled && groupOwnsLiveActivity(group, liveState, liveOverlay)"
                         @open-image="openImageModal([$event], 0)"
                       >
-                        <template v-if="turnChanges.live && groupOwnsLiveActivity(group, liveState, liveOverlay)">
-                          <span class="changes-separator" aria-hidden="true">·</span>
-                          <ThreadFileChangeSummary :summary="turnChanges.live" live @open-diff="openDiffViewer" />
-                        </template>
                       </ThreadImageGeneration>
                       <ul
                         v-if="message.images && message.images.length > 0"
@@ -259,13 +242,6 @@
                         />
                       </article>
 
-                      <ThreadFileChangeSummary
-                        v-if="turnChanges.byAnswer[transcriptItemKey(message)]"
-                        v-bind="changeCardProps(turnChanges.byAnswer[transcriptItemKey(message)])"
-                        @open-diff="openDiffViewer"
-                        @undo="undoChanges"
-                      />
-
                       <div
                         v-if="showMessageToolbar(message)"
                         class="message-toolbar"
@@ -323,36 +299,68 @@
             </ThreadActivityGroup>
           </ThreadWorkedTurn>
         </div>
-        <div v-if="unansweredChanges(entry)" class="message-row">
+      </li>
+      <li
+        v-for="row in answerChangeRows(entry)"
+        :key="'turn-diff:' + transcriptItemKey(row.message)"
+        class="conversation-item conversation-item-turn-diff"
+        data-role="system"
+        :data-message-type="'turnDiff'"
+        :data-turn-key="activityTurnKey(row.message)"
+        :data-entry-key="entryStateKey(entry) + ':turn-diff:' + row.message.id"
+      >
+        <div class="message-row">
+          <ThreadFileChangeSummary
+            v-bind="changeCardProps(row.summary)"
+            @open-diff="openDiffViewer"
+            @undo="undoChanges"
+          />
+        </div>
+      </li>
+      <li
+        v-if="unansweredChanges(entry)"
+        class="conversation-item conversation-item-turn-diff"
+        data-role="system"
+        data-message-type="turnDiff"
+        :data-turn-key="activityTurnKey(entry.groups[0].messages[0])"
+        :data-entry-key="entryStateKey(entry) + ':turn-diff'"
+      >
+        <div class="message-row">
           <ThreadFileChangeSummary :summary="unansweredChanges(entry)" :cwd="cwd" read-only @open-diff="openDiffViewer" />
         </div>
-        <div v-if="isLiveErrorEntry(entry) && liveOverlay?.error" class="message-row conversation-item-inline-error-row">
+      </li>
+      <li
+        v-if="isLiveErrorEntry(entry) && liveOverlay?.error"
+        class="conversation-item conversation-item-inline-error-row"
+        data-role="system"
+        data-message-type="stream-error"
+        :data-turn-key="activityTurnKey(entry.groups[0].messages[0])"
+        :data-entry-key="entryStateKey(entry) + ':stream-error'"
+      >
+        <div class="message-row">
           <ThreadErrorRow :error="liveOverlay.error" live />
         </div>
       </li>
+      </template>
       <li v-if="retryHistoryEdit" class="conversation-item" data-role="user">
         <div class="message-row" data-role="user">
           <slot name="history-editor" />
         </div>
       </li>
       <li
-        v-if="liveOverlay && (liveState.label || showLiveChanges || (!liveOverlay.error && liveOverlay.errorText) || (liveOverlay.error && !liveErrorOwnerEntryKey))"
+        v-if="liveOverlay && (liveState.label || (!liveOverlay.error && liveOverlay.errorText) || (liveOverlay.error && !liveErrorOwnerEntryKey))"
         class="conversation-item conversation-item-overlay"
       >
         <div class="message-row">
           <div class="message-stack">
             <article class="live-overlay-inline" aria-live="polite">
-              <p v-if="liveState.label || showLiveChanges" class="live-overlay-label">
+              <p v-if="liveState.label" class="live-overlay-label">
                 <ThinkingShimmer
                   v-if="liveState.label"
                   :message="t(liveState.label)"
                   :active="isTextAnimationEnabled"
                   :start-with-sweep="liveState.label === 'Compacting context'"
                 />
-                <template v-if="showLiveChanges">
-                  <span v-if="liveState.label" class="changes-separator" aria-hidden="true">·</span>
-                  <ThreadFileChangeSummary :summary="turnChanges.live" live @open-diff="openDiffViewer" />
-                </template>
               </p>
               <ThreadErrorRow v-if="liveOverlay.error" :error="liveOverlay.error" live />
               <div v-else-if="liveOverlay.errorText" class="live-overlay-error">
@@ -374,6 +382,22 @@
       :read-only="readOnly"
       @jump="jumpToEntry"
     />
+
+    <div
+      v-if="showLiveChangesDock"
+      class="conversation-live-changes"
+      data-in-progress-fixed-content
+      aria-live="polite"
+    >
+      <div class="message-row conversation-live-changes-row">
+        <ThreadFileChangeSummary
+          :summary="turnChanges.live"
+          :cwd="cwd"
+          live
+          @open-diff="openDiffViewer"
+        />
+      </div>
+    </div>
 
     <button
       type="button"
@@ -466,7 +490,7 @@ import ThreadAutomationPrompt from './ThreadAutomationPrompt.vue'
 import ThreadErrorRow from './ThreadErrorRow.vue'
 import ThreadWorkedTurn from './ThreadWorkedTurn.vue'
 import ThreadActivityGroup from './ThreadActivityGroup.vue'
-import { activityGroupNeedsDisclosure, buildConversationEntries, groupOwnsLiveActivity, isActivityInProgress, liveActivityState, liveTurnErrorEntryIndex } from './threadWorkedGrouping'
+import { activityGroupNeedsDisclosure, buildConversationEntries, groupOwnsLiveActivity, isActivityInProgress, liveActivityState, liveTranscriptTurnId, liveTurnErrorEntryIndex } from './threadWorkedGrouping'
 import type { ConversationEntry, WorkedActivityGroup } from './threadWorkedGrouping'
 import { useThreadDisclosures } from './threadDisclosureState'
 import { useConversationScroll } from './useConversationScroll'
@@ -496,6 +520,7 @@ import {
 import type { ListItem, MessageBlock } from './threadMarkdownBlocks'
 import { mathRenderVersion } from './threadMath'
 import {
+  answerTurnDiffRows,
   buildFileChangeCopyText as buildFileChangeCopyTextForCwd,
   CODE_LANGUAGE_ALIASES,
   fileChangeActivityRows,
@@ -897,20 +922,34 @@ function copyMessageButtonLabel(message: UiMessage): string {
 
 const turnChanges = computed(() => summarizeTurnChanges(
   props.messages,
-  props.liveOverlay?.errorText ? undefined : props.liveOverlay?.turnId,
+  liveTranscriptTurnId(props.liveOverlay),
 ))
-const showLiveChanges = computed(() => turnChanges.value.live && !liveState.value.groupId)
+const showLiveChangesDock = computed(() => Boolean(
+  turnChanges.value.live
+  && liveTranscriptTurnId(props.liveOverlay)
+  && !props.isLoading
+  && !props.writerLocked
+  && props.pendingRequests.length === 0
+  && !props.sleepCountdownVisible
+))
 
 function unansweredChanges(entry: ConversationEntry): TurnFileChangeSummary | null {
   const last = entry.groups.at(-1)?.messages.at(-1)
   return last ? turnChanges.value.byLastItem.get(transcriptItemKey(last)) ?? null : null
 }
 
+function answerChangeRows(entry: ConversationEntry): Array<{ message: UiMessage; summary: TurnFileChangeSummary }> {
+  return answerTurnDiffRows(
+    entry.groups.flatMap(group => group.messages),
+    turnChanges.value.byAnswer,
+  )
+}
+
 const undoingKey = ref('')
 const undoneKeys = ref(new Set<string>())
 const undoErrors = ref(new Map<string, string>())
 const blockUndo = computed(() => props.turnRunning || props.isLoading || props.pendingRequests.length > 0
-  || Boolean(props.liveOverlay && !props.liveOverlay.errorText))
+  || Boolean(props.liveOverlay && (!props.liveOverlay.errorText || props.liveOverlay.error?.willRetry)))
 
 function changeCardProps(summary: TurnFileChangeSummary) {
   const key = interactionStateKey('undo', summary.turnId)
@@ -1826,7 +1865,7 @@ onBeforeUnmount(() => {
 }
 
 .conversation-list {
-  @apply h-full min-h-0 list-none m-0 px-2 sm:px-6 py-0 overflow-y-auto overflow-x-visible flex flex-col gap-4;
+  @apply flex-1 min-h-0 list-none m-0 px-2 sm:px-6 py-0 overflow-y-auto overflow-x-visible flex flex-col gap-4;
   padding-top: 2px;
 }
 
@@ -1910,6 +1949,18 @@ onBeforeUnmount(() => {
 .conversation-item.has-unanswered-changes { @apply flex-col; }
 .conversation-item.has-inline-turn-error { @apply flex-col; }
 .conversation-item-inline-error-row { @apply mt-5; }
+.conversation-item-turn-diff { @apply flex-col; }
+
+/* In-progress changes are a single composer-adjacent status row. Keep it
+   outside the scroll viewport so the transcript never renders a duplicate
+   inline diff beside a tool or retry status. */
+.conversation-live-changes {
+  @apply relative z-10 shrink-0 px-2 sm:px-6;
+}
+
+.conversation-live-changes-row {
+  @apply min-h-7 items-center justify-center gap-2 pb-1;
+}
 
 .message-row {
   @apply relative w-full min-w-0 max-w-[min(48rem,100%)] mx-auto flex;
@@ -1932,6 +1983,10 @@ onBeforeUnmount(() => {
   /* The grid already leaves 12px between this pane and the composer. */
   @apply absolute bottom-3 left-1/2 z-20 inline-flex size-8 -translate-x-1/2 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 print:hidden;
   color: var(--codex-text);
+}
+
+.conversation-root:has(.conversation-live-changes) .jump-to-latest-button {
+  bottom: 3.5rem;
 }
 
 .jump-to-latest-button:disabled {
