@@ -327,10 +327,9 @@ onBeforeUnmount(() => {
 .composer-permission-trigger:disabled { @apply cursor-default opacity-60; }
 .composer-permission-load-error { color: light-dark(#b91c1c, #fda4af); }
 .composer-permission-label { @apply min-w-0 truncate; }
-.composer-permission-icon { @apply hidden size-[18px] shrink-0; }
+.composer-permission-icon { @apply block size-[18px] shrink-0; }
 @container (max-width: 32rem) {
   .composer-permission-trigger { @apply w-7 p-0; }
-  .composer-permission-icon { @apply block; }
   .composer-permission-label { @apply sr-only; }
 }
 .composer-permission-menu {
