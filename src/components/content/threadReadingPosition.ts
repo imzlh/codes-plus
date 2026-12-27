@@ -1,6 +1,7 @@
 export type ThreadReadingPosition = {
   renderStart: number
   scrollTop: number
+  nearBottom?: boolean
   entryKey?: string
   turnKey?: string
   messageKey?: string

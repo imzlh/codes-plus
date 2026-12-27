@@ -1,11 +1,13 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch, type Ref } from 'vue'
 import { captureReadingPosition, readReadingPosition, restoreReadingPosition, saveReadingPosition } from './threadReadingPosition'
+import { conversationScrollProximity, shouldFollowTranscriptChange } from './conversationScrollIntent'
 import type { ConversationEntry } from './threadWorkedGrouping'
+import { transcriptItemKey } from '../../utils/turnActivity'
 
 const WINDOW = 50
 const PAGE = 30
 const LOAD_ABOVE = 64
-const AT_BOTTOM = 2
+const AT_BOTTOM = 10
 const SHOW_JUMP = 112
 
 interface ScrollProps {
@@ -49,6 +51,7 @@ export function useConversationScroll(
   const viewKey = computed(() => props.activeThreadId
     ? JSON.stringify([!!props.readOnly && !props.writerLocked, props.activeThreadId]) : '')
   const autoFollowOutput = ref(true)
+  const nearBottomOutput = ref(true)
   const showJumpToLatestButton = ref(false)
   const isLoadingMore = ref(false)
   const historyFailed = ref(false)
@@ -72,6 +75,7 @@ export function useConversationScroll(
   function pauseFollowing(): void {
     interrupt()
     autoFollowOutput.value = false
+    nearBottomOutput.value = false
     disclosurePausedFollow = false
   }
 
@@ -84,6 +88,7 @@ export function useConversationScroll(
   function recordPosition(list: HTMLElement): void {
     lastTop = list.scrollTop
     lastGap = bottom(list) - lastTop
+    nearBottomOutput.value = conversationScrollProximity(lastGap).nearBottom
     showJumpToLatestButton.value = lastGap > SHOW_JUMP
   }
 
@@ -92,6 +97,7 @@ export function useConversationScroll(
     if (list.scrollTop !== end) list.scrollTop = end
     lastTop = list.scrollTop
     lastGap = 0
+    nearBottomOutput.value = true
     showJumpToLatestButton.value = false
   }
 
@@ -111,7 +117,7 @@ export function useConversationScroll(
     interrupt()
     disclosurePausedFollow = false
     recordPosition(list)
-    autoFollowOutput.value = lastGap <= AT_BOTTOM
+    autoFollowOutput.value = conversationScrollProximity(lastGap).pinnedToBottom
     if (upward && lastTop <= LOAD_ABOVE && !autoFollowOutput.value) void loadMoreAbove()
   }
 
@@ -120,7 +126,11 @@ export function useConversationScroll(
     if (!list || event.defaultPrevented || !delta || consumedByChild(event, list, delta)) return
     interrupt()
     if (delta < 0 && list.scrollTop <= 0 && hasMoreAbove.value) void loadMoreAbove()
-    if (delta > 0 && bottom(list) - list.scrollTop <= AT_BOTTOM) autoFollowOutput.value = true
+    if (delta > 0) {
+      const proximity = conversationScrollProximity(bottom(list) - list.scrollTop)
+      nearBottomOutput.value = proximity.nearBottom
+      if (proximity.pinnedToBottom) autoFollowOutput.value = true
+    }
   }
 
   function onConversationWheel(event: WheelEvent): void {
@@ -280,7 +290,9 @@ export function useConversationScroll(
   function remember(key: string): void {
     const list = container.value
     if (!list || !key) return
-    saveReadingPosition(key, autoFollowOutput.value ? null : captureReadingPosition(list, renderWindowStart.value))
+    const position = autoFollowOutput.value ? null : captureReadingPosition(list, renderWindowStart.value)
+    if (position) position.nearBottom = nearBottomOutput.value
+    saveReadingPosition(key, position)
   }
 
   function openThread(key: string): void {
@@ -293,6 +305,7 @@ export function useConversationScroll(
     showJumpToLatestButton.value = false
     const saved = readReadingPosition(key)
     autoFollowOutput.value = !saved
+    nearBottomOutput.value = saved ? saved.nearBottom === true : true
     const latest = Math.max(0, transcript.value.length - WINDOW)
     renderWindowStart.value = Math.min(saved?.renderStart ?? latest, latest)
     const revision = interaction
@@ -316,13 +329,33 @@ export function useConversationScroll(
     const list = container.value
     if (list) preserveFocus(list, props.activeThreadId)
     const latest = Math.max(0, rows.length - WINDOW)
+    const previousTail = previous.at(-1)?.groups.at(-1)?.messages.at(-1)
+    const nextTail = rows.at(-1)?.groups.at(-1)?.messages.at(-1)
+    const tailItemChanged = !!nextTail && (!previousTail || transcriptItemKey(previousTail) !== transcriptItemKey(nextTail))
+    let movedDuringUpdate = false
     // Reparenting focused tools to Worked can transiently shrink the list
     // before the replacement is inserted. Respect pre-existing movement,
     // but don't mistake that in-patch clamp for a user scrolling upward.
-    if (list && autoFollowOutput.value && (rows.length !== previous.length || rows.at(-1)?.id !== previous.at(-1)?.id)) {
+    if (list && (tailItemChanged || rows.length !== previous.length || rows.at(-1)?.id !== previous.at(-1)?.id)) {
+      const beforeInteraction = interaction
       onConversationScroll()
+      movedDuringUpdate = interaction !== beforeInteraction
       const revision = interaction
       if (autoFollowOutput.value) void nextTick(() => {
+        if (list === container.value && revision === interaction && autoFollowOutput.value) pinToBottom(list)
+      })
+    }
+    if (list && !autoFollowOutput.value && !movedDuringUpdate
+      && shouldFollowTranscriptChange({
+        tailItemChanged,
+        nearBottom: nearBottomOutput.value,
+        pinnedToBottom: autoFollowOutput.value,
+      })) {
+      autoFollowOutput.value = true
+      nearBottomOutput.value = true
+      disclosurePausedFollow = false
+      const revision = interaction
+      void nextTick(() => {
         if (list === container.value && revision === interaction && autoFollowOutput.value) pinToBottom(list)
       })
     }
