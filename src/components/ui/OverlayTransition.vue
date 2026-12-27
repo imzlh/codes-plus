@@ -53,7 +53,10 @@ dialog[data-overlay][data-leaving]::backdrop {
     @starting-style { scale: .98; translate: 0 4px; }
   }
   [data-overlay="detail"] {
-    @starting-style { translate: 8px 0; }
+    /* Keep the floating pane inside its minimum edge gap while it enters.
+       An 8px slide overshoots the 10px mobile inset and briefly touches the
+       viewport edge during the transition. */
+    @starting-style { translate: 4px 0; }
   }
 
   [data-overlay][data-leaving],
