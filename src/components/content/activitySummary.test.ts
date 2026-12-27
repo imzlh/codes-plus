@@ -112,6 +112,38 @@ describe('activitySummary', () => {
     expect(activitySummary([failed, running], true, 'en', t).label).toBe('Editing one.ts')
   })
 
+  it('keeps a separate turn-diff snapshot out of the work summary while counting explicit patch items', () => {
+    const turnDiff: UiMessage = {
+      id: 'turn-diff', role: 'system', text: '', messageType: 'turnDiff',
+      fileChanges: ['README.md', 'docs/tests/threads-git.md'].map(path => ({
+        path, operation: 'update', diff: '', addedLineCount: 1, removedLineCount: 1,
+      })),
+    }
+    const messages = [
+      ...Array.from({ length: 7 }, (_, i) => command('cat /app/read-' + i + '.ts')),
+      ...Array.from({ length: 15 }, (_, i) => command('rg term-' + i)),
+      ...Array.from({ length: 3 }, (_, i) => command('ls /app/dir-' + i)),
+      ...Array.from({ length: 4 }, (_, i) => command('bun run test:' + i)),
+      turnDiff,
+    ]
+    const translations: Record<string, string> = {
+      'Read {count} files': '读取了 {count} 个文件',
+      'Searched files {count} times': '搜索了 {count} 次文件',
+      'Listed files {count} times': '列出了 {count} 次文件',
+      'Ran {count} commands': '运行了 {count} 个命令',
+      'Edited {count} files': '已编辑 {count} 个文件',
+    }
+    const translate = (text: string, values?: Record<string, string | number>) =>
+      (translations[text] ?? text).replace(/\{(\w+)\}/gu, (_, key: string) => String(values?.[key]))
+
+    expect(activitySummary(messages, false, 'zh-CN', translate).label)
+      .toBe('读取了 7 个文件，搜索了 15 次文件，列出了 3 次文件，运行了 4 个命令')
+    expect(activitySummary([{
+      id: 'patch', role: 'system', text: '', messageType: 'fileChange', fileChangeStatus: 'completed',
+      fileChanges: turnDiff.fileChanges,
+    }], false, 'zh-CN', translate).label).toBe('已编辑 2 个文件')
+  })
+
   it('separates Chinese units and keeps a leading search capitalized in English', () => {
     const messages = [command('rg foo'), command('ls')]
     const translations: Record<string, string> = {
