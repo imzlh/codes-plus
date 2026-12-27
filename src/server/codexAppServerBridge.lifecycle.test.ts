@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createSseNotificationDecoder } from '../api/sseNotificationProjection'
-import { createCodexBridgeMiddleware, formatSsePerfSummary } from './codexAppServerBridge'
+import { createCodexBridgeMiddleware } from './codexAppServerBridge'
 import { RuntimeTurns } from './runtimeTurns'
 
 const keeperMode = vi.hoisted(() => ({ enabled: false }))
@@ -15,35 +15,149 @@ const watchDirectory = vi.hoisted(() => vi.fn((_directory: string, _options: unk
   Object.assign(new EventEmitter(), { close: vi.fn() })))
 const mediaDirectory = vi.hoisted(() => vi.fn(async () => {}))
 
+const perf = vi.hoisted(() => ({ enabled: false, log: vi.fn(async (_line: string) => {}) }))
+vi.mock(import('./apiPerfDiagnostics.js'), async importOriginal => {
+  const api = await importOriginal()
+  return {
+    ...api,
+    get API_PERF_LOGGING_ENABLED() { return perf.enabled || api.API_PERF_LOGGING_ENABLED },
+    logApiPerf: perf.log,
+  }
+})
+
 describe('SSE performance summary', () => {
-  it('reports aggregate wire size and only method names, never payload text', () => {
-    const summary = formatSsePerfSummary({
-      notificationFrames: 3,
-      notificationBytes: 1234,
-      wireBytes: 4567,
-      mediaEvents: 2,
-      mediaQueued: 2,
-      queueOverflows: 1,
-      closeReason: 'media_limit',
-      methods: new Map([
-        ['item/agentMessage/delta', { frames: 2, bytes: 1200 }],
-        ['item/completed', { frames: 1, bytes: 34 }],
-      ]),
-    })
-    expect(summary).toContain('[codex-api-sse]')
-    expect(summary).toContain('wireMB=0.0')
-    expect(summary).toContain('reason=media_limit')
-    expect(summary).toContain('item/agentMessage/delta:2/1200')
-    expect(summary).not.toContain('secret payload')
+  afterEach(() => {
+    perf.enabled = false
+    perf.log.mockClear()
   })
 
   it('keeps SSE summary logging disabled by default', async () => {
-    const info = vi.spyOn(console, 'info').mockImplementation(() => {})
     const bridge = createBridge()
-    await request(bridge, 'events', undefined, { deferTermination: true })
+    const timers = vi.getTimerCount()
+    await request(bridge, 'events')
+    expect(vi.getTimerCount()).toBe(timers + 1) // heartbeat only
+    vi.advanceTimersByTime(61_000)
     bridge.closeEventStreams()
-    expect(info.mock.calls.some(([value]) => String(value).includes('[codex-api-sse]'))).toBe(false)
-    info.mockRestore()
+    expect(perf.log).not.toHaveBeenCalled()
+  })
+
+  it('logs minute and final windows of encoded bytes under their original, allowlisted event types', async () => {
+    const bridge = createBridge()
+    await request(bridge, 'rpc', 'thread/loaded/list')
+    perf.enabled = true
+    const timers = vi.getTimerCount()
+    const { chunks, response } = await request(bridge, 'events?projection=1&deferDiff=1')
+    const ids = { threadId: 'private-thread', turnId: 'private-turn' }
+    const command = { type: 'commandExecution', id: 'private-command', command: 'private'.repeat(200) }
+    const emit = (method: string, item: unknown) => children[0].send({ method, params: { ...ids, item } })
+    emit('item/started', { ...command, status: 'inProgress' })
+    emit('item/completed', { ...command, status: 'completed', aggregatedOutput: '结果' })
+    sendAgentDelta('🧪')
+    sendAgentDelta('private')
+    vi.advanceTimersByTime(32)
+    expect(eventNotifications(chunks).map(event => event.method)).toEqual([
+      'codes/snapshot', 'codes/snapshotDelta', 'item/agentMessage/delta',
+    ])
+    const bytes = (index: number) => Buffer.byteLength(chunks[index])
+    const peak = Buffer.byteLength(chunks.join(''))
+    vi.advanceTimersByTime(60_000 - 32)
+    expect(perf.log).toHaveBeenCalledOnce()
+    const first = perf.log.mock.calls[0][0]
+    expect(first).toContain('windowMs=60000 reason=interval')
+    expect(first).toContain('peakSecondBytes=' + peak)
+    expect(first).toContain('ready:1/' + bytes(0))
+    expect(first).toContain('item/started.commandExecution:1/' + bytes(1))
+    expect(first).toContain('item/completed.commandExecution:1/' + bytes(2))
+    expect(first).toContain('item/agentMessage/delta:1/' + bytes(3))
+    expect(first).toContain('heartbeat:')
+    emit('item/completed', { ...command, id: 'unknown', type: 'private-type' })
+    emit('private-method', {})
+    vi.advanceTimersByTime(250)
+    bridge.closeEventStreams()
+    response.emit('close')
+    vi.advanceTimersByTime(60_000)
+    expect(vi.getTimerCount()).toBe(timers)
+    expect(perf.log).toHaveBeenCalledTimes(2)
+    const last = perf.log.mock.calls[1][0]
+    expect(last).toContain('windowMs=250 reason=server_close')
+    expect(last).toContain('item/completed.other:1/')
+    expect(last).toContain('other:1/' + bytes(chunks.length - 1))
+    expect(last).not.toContain('commandExecution')
+    expect(first + last).not.toMatch(/private|snapshot/u)
+    const total = (field: string) => [first, last].reduce((sum, line) => sum + Number(line.split(field + '=')[1].split(' ')[0]), 0)
+    expect(total('framesOut')).toBe(chunks.length)
+    expect(total('scheduledFrames')).toBe(chunks.length)
+    expect(total('applicationBytesOut')).toBe(Buffer.byteLength(chunks.join('')))
+    expect(total('scheduledBytes')).toBe(Buffer.byteLength(chunks.join('')))
+  })
+
+  it('assigns blocked writes and later queued frames to their actual write windows', async () => {
+    const bridge = createBridge()
+    await request(bridge, 'rpc', 'thread/loaded/list')
+    perf.enabled = true
+    const writeResult = vi.fn(() => true).mockReturnValueOnce(false)
+    const { chunks, response } = await request(bridge, 'events', undefined, { writeResult })
+    sendAgentDelta('字')
+    vi.advanceTimersByTime(60_001)
+    expect(chunks).toHaveLength(1)
+    const first = perf.log.mock.calls[0][0]
+    expect(first).toContain('framesOut=1 applicationBytesOut=' + Buffer.byteLength(chunks[0]))
+    expect(first).not.toContain('item/agentMessage/delta')
+    response.emit('drain')
+    response.emit('close')
+    const last = perf.log.mock.calls[1][0]
+    expect(last).toContain('framesOut=4 applicationBytesOut=' + Buffer.byteLength(chunks.slice(1).join('')))
+    expect(last).toContain('item/agentMessage/delta:1/' + Buffer.byteLength(chunks[1]))
+    expect(last).toContain('heartbeat:3/')
+    expect(last).toContain('reason=client')
+  })
+
+  it('bounds the breakdown without losing bytes, independently for connections with different projections', async () => {
+    const bridge = createBridge()
+    await request(bridge, 'rpc', 'thread/loaded/list')
+    perf.enabled = true
+    const plain = await request(bridge, 'events')
+    const projected = await request(bridge, 'events?projection=1')
+    for (const method of ['item/started', 'item/completed']) {
+      for (const type of ['agentMessage', 'reasoning', 'plan', 'commandExecution', 'fileChange', 'mcpToolCall',
+        'dynamicToolCall', 'collabAgentToolCall', 'subAgentActivity', 'webSearch']) {
+        const item = { type, id: type, text: 'private'.repeat(50) }
+        children[0].send({ method, params: { threadId: 'live', turnId: 'turn', item } })
+      }
+    }
+    plain.response.emit('close')
+    sendAgentDelta('Still connected')
+    vi.advanceTimersByTime(32)
+    bridge.closeEventStreams()
+    expect(perf.log).toHaveBeenCalledTimes(2)
+    expect(plain.chunks).toHaveLength(21)
+    expect(projected.chunks).toHaveLength(22)
+    for (const [index, { chunks }] of [plain, projected].entries()) {
+      const line = perf.log.mock.calls[index][0]
+      expect(line).not.toMatch(/private|snapshot/u)
+      const groups = line.split(' methods=')[1].split(',')
+      expect(groups).toHaveLength(17)
+      expect(groups.at(-1)).toMatch(/^remaining:/u)
+      const parts = groups.map(group => group.split(':')[1].split('/').map(Number))
+      expect(parts.reduce((sum, [frames]) => sum + frames, 0)).toBe(chunks.length)
+      expect(parts.reduce((sum, [, bytes]) => sum + bytes, 0)).toBe(Buffer.byteLength(chunks.join('')))
+    }
+  })
+
+  it('counts only admitted frames when a slow stream overflows', async () => {
+    const bridge = createBridge()
+    await request(bridge, 'rpc', 'thread/loaded/list')
+    perf.enabled = true
+    const { chunks, destroy } = await request(bridge, 'events', undefined, { writeResult: () => false })
+    sendAgentDelta('雪'.repeat(90_000))
+    sendAgentDelta('雪'.repeat(90_000))
+    expect(destroy).toHaveBeenCalledOnce()
+    expect(perf.log).toHaveBeenCalledOnce()
+    const line = perf.log.mock.calls[0][0]
+    expect(line).toContain('reason=frame_or_byte_limit')
+    expect(line).toContain('framesOut=1 applicationBytesOut=' + Buffer.byteLength(chunks[0]))
+    expect(line).toContain('queueOverflows=1')
+    expect(line).toContain('scheduledFrames=2')
   })
 })
 

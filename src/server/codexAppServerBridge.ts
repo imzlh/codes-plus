@@ -20,12 +20,14 @@ import { buildAppServerArgs } from './appServerRuntimeConfig.js'
 import { RuntimeTurns } from './runtimeTurns.js'
 import { watchExternalThreadEvents } from './externalThreadEvents.js'
 import { createSseNotificationBatch } from './sseNotificationBatch.js'
+import { createSsePerfWindow, type SseCloseReason } from './ssePerf.js'
 import { createSseSnapshotEncoder, projectBrowserNotification } from './sseNotificationProjection.js'
 import { API_PERF_LOGGING_ENABLED, logApiPerf } from './apiPerfDiagnostics.js'
 import { DeferredDiffStore } from './deferredDiffStore.js'
 import { projectDiffNotification, projectDiffPage } from './deferredDiffProjection.js'
 import { hasToolImages, projectHistoryToolItems, projectThreadToolItems, resolveToolImages, splitToolImages, ToolNotificationPreview } from './toolOutputProjection.js'
 import { ThreadHistoryReader } from './threadHistory.js'
+import { hiddenTurnItem, withoutPrivateFields } from './publicItem.js'
 import { getWorkspaceRootRealPaths } from './workspaceRoots.js'
 import {
   createCodexUpstreamIdentityHeaders,
@@ -165,26 +167,6 @@ const PROJECTLESS_THREAD_SLUG_MAX_LENGTH = 80
 const DEFAULT_API_PERF_MS_THRESHOLD = 300
 const DEFAULT_API_PERF_BODY_MB_THRESHOLD = 1
 const MB_DIVISOR = 1024 * 1024
-
-type SsePerfMethodStats = { frames: number; bytes: number }
-
-export function formatSsePerfSummary(input: {
-  notificationFrames: number
-  notificationBytes: number
-  wireBytes: number
-  mediaEvents: number
-  mediaQueued: number
-  queueOverflows: number
-  closeReason: string
-  methods: ReadonlyMap<string, SsePerfMethodStats>
-}): string {
-  const methods = [...input.methods.entries()]
-    .sort((left, right) => right[1].bytes - left[1].bytes)
-    .slice(0, 8)
-    .map(([method, stats]) => `${method}:${stats.frames}/${stats.bytes}`)
-    .join(',') || 'none'
-  return `[codex-api-sse] frames=${input.notificationFrames}, wireMB=${(input.wireBytes / MB_DIVISOR).toFixed(1)}, scheduledMB=${(input.notificationBytes / MB_DIVISOR).toFixed(1)}, media=${input.mediaEvents}, mediaQueued=${input.mediaQueued}, queueOverflows=${input.queueOverflows}, reason=${input.closeReason}, methods=${methods}`
-}
 
 type SessionRecoveredFileChange = {
   path: string
@@ -1199,27 +1181,6 @@ async function externalizeLiveMedia(event: BridgeNotification): Promise<BridgeNo
     })).value
     : await externalizeGeneratedImage(item, event.method === 'item/started')
   return next === item ? event : { ...event, params: { ...params, item: next } }
-}
-
-const PRIVATE_TURN_ITEM_TYPES = new Set([
-  'rawResponse', 'rawResponseItem', 'rawReasoning', 'raw_response', 'raw_response_item', 'raw_reasoning', 'agent_reasoning',
-])
-
-function hiddenTurnItem(item: Record<string, unknown>): boolean {
-  if (item.hidden === true || PRIVATE_TURN_ITEM_TYPES.has(readNonEmptyString(item.type))) return true
-  if (item.type !== 'agentMessage') return false
-  const display = asRecord(item.moderation)?.display ?? item.display
-  return display != null && asRecord(display)?.mode !== 'show'
-}
-
-function withoutPrivateFields(item: Record<string, unknown>): Record<string, unknown> {
-  let visible: Record<string, unknown> | undefined
-  for (const key of PRIVATE_TURN_ITEM_TYPES) {
-    if (!Object.hasOwn(item, key)) continue
-    visible ??= { ...item }
-    delete visible[key]
-  }
-  return visible ?? item
 }
 
 function publicHistoryItem(item: Record<string, unknown>, turnId: string, incremental = false): Record<string, unknown> {
@@ -6712,48 +6673,6 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
   }
 
   const middleware = async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
-    const requestStartNs = process.hrtime.bigint()
-    const rawUrl = req.url ?? ''
-    const parsedRequestUrl = rawUrl ? new URL(rawUrl, 'http://localhost') : null
-    const requestPath = parsedRequestUrl?.pathname ?? ''
-    const requestMethod = req.method ?? 'UNKNOWN'
-    const rawContentLength = Array.isArray(req.headers['content-length'])
-      ? req.headers['content-length'][0]
-      : req.headers['content-length']
-    const parsedContentLength = rawContentLength ? Number.parseInt(rawContentLength, 10) : NaN
-    let requestBodyBytes: number | null = Number.isFinite(parsedContentLength) && parsedContentLength >= 0
-      ? parsedContentLength
-      : null
-    let responseBodyBytes = 0
-    const originalWrite = res.write.bind(res)
-    const originalEnd = res.end.bind(res)
-    res.write = ((chunk: unknown, encoding?: unknown, cb?: unknown) => {
-      const resolvedEncoding = typeof encoding === 'string' ? encoding as BufferEncoding : undefined
-      responseBodyBytes += getChunkByteLength(chunk, resolvedEncoding)
-      return originalWrite(chunk as never, encoding as never, cb as never)
-    }) as typeof res.write
-    res.end = ((chunk?: unknown, encoding?: unknown, cb?: unknown) => {
-      const resolvedEncoding = typeof encoding === 'string' ? encoding as BufferEncoding : undefined
-      responseBodyBytes += getChunkByteLength(chunk, resolvedEncoding)
-      return originalEnd(chunk as never, encoding as never, cb as never)
-    }) as typeof res.end
-    let didLog = false
-    const logApiRequestDuration = () => {
-      if (!API_PERF_LOGGING_ENABLED || didLog || !requestPath.startsWith('/codex-api/')) return
-      const durationMs = Number((process.hrtime.bigint() - requestStartNs) / 1_000_000n)
-      const requestBytes = requestBodyBytes ?? 0
-      const bodyMbValue = (requestBytes + responseBodyBytes) / MB_DIVISOR
-      const shouldLog = durationMs > API_PERF_MS_THRESHOLD || bodyMbValue > API_PERF_BODY_MB_THRESHOLD
-      if (!shouldLog) return
-      didLog = true
-      const safeMethod = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].includes(requestMethod)
-        ? requestMethod
-        : 'OTHER'
-      void logApiPerf(`[codex-api-perf] api method=${safeMethod} status=${res.statusCode} durationMs=${durationMs} bodyMB=${bodyMbValue.toFixed(1)}`)
-    }
-    res.once('finish', logApiRequestDuration)
-    res.once('close', logApiRequestDuration)
-
     try {
       if (!req.url) {
         next()
@@ -6772,30 +6691,19 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         res.setHeader('Cache-Control', 'no-cache, no-transform')
         res.setHeader('Connection', 'keep-alive')
         res.setHeader('X-Accel-Buffering', 'no')
-        const pending: { frame: string; bytes: number }[] = []
+        const pending: { frame: string; bytes: number; method?: string }[] = []
         let pendingBytes = 0
         let blocked = false
         let readyDrained = false
         let closed = false
-        const ssePerf = API_PERF_LOGGING_ENABLED ? {
-          notificationFrames: 0,
-          notificationBytes: 0,
-          mediaEvents: 0,
-          mediaQueued: 0,
-          queueOverflows: 0,
-          closeReason: 'client',
-          methods: new Map<string, SsePerfMethodStats>(),
-        } : null
-        let ssePerfLogged = false
-        const logSsePerf = (): void => {
-          if (!ssePerf || ssePerfLogged) return
-          ssePerfLogged = true
-          void logApiPerf(formatSsePerfSummary({ ...ssePerf, wireBytes: responseBodyBytes }))
-        }
+        const ssePerf = API_PERF_LOGGING_ENABLED ? createSsePerfWindow(logApiPerf) : null
+        let closeReason: SseCloseReason = 'client'
 
-        function writeFrame(frame: string): void {
+        function writeFrame(frame: string, method: string | undefined, bytes: number): void {
           // Backpressure still accepts this frame. Queue only subsequent frames.
-          if (res.write(frame) !== false || closed) return
+          const writable = res.write(frame)
+          if (ssePerf && method) ssePerf.write(method, bytes)
+          if (writable !== false || closed) return
           blocked = true
           res.once('drain', flushSse)
         }
@@ -6810,37 +6718,26 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
           while (!blocked && pending.length > 0) {
             const entry = pending.shift()!
             pendingBytes -= entry.bytes
-            writeFrame(entry.frame)
+            writeFrame(entry.frame, entry.method, entry.bytes)
           }
         }
 
-        function writeSse(frame: string): void {
+        function writeSse(frame: string, method: string | undefined): void {
           if (closed || res.writableEnded || res.destroyed) return
-          if (readyDrained && !blocked) {
-            writeFrame(frame)
-            return
-          }
-          const bytes = Buffer.byteLength(frame)
-          if (pending.length >= SSE_PENDING_FRAME_LIMIT || pendingBytes + bytes > SSE_PENDING_BYTES_LIMIT) {
-            if (ssePerf) { ssePerf.queueOverflows++; ssePerf.closeReason = 'frame_or_byte_limit' }
+          const queued = !readyDrained || blocked
+          const bytes = queued || ssePerf ? Buffer.byteLength(frame) : 0
+          if (queued && (pending.length >= SSE_PENDING_FRAME_LIMIT || pendingBytes + bytes > SSE_PENDING_BYTES_LIMIT)) {
             endStream('frame_or_byte_limit')
             return
           }
-          pending.push({ frame, bytes })
+          ssePerf?.schedule(bytes)
+          if (!queued) return writeFrame(frame, method, bytes)
+          pending.push({ frame, bytes, method })
           pendingBytes += bytes
         }
         const batch = createSseNotificationBatch((notification) => {
           const frame = `data: ${JSON.stringify(notification)}\n\n`
-          if (ssePerf) {
-            const bytes = Buffer.byteLength(frame)
-            ssePerf.notificationFrames++
-            ssePerf.notificationBytes += bytes
-            const current = ssePerf.methods.get(notification.method) ?? { frames: 0, bytes: 0 }
-            current.frames++
-            current.bytes += bytes
-            ssePerf.methods.set(notification.method, current)
-          }
-          writeSse(frame)
+          writeSse(frame, ssePerf?.method(notification))
         })
         const encode = url.searchParams.get('projection') === '1' ? createSseSnapshotEncoder() : null
         const deferDiff = url.searchParams.get('deferDiff') === '1'
@@ -6851,7 +6748,9 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         let waitingMedia = 0
         function deliver(event: BridgeNotification): void {
           const projected = encode ? encode(event) : event
-          if (projected) batch.enqueue(projected)
+          if (!projected) return
+          if (projected !== event) ssePerf?.noteSnapshot(projected, event)
+          batch.enqueue(projected)
         }
         async function flushMedia(): Promise<void> {
           while (waiting.length) {
@@ -6876,13 +6775,8 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
           const bytes = media ? 0 : Buffer.byteLength(JSON.stringify(event))
           if (waiting.length >= SSE_PENDING_FRAME_LIMIT || waitingBytes + bytes > SSE_PENDING_BYTES_LIMIT
             || (media && waitingMedia >= SSE_PENDING_MEDIA_LIMIT)) {
-            if (ssePerf) {
-              ssePerf.queueOverflows++
-              ssePerf.closeReason = media && waitingMedia >= SSE_PENDING_MEDIA_LIMIT ? 'media_limit' : 'frame_or_byte_limit'
-            }
-            return endStream(ssePerf?.closeReason ?? 'frame_or_byte_limit')
+            return endStream(media && waitingMedia >= SSE_PENDING_MEDIA_LIMIT ? 'media_limit' : 'frame_or_byte_limit')
           }
-          if (ssePerf && media) ssePerf.mediaEvents++
           if (media) {
             let pendingImage = mediaProjections.get(event)
             if (!pendingImage) {
@@ -6890,7 +6784,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
               mediaProjections.set(event, pendingImage)
             }
             waitingMedia++
-            if (ssePerf) ssePerf.mediaQueued++
+            ssePerf?.queueMedia()
             waiting.push({ event: pendingImage, bytes })
           } else {
             waitingBytes += bytes
@@ -6900,13 +6794,13 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         })
         const heartbeat = setInterval(() => {
           batch.flush()
-          writeSse('event: heartbeat\ndata: {}\n\n')
+          writeSse('event: heartbeat\ndata: {}\n\n', 'heartbeat')
         }, 20000)
         heartbeat.unref()
         function close(): void {
           if (closed) return
           closed = true
-          logSsePerf()
+          ssePerf?.close(closeReason)
           pending.length = 0
           waiting.length = 0
           pendingBytes = 0
@@ -6920,9 +6814,9 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
           unsubscribe()
           stopExternalThreadEventsIfUnused()
         }
-        function endStream(reason = 'server_close'): void {
+        function endStream(reason: SseCloseReason = 'server_close'): void {
           if (closed) return
-          if (ssePerf) ssePerf.closeReason = reason
+          closeReason = reason
           if (readyDrained && !blocked) batch.flush()
           close()
           try {
@@ -6957,10 +6851,52 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
           if (closed) return
           if (liveCount) pending.unshift(...pending.splice(liveCount))
         }
-        writeFrame(`event: ready\ndata: ${JSON.stringify({ ok: true, runtimeId })}\n\n`)
+        const ready = `event: ready\ndata: ${JSON.stringify({ ok: true, runtimeId })}\n\n`
+        const readyBytes = ssePerf ? Buffer.byteLength(ready) : 0
+        ssePerf?.schedule(readyBytes)
+        writeFrame(ready, 'ready', readyBytes)
         if (closed) return
         if (!blocked) flushSse()
         return
+      }
+
+      const requestMethod = req.method ?? 'UNKNOWN'
+      let requestBodyBytes = 0
+      if (API_PERF_LOGGING_ENABLED && url.pathname.startsWith('/codex-api/')) {
+        const requestStartNs = process.hrtime.bigint()
+        const rawContentLength = Array.isArray(req.headers['content-length'])
+          ? req.headers['content-length'][0]
+          : req.headers['content-length']
+        const parsedContentLength = rawContentLength ? Number.parseInt(rawContentLength, 10) : NaN
+        requestBodyBytes = Number.isFinite(parsedContentLength) && parsedContentLength >= 0 ? parsedContentLength : 0
+        let responseBodyBytes = 0
+        const originalWrite = res.write.bind(res)
+        const originalEnd = res.end.bind(res)
+        res.write = ((chunk: unknown, encoding?: unknown, cb?: unknown) => {
+          const resolvedEncoding = typeof encoding === 'string' ? encoding as BufferEncoding : undefined
+          responseBodyBytes += getChunkByteLength(chunk, resolvedEncoding)
+          return originalWrite(chunk as never, encoding as never, cb as never)
+        }) as typeof res.write
+        res.end = ((chunk?: unknown, encoding?: unknown, cb?: unknown) => {
+          const resolvedEncoding = typeof encoding === 'string' ? encoding as BufferEncoding : undefined
+          responseBodyBytes += getChunkByteLength(chunk, resolvedEncoding)
+          return originalEnd(chunk as never, encoding as never, cb as never)
+        }) as typeof res.end
+        let didLog = false
+        const logApiRequestDuration = () => {
+          if (didLog) return
+          const durationMs = Number((process.hrtime.bigint() - requestStartNs) / 1_000_000n)
+          const bodyMbValue = (requestBodyBytes + responseBodyBytes) / MB_DIVISOR
+          const shouldLog = durationMs > API_PERF_MS_THRESHOLD || bodyMbValue > API_PERF_BODY_MB_THRESHOLD
+          if (!shouldLog) return
+          didLog = true
+          const safeMethod = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].includes(requestMethod)
+            ? requestMethod
+            : 'OTHER'
+          void logApiPerf(`[codex-api-perf] api method=${safeMethod} status=${res.statusCode} durationMs=${durationMs} bodyMB=${bodyMbValue.toFixed(1)}`)
+        }
+        res.once('finish', logApiRequestDuration)
+        res.once('close', logApiRequestDuration)
       }
 
       if (await handleAccountRoutes(req, res, url, { appServer, emitNotification: emitBridgeNotification })) {
