@@ -31,13 +31,11 @@
           </g>
         </svg>
         <component :is="icons[summary.icon]" v-else class="activity-icon" />
-        <ThinkingShimmer
+        <ActivityLabelTransition
           v-if="live"
-          variant="activity"
-          start-with-sweep
           :message="summary.label"
-          :active="textAnimationsEnabled"
           class="activity-group-label"
+          :text-animations-enabled="textAnimationsEnabled"
         />
         <span v-else class="activity-group-label">{{ summary.label }}</span>
         <IconCodexChevronRight class="activity-chevron" />
@@ -64,7 +62,7 @@ import {
   IconCodexTerminal,
 } from '../icons/codex'
 import { activitySummary } from './activitySummary'
-import ThinkingShimmer from './ThinkingShimmer.vue'
+import ActivityLabelTransition from './ActivityLabelTransition.vue'
 import ThreadDisclosure from './ThreadDisclosure.vue'
 
 const props = withDefaults(defineProps<{

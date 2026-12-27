@@ -10,13 +10,11 @@
         @click="$emit('toggle')"
       >
         <component :is="icon" class="command-execution-icon" />
-        <ThinkingShimmer
+        <ActivityLabelTransition
           v-if="live"
-          variant="activity"
-          start-with-sweep
           :message="label"
-          :active="textAnimationsEnabled"
           class="command-execution-label"
+          :text-animations-enabled="textAnimationsEnabled"
         />
         <span v-else class="command-execution-label">{{ label }}</span>
         <span v-if="failure" class="command-execution-status">{{ failure }}</span>
@@ -40,7 +38,7 @@ import type { UiMessage } from '../../types/codex'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import { IconCodexChevronRight, IconCodexFolder, IconCodexNotebook, IconCodexSearch, IconCodexTerminal } from '../icons/codex'
 import ThreadToolOutput from './ThreadToolOutput.vue'
-import ThinkingShimmer from './ThinkingShimmer.vue'
+import ActivityLabelTransition from './ActivityLabelTransition.vue'
 import ThreadDisclosure from './ThreadDisclosure.vue'
 import type { ItemDisclosure } from './threadDisclosureState'
 import { activitySummary, displayCommand } from './activitySummary'
