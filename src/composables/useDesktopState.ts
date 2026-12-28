@@ -184,6 +184,13 @@ type ManualStop = { turnId: string; accepted: boolean; interrupted: boolean }
 
 type GoalAutoRetryConfig = { enabled?: boolean; maxAttempts?: number; maxRetries?: number }
 
+type GoalAutoRetryStartOutcome = {
+  requestId: string
+  promise: Promise<boolean>
+  resolve: (started: boolean) => void
+  reject: (cause: unknown) => void
+}
+
 function readConfirmedStops(): Map<string, string> {
   try {
     const saved = JSON.parse(window.sessionStorage.getItem(MANUAL_STOPS_STORAGE_KEY) ?? '[]')
@@ -2065,6 +2072,7 @@ export function useDesktopState(options: {
   const goalContinuationResumeInFlight = new Set<string>()
   const goalResumeByThreadId = new Map<string, Promise<void>>()
   const goalAutoRetryByThreadId = new Map<string, GoalAutoRetryState>()
+  const goalAutoRetryStartOutcomeByThreadId = new Map<string, GoalAutoRetryStartOutcome>()
   let nextThreadGoalRevision = 0
   type FileAttachment = { label: string; path: string; fsPath: string }
   type TurnRunConfig = {
@@ -2108,6 +2116,7 @@ export function useDesktopState(options: {
     permissionOverrides?: ThreadPermissionOverrides
     fallbackRetried: boolean
     continuation?: boolean
+    goalRun?: boolean
   }
   type GoalAutoRetryState = {
     requestId: string
@@ -2117,6 +2126,8 @@ export function useDesktopState(options: {
     epoch: number
     selection: number
     timer: ReturnType<typeof setTimeout> | null
+    startInFlight: boolean
+    cancelAfterStart: boolean
   }
   const queuedMessagesByThreadId = ref<Record<string, QueuedMessage[]>>({})
   const queueErrors = ref(new Map<string, string>())
@@ -2908,7 +2919,9 @@ export function useDesktopState(options: {
 
   function setSelectedThreadId(nextThreadId: string): void {
     if (selectedThreadId.value === nextThreadId) return
-    cancelGoalAutoRetry(selectedThreadId.value)
+    if (!goalAutoRetryByThreadId.get(selectedThreadId.value)?.startInFlight) {
+      cancelGoalAutoRetry(selectedThreadId.value)
+    }
     realtimeBatch.flush()
     pauseTurnChanges(selectedThreadId.value)
     pauseTurnChanges(agentThreadId.value)
@@ -3038,6 +3051,33 @@ export function useDesktopState(options: {
     }
   }
 
+  function waitForGoalAutoRetryStart(threadId: string, requestId: string): Promise<boolean> {
+    const existing = goalAutoRetryStartOutcomeByThreadId.get(threadId)
+    if (existing?.requestId === requestId) return existing.promise
+    let resolve!: (started: boolean) => void
+    let reject!: (cause: unknown) => void
+    const promise = new Promise<boolean>((resolvePromise, rejectPromise) => {
+      resolve = resolvePromise
+      reject = rejectPromise
+    })
+    goalAutoRetryStartOutcomeByThreadId.set(threadId, { requestId, promise, resolve, reject })
+    return promise
+  }
+
+  function settleGoalAutoRetryStart(threadId: string, requestId: string, started: boolean): void {
+    const outcome = goalAutoRetryStartOutcomeByThreadId.get(threadId)
+    if (outcome?.requestId !== requestId) return
+    goalAutoRetryStartOutcomeByThreadId.delete(threadId)
+    outcome.resolve(started)
+  }
+
+  function failGoalAutoRetryStart(threadId: string, requestId: string, cause: unknown): void {
+    const outcome = goalAutoRetryStartOutcomeByThreadId.get(threadId)
+    if (outcome?.requestId !== requestId) return
+    goalAutoRetryStartOutcomeByThreadId.delete(threadId)
+    outcome.reject(cause)
+  }
+
   function readGoalAutoRetryConfig(): { enabled: boolean; maxAttempts: number } {
     let enabled = options.goalAutoRetryEnabled
     let maxAttempts = options.goalAutoRetryMaxAttempts ?? options.goalAutoRetryMaxRetries
@@ -3062,6 +3102,27 @@ export function useDesktopState(options: {
       ? Math.min(GOAL_AUTO_RETRY_MAX_ATTEMPTS, Math.max(GOAL_AUTO_RETRY_MIN_ATTEMPTS, Math.round(maxAttempts!)))
       : GOAL_AUTO_RETRY_DEFAULT_MAX_ATTEMPTS
     return { enabled: enabled === true, maxAttempts: normalizedMaxAttempts }
+  }
+
+  function goalAutoRetryDelayMs(failure: UiTurnError | null, retryIndex: number): number {
+    const backoffMs = Math.min(60_000, 750 * (2 ** retryIndex))
+    const diagnostic = failure ? failure.message + '\n' + (failure.additionalDetails ?? '') : ''
+    const retryAfter = diagnostic.match(/^\s*retry-after\s*:\s*(.*?)\s*$/imu)?.[1]?.trim()
+    if (!retryAfter) return backoffMs
+
+    const seconds = Number(retryAfter)
+    let retryAfterMs: number | null = Number.isFinite(seconds) && seconds >= 0
+      ? seconds * 1000
+      : null
+    if (retryAfterMs === null) {
+      const retryAtMs = Date.parse(retryAfter)
+      if (Number.isFinite(retryAtMs)) retryAfterMs = Math.max(0, retryAtMs - Date.now())
+    }
+    if (retryAfterMs === null) return backoffMs
+
+    // setTimeout clamps larger values; use its largest safe delay and never
+    // retry earlier than an upstream Retry-After instruction.
+    return Math.min(2_147_000_000, Math.max(backoffMs, retryAfterMs))
   }
 
   function isGoalAutoRetryableError(failure: UiTurnError | null): boolean {
@@ -3119,17 +3180,32 @@ export function useDesktopState(options: {
     return rows.some((message) => message.turnId === turnId && isFinalAnswer(message) && message.text.trim().length > 0)
   }
 
-  function cancelGoalAutoRetry(threadId: string, clearPending = true): void {
+  function cancelGoalAutoRetry(
+    threadId: string,
+    clearPending = true,
+    preserveAcceptedPrompt = false,
+    acceptedTurnId = '',
+  ): void {
     const state = goalAutoRetryByThreadId.get(threadId)
     if (state?.timer !== null && state?.timer !== undefined) clearTimeout(state.timer)
+    const pending = state ? pendingTurnRequestByThreadId.value[threadId] : undefined
+    const accepted = !!acceptedTurnId && (pending?.turnId === acceptedTurnId
+      || activeTurnIdByThreadId.value[threadId] === acceptedTurnId)
+    if (state?.startInFlight && !accepted) {
+      state.cancelAfterStart = true
+      return
+    }
     goalAutoRetryByThreadId.delete(threadId)
+    if (state) settleGoalAutoRetryStart(threadId, state.requestId, accepted)
     if (clearPending && state) {
-      const pending = pendingTurnRequestByThreadId.value[threadId]
       if (pending?.requestId === state.requestId
         && (state.failedTurnId ? pending.retryOfTurnId === state.failedTurnId : true)) {
         clearPendingTurnRequest(threadId, state.requestId)
       }
-      if (!state.failedTurnId) removeOptimisticUserMessage(threadId, state.requestId)
+      const acceptedTurnId = pending?.turnId || activeTurnIdByThreadId.value[threadId]
+      if (!state.failedTurnId && !preserveAcceptedPrompt && !acceptedTurnId) {
+        removeOptimisticUserMessage(threadId, state.requestId)
+      }
     }
   }
 
@@ -3140,12 +3216,18 @@ export function useDesktopState(options: {
     allowMissingTurnId = false,
   ): PendingTurnRequest | null {
     const goal = threadGoalById.value[threadId]
-    if (goal?.status !== 'active' || localGoalStatus(goal) === 'stopped' || writerLocks.value[threadId]
+    const pending = pendingTurnRequestByThreadId.value[threadId]
+    if (!pending || pending.continuation || !pending.requestId) return null
+    const hasActiveGoal = goal?.status === 'active' && localGoalStatus(goal) !== 'stopped'
+    if ((!hasActiveGoal && !pending.goalRun) || writerLocks.value[threadId]
       || pendingServerRequestsByThreadId.value[threadId]?.length || (!turnId && !allowMissingTurnId) || turnId.endsWith(':unknown')
       || !isGoalAutoRetryableError(failure) || hasGoalAutoRetryFinalAnswer(threadId, turnId)) return null
-    const pending = pendingTurnRequestByThreadId.value[threadId]
-    if (!pending || pending.continuation || !pending.requestId
-      || pending.turnId && pending.turnId !== turnId && !pending.awaitingReceipt) return null
+    const retryState = goalAutoRetryByThreadId.get(threadId)
+    const isCurrentRetryTurn = retryState?.requestId === pending.requestId
+      && !!retryState.failedTurnId
+      && pending.retryOfTurnId === retryState.failedTurnId
+      && pending.turnId === turnId
+    if (pending.turnId && pending.turnId !== turnId && !pending.awaitingReceipt && !isCurrentRetryTurn) return null
     return pending
   }
 
@@ -3165,11 +3247,20 @@ export function useDesktopState(options: {
     if (existing && existing.requestId !== pending.requestId) {
       if (existing.timer !== null) clearTimeout(existing.timer)
       goalAutoRetryByThreadId.delete(threadId)
+      settleGoalAutoRetryStart(threadId, existing.requestId, false)
     }
     const current = goalAutoRetryByThreadId.get(threadId)
-    if (current?.requestId === pending.requestId && current.failedTurnId === turnId) return true
+    // A terminal turn ID makes duplicate SSE/RPC error notifications idempotent.
+    // Empty IDs are pre-receipt start failures: each failed start must consume
+    // one attempt and schedule the next backoff instead of matching the prior
+    // pre-ID retry state forever.
+    if (turnId && current?.requestId === pending.requestId && current.failedTurnId === turnId) return true
     const retries = current?.retries ?? 0
     if (retries >= config.maxAttempts) {
+      if (!turnId) {
+        failGoalAutoRetryStart(threadId, pending.requestId,
+          new Error(failure?.message || 'Automatic Goal retry attempts were exhausted.'))
+      }
       cancelGoalAutoRetry(threadId)
       return false
     }
@@ -3178,9 +3269,10 @@ export function useDesktopState(options: {
       requestId: pending.requestId, failedTurnId: turnId,
       pending: { ...pending, awaitingReceipt: false, retryOfTurnId: turnId || undefined }, retries: retries + 1,
       epoch: runtimeStateEpoch, selection: continuationRevision, timer: null,
+      startInFlight: false, cancelAfterStart: false,
     }
     setPendingTurnRequest(threadId, state.pending)
-    const delay = Math.min(60_000, 750 * (2 ** retries))
+    const delay = goalAutoRetryDelayMs(failure, retries)
     state.timer = setTimeout(() => {
       state.timer = null
       void runGoalAutoRetry(threadId, state)
@@ -3192,6 +3284,8 @@ export function useDesktopState(options: {
   function scheduleGoalAutoRetryAfterStartFailure(threadId: string, cause: unknown): boolean {
     const failure = startFailureForGoalAutoRetry(cause)
     if (!failure) {
+      const state = goalAutoRetryByThreadId.get(threadId)
+      if (state) failGoalAutoRetryStart(threadId, state.requestId, cause)
       cancelGoalAutoRetry(threadId)
       return false
     }
@@ -3203,12 +3297,15 @@ export function useDesktopState(options: {
     const config = readGoalAutoRetryConfig()
     const goal = threadGoalById.value[threadId]
     const pending = pendingTurnRequestByThreadId.value[threadId] ?? state.pending
+    const goalRun = pending?.goalRun === true
+    const activeGoal = goal?.status === 'active'
     const ownsRetry = () => goalAutoRetryByThreadId.get(threadId) === state
-      && runtimeStateEpoch === state.epoch && continuationRevision === state.selection
-      && threadGoalById.value[threadId]?.status === 'active'
+      && runtimeStateEpoch === state.epoch && (state.startInFlight || continuationRevision === state.selection)
+      && (threadGoalById.value[threadId]?.status === 'active' || state.pending.goalRun === true || state.startInFlight)
       && (pendingTurnRequestByThreadId.value[threadId]?.requestId ?? state.pending.requestId) === state.requestId
-    if (!config.enabled || state.retries > config.maxAttempts || !goal || goal.status !== 'active'
-      || localGoalStatus(goal) === 'stopped' || !pending || !ownsRetry() || writerLocks.value[threadId]
+    if (!config.enabled || state.retries > config.maxAttempts || (!activeGoal && !goalRun)
+      || (activeGoal && goal?.status === 'active' && localGoalStatus(goal) === 'stopped')
+      || !pending || !ownsRetry() || writerLocks.value[threadId]
       || pendingServerRequestsByThreadId.value[threadId]?.length || activeTurnIdByThreadId.value[threadId]) {
       cancelGoalAutoRetry(threadId)
       return
@@ -3242,12 +3339,46 @@ export function useDesktopState(options: {
       setTurnActivityForThread(threadId, { label: 'Thinking', details: [], replaceDetails: true })
       setThreadInProgress(threadId, true, { optimistic: true })
       const optimistic = optimisticUserMessagesByThreadId.value[threadId]?.find((message) => message.id === state.requestId) ?? null
+      state.startInFlight = true
       const startedTurnId = await startPendingTurn(threadId, retryRequest)
-      if (!ownsRetry()) return
+      const ownsReceipt = ownsRetry()
+      state.startInFlight = false
+      if (!ownsReceipt) {
+        if (goalAutoRetryByThreadId.get(threadId) === state) cancelGoalAutoRetry(threadId)
+        else settleGoalAutoRetryStart(threadId, state.requestId, false)
+        return
+      }
       recordSubmittedTurn(threadId, startedTurnId, retryRequest, optimistic)
       resumedThreadById.value = { ...resumedThreadById.value, [threadId]: true }
+      if (state.cancelAfterStart) cancelGoalAutoRetry(threadId, true, true, startedTurnId)
+      else settleGoalAutoRetryStart(threadId, state.requestId, true)
     } catch (cause) {
-      if (!ownsRetry()) return
+      const ownsFailure = ownsRetry()
+      state.startInFlight = false
+      if (!ownsFailure) {
+        if (goalAutoRetryByThreadId.get(threadId) === state) cancelGoalAutoRetry(threadId)
+        else settleGoalAutoRetryStart(threadId, state.requestId, false)
+        return
+      }
+      const observedTurnId = activeTurnIdByThreadId.value[threadId]
+      const observedPending = pendingTurnRequestByThreadId.value[threadId]
+      if (observedPending?.requestId === state.requestId && observedTurnId
+        && !observedTurnId.endsWith(':unknown') && isThreadRunning(threadRuntimeById.value[threadId])) {
+        const optimistic = optimisticUserMessagesByThreadId.value[threadId]
+          ?.find((message) => message.id === state.requestId) ?? null
+        // SSE may confirm a started turn before the corresponding RPC rejects.
+        // Treat that as an accepted attempt so a late 429/503 cannot duplicate it.
+        recordSubmittedTurn(threadId, observedTurnId, observedPending, optimistic)
+        if (state.cancelAfterStart) cancelGoalAutoRetry(threadId, true, true, observedTurnId)
+        else settleGoalAutoRetryStart(threadId, state.requestId, true)
+        return
+      }
+      if (state.cancelAfterStart) {
+        cancelGoalAutoRetry(threadId)
+        return
+      }
+      if (scheduleGoalAutoRetryAfterStartFailure(threadId, cause)) return
+      failGoalAutoRetryStart(threadId, state.requestId, cause)
       cancelGoalAutoRetry(threadId)
       clearPendingTurnRequest(threadId, state.requestId)
       removeOptimisticUserMessage(threadId, state.requestId)
@@ -7194,8 +7325,15 @@ export function useDesktopState(options: {
         setTurnIndexForThread(startedTurn.threadId, startedTurn.turnId, inferNextTurnIndex(startedTurn.threadId))
       }
       const pending = pendingTurnRequestByThreadId.value[startedTurn.threadId]
+      const goalRetry = goalAutoRetryByThreadId.get(startedTurn.threadId)
+      const isScheduledGoalRetryStart = !!goalRetry && !!pending
+        && goalRetry.requestId === pending.requestId
+        && !!goalRetry.failedTurnId
+        && pending.retryOfTurnId === goalRetry.failedTurnId
+        && startedTurn.turnId !== goalRetry.failedTurnId
       if ((pending?.turnId && pending.turnId !== startedTurn.turnId)
-        || (pending?.retryOfTurnId && !pending.awaitingReceipt && !pending.turnId && pending.retryOfTurnId !== startedTurn.turnId)) {
+        || (pending?.retryOfTurnId && !pending.awaitingReceipt && !pending.turnId
+          && pending.retryOfTurnId !== startedTurn.turnId && !isScheduledGoalRetryStart)) {
         clearPendingTurnRequest(startedTurn.threadId, pending.requestId)
       }
       const submittedEffort = pending && (!pending.turnId || pending.turnId === startedTurn.turnId)
@@ -7294,7 +7432,7 @@ export function useDesktopState(options: {
         && lastSettledTurnByThreadId.get(completedTurn.threadId) === completedTurn.turnId) return
       if (activeId && activeId !== completedTurn.turnId && !completedTurn.turnId.endsWith(':unknown')) return
       const turnId = completedTurn.turnId.endsWith(':unknown') ? activeId : completedTurn.turnId
-      if (!turnError) cancelGoalAutoRetry(completedTurn.threadId)
+      if (!turnError) cancelGoalAutoRetry(completedTurn.threadId, true, true, turnId)
       shouldRetryWithGoal = Boolean(turnError && scheduleGoalAutoRetry(completedTurn.threadId, turnId, turnError))
       // A retry may finish before the send receipt or while disconnected.
       // Receipt time is not evidence that a replay finished after the fault.
@@ -9553,7 +9691,7 @@ export function useDesktopState(options: {
     }
 
     try {
-      await startTurnForThread(
+      const started = await startTurnForThread(
         targetThreadId,
         nextText,
         imageUrls,
@@ -9563,6 +9701,7 @@ export function useDesktopState(options: {
         continuation,
         imageFiles,
       )
+      if (!started) return false
     } catch (unknownError) {
       if (continuation && epoch !== runtimeStateEpoch) return false
       handleTurnStartFailure(targetThreadId, unknownError, previousStatus)
@@ -9651,14 +9790,17 @@ export function useDesktopState(options: {
       setTurnErrorForThread(threadId, null)
       setThreadInProgress(threadId, true, { optimistic: true })
       const objective = options.goalObjective?.trim()
-      const startTurnPromise = startTurnForThread(threadId, nextText, imageUrls, skills, fileAttachments, runConfig)
-        .then(() => {
-          // The first turn belongs to this thread even if saving its goal fails.
-          void requestThreadTitleGeneration(threadId, nextText, targetCwd || null)
-        })
+      const startTurnPromise = startTurnForThread(
+        threadId, nextText, imageUrls, skills, fileAttachments, runConfig, false, undefined, Boolean(objective),
+      ).then((started) => {
+        // The first turn belongs to this thread even if saving its goal fails.
+        if (started) void requestThreadTitleGeneration(threadId, nextText, targetCwd || null)
+        return started
+      })
       if (options.awaitTurnStart === true || objective) {
         try {
-          await startTurnPromise
+          const started = await startTurnPromise
+          if (!started) return ''
           if (objective) {
             const pending = pendingTurnRequestByThreadId.value[threadId]
             setThreadGoalBinding(threadId, createGoalBinding(threadId, objective, pending?.turnId || activeTurnIdByThreadId.value[threadId] || null, false))
@@ -9697,7 +9839,8 @@ export function useDesktopState(options: {
     runConfig: TurnRunConfig,
     continuation = false,
     imageFiles?: HistoryImageFile[],
-  ): Promise<void> {
+    goalRun = false,
+  ): Promise<boolean> {
     let { modelId, reasoningEffort } = runConfig
     if (findModelOption(modelId)?.isSelectable === false) {
       throw new Error(MODEL_SELECTION_REQUIRED_MESSAGE)
@@ -9729,6 +9872,7 @@ export function useDesktopState(options: {
       permissionOverrides: runConfig.permissionOverrides,
       fallbackRetried: false,
       continuation,
+      ...(goalRun ? { goalRun: true } : {}),
     }
     const epoch = runtimeStateEpoch
     setPendingTurnRequest(threadId, pending)
@@ -9777,7 +9921,7 @@ export function useDesktopState(options: {
         }
       }
 
-      if (epoch !== runtimeStateEpoch) return
+      if (epoch !== runtimeStateEpoch) return false
       recordSubmittedTurn(threadId, startedTurnId, pending, optimisticUserMessage)
 
       resumedThreadById.value = {
@@ -9793,17 +9937,18 @@ export function useDesktopState(options: {
         const optimistic = optimisticUserMessagesByThreadId.value[threadId]
           ?.find((message) => message.id === pending.requestId) ?? null
         recordSubmittedTurn(threadId, observedTurnId, observedPending, optimistic)
-        return
+        return true
       }
       if (!continuation && pendingTurnRequestByThreadId.value[threadId]?.requestId === pending.requestId
-        && threadGoalById.value[threadId]?.status === 'active'
+        && (pending.goalRun === true || threadGoalById.value[threadId]?.status === 'active')
         && scheduleGoalAutoRetryAfterStartFailure(threadId, unknownError)) {
-        return
+        return waitForGoalAutoRetryStart(threadId, pending.requestId)
       }
       clearPendingTurnRequest(threadId, pending.requestId)
       if (!continuation || epoch === runtimeStateEpoch) removeOptimisticUserMessage(threadId, optimisticUserMessage.id)
       throw unknownError
     }
+    return true
   }
 
   function acknowledgeQueueAdds(threadId: string, queue: QueuedMessage[]): void {
@@ -10579,6 +10724,7 @@ export function useDesktopState(options: {
     selectedThreadTokenUsage,
     isSelectedThreadInterruptPending,
     selectedThreadServerRequests,
+    getThreadPendingRequests,
     selectedLiveOverlay,
     agentTranscript,
     inspectAgent,

@@ -26,8 +26,14 @@
         v-if="!isSidebarCollapsed"
         class="desktop-resize-handle"
         type="button"
-        aria-label="Resize sidebar"
+        :aria-label="t('Resize sidebar')"
+        :aria-description="t('Use arrow keys to resize the sidebar. Home and End set the limits; Enter resets the width.')"
+        aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Home End Enter"
+        :aria-valuemin="MIN_SIDEBAR_WIDTH"
+        :aria-valuemax="MAX_SIDEBAR_WIDTH"
+        :aria-valuenow="sidebarWidth"
         @mousedown="onResizeHandleMouseDown"
+        @keydown="onResizeHandleKeyDown"
       />
     </template>
 
@@ -41,6 +47,13 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { useMobile } from '../../composables/useMobile'
 import { t } from '../../composables/useUiLanguage'
+import {
+  DEFAULT_SIDEBAR_WIDTH,
+  MAX_SIDEBAR_WIDTH,
+  MIN_SIDEBAR_WIDTH,
+  clampSidebarWidth,
+  resizeSidebarWidthForKey,
+} from './sidebarResizeController'
 
 const props = withDefaults(
   defineProps<{
@@ -100,13 +113,6 @@ function onDrawerTab(event: KeyboardEvent): void {
 }
 
 const SIDEBAR_WIDTH_KEY = 'codex-web-local.sidebar-width.v1'
-const MIN_SIDEBAR_WIDTH = 240
-const MAX_SIDEBAR_WIDTH = 520
-const DEFAULT_SIDEBAR_WIDTH = 266
-
-function clampSidebarWidth(value: number): number {
-  return Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, value))
-}
 
 function loadSidebarWidth(): number {
   if (typeof window === 'undefined') return DEFAULT_SIDEBAR_WIDTH
@@ -155,6 +161,15 @@ function onResizeHandleMouseDown(event: MouseEvent): void {
 
   window.addEventListener('mousemove', onMouseMove)
   window.addEventListener('mouseup', onMouseUp)
+}
+
+function onResizeHandleKeyDown(event: KeyboardEvent): void {
+  const nextWidth = resizeSidebarWidthForKey(sidebarWidth.value, event)
+  if (nextWidth == null) return
+  event.preventDefault()
+  event.stopPropagation()
+  sidebarWidth.value = nextWidth
+  saveSidebarWidth(nextWidth)
 }
 </script>
 

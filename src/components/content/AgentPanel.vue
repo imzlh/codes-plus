@@ -33,7 +33,7 @@
         :parent-thread-id="transcript.parentThreadId"
         :cwd="transcript.context?.cwd || cwd"
         :live-overlay="transcript.liveOverlay"
-        :pending-requests="[]"
+        :pending-requests="pendingRequests"
         :is-loading="false"
         :read-only="true"
         :has-more-persisted-above="transcript.hasMore"
@@ -42,7 +42,18 @@
         :text-animations-enabled="textAnimationsEnabled"
         @select-thread="emit('select', $event)"
       />
-      <p v-else-if="!transcript.failed" class="agent-notice" role="status">
+      <ThreadPendingRequestPanel
+        v-if="pendingRequests.length"
+        class="agent-pending-request"
+        :request="pendingRequests.at(-1) ?? null"
+        :request-count="pendingRequests.length"
+        @respond-server-request="emit('respondServerRequest', $event)"
+      />
+      <p
+        v-if="!transcript.failed && !transcript.messages.length && !transcript.liveOverlay && !pendingRequests.length"
+        class="agent-notice"
+        role="status"
+      >
         {{ transcript.loaded ? t('No subagent activity yet.') : t('Loading messages...') }}
       </p>
     </template>
@@ -76,7 +87,7 @@
 import { computed, ref, watch } from 'vue'
 import type { useDesktopState } from '../../composables/useDesktopState'
 import { useUiLanguage } from '../../composables/useUiLanguage'
-import type { UiMessage } from '../../types/codex'
+import type { UiMessage, UiServerRequest, UiServerRequestReply } from '../../types/codex'
 import {
   IconCodexArrowLeft, IconCodexChat, IconCodexCheckCircle, IconCodexChevronRight, IconCodexClock,
   IconCodexPause, IconCodexQuestionMarkCircle, IconCodexRegenerate, IconCodexStop, IconCodexX, IconCodexXCircle,
@@ -85,6 +96,7 @@ import FloatingDetailDialog from './FloatingDetailDialog.vue'
 import { reasoningEffortLabel } from './modelMenuOptions'
 import { subagentPanelRows } from './subagentStatus'
 import ThreadConversation from './ThreadConversation.vue'
+import ThreadPendingRequestPanel from './ThreadPendingRequestPanel.vue'
 import ThreadToolCallAvatar from './ThreadToolCallAvatar.vue'
 
 const props = defineProps<{
@@ -92,10 +104,16 @@ const props = defineProps<{
   parentMessages: UiMessage[]
   cwd: string
   transcript: ReturnType<typeof useDesktopState>['agentTranscript']['value']
+  pendingRequests: UiServerRequest[]
   loadEarlierMessages: (threadId: string) => Promise<void>
   textAnimationsEnabled: boolean
 }>()
-const emit = defineEmits<{ select: [id: string]; close: []; retry: [] }>()
+const emit = defineEmits<{
+  select: [id: string]
+  close: []
+  retry: []
+  respondServerRequest: [payload: UiServerRequestReply]
+}>()
 const { t } = useUiLanguage()
 const closeButton = ref<HTMLButtonElement | null>(null)
 watch([() => props.transcript.id, () => props.transcript.failed], () => {
@@ -154,5 +172,7 @@ const modelLabel = computed(() => {
 .agent-list-row :deep(.agent-avatar), .agent-panel-heading :deep(.agent-avatar) { @apply size-5 basis-5; }
 .agent-list-copy { @apply flex min-w-0 flex-1 flex-col gap-0.5; }
 .agent-list-copy span { @apply truncate text-xs; }
+.agent-transcript { @apply min-h-0 flex-1; }
 .agent-transcript :deep(.conversation-list) { @apply overscroll-contain px-4 py-5; }
+.agent-pending-request { @apply shrink-0; }
 </style>

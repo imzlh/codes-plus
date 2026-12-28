@@ -291,7 +291,7 @@
             <label class="sidebar-settings-row sidebar-settings-row--select">
               <span class="sidebar-settings-label">
                 {{ t('Maximum retry attempts') }}
-                <small>{{ t('Number of automatic retries for a recoverable error, from 0 to 10.') }}</small>
+                <small>{{ t('Maximum automatic retries for the same Goal request before the AI final answer. Set to 0 to disable retries.') }}</small>
               </span>
               <input
                 class="sidebar-settings-number-input"

@@ -560,10 +560,12 @@
             :parent-messages="filteredMessages"
             :cwd="composerCwd"
             :transcript="agentTranscript"
+            :pending-requests="agentPendingRequests"
             :text-animations-enabled="textAnimationsEnabled"
             :load-earlier-messages="loadOlderMessages"
             @select="openAgentPanel"
             @retry="inspectAgent(agentTranscript.id)"
+            @respond-server-request="onRespondAgentServerRequest"
             @close="closeAgentPanel"
           />
         </OverlayTransition>
@@ -779,6 +781,7 @@ const {
   selectedPersistentTurnStatus,
   selectedThreadTokenUsage,
   selectedThreadServerRequests,
+  getThreadPendingRequests,
   selectedLiveOverlay,
   agentTranscript,
   inspectAgent,
@@ -1046,6 +1049,9 @@ const routeThreadId = computed(() => {
 const unavailableThreadId = ref('')
 const isAgentPanelOpen = computed(() => Boolean(routeThreadId.value)
   && routeThreadId.value === selectedThreadId.value && route.query.agent !== undefined)
+const agentPendingRequests = computed(() => agentTranscript.value.id
+  ? getThreadPendingRequests(agentTranscript.value.id)
+  : [])
 watch(() => isAgentPanelOpen.value && typeof route.query.agent === 'string' ? route.query.agent.trim() : '', (id) => {
   void inspectAgent(id)
 }, { immediate: true })
@@ -1747,10 +1753,14 @@ function onRequestProjectGitStatus(projectName: string): void {
   void loadGitRepoStatus(getProjectCwd(projectName))
 }
 
-function onRespondServerRequest(payload: UiServerRequestReply): void {
-  const threadId = selectedThreadId.value
-  if (!threadId || isHomeRoute.value || selectedThreadWriterLocked.value) return
+function onRespondServerRequest(payload: UiServerRequestReply, sourceThreadId = selectedThreadId.value): void {
+  const threadId = sourceThreadId.trim()
+  if (!threadId || isHomeRoute.value || (threadId === selectedThreadId.value && selectedThreadWriterLocked.value)) return
   void handleServerRequestResponse(payload, threadId)
+}
+
+function onRespondAgentServerRequest(payload: UiServerRequestReply): void {
+  onRespondServerRequest(payload, agentTranscript.value.id)
 }
 
 async function handleServerRequestResponse(

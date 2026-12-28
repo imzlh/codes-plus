@@ -12,6 +12,8 @@ import {
   DARK_MODE_KEY,
   DICTATION_ENABLED_KEY,
   DICTATION_LANGUAGE_KEY,
+  GOAL_AUTO_RETRY_ENABLED_KEY,
+  GOAL_AUTO_RETRY_MAX_ATTEMPTS_KEY,
   IN_PROGRESS_SEND_MODE_KEY,
   SEND_WITH_ENTER_KEY,
 } from './appConfig'
@@ -22,11 +24,16 @@ import {
   loadDarkModePref,
   loadDictationEnabledPref,
   loadDictationLanguagePref,
+  loadGoalAutoRetryEnabledPref,
+  loadGoalAutoRetryMaxAttemptsPref,
   loadInProgressSendModePref,
   loadSendWithEnterPref,
+  normalizeGoalAutoRetryMaxAttempts,
   normalizeToWhisperLanguage,
   saveDictationEnabledPref,
   saveCodeBlockScrollbarsPref,
+  saveGoalAutoRetryEnabledPref,
+  saveGoalAutoRetryMaxAttemptsPref,
   saveSendWithEnterPref,
 } from './preferences'
 import { buildExportFileName, buildThreadMarkdown } from './threadExport'
@@ -96,6 +103,8 @@ describe('preferences', () => {
     expect(loadCodeBlockScrollbarsPref()).toBe(true)
     expect(loadDictationEnabledPref()).toBe(false)
     expect(loadDictationLanguagePref()).toBe('auto')
+    expect(loadGoalAutoRetryEnabledPref()).toBe(false)
+    expect(loadGoalAutoRetryMaxAttemptsPref()).toBe(3)
   })
 
   it('normalizes stored preference values', () => {
@@ -107,6 +116,8 @@ describe('preferences', () => {
       [CODE_BLOCK_SCROLLBARS_ENABLED_KEY]: '0',
       [DICTATION_ENABLED_KEY]: '1',
       [DICTATION_LANGUAGE_KEY]: 'zh-CN',
+      [GOAL_AUTO_RETRY_ENABLED_KEY]: '1',
+      [GOAL_AUTO_RETRY_MAX_ATTEMPTS_KEY]: '7',
     })
 
     expect(loadSendWithEnterPref()).toBe(false)
@@ -116,6 +127,8 @@ describe('preferences', () => {
     expect(loadCodeBlockScrollbarsPref()).toBe(false)
     expect(loadDictationEnabledPref()).toBe(true)
     expect(loadDictationLanguagePref()).toBe('zh')
+    expect(loadGoalAutoRetryEnabledPref()).toBe(true)
+    expect(loadGoalAutoRetryMaxAttemptsPref()).toBe(7)
   })
 
   it('persists booleans as compact string flags', () => {
@@ -128,6 +141,18 @@ describe('preferences', () => {
     expect(localStorage.getItem(SEND_WITH_ENTER_KEY)).toBe('0')
     expect(localStorage.getItem(DICTATION_ENABLED_KEY)).toBe('0')
     expect(localStorage.getItem(CODE_BLOCK_SCROLLBARS_ENABLED_KEY)).toBe('0')
+  })
+
+  it('persists and clamps Goal auto retry settings', () => {
+    const localStorage = stubWindow()
+
+    saveGoalAutoRetryEnabledPref(true)
+    saveGoalAutoRetryMaxAttemptsPref(99)
+
+    expect(localStorage.getItem(GOAL_AUTO_RETRY_ENABLED_KEY)).toBe('1')
+    expect(localStorage.getItem(GOAL_AUTO_RETRY_MAX_ATTEMPTS_KEY)).toBe('10')
+    expect(normalizeGoalAutoRetryMaxAttempts(-4)).toBe(0)
+    expect(normalizeGoalAutoRetryMaxAttempts(Number.NaN)).toBe(3)
   })
 
   it('normalizes Whisper language tags', () => {
