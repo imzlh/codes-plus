@@ -51,7 +51,11 @@ const state = computed(() => {
   // The list can still report the previous turn's systemError after a new turn starts.
   if (runtimeStatus === 'working' || (!runtimeStatus && inProgress)) return 'working'
   if (props.thread.systemError || runtimeStatus === 'error') return 'error'
-  if (runtimeStatus === 'ready') return runtimeStatus
+  // The app-server uses both `ready` and `idle` for a settled thread. `idle`
+  // is the normal value for a loaded conversation after its turn completes;
+  // keep the same completed checkmark for both states instead of dropping the
+  // marker and making a finished conversation look like it has no status.
+  if (runtimeStatus === 'ready' || runtimeStatus === 'idle') return 'ready'
   return unread ? 'unread' : null
 })
 const label = computed(() => {

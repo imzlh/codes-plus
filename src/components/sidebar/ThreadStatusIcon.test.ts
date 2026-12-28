@@ -39,8 +39,8 @@ describe('ThreadStatusIcon', () => {
     expect(html).not.toMatch(/>Error</u)
   })
 
-  it('retains a visible Ready check without text or a working spinner', async () => {
-    const html = await render({ runtimeStatus: 'ready' })
+  it.each(['ready', 'idle'] as const)('retains a visible Ready check for a settled %s thread without text or a working spinner', async runtimeStatus => {
+    const html = await render({ runtimeStatus })
     expect(html).toContain('data-state="ready"')
     expect(html).toContain('data-tooltip="Ready"')
     expect(html).toContain('aria-label="Ready"')
