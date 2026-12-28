@@ -8,6 +8,11 @@ import {
   DICTATION_LANGUAGE_KEY,
   IN_PROGRESS_SEND_MODE_KEY,
   LAST_CHAT_KEY,
+  GOAL_AUTO_RETRY_DEFAULT_MAX_ATTEMPTS,
+  GOAL_AUTO_RETRY_ENABLED_KEY,
+  GOAL_AUTO_RETRY_MAX_ATTEMPTS,
+  GOAL_AUTO_RETRY_MAX_ATTEMPTS_KEY,
+  GOAL_AUTO_RETRY_MIN_ATTEMPTS,
   SEND_WITH_ENTER_KEY,
   SIDEBAR_COLLAPSED_STORAGE_KEY,
   TEXT_ANIMATIONS_ENABLED_KEY,
@@ -25,6 +30,29 @@ export function loadBoolPref(key: string, fallback: boolean): boolean {
 export function saveBoolPref(key: string, value: boolean): void {
   if (typeof window === 'undefined') return
   window.localStorage.setItem(key, value ? '1' : '0')
+}
+
+export function loadGoalAutoRetryEnabledPref(): boolean {
+  return loadBoolPref(GOAL_AUTO_RETRY_ENABLED_KEY, false)
+}
+
+export function saveGoalAutoRetryEnabledPref(value: boolean): void {
+  saveBoolPref(GOAL_AUTO_RETRY_ENABLED_KEY, value)
+}
+
+export function normalizeGoalAutoRetryMaxAttempts(value: number): number {
+  if (!Number.isFinite(value)) return GOAL_AUTO_RETRY_DEFAULT_MAX_ATTEMPTS
+  return Math.min(GOAL_AUTO_RETRY_MAX_ATTEMPTS, Math.max(GOAL_AUTO_RETRY_MIN_ATTEMPTS, Math.round(value)))
+}
+
+export function loadGoalAutoRetryMaxAttemptsPref(): number {
+  if (typeof window === 'undefined') return GOAL_AUTO_RETRY_DEFAULT_MAX_ATTEMPTS
+  const raw = window.localStorage.getItem(GOAL_AUTO_RETRY_MAX_ATTEMPTS_KEY)
+  return normalizeGoalAutoRetryMaxAttempts(raw === null ? GOAL_AUTO_RETRY_DEFAULT_MAX_ATTEMPTS : Number(raw))
+}
+
+export function saveGoalAutoRetryMaxAttemptsPref(value: number): void {
+  saveStringPref(GOAL_AUTO_RETRY_MAX_ATTEMPTS_KEY, String(normalizeGoalAutoRetryMaxAttempts(value)))
 }
 
 function saveStringPref(key: string, value: string): void {

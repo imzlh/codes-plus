@@ -6290,9 +6290,9 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-function installRealtimeWindow() {
+function installRealtimeWindow(initialStorage: Record<string, string> = {}) {
   vi.useFakeTimers()
-  installTestWindow()
+  installTestWindow(initialStorage)
   vi.stubGlobal('window', { ...window, setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout })
   let notify!: (event: { method: string; params: object }) => void
   const stop = vi.fn()
@@ -10960,5 +10960,96 @@ describe('active writer lock', () => {
     expect(state.selectedThreadWriterLocked.value).toBe(true)
     expect(state.selectedThreadInProgress.value).toBe(true)
     expect(state.selectedLiveOverlay.value?.activityLabel).toBe('Reviewing changes')
+  })
+})
+
+describe('goal automatic retry', () => {
+  const idle = {
+    model: 'gpt-5.4', reasoningEffort: 'medium', messages: [], runtimeStatus: 'idle', inProgress: false,
+    activeTurnId: '', activeTurnReasoningEffort: '', activeTurnStartedAtMs: null, activeTurnReasoningSummary: '',
+    hasMoreOlder: false, turnIndexByTurnId: {},
+  }
+
+  function openGoal(options: Parameters<typeof useDesktopState>[0] = {}) {
+    const { emit } = installRealtimeWindow()
+    const threadId = 'goal-auto-retry'
+    const goal = goalSnapshot(threadId, 'Keep working')
+    const state = useDesktopState({ goalAutoRetryEnabled: true, goalAutoRetryMaxAttempts: 2, ...options })
+    state.primeSelectedThread(threadId)
+    state.startRealtimeSync()
+    emit('thread/goal/updated', { threadId, goal })
+    gatewayMocks.resumeThread.mockResolvedValue(idle)
+    gatewayMocks.startThreadTurn.mockResolvedValueOnce('goal-turn-1')
+    return { state, emit, threadId, goal }
+  }
+
+  it('replays a recoverable Goal failure after backoff without adding a second optimistic prompt', async () => {
+    const { state, emit, threadId } = openGoal()
+    await state.sendMessageToThread(threadId, 'Continue')
+    emit('turn/completed', { threadId, turn: { id: 'goal-turn-1', status: 'failed', error: { message: 'Capacity reached', codexErrorInfo: 'serverOverloaded' } } })
+    await vi.advanceTimersByTimeAsync(220)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(1)
+    expect(state.messages.value.filter((message) => message.role === 'user')).toHaveLength(1)
+
+    gatewayMocks.startThreadTurn.mockResolvedValueOnce('goal-turn-2')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(2)
+    expect(state.messages.value.filter((message) => message.role === 'user')).toHaveLength(1)
+    expect(gatewayMocks.startThreadTurn.mock.calls[0]?.[1]).toBe('Continue')
+    expect(gatewayMocks.startThreadTurn.mock.calls[1]?.[1]).toBe('Continue')
+    state.stopRealtimeSync()
+  })
+
+  it('honors the retry bound and ignores nonrecoverable or non-Goal failures', async () => {
+    const { state, emit, threadId } = openGoal({ goalAutoRetryMaxAttempts: 1 })
+    await state.sendMessageToThread(threadId, 'Continue')
+    emit('turn/completed', { threadId, turn: { id: 'goal-turn-1', status: 'failed', error: { message: 'Bad request', codexErrorInfo: 'other' } } })
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(1)
+
+    const { emit: emitOther } = installRealtimeWindow()
+    const noGoal = useDesktopState({ goalAutoRetryEnabled: true, goalAutoRetryMaxAttempts: 2 })
+    const otherThread = 'ordinary-chat'
+    noGoal.primeSelectedThread(otherThread)
+    noGoal.startRealtimeSync()
+    gatewayMocks.resumeThread.mockResolvedValue(idle)
+    gatewayMocks.startThreadTurn.mockResolvedValueOnce('ordinary-turn')
+    await noGoal.sendMessageToThread(otherThread, 'Continue')
+    emitOther('turn/completed', { threadId: otherThread, turn: { id: 'ordinary-turn', status: 'failed', error: { message: 'Capacity reached', codexErrorInfo: 'serverOverloaded' } } })
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(2)
+    noGoal.stopRealtimeSync()
+    state.stopRealtimeSync()
+  })
+
+  it('reads the enabled flag and attempt bound from localStorage at retry time', async () => {
+    const { emit } = installRealtimeWindow({
+      'codes.goal-auto-retry-enabled': '1',
+      'codes.goal-auto-retry-max-attempts': '1',
+    })
+    const threadId = 'goal-auto-retry-storage'
+    const state = useDesktopState()
+    state.primeSelectedThread(threadId)
+    state.startRealtimeSync()
+    emit('thread/goal/updated', { threadId, goal: goalSnapshot(threadId, 'Keep working') })
+    gatewayMocks.resumeThread.mockResolvedValue(idle)
+    gatewayMocks.startThreadTurn.mockResolvedValueOnce('storage-turn-1')
+    await state.sendMessageToThread(threadId, 'Continue')
+    emit('turn/completed', { threadId, turn: { id: 'storage-turn-1', status: 'failed', error: { message: 'Capacity reached', codexErrorInfo: 'serverOverloaded' } } })
+    gatewayMocks.startThreadTurn.mockResolvedValueOnce('storage-turn-2')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(2)
+    state.stopRealtimeSync()
+  })
+
+  it('cancels a scheduled retry when the Goal is paused or the thread changes', async () => {
+    const { state, emit, threadId, goal } = openGoal()
+    await state.sendMessageToThread(threadId, 'Continue')
+    emit('turn/completed', { threadId, turn: { id: 'goal-turn-1', status: 'failed', error: { message: 'Capacity reached', codexErrorInfo: 'serverOverloaded' } } })
+    goalMocks.setThreadGoal.mockResolvedValueOnce({ ...goal, status: 'paused' })
+    await state.updateThreadGoal(threadId, { status: 'paused' })
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(1)
+    state.stopRealtimeSync()
   })
 })

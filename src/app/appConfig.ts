@@ -15,6 +15,11 @@ export const RESTORE_LAST_CHAT_KEY = 'codes.restore-last-chat'
 export const SHOW_CONTEXT_WINDOW_USAGE_KEY = 'codes.show-context-window-usage'
 export const LAST_CHAT_KEY = 'codes.last-chat'
 export const KEEP_SCREEN_AWAKE_KEY = 'codes.keep-screen-awake'
+export const GOAL_AUTO_RETRY_ENABLED_KEY = 'codes.goal-auto-retry-enabled'
+export const GOAL_AUTO_RETRY_MAX_ATTEMPTS_KEY = 'codes.goal-auto-retry-max-attempts'
+export const GOAL_AUTO_RETRY_DEFAULT_MAX_ATTEMPTS = 3
+export const GOAL_AUTO_RETRY_MIN_ATTEMPTS = 0
+export const GOAL_AUTO_RETRY_MAX_ATTEMPTS = 10
 
 export const CHAT_WIDTH_PRESETS: Record<ChatWidthMode, ChatWidthPreset> = {
   standard: {

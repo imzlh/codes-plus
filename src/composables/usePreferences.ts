@@ -9,10 +9,13 @@ import {
   loadDictationClickToTogglePref,
   loadDictationEnabledPref,
   loadDictationLanguagePref,
+  loadGoalAutoRetryEnabledPref,
+  loadGoalAutoRetryMaxAttemptsPref,
   loadInProgressSendModePref,
   loadSendWithEnterPref,
   loadTextAnimationsPref,
   normalizeToWhisperLanguage,
+  normalizeGoalAutoRetryMaxAttempts,
   saveBoolPref,
   saveChatWidthPref,
   saveCodeBlockScrollbarsPref,
@@ -21,6 +24,8 @@ import {
   saveDictationClickToTogglePref,
   saveDictationEnabledPref,
   saveDictationLanguagePref,
+  saveGoalAutoRetryEnabledPref,
+  saveGoalAutoRetryMaxAttemptsPref,
   saveInProgressSendModePref,
   saveSendWithEnterPref,
   saveTextAnimationsPref,
@@ -40,6 +45,8 @@ export function usePreferences() {
   const restoreLastChat = ref(loadBoolPref(RESTORE_LAST_CHAT_KEY, false))
   const showContextWindowUsage = ref(loadBoolPref(SHOW_CONTEXT_WINDOW_USAGE_KEY, true))
   const keepScreenAwake = ref(loadBoolPref(KEEP_SCREEN_AWAKE_KEY, false))
+  const goalAutoRetryEnabled = ref(loadGoalAutoRetryEnabledPref())
+  const goalAutoRetryMaxAttempts = ref(loadGoalAutoRetryMaxAttemptsPref())
   watch(restoreLastChat, value => saveBoolPref(RESTORE_LAST_CHAT_KEY, value))
   watch(showContextWindowUsage, value => saveBoolPref(SHOW_CONTEXT_WINDOW_USAGE_KEY, value))
   watch(keepScreenAwake, value => saveBoolPref(KEEP_SCREEN_AWAKE_KEY, value))
@@ -101,6 +108,17 @@ export function usePreferences() {
   function toggleDictationAutoSend(): void {
     dictationAutoSend.value = !dictationAutoSend.value
     saveDictationAutoSendPref(dictationAutoSend.value)
+  }
+
+  function toggleGoalAutoRetry(): void {
+    goalAutoRetryEnabled.value = !goalAutoRetryEnabled.value
+    saveGoalAutoRetryEnabledPref(goalAutoRetryEnabled.value)
+  }
+
+  function setGoalAutoRetryMaxAttempts(value: number): void {
+    const nextValue = normalizeGoalAutoRetryMaxAttempts(value)
+    goalAutoRetryMaxAttempts.value = nextValue
+    saveGoalAutoRetryMaxAttemptsPref(nextValue)
   }
 
   function onDictationLanguageChange(nextValue: string): void {
@@ -178,6 +196,8 @@ export function usePreferences() {
     restoreLastChat,
     showContextWindowUsage,
     keepScreenAwake,
+    goalAutoRetryEnabled,
+    goalAutoRetryMaxAttempts,
     chatWidth,
     codeBlockScrollbarsEnabled,
     textAnimationsEnabled,
@@ -196,6 +216,8 @@ export function usePreferences() {
     toggleDictationEnabled,
     toggleDictationClickToToggle,
     toggleDictationAutoSend,
+    toggleGoalAutoRetry,
+    setGoalAutoRetryMaxAttempts,
     onDictationLanguageChange,
     applyDarkMode,
   }

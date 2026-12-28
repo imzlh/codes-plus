@@ -253,9 +253,10 @@
 ### 步骤
 
 1. 打开侧栏 Settings，检查分组导航、搜索及返回应用。在 General 中切换应用语言、选择启动界面，在 Appearance 中更改主题，在 Personalization 中更改发送方式。
-2. 在 Apps and Telegram 和 MCP 中刷新列表，在 General 中读取权限，在 Configuration 中读取和保存 Web search 模式。
-3. 在项目或线程菜单打开 Automations。
-4. 在移动视口重复设置、Apps 和 MCP 操作。
+2. 在 General 的 Goal 分组确认“目标自动重试”默认关闭；启用后将最大重试次数设为 0、1、10，并确认数字控件限制在 0–10。说明文字应明确只对 Goal 正式回复前的可恢复错误生效。刷新页面后确认设置保持，桌面端仍显示居中的浮窗而不是全屏页面。
+3. 在 Apps and Telegram 和 MCP 中刷新列表，在 General 中读取权限，在 Configuration 中读取和保存 Web search 模式。
+4. 在项目或线程菜单打开 Automations。
+5. 在移动视口重复设置、Apps 和 MCP 操作。
 
 ### 期望
 

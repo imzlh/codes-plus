@@ -276,6 +276,35 @@
                 @update:checked="$emit('update:keepScreenAwake', $event)"
               />
             </div>
+            <h4 class="settings-group-label">{{ t('Goal') }}</h4>
+            <div class="sidebar-settings-row sidebar-settings-row--switch">
+              <span class="sidebar-settings-label">
+                {{ t('Goal auto retry') }}
+                <small>{{ t('Retry recoverable errors before the final Goal response. This applies only to Goal runs.') }}</small>
+              </span>
+              <CodexSwitch
+                :checked="goalAutoRetryEnabled"
+                :ariaLabel="t('Goal auto retry')"
+                @update:checked="$emit('toggle-goal-auto-retry')"
+              />
+            </div>
+            <label class="sidebar-settings-row sidebar-settings-row--select">
+              <span class="sidebar-settings-label">
+                {{ t('Maximum retry attempts') }}
+                <small>{{ t('Number of automatic retries for a recoverable error, from 0 to 10.') }}</small>
+              </span>
+              <input
+                class="sidebar-settings-number-input"
+                type="number"
+                min="0"
+                max="10"
+                step="1"
+                inputmode="numeric"
+                :aria-label="t('Maximum retry attempts')"
+                :value="goalAutoRetryMaxAttempts"
+                @change="$emit('set-goal-auto-retry-max-attempts', Number(($event.target as HTMLInputElement).value))"
+              />
+            </label>
           </section>
           <section v-if="activeSettingsSection === 'settings-appearance-section'" id="settings-appearance-section" class="sidebar-settings-section" aria-labelledby="settings-appearance-heading">
             <h3 id="settings-appearance-heading" class="settings-section-heading" tabindex="-1">{{ t('Appearance') }}</h3>
@@ -546,6 +575,8 @@ const props = defineProps<{
   restoreLastChat: boolean
   showContextWindowUsage: boolean
   keepScreenAwake: boolean
+  goalAutoRetryEnabled: boolean
+  goalAutoRetryMaxAttempts: number
   screenWakeLockSupported: boolean
   screenWakeLockUnavailable: boolean
   uiLanguageOptions: Array<{ value: UiLanguage; label: string }>
@@ -610,6 +641,8 @@ const emit = defineEmits<{
   'cycle-in-progress-send-mode': []
   'set-dark-mode': [mode: DarkModePreference]
   'set-ui-language': [value: UiLanguagePreference]
+  'toggle-goal-auto-retry': []
+  'set-goal-auto-retry-max-attempts': [value: number]
   'update:restoreLastChat': [value: boolean]
   'update:showContextWindowUsage': [value: boolean]
   'update:keepScreenAwake': [value: boolean]
@@ -654,7 +687,7 @@ const activeSettingsSection = ref('settings-general-section')
 
 const settingsQuery = ref('')
 const settingsSections = [
-  { id: 'settings-general-section', group: 'Application', label: 'General', icon: IconCodexSettingsCog, keywords: ['UI language', 'App language', 'Startup screen', 'Last opened chat', 'Show context usage', 'Keep screen awake while running', 'Permissions', 'Approval policy', 'Sandbox mode'] },
+  { id: 'settings-general-section', group: 'Application', label: 'General', icon: IconCodexSettingsCog, keywords: ['UI language', 'App language', 'Startup screen', 'Last opened chat', 'Show context usage', 'Keep screen awake while running', 'Goal auto retry', 'Maximum retry attempts', 'recoverable error', 'Permissions', 'Approval policy', 'Sandbox mode'] },
   { id: 'settings-appearance-section', group: 'Application', label: 'Appearance', icon: IconCodexSun, keywords: ['Theme', 'Dark', 'Light', 'Chat width', 'Code block scrollbars', 'Text shimmer animations'] },
   { id: 'settings-configuration-section', group: 'Application', label: 'Configuration', icon: IconCodexShieldCode, keywords: ['Web search', 'Codex CLI', 'Restart Codex CLI'] },
   { id: 'settings-personalization-section', group: 'Application', label: 'Personalization', icon: IconCodexFace, keywords: ['Require ⌘ + enter to send', 'When busy, send as', 'Steer', 'Queue'] },
@@ -1350,6 +1383,18 @@ button.sidebar-settings-row:hover {
 .sidebar-settings-language-select option {
   background-color: var(--codex-popover-surface);
   color: var(--codex-text);
+}
+
+.sidebar-settings-number-input {
+  @apply h-[30px] w-20 shrink-0 rounded-[10px] border px-2 text-center text-[13px] outline-none transition-colors;
+  border-color: var(--codex-border);
+  background-color: var(--codex-panel-surface);
+  color: var(--codex-text);
+}
+
+.sidebar-settings-number-input:focus {
+  border-color: var(--codex-border-heavy);
+  box-shadow: 0 0 0 2px var(--codex-focus-ring);
 }
 
 .sidebar-settings-context-row {
