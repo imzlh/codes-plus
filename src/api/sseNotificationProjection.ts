@@ -1,5 +1,5 @@
 import {
-  MAX_SNAPSHOT_CHARS, MAX_SNAPSHOT_PARTS, SNAPSHOT_DELTA, SNAPSHOT_METHOD, SseSnapshots, row,
+  MAX_SNAPSHOT_CHARS, MAX_SNAPSHOT_PARTS, SNAPSHOT_DELTA, SNAPSHOT_METHOD, SseSnapshots, row, textChecksum,
   type SseNotification,
 } from '../utils/sseSnapshots'
 
@@ -29,7 +29,7 @@ function restoreSnapshot(cache: SseSnapshots, params: unknown): string | null {
 }
 
 export function createSseNotificationDecoder() {
-  const cache = new SseSnapshots()
+  const cache = new SseSnapshots(true)
   return (notification: SseNotification): SseNotification | null => {
     if (notification.method !== SNAPSHOT_METHOD && notification.method !== SNAPSHOT_DELTA) {
       cache.observe(notification)
@@ -43,6 +43,17 @@ export function createSseNotificationDecoder() {
       const event = { method: frame.method, params: text === undefined ? frame.data : JSON.parse(text), atIso: notification.atIso }
       const snapshot = cache.observe(event, text)
       if (!snapshot || snapshot.duplicate || snapshot.revision !== frame.revision) return null
+      if (frame.reuse !== undefined) {
+        const reuse = row(frame.reuse)
+        const data = row(event.params)
+        const item = row(data?.item)
+        const previous = snapshot.previous
+        if (text !== undefined || event.method !== 'item/completed' || item?.type !== 'agentMessage' || item.text !== ''
+          || !previous?.agent || previous.revision !== reuse?.base || previous.agent.length !== reuse.length) return null
+        const body = previous.agent.body()
+        if (textChecksum(body) !== reuse.checksum) return null
+        return { ...event, params: { ...data, item: { ...item, text: body } } }
+      }
       return text === undefined || snapshot.previous?.revision === frame.base ? event : null
     } catch {
       return null

@@ -1162,7 +1162,7 @@ describe('normalizeThreadMessagesV2', () => {
       images: ['/codex-local-image?path=%2Ffixture%2Fsaved.png'],
       toolCall: { name: 'Image generation', status: 'completed' },
     })
-    expect(messages[6]?.generatedImageRef).toBeUndefined()
+    expect(messages[6]).toMatchObject({ turnId: 'turn-1', generatedImageRef: true })
     expect(messages[7]).toMatchObject({ messageType: 'imageView', images: ['/codex-local-image?path=%2Ffixture%2Fviewed.png'] })
     expect(messages[7]?.generatedImageRef).toBeUndefined()
     expect(messages[7]?.toolCall).toBeUndefined()
@@ -1181,8 +1181,8 @@ describe('normalizeThreadMessagesV2', () => {
       generation('no-turn', { imageRef: { itemId: 'no-turn', index: 0 } }),
       generation('pending', { status: 'in_progress' }),
       generation('failed', { status: 'failed' }),
-      generation('path', { savedPath: '/fixture/result.png' }),
-      generation('inline', { result: 'aGVsbG8=' }),
+      generation('path', { savedPath: '/fixture/result.png', imageRef: null }),
+      generation('inline', { result: 'aGVsbG8=', imageRef: null }),
     ] as unknown as ThreadReadResponse['thread']['turns'][number]['items']
     const messages = normalizeThreadMessagesV2(threadReadResponseWithContent(items, { status: 'inProgress' }))
     expect(messages.filter(message => message.generatedImageRef).map(message => message.id)).toEqual(['draw'])
@@ -1193,13 +1193,31 @@ describe('normalizeThreadMessagesV2', () => {
     expect(normalizeThreadItemV2({ ...items[2], turnId: 'turn-1' } as never)[0]?.generatedImageRef).toBeUndefined()
   })
 
+  it('keeps the exact turn and deferred owner beside a saved-path generated image', () => {
+    const [saved] = normalizeThreadMessagesV2(threadReadResponseWithContent([{
+      type: 'imageGeneration', id: 'draw', status: 'completed', savedPath: '/fixture/result.png',
+      imageRef: { itemId: 'draw', turnId: 'turn-1', index: 0, sourceKey: 'generation-result' },
+    } as never]))
+    expect(saved).toMatchObject({
+      id: 'draw', turnId: 'turn-1', messageType: 'imageView', generatedImage: true, generatedImageRef: true,
+      images: ['/codex-local-image?path=%2Ffixture%2Fresult.png'],
+    })
+
+    const [ordinary] = normalizeThreadMessagesV2(threadReadResponseWithContent([{
+      type: 'imageView', id: 'viewed', path: '/fixture/viewed.png',
+    } as never]))
+    expect(ordinary).toMatchObject({ messageType: 'imageView', images: ['/codex-local-image?path=%2Ffixture%2Fviewed.png'] })
+    expect(ordinary?.generatedImage).toBeUndefined()
+    expect(ordinary?.generatedImageRef).toBeUndefined()
+  })
+
   it.each([
     ['/9j/4AAQSkZJ\r\nRgABAQAAAQABAAD/2Q==', 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2Q=='],
     ['data:image/gif;base64,R0lGODlh\nAQAB', 'data:image/gif;base64,R0lGODlhAQAB'],
   ])('preserves the image type of wrapped generation results: %s', (result, url) => {
     const [message] = normalizeThreadItemV2({ type: 'imageGeneration', id: 'draw', status: 'completed', fileId: 'durable', result } as never)
     expect(message.images).toEqual([url])
-    expect(message.generatedImageRef).toBeUndefined()
+    expect(message.generatedImageRef).toBe(true)
   })
 
   it.each(['failed', 'not an image', 'pending', 'invalid', 'error 400', 'failed='])('uses the durable reference instead of interpreting %s as bare base64', result => {

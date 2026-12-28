@@ -1,10 +1,14 @@
 <template>
   <article
     class="turn-error-row"
-    :class="retrying ? 'stream-error' : 'system-error'"
+    :class="{
+      'stream-error': retrying,
+      'system-error': !retrying,
+      'retry-attempt-error': error.willRetry && !retrying,
+    }"
     :data-will-retry="error.willRetry ? 'true' : 'false'"
     :data-error-kind="errorKind"
-    :role="error.willRetry ? 'status' : 'alert'"
+    :role="retrying ? 'status' : 'alert'"
   >
     <div class="turn-error-content">
       <component
@@ -15,17 +19,24 @@
         :type="hasDetails ? 'button' : undefined"
         :aria-expanded="hasDetails ? detailsExpanded : undefined"
         :aria-controls="hasDetails ? detailsId : undefined"
+        :aria-label="retrySummaryLabel"
         :onClick="hasDetails ? toggleDetails : undefined"
       >
         <svg class="stream-error-icon" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round">
           <path d="M1.3 5.2a10.4 10.4 0 0 1 13.4 0M3.25 7.7a7.5 7.5 0 0 1 9.5 0M5.35 10.28a3.75 3.75 0 0 1 5.3 0" />
           <circle cx="8" cy="12.85" r=".925" fill="currentColor" stroke="none" />
         </svg>
-        <span class="turn-error-summary">{{ t(summary.key) }}<span v-if="summary.progress" class="tabular-nums">{{ ' ' + summary.progress }}</span></span>
+        <span class="turn-error-summary">{{ t(summary.key) }}<span v-if="progress" class="stream-error-progress" aria-hidden="true">
+          <RollingNumber v-if="textAnimationsEnabled" :value="progress[0]" /><template v-else>{{ progress[0] }}</template>/{{ progress[1] }}
+        </span></span>
         <IconCodexChevronRight v-if="hasDetails" class="turn-error-details-chevron" />
       </component>
-      <template v-else>
-        <p class="turn-error-summary">{{ t(summary.key) }}</p>
+      <p v-if="retrying && upstreamDiagnostic" class="turn-error-upstream-message stream-error-upstream-message">{{ upstreamDiagnostic }}</p>
+      <template v-if="!retrying">
+        <p class="turn-error-summary" :class="{ 'turn-error-retry-attempt': error.willRetry }">
+          {{ t(summary.key) }}
+        </p>
+        <p v-if="upstreamMessage" class="turn-error-upstream-message">{{ upstreamMessage }}</p>
         <button
           v-if="hasDetails"
           type="button"
@@ -67,9 +78,11 @@
 
 <script setup lang="ts">
 import { computed, ref, useId } from 'vue'
+import { watch } from 'vue'
 import type { UiTurnError } from '../../types/codex'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import { IconCodexChevronRight } from '../icons/codex'
+import RollingNumber from './RollingNumber.vue'
 import ThreadDisclosure from './ThreadDisclosure.vue'
 import { classifyThreadError, threadErrorAction, threadErrorSummary } from './threadErrorPresentation'
 
@@ -78,7 +91,8 @@ const props = withDefaults(defineProps<{
   live?: boolean
   allowRetry?: boolean
   readOnly?: boolean
-}>(), { live: false, allowRetry: false })
+  textAnimationsEnabled?: boolean
+}>(), { live: false, allowRetry: false, textAnimationsEnabled: true })
 
 const emit = defineEmits<{
   'select-model': []
@@ -87,9 +101,10 @@ const emit = defineEmits<{
 
 const { t } = useUiLanguage()
 const detailsId = useId()
-const detailsExpanded = ref(false)
 const hasDetails = computed(() => !!props.error.additionalDetails?.trim())
 const retrying = computed(() => props.live && props.error.willRetry)
+const detailsExpanded = ref(!retrying.value)
+watch(retrying, value => { detailsExpanded.value = !value })
 
 function toggleDetails() {
   detailsExpanded.value = !detailsExpanded.value
@@ -98,6 +113,25 @@ function toggleDetails() {
 const errorKind = computed(() => classifyThreadError(props.error))
 const action = computed(() => threadErrorAction(props.error, props.live, props.allowRetry))
 const summary = computed(() => threadErrorSummary(props.error, props.live))
+const progress = computed(() => summary.value.progress?.split('/'))
+const upstreamMessage = computed(() => {
+  const message = props.error.message.trim()
+  if (!message || message === summary.value.key) return ''
+  if (retrying.value && summary.value.progress
+    && /^Reconnecting(?:\.\.\.)?\s+\d+\/\d+$/u.test(message)) return ''
+  return message
+})
+const upstreamDiagnostic = computed(() => {
+  if (upstreamMessage.value) return upstreamMessage.value
+  // Some app-server retry notifications put provider metadata only in
+  // additionalDetails. Surface a short first line beside the live retry label;
+  // preserve the complete multiline diagnostic in the disclosure below.
+  return props.error.additionalDetails?.split('\n').map(line => line.trim()).find(Boolean) ?? ''
+})
+const retrySummaryLabel = computed(() => {
+  const message = t(summary.value.key)
+  return progress.value ? message + ' ' + progress.value.join('/') : message
+})
 </script>
 
 <style scoped>
@@ -127,6 +161,10 @@ const summary = computed(() => threadErrorSummary(props.error, props.live))
 
 .stream-error-heading {
   @apply inline-flex min-w-0 max-w-full items-center gap-1;
+}
+
+.stream-error-progress {
+  @apply inline-flex shrink-0 items-baseline whitespace-nowrap tabular-nums;
 }
 
 .stream-error-icon {
@@ -162,6 +200,33 @@ const summary = computed(() => threadErrorSummary(props.error, props.live))
   color: var(--codex-text);
 }
 
+.retry-attempt-error .turn-error-retry-attempt {
+  @apply relative ps-4;
+  color: var(--codex-danger-text, #e76b6b);
+}
+
+.retry-attempt-error .turn-error-retry-attempt::before {
+  content: '';
+  position: absolute;
+  inset-inline-start: 0;
+  top: .42em;
+  width: .55em;
+  height: .55em;
+  background: currentColor;
+}
+
+.turn-error-upstream-message {
+  @apply m-0 max-w-full whitespace-pre-wrap break-words text-sm leading-5;
+  color: var(--codex-muted-text);
+  overflow-wrap: anywhere;
+}
+
+.stream-error-upstream-message {
+  font-size: var(--codex-chat-font-size, 14px);
+  line-height: calc(var(--codex-chat-font-size, 14px) + 8px);
+  color: color-mix(in srgb, var(--codex-muted-text) 80%, transparent);
+}
+
 .turn-error-details {
   @apply w-full max-w-full text-sm leading-5;
 }
@@ -193,6 +258,11 @@ const summary = computed(() => threadErrorSummary(props.error, props.live))
   @apply m-0 mt-1 max-w-full whitespace-pre-wrap break-words;
   color: var(--codex-muted-text);
   overflow-wrap: anywhere;
+}
+
+.retry-attempt-error .turn-error-upstream-message,
+.retry-attempt-error .turn-error-details-content {
+  color: var(--codex-danger-text, #e76b6b);
 }
 
 .turn-error-actions {

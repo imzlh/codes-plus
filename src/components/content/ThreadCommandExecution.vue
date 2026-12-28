@@ -18,6 +18,7 @@
         />
         <span v-else class="command-execution-label">{{ label }}</span>
         <span v-if="failure" class="command-execution-status">{{ failure }}</span>
+        <span v-if="duration" class="command-execution-duration">{{ duration }}</span>
         <IconCodexChevronRight class="command-execution-chevron" />
       </button>
       <slot name="progress" />
@@ -37,6 +38,7 @@ import { computed, useId } from 'vue'
 import type { UiMessage } from '../../types/codex'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import { IconCodexChevronRight, IconCodexFolder, IconCodexNotebook, IconCodexSearch, IconCodexTerminal } from '../icons/codex'
+import { formatTurnDuration } from '../../utils/turnDuration'
 import ThreadToolOutput from './ThreadToolOutput.vue'
 import ActivityLabelTransition from './ActivityLabelTransition.vue'
 import ThreadDisclosure from './ThreadDisclosure.vue'
@@ -64,6 +66,7 @@ const summary = computed(() => activitySummary(
 ))
 const icon = computed(() => {
   if (action.value?.type === 'listFiles') return IconCodexFolder
+  if (summary.value.icon === 'list') return IconCodexFolder
   if (summary.value.icon === 'read') return IconCodexNotebook
   if (summary.value.icon === 'search') return IconCodexSearch
   return IconCodexTerminal
@@ -84,6 +87,11 @@ const failure = computed(() => {
   if (ce.status === 'interrupted') return t('Stopped')
   if (ce.exitCode != null && ce.exitCode !== 0) return t('Exit {code}', { code: ce.exitCode })
   return ce.status === 'failed' ? t('Failed') : ''
+})
+const duration = computed(() => {
+  const ce = execution.value
+  if (!ce || props.live || ce.status === 'inProgress' || ce.durationMs == null) return ''
+  return ce.durationMs < 1000 ? '<1s' : formatTurnDuration(ce.durationMs)
 })
 
 const interactionText = computed(() => (execution.value?.terminalInteractions ?? [])
@@ -110,6 +118,11 @@ function compactLabel(value: string): string {
 .command-execution-icon { @apply me-1 size-4 shrink-0; }
 .command-execution-label { @apply min-w-0 truncate; }
 .command-execution-status { @apply ms-1 shrink-0 text-xs; color: var(--codex-muted-text); }
+.command-execution-duration {
+  @apply ms-1 shrink-0 text-xs tabular-nums;
+  color: var(--codex-muted-text);
+}
+.command-execution-duration::before { content: '· '; }
 .command-execution-chevron { @apply size-3 shrink-0 opacity-0 transition duration-150; }
 .command-execution-row:is(:hover, :focus-visible, [aria-expanded='true']) .command-execution-chevron { opacity: 1; }
 .command-execution-row[aria-expanded='true'] .command-execution-chevron { transform: rotate(90deg); }

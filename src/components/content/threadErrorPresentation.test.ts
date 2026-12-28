@@ -29,6 +29,11 @@ describe('thread error presentation', () => {
     expect(threadErrorAction(value, true)).toBeNull()
   })
 
+  it('keeps the original message for a retry attempt once it enters transcript history', () => {
+    const value = error({ message: 'Selected model is at capacity. Try again later.', willRetry: true })
+    expect(threadErrorSummary(value, false)).toEqual({ key: value.message })
+  })
+
   it('keeps the attempt count separate from the translated status and preserves non-progress messages', () => {
     const retry = error({ message: 'Reconnecting 1/5', willRetry: true })
     expect(threadErrorSummary(retry, true)).toEqual({ key: 'Reconnecting', progress: '1/5' })

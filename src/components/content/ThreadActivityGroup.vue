@@ -57,6 +57,7 @@ import type { WorkedActivityGroup } from './threadWorkedGrouping'
 import {
   IconCodexChevronRight,
   IconCodexEdit,
+  IconCodexFolder,
   IconCodexMcp,
   IconCodexSearch,
   IconCodexTerminal,
@@ -77,9 +78,10 @@ defineEmits<{ toggle: [] }>()
 
 const detailsId = useId()
 const { uiLanguage, t } = useUiLanguage()
-const summary = computed(() => activitySummary(props.group.messages, props.live, uiLanguage.value, t))
+const summary = computed(() => activitySummary(props.group.messages, props.live, uiLanguage.value, t, true))
 const icons = {
   command: IconCodexTerminal,
+  list: IconCodexFolder,
   tool: IconCodexMcp,
   search: IconCodexSearch,
   edit: IconCodexEdit,

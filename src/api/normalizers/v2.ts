@@ -144,6 +144,11 @@ function imageGenerationStatus(item: Record<string, unknown>): UiToolCallData['s
 function hasGeneratedImageReference(item: Record<string, unknown>, turnId?: string): boolean {
   if (item.type !== 'imageGeneration' && item.type !== 'image_generation') return false
   if (typeof item.fileId === 'string' && item.fileId.trim()) return true
+  return hasGeneratedImageReadReference(item, turnId)
+}
+
+function hasGeneratedImageReadReference(item: Record<string, unknown>, turnId?: string): boolean {
+  if (item.type !== 'imageGeneration' && item.type !== 'image_generation') return false
   const ref = item.imageRef as Record<string, unknown> | undefined
   // The reference indicates a deferred result. Only the enclosing message
   // supplies coordinates for thread/images/read, never the nested payload.
@@ -167,7 +172,12 @@ function imageGenerationMessage(id: string, item: Record<string, unknown>, turnI
       ? toLocalImageUrl(path.trim())
       : typeof item.result === 'string' ? toImageGenerationUrl(item.result) : ''
     if (url) {
-      return { id, role: 'assistant', text: '', images: [url], messageType: 'imageView', generatedImage: true, toolCall }
+      const generatedImageRef = hasGeneratedImageReference(item, turnId)
+      return {
+        id, role: 'assistant', text: '', images: [url], messageType: 'imageView', generatedImage: true, toolCall,
+        ...(turnId ? { turnId } : {}),
+        ...(generatedImageRef ? { generatedImageRef: true } : {}),
+      }
     }
   }
   const generatedImageRef = status === 'completed' && hasGeneratedImageReference(item, turnId)

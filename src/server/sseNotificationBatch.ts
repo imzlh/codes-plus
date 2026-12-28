@@ -1,7 +1,7 @@
+// A partial batch waits at most 32 ms. Full batches and control events go
+// straight to the stream, whose writer handles backpressure.
 const FLUSH_INTERVAL_MS = 32
-// Keep the worst-case continuous delta stream below a strict 1 Mbps link
-// after SSE framing and JSON metadata are included: 3 KiB every 32 ms is
-// about 768 kbps of delta payload before that overhead.
+// Encoded delta content only, excluding JSON quotes and the SSE envelope.
 export const MAX_SSE_DELTA_BYTES = 3 * 1024
 const deltaMethods = new Set([
   'item/agentMessage/delta',
@@ -18,47 +18,39 @@ type Pending = {
   params: Record<string, unknown>
   chunks: string[]
   bytes: number
-  outputDeferred: boolean
 }
 
 function hasId(value: unknown): boolean {
   return typeof value === 'string' && value.length > 0
 }
 
-function splitOversizedDelta(event: Notification): Notification[] | null {
-  if (!deltaMethods.has(event.method) || !event.params || typeof event.params !== 'object') return null
-  const params = event.params as Record<string, unknown>
-  const delta = params.delta
-  if (typeof delta !== 'string' || delta.length === 0 || !hasId(params.threadId ?? params.thread_id ?? params.conversationId ?? params.conversation_id)
-    || !hasId(params.turnId ?? params.turn_id) || !hasId(params.itemId ?? params.item_id)
-    || Buffer.byteLength(JSON.stringify(delta)) - 2 <= MAX_SSE_DELTA_BYTES) return null
-  const parts: string[] = []
-  let current = ''
+function deltaPrefix(value: string, start: number, limit: number) {
+  let end = start
   let bytes = 0
-  for (const character of delta) {
-    const characterBytes = Buffer.byteLength(JSON.stringify(character)) - 2
-    if (current && bytes + characterBytes > MAX_SSE_DELTA_BYTES) {
-      parts.push(current)
-      current = ''
-      bytes = 0
-    }
-    current += character
-    bytes += characterBytes
+  while (end < value.length) {
+    const code = value.codePointAt(end)!
+    let size = 1
+    if (code === 34 || code === 92) size = 2
+    else if (code < 32) size = code === 8 || code === 9 || code === 10 || code === 12 || code === 13 ? 2 : 6
+    else if (code >= 0xd800 && code <= 0xdfff) size = 6 // JSON escapes lone surrogates.
+    else if (code > 0xffff) size = 4
+    else if (code >= 0x800) size = 3
+    else if (code >= 0x80) size = 2
+    if (bytes + size > limit) break
+    bytes += size
+    end += code > 0xffff ? 2 : 1
   }
-  if (current) parts.push(current)
-  return parts.map((part) => ({ ...event, params: { ...params, delta: part } }))
+  return { end, bytes }
 }
 
 function batchableDelta(event: Notification) {
   if (!deltaMethods.has(event.method) || !event.params || typeof event.params !== 'object') return null
   const params = event.params as Record<string, unknown>
   const { delta, outputDeferred, ...metadata } = params
-  if (typeof delta !== 'string' || (!delta && outputDeferred !== true) || delta.length > MAX_SSE_DELTA_BYTES) return null
+  if (typeof delta !== 'string' || (!delta && outputDeferred !== true)) return null
   if (!hasId(params.threadId ?? params.thread_id ?? params.conversationId ?? params.conversation_id)
     || !hasId(params.turnId ?? params.turn_id) || !hasId(params.itemId ?? params.item_id)) return null
-  const bytes = Buffer.byteLength(JSON.stringify(delta)) - 2
-  if (bytes > MAX_SSE_DELTA_BYTES) return null
-  return { key: JSON.stringify(metadata), delta, bytes, params, outputDeferred: outputDeferred === true }
+  return { key: JSON.stringify(metadata), delta, metadata, outputDeferred: outputDeferred === true }
 }
 
 export function createSseNotificationBatch(send: (event: Notification) => void) {
@@ -66,42 +58,45 @@ export function createSseNotificationBatch(send: (event: Notification) => void) 
   let timer: ReturnType<typeof setTimeout> | undefined
   let closed = false
 
-  function flush(): void {
+  function flush(outputDeferred = false): void {
     if (!pending) return
     clearTimeout(timer)
+    timer = undefined
     const batch = pending
     pending = null
-    if (batch.chunks.length === 1) return send(batch.event)
     send({
       ...batch.event,
       params: {
         ...batch.params,
         delta: batch.chunks.join(''),
-        ...(batch.outputDeferred ? { outputDeferred: true } : {}),
+        ...(outputDeferred ? { outputDeferred: true } : {}),
       },
     })
   }
 
   function enqueue(event: Notification): void {
-    const oversized = splitOversizedDelta(event)
-    if (oversized) {
-      for (const part of oversized) enqueue(part)
-      return
-    }
+    if (closed) return
     const next = batchableDelta(event)
-    if (pending && (!next || pending.event.method !== event.method || pending.key !== next.key
-      || pending.bytes + next.bytes > MAX_SSE_DELTA_BYTES)) flush()
+    if (pending && (!next || pending.event.method !== event.method || pending.key !== next.key)) flush()
     if (closed) return
     if (!next) return send(event)
-    if (!pending) {
-      pending = { event, key: next.key, params: next.params, chunks: [], bytes: 0, outputDeferred: false }
-      timer = setTimeout(flush, FLUSH_INTERVAL_MS)
-      timer.unref()
-    }
-    pending.chunks.push(next.delta)
-    pending.bytes += next.bytes
-    pending.outputDeferred ||= next.outputDeferred
-    if (pending.bytes === MAX_SSE_DELTA_BYTES || next.outputDeferred) flush()
+
+    // Consume one frame at a time: writing may close a backpressured stream.
+    let start = 0
+    do {
+      pending ??= { event, key: next.key, params: next.metadata, chunks: [], bytes: 0 }
+      const { end, bytes } = deltaPrefix(next.delta, start, MAX_SSE_DELTA_BYTES - pending.bytes)
+      pending.chunks.push(next.delta.slice(start, end))
+      pending.bytes += bytes
+      const last = end === next.delta.length
+      if (!last || pending.bytes === MAX_SSE_DELTA_BYTES || next.outputDeferred) {
+        flush(last && next.outputDeferred)
+      } else if (!timer) {
+        timer = setTimeout(flush, FLUSH_INTERVAL_MS)
+        timer.unref()
+      }
+      start = end
+    } while (!closed && start < next.delta.length)
   }
 
   function close(): void {

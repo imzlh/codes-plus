@@ -7,6 +7,7 @@ import {
   insertTurnSummaryMessages,
   removeThreadFromGroups,
   isThreadUnreadByLastRead,
+  expectedActiveTurnMismatch,
   ThreadGoalSubmissionError,
   useDesktopState,
 } from './useDesktopState'
@@ -111,6 +112,28 @@ function goalSnapshot(threadId: string, objective: string): import('../api/threa
     updatedAt: 1_798_000_030,
   }
 }
+
+describe('expected active turn mismatch parsing', () => {
+  it.each([
+    [new Error('expected active turn id `expected` but found `actual`'), 'expected', 'actual'],
+    [new Error('ExpectedTurnMismatch { actual: "actual" }'), 'expected-from-request', 'actual'],
+    [new Error('ExpectedTurnMismatch { expected: "expected", actual: "actual" }'), 'expected', 'actual'],
+  ])('extracts only the actual active turn and validates the submitted id (%s)', (cause, submittedExpectedTurnId, actual) => {
+    expect(expectedActiveTurnMismatch(cause, submittedExpectedTurnId)).toEqual({
+      expected: submittedExpectedTurnId === 'expected-from-request' ? submittedExpectedTurnId : 'expected',
+      actual,
+    })
+  })
+
+  it.each([
+    'expected turn id expected but found actual',
+    'the active turn changed to actual',
+    'ExpectedTurnMismatch { expected: "expected" }',
+    'ExpectedTurnMismatch { actual: "actual" }',
+  ])('rejects ambiguous or non-mismatch errors: %s', message => {
+    expect(expectedActiveTurnMismatch(new Error(message))).toBeNull()
+  })
+})
 
 describe('sidebar ordering', () => {
   const refresh = { includeSelectedThreadMessages: false, awaitAncillaryRefreshes: true }
@@ -1558,7 +1581,7 @@ describe('thread lifecycle notifications', () => {
     state.stopRealtimeSync()
   })
 
-  it('keeps willRetry errors as session-only reconnect state until output resumes', () => {
+  it('keeps willRetry errors until real output resumes and ignores empty starts and late tool completions', () => {
     installTestWindow()
     const row = thread('retrying', '/tmp/project')
     setupRefreshMocks([{ projectName: 'project', threads: [row] }])
@@ -1573,12 +1596,12 @@ describe('thread lifecycle notifications', () => {
     emit('turn/started', { turn: { id: 'turn-retry' } })
     emit('error', {
       turnId: 'turn-retry', willRetry: true,
-      error: { message: 'Server is busy', codexErrorInfo: 'serverOverloaded', additionalDetails: 'private details' },
+      error: { message: 'Reconnecting 1/5', codexErrorInfo: 'serverOverloaded', additionalDetails: 'private details' },
     })
     expect(state.selectedThreadInProgress.value).toBe(true)
     expect(state.error.value).toBe('')
     expect(state.selectedLiveOverlay.value?.error).toMatchObject({
-      message: 'Server is busy', turnId: 'turn-retry', willRetry: true,
+      message: 'Reconnecting 1/5', turnId: 'turn-retry', willRetry: true,
       codexErrorInfo: 'serverOverloaded', additionalDetails: 'private details',
     })
     expect(state.messages.value.some(message => message.messageType === 'turnError')).toBe(false)
@@ -1586,7 +1609,18 @@ describe('thread lifecycle notifications', () => {
     expect(gatewayMocks.revertThread).not.toHaveBeenCalled()
 
     emit('item/started', { turnId: 'turn-retry', item: { id: 'reasoning-resumed', type: 'reasoning' } })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 1/5')
+    emit('item/started', { turnId: 'turn-retry', item: { id: 'empty-message', type: 'agentMessage', phase: 'commentary', text: '' } })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 1/5')
+    emit('item/started', { turnId: 'turn-retry', item: { id: 'late-command', type: 'commandExecution', command: 'cat', cwd: '/tmp' } })
+    emit('item/completed', {
+      turnId: 'turn-retry',
+      item: { id: 'late-command', type: 'commandExecution', command: 'cat', cwd: '/tmp', status: 'completed', aggregatedOutput: 'old output', exitCode: 0 },
+    })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 1/5')
+    emit('item/agentMessage/delta', { turnId: 'turn-retry', itemId: 'new-reply', phase: 'commentary', delta: 'Recovered response' })
     expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    expect(state.messages.value).toContainEqual(expect.objectContaining({ id: 'new-reply', text: 'Recovered response' }))
     state.stopRealtimeSync()
   })
 
@@ -1629,6 +1663,61 @@ describe('thread lifecycle notifications', () => {
     expect(state.selectedLiveOverlay.value).toBeNull()
     expect(gatewayMocks.revertThread).not.toHaveBeenCalled()
     expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
+    state.stopRealtimeSync()
+  })
+
+  it('keeps each retry failure for one turn through completion and a repeated history read', async () => {
+    installTestWindow()
+    const threadId = 'retry-error-history'
+    const turnId = 'turn-retry-error-history'
+    const upstream = {
+      message: 'Selected model is at capacity. Please try a different model.',
+      codexErrorInfo: 'policyCapacityUnavailable',
+      additionalDetails: 'provider: gateway\nretry-after: 2',
+    }
+    const terminal = {
+      id: 'turn-error:turn:' + turnId,
+      role: 'system' as const,
+      text: upstream.message,
+      messageType: 'turnError',
+      turnId,
+      turnIndex: 0,
+      turnError: { ...upstream, turnId, willRetry: false },
+    }
+    gatewayMocks.getThreadDetail.mockResolvedValue({
+      messages: [terminal], inProgress: false, activeTurnId: '', hasMoreOlder: false,
+      turnIndexByTurnId: { [turnId]: 0 }, runtimeStatus: 'error',
+    })
+    let notify!: (event: { method: string; params: object; atIso: string }) => void
+    gatewayMocks.subscribeCodexNotifications.mockImplementationOnce(callback => {
+      notify = callback
+      return vi.fn()
+    })
+    gatewayMocks.getPendingServerRequests.mockResolvedValue([])
+    const state = useDesktopState()
+    state.primeSelectedThread(threadId)
+    state.startRealtimeSync()
+    notify({ method: 'turn/started', params: { threadId, turn: { id: turnId } }, atIso: '2026-12-28T03:00:00.000Z' })
+    notify({ method: 'error', params: { threadId, turnId, error: upstream, willRetry: true }, atIso: '2026-12-28T03:00:00.001Z' })
+    notify({ method: 'error', params: { threadId, turnId, error: upstream, willRetry: true }, atIso: '2026-12-28T03:00:00.002Z' })
+    // Re-delivery preserves the event key and updates that row in place.
+    notify({ method: 'error', params: { threadId, turnId, error: upstream, willRetry: true }, atIso: '2026-12-28T03:00:00.001Z' })
+
+    const retryRows = () => state.messages.value.filter(message => message.messageType === 'turnError')
+    expect(retryRows()).toHaveLength(2)
+    expect(new Set(retryRows().map(message => message.id)).size).toBe(2)
+    expect(retryRows().every(message => message.turnError?.willRetry)).toBe(true)
+    expect(retryRows()[0]?.turnError?.additionalDetails).toBe('provider: gateway\nretry-after: 2')
+
+    notify({
+      method: 'turn/completed',
+      params: { threadId, turn: { id: turnId, status: 'failed', error: upstream, items: [] } },
+      atIso: '2026-12-28T03:00:01.000Z',
+    })
+    await state.loadMessages(threadId, { silent: true, force: true, replace: true })
+    expect(retryRows()).toHaveLength(2)
+    expect(retryRows().every(message => message.id.startsWith('turn-error:attempt:'))).toBe(true)
+    expect(retryRows().map(message => message.text)).toEqual([upstream.message, upstream.message])
     state.stopRealtimeSync()
   })
 
@@ -3603,6 +3692,112 @@ describe('live transcript continuity', () => {
     return { item: { id, type: 'userMessage', clientId, content: [{ type: 'text', text }] } }
   }
 
+  it.each([
+    ['item/plan/delta', { itemId: 'plan', delta: '- [ ] Check the patch' }],
+    ['item/reasoning/summaryTextDelta', { itemId: 'summary', summaryIndex: 0, delta: 'Checking the patch' }],
+  ])('clears a reconnect message after public %s output without adding private reasoning items', (method, params) => {
+    const { state, emit } = startThreadStream()
+    emit('error', { error: { message: 'Reconnecting 2/5' }, willRetry: true })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 2/5')
+    emit(method, params)
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    expect(state.messages.value.some(message => message.messageType === 'reasoning')).toBe(false)
+    state.stopRealtimeSync()
+  })
+
+  it('clears a retry only when its owning turn terminates and ignores late retry notifications from it', () => {
+    const { state, emit } = startThreadStream()
+    emit('error', { error: { message: 'Reconnecting 1/5' }, willRetry: true })
+    emit('turn/completed', { turn: { id: 'turn-stream', status: 'completed' } })
+    expect(state.selectedLiveOverlay.value).toBeNull()
+    emit('error', { error: { message: 'Reconnecting 2/5' }, willRetry: true })
+    expect(state.selectedLiveOverlay.value).toBeNull()
+    state.stopRealtimeSync()
+  })
+
+  it.each([
+    'expected active turn id `turn-stream` but found `actual-turn`',
+    'ExpectedTurnMismatch { actual: "actual-turn" }',
+  ])('retries a follow-up once against the actual active turn and keeps its optimistic ID (%s)', async mismatch => {
+    const { state } = startThreadStream()
+    gatewayMocks.steerThreadTurn.mockRejectedValueOnce(new Error(mismatch)).mockResolvedValueOnce('actual-turn')
+    expect(await state.sendMessageToThread('thread-stream', 'Continue after reconnect')).toBe(true)
+    expect(gatewayMocks.steerThreadTurn).toHaveBeenCalledTimes(2)
+    const first = gatewayMocks.steerThreadTurn.mock.calls[0]!
+    const second = gatewayMocks.steerThreadTurn.mock.calls[1]!
+    expect(first[0]).toBe('thread-stream')
+    expect(first[1]).toBe('turn-stream')
+    expect(second[0]).toBe('thread-stream')
+    expect(second[1]).toBe('actual-turn')
+    expect(second[2]).toEqual(first[2])
+    expect(second[2].clientUserMessageId).toBe(state.messages.value.at(-1)?.id)
+    expect(state.messages.value).toMatchObject([{
+      text: 'Continue after reconnect', messageType: 'userMessage.optimistic', turnId: 'actual-turn',
+    }])
+    expect(state.selectedLiveOverlay.value?.turnId).toBe('actual-turn')
+    expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
+    state.stopRealtimeSync()
+  })
+
+  it('does not retry a mismatch for another expected turn, a settled actual turn, or a turn that moved during the request', async () => {
+    const { state, emit } = startThreadStream()
+    gatewayMocks.steerThreadTurn.mockRejectedValueOnce(new Error('expected active turn id stale but found next'))
+    await expect(state.sendMessageToThread('thread-stream', 'Keep this draft')).rejects.toThrow(/expected active turn/u)
+    expect(gatewayMocks.steerThreadTurn).toHaveBeenCalledTimes(1)
+    expect(state.messages.value).toEqual([])
+    expect(state.selectedLiveOverlay.value?.errorText).toContain('expected active turn id stale')
+
+    emit('turn/completed', { turn: { id: 'turn-stream', status: 'completed' } })
+    emit('turn/started', { turn: { id: 'new-active' } })
+    gatewayMocks.steerThreadTurn.mockRejectedValueOnce(new Error('expected active turn id new-active but found turn-stream'))
+    await expect(state.sendMessageToThread('thread-stream', 'This actual turn is settled')).rejects.toThrow(/expected active turn/u)
+    expect(gatewayMocks.steerThreadTurn).toHaveBeenCalledTimes(2)
+    expect(state.messages.value.filter(message => message.role === 'user')).toEqual([])
+    state.stopRealtimeSync()
+  })
+
+  it('does not retry a second mismatch and removes only the failed optimistic follow-up', async () => {
+    const { state } = startThreadStream()
+    gatewayMocks.steerThreadTurn.mockRejectedValueOnce(
+      new Error('expected active turn id turn-stream but found actual-turn'),
+    ).mockRejectedValueOnce(
+      new Error('expected active turn id actual-turn but found another-turn'),
+    )
+    await expect(state.sendMessageToThread('thread-stream', 'Retry once only')).rejects.toThrow(/another-turn/u)
+    expect(gatewayMocks.steerThreadTurn).toHaveBeenCalledTimes(2)
+    expect(state.messages.value).toEqual([])
+    expect(state.selectedLiveOverlay.value?.errorText).toContain('another-turn')
+    state.stopRealtimeSync()
+  })
+
+  it('does not retarget an in-flight steer after the thread advances to a new turn', async () => {
+    const { state, emit } = startThreadStream()
+    let rejectSteer!: (error: Error) => void
+    gatewayMocks.steerThreadTurn.mockImplementationOnce(() => new Promise((_, reject) => { rejectSteer = reject }))
+    const submission = state.sendMessageToThread('thread-stream', 'Do not send to the next turn')
+    emit('turn/completed', { turn: { id: 'turn-stream', status: 'interrupted' } })
+    emit('turn/started', { turn: { id: 'next-turn' } })
+    rejectSteer(new Error('expected active turn id turn-stream but found another-turn'))
+    await expect(submission).resolves.toBe(false)
+    expect(gatewayMocks.steerThreadTurn).toHaveBeenCalledTimes(1)
+    expect(state.messages.value).toEqual([])
+    state.stopRealtimeSync()
+  })
+
+  it('does not retry an in-flight mismatch after switching to another composer thread', async () => {
+    const { state } = startThreadStream()
+    let rejectSteer!: (error: Error) => void
+    gatewayMocks.steerThreadTurn.mockImplementationOnce(() => new Promise((_, reject) => { rejectSteer = reject }))
+    const submission = state.sendMessageToThread('thread-stream', 'Stay in this thread')
+    state.primeSelectedThread('other-thread')
+    rejectSteer(new Error('expected active turn id turn-stream but found actual-turn'))
+    await expect(submission).resolves.toBe(false)
+    expect(gatewayMocks.steerThreadTurn).toHaveBeenCalledTimes(1)
+    expect(state.messages.value).toEqual([])
+    expect(state.error.value).toBe('')
+    state.stopRealtimeSync()
+  })
+
   it('binds deferred user images to the live turn and keeps stable references through duplicate receipts', () => {
     const { state, emit } = startThreadStream()
     const ref = { itemId: 'photo', turnId: 'turn-stream', index: 1, sourceKey: 'client:0' }
@@ -5078,6 +5273,46 @@ describe('live transcript continuity', () => {
     emit('item/completed', { item: { ...action, id: 'resume', tool: 'resumeAgent' } })
     emit('turn/completed', { threadId, turn: { id: 'job', status: 'completed' } })
     expect(status()).toBe('working')
+    state.stopRealtimeSync()
+  })
+
+  it('keeps a child turn terminal outcome against late running and conflicting terminal echoes, then accepts the next turn', () => {
+    const { state, emit, notify } = startThreadStream()
+    const threadId = 'worker'
+    const status = () => subagentPanelRows(state.messages.value, 'thread-stream').agents.get(threadId)?.status
+    const renderedStatus = () => state.messages.value.find(message => message.toolCall?.kind === 'collab')
+      ?.toolCall?.turnSubagentStatuses?.[threadId]
+    const base = Date.parse('2026-12-23T10:00:00.000Z')
+    const send = (method: string, params: Record<string, unknown>, offset: number) => notify({
+      method,
+      params: { threadId, ...params },
+      atIso: new Date(base + offset).toISOString(),
+    })
+
+    emit('item/completed', { item: {
+      type: 'collabAgentToolCall', id: 'spawn', tool: 'spawnAgent', status: 'completed', receiverThreadIds: [threadId],
+    } })
+    send('turn/started', { turn: { id: 'child-one', startedAt: base / 1000 } }, 0)
+    send('turn/completed', { turn: { id: 'child-one', status: 'completed', completedAt: (base + 1000) / 1000 } }, 1000)
+    expect(status()).toBe('done')
+    expect(renderedStatus()).toBe('done')
+
+    // Handoffs can replay a delayed start or stale runtime status after the
+    // child turn has already emitted its authoritative completion.
+    send('turn/started', { turn: { id: 'child-one', startedAt: base / 1000 } }, 2000)
+    send('thread/status/changed', { turnId: 'child-one', status: { type: 'active' } }, 3000)
+    send('turn/completed', { turn: { id: 'child-one', status: 'interrupted', completedAt: (base + 4000) / 1000 } }, 4000)
+    expect(status()).toBe('done')
+    expect(renderedStatus()).toBe('done')
+
+    // A genuinely new child turn owns a new outcome, so the old terminal
+    // result must not prevent the child from running and later being stopped.
+    send('turn/started', { turn: { id: 'child-two', startedAt: (base + 5000) / 1000 } }, 5000)
+    expect(status()).toBe('working')
+    expect(renderedStatus()).toBe('working')
+    send('turn/completed', { turn: { id: 'child-two', status: 'interrupted', completedAt: (base + 6000) / 1000 } }, 6000)
+    expect(status()).toBe('interrupted')
+    expect(renderedStatus()).toBe('interrupted')
     state.stopRealtimeSync()
   })
 

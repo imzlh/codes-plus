@@ -1,5 +1,5 @@
 import {
-  MAX_SNAPSHOT_PARTS, SNAPSHOT_DELTA, SNAPSHOT_METHOD, SseSnapshots, row,
+  MAX_SNAPSHOT_PARTS, SNAPSHOT_DELTA, SNAPSHOT_METHOD, SseSnapshots, row, textChecksum,
   type SnapshotPart, type SseNotification,
 } from '../utils/sseSnapshots.js'
 import { hiddenTurnItem, withoutPrivateFields } from './publicItem.js'
@@ -100,8 +100,10 @@ function snapshotParts(base: string, next: string): SnapshotPart[] | null {
   return copied + suffix > 96 + parts.length * 16 ? parts : null
 }
 
-export function createSseNotificationProjection() {
-  const encode = createSseSnapshotEncoder()
+type ProjectionOptions = { reuseText?: boolean }
+
+export function createSseNotificationProjection(options?: ProjectionOptions) {
+  const encode = createSseSnapshotEncoder(options)
   return (notification: SseNotification) => {
     const event = projectBrowserNotification(notification)
     return event && encode(event)
@@ -109,8 +111,8 @@ export function createSseNotificationProjection() {
 }
 
 /** Only encode after any asynchronous media projection has settled in order. */
-export function createSseSnapshotEncoder() {
-  const cache = new SseSnapshots()
+export function createSseSnapshotEncoder(options?: ProjectionOptions) {
+  const cache = new SseSnapshots(options?.reuseText)
   return (event: SseNotification): SseNotification | null => {
     const snapshot = cache.observe(event)
     if (!snapshot) return event
@@ -118,6 +120,22 @@ export function createSseSnapshotEncoder() {
     const { previous, revision, text } = snapshot
     const metadata = { method: event.method, revision }
     if (previous) {
+      // Never infer completeness from a byte count. A final answer may have
+      // been edited, or this connection may have missed some of its text.
+      if (previous.agent && event.method === 'item/completed') {
+        const data = row(event.params)
+        const item = row(data?.item)
+        const body = item?.text
+        if (item?.type === 'agentMessage' && typeof body === 'string' && body.length >= 128
+          && body.length === previous.agent.length && body === previous.agent.body()) {
+          const reuse = { base: previous.revision, length: body.length, checksum: textChecksum(body) }
+          return {
+            method: SNAPSHOT_METHOD,
+            params: { ...metadata, reuse, data: { ...data, item: { ...item, text: '' } } },
+            atIso: event.atIso,
+          }
+        }
+      }
       const parts = snapshotParts(previous.text, text)
       if (parts) {
         const update = { base: previous.revision, length: text.length, parts }

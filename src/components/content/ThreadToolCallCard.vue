@@ -123,6 +123,11 @@
                             :data-tooltip="collabRowSuffixFor(event.toolCall, agent)"
                           >{{ collabRowSuffixFor(event.toolCall, agent) }}</span>
                         </span>
+                        <span
+                          v-if="collabRowActivitySummary(agent)"
+                          class="tool-call-agent-activity-summary"
+                          :data-agent-activity-summary="agent.threadId"
+                        >{{ collabRowActivitySummary(agent) }}</span>
                       </div>
                     </li>
                   </ul>
@@ -188,11 +193,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, useId } from 'vue'
+import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import ThreadToolCallAvatar from './ThreadToolCallAvatar.vue'
 import ThreadDisclosure from './ThreadDisclosure.vue'
 import ThreadToolOutput from './ThreadToolOutput.vue'
 import { joinSubagentSummaries } from './subagentStatus'
+import { readSubagentActivitySummary, type SubagentActivitySummary } from '../../api/subagentActivitySummary'
 import type { UiMessage, UiSubAgentActivity, UiSubAgentGroup, UiToolCallData } from '../../types/codex'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import {
@@ -272,6 +278,7 @@ type CollabEventProjection = {
 const rawCollabEvents = computed<CollabEventProjection[]>(() => (
   props.data.collabEvents ?? []
 ))
+const groupRows = computed<UiSubAgentGroup[]>(() => props.data.subagentGroup ?? [])
 const collabVisibleEvents = computed<CollabEventProjection[]>(() => {
   const visible = rawCollabEvents.value.filter((event) => !event.hidden)
   return visible.length > 0 ? visible : [{ id: props.message?.id ?? detailsId + '-event', toolCall: props.data }]
@@ -282,6 +289,9 @@ const collabVisibleEvents = computed<CollabEventProjection[]>(() => {
 const isCollabGroup = computed(() => isCollabCard.value && !props.parentActivity
   && (!props.data.subAgentActivity || rawCollabEvents.value.length > 0 || (props.data.subagentGroup?.length ?? 0) > 0))
 
+const collabRows = computed<CollabDisplayRow[]>(() => rowsForToolCall(props.data))
+const MAX_CHILD_SUMMARIES = 12
+const CHILD_SUMMARY_CONCURRENCY = 4
 const collabGroupAgents = computed<CollabDisplayRow[]>(() => {
   if (groupRows.value.length > 0) return collabRows.value
   const rows = new Map<string, CollabDisplayRow>()
@@ -290,6 +300,41 @@ const collabGroupAgents = computed<CollabDisplayRow[]>(() => {
   }
   return [...rows.values()]
 })
+const childActivitySummaries = ref<Record<string, SubagentActivitySummary | null>>({})
+const activitySummaryOwnerKey = computed(() => [props.message?.turnId ?? '', props.message?.id ?? detailsId].join(':'))
+const completedChildIds = computed(() => collabGroupAgents.value
+  .filter((agent) => ['done', 'completed'].includes(statusForThread(props.data.turnSubagentStatuses, agent.threadId) ?? agent.status))
+  .slice(0, MAX_CHILD_SUMMARIES)
+  .map((agent) => agent.threadId))
+const completedChildSummaryKey = computed(() => props.expanded && isCollabGroup.value
+  ? activitySummaryOwnerKey.value + '\u0000' + completedChildIds.value.join('\u0000')
+  : '')
+let activitySummaryRevision = 0
+let activitySummaryDisposed = false
+watch(completedChildSummaryKey, async (key) => {
+  const revision = ++activitySummaryRevision
+  if (!key || typeof window === 'undefined') return
+  const ids = completedChildIds.value
+  const ownerKey = activitySummaryOwnerKey.value
+  const results: Array<readonly [string, SubagentActivitySummary | null]> = []
+  let nextIndex = 0
+  await Promise.all(Array.from({ length: Math.min(CHILD_SUMMARY_CONCURRENCY, ids.length) }, async () => {
+    while (nextIndex < ids.length) {
+      const threadId = ids[nextIndex++]!
+      results.push([threadId, await readSubagentActivitySummary(ownerKey, threadId)])
+    }
+  }))
+  if (activitySummaryDisposed || revision !== activitySummaryRevision || !props.expanded) return
+  const next = activitySummaryOwnerKey.value === ownerKey ? { ...childActivitySummaries.value } : {}
+  for (const [threadId, summary] of results) next[ownerKey + '\u0000' + threadId] = summary
+  const entries = Object.entries(next)
+  if (entries.length > 24) {
+    for (const [staleKey] of entries.slice(0, entries.length - 24)) delete next[staleKey]
+  }
+  childActivitySummaries.value = next
+}, { immediate: true })
+onBeforeUnmount(() => { activitySummaryDisposed = true; activitySummaryRevision += 1 })
+
 const collabGroupLabel = computed(() => {
   const rows = collabGroupAgents.value
   if (rows.length === 0) return t('Agent activity')
@@ -506,6 +551,19 @@ function collabRowSuffixFor(toolCall: UiToolCallData, agent: CollabDisplayRow): 
   return message ? t('({status}: {message})', { status, message }) : t('({status})', { status })
 }
 
+function collabRowActivitySummary(agent: CollabDisplayRow): string {
+  const summary = childActivitySummaries.value[activitySummaryOwnerKey.value + '\u0000' + agent.threadId]
+  if (!summary) return ''
+  const parts: string[] = []
+  if (summary.editedFileCount > 0) {
+    parts.push(t(summary.editedFileCount === 1 ? 'Edited a file' : 'Edited {count} files', { count: summary.editedFileCount }))
+  }
+  if (summary.commandCount > 0) {
+    parts.push(t(summary.commandCount === 1 ? 'Ran a command' : 'Ran {count} commands', { count: summary.commandCount }))
+  }
+  return parts.join(' · ')
+}
+
 function collabPromptMetaFor(toolCall: UiToolCallData): string {
   const prompt = toolCall.detail?.trim() ?? ''
   return prompt && !collabPromptIsEmbeddedFor(toolCall) ? prompt : ''
@@ -543,8 +601,6 @@ function parentActivityLabel(agent: CollabDisplayRow): string {
   return agent.agentPath === '/root' || !isKnownAgentName(agent.displayName) ? t('Parent agent') : agent.displayName
 }
 
-const collabRows = computed<CollabDisplayRow[]>(() => rowsForToolCall(props.data))
-
 const hasArguments = computed(() => props.data.kind === 'mcp' || props.message?.messageType === 'dynamicToolCall')
 const detailText = computed(() => {
   const value = props.data.detail?.trim() ?? ''
@@ -574,7 +630,6 @@ const progress = computed(() => props.data.progress ?? [])
 const hasOutput = computed(() => Boolean(props.message?.outputDeferred || props.data.output))
 const hasContext = computed(() => Boolean(detailText.value || extraQuery.value || actionLabel.value || progress.value.length))
 const hasDetails = computed(() => hasContext.value || hasOutput.value)
-const groupRows = computed<UiSubAgentGroup[]>(() => props.data.subagentGroup ?? [])
 
 function collabRowStatus(agent: CollabDisplayRow): string {
   if (agent.status === 'pendingInit') return t('pending init')
@@ -678,14 +733,15 @@ function shortId(value: string): string {
 .tool-call-collab-event-toggle { width: fit-content; max-width: 100%; }
 .tool-call-collab-event-details { min-width: 0; }
 .tool-call-collab-rows { margin: 0; }
-.tool-call-collab-row { display: flex; width: 100%; min-width: 0; min-height: 22px; align-items: baseline; }
-.tool-call-collab-row-copy { display: inline-flex; min-width: 0; align-items: baseline; gap: 5px; overflow: hidden; white-space: nowrap; }
+.tool-call-collab-row { display: flex; width: 100%; min-width: 0; min-height: 22px; flex-direction: column; align-items: flex-start; justify-content: center; }
+.tool-call-collab-row-copy { display: inline-flex; min-width: 0; max-width: 100%; align-items: baseline; gap: 5px; overflow: hidden; white-space: nowrap; }
 .tool-call-collab-row-action { flex: 0 0 auto; }
 .tool-call-agent-link { flex: 0 0 auto; max-width: 50%; overflow: hidden; border: 0; border-radius: 2px; padding: 0; background: transparent; color: inherit; font: inherit; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .tool-call-agent-link:hover { color: var(--codex-text); }
 .tool-call-agent-link:focus-visible { outline: 2px solid var(--codex-focus-ring); outline-offset: 1px; }
 .tool-call-collab-row .tool-call-agent-message,
 .tool-call-collab-row .tool-call-agent-status { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .67; }
+.tool-call-agent-activity-summary { max-width: 100%; overflow: hidden; color: var(--codex-muted-text); font-size: 12px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
 .tool-call-collab-prompt { max-width: 100%; margin: 2px 0; overflow: hidden; opacity: .72; text-overflow: ellipsis; white-space: nowrap; }
 .tool-call-collab-prompt-label { opacity: .8; }
 .tool-call-subagent-activity-row { width: fit-content; max-width: 100%; }

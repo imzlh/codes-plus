@@ -6,7 +6,7 @@ import { normalizeThreadItemV2 } from './normalizers/v2'
 import type { UserInput } from './appServerDtos'
 import { deleteProjectSessions, deleteThreadSession, forkThread, getEffectiveModelCatalog, getThreadDetail, pickCodexRateLimitSnapshot, restartCodexCli, resumeThread, revertThread, runProjectAutomation, saveModelCatalogConfig, startThread, startThreadTurn } from './codexGateway'
 import { addQueuedThreadMessage, getThreadQueueState, getWebSearchMode, listLoadedThreads, removeQueuedThreadMessage, reorderQueuedThreadMessage, setCodexSpeedMode, setWebSearchMode, steerThreadTurn } from './codexGateway'
-import { fetchThreadGeneratedImage, fetchThreadUserImage, invalidateThreadUserImage, getArchivedThreadGroupsPage, getOlderThreadMessages, getThreadGroupsPage, getThreadItem, getThreadMessages, getThreadReviewResult, getThreadSummary, getThreadTurnChanges, updateThreadGoalSettings } from './codexGateway'
+import { fetchThreadGeneratedImage, invalidateThreadGeneratedImage, fetchThreadUserImage, invalidateThreadUserImage, getArchivedThreadGroupsPage, getOlderThreadMessages, getThreadGroupsPage, getThreadItem, getThreadMessages, getThreadReviewResult, getThreadSummary, getThreadTurnChanges, updateThreadGoalSettings } from './codexGateway'
 
 vi.mock('./codexRpcClient')
 
@@ -244,6 +244,24 @@ describe('thread generated image reads', () => {
     await expect(fetchThreadGeneratedImage('thread-retry', 'turn-retry', 'item-retry'))
       .resolves.toBe('data:image/png;base64,aGVsbG8=')
     expect(rpc).toHaveBeenCalledTimes(3)
+  })
+
+  it('renews an expired generated result at index zero without invalidating other owners', async () => {
+    const old = '/codex-local-image?path=%2Ffixture%2Fold-generated.png'
+    const fresh = '/codex-local-image?path=%2Ffixture%2Fnew-generated.png'
+    rpc.mockResolvedValueOnce({ result: old }).mockResolvedValueOnce({ url: fresh }).mockResolvedValueOnce({ url: fresh })
+
+    await expect(fetchThreadGeneratedImage('thread', 'turn-a', 'draw')).resolves.toBe(old)
+    await expect(fetchThreadGeneratedImage('thread', 'turn-b', 'draw')).resolves.toBe(fresh)
+    invalidateThreadGeneratedImage('thread', 'turn-a', 'draw', old)
+    await expect(fetchThreadGeneratedImage('thread', 'turn-a', 'draw')).resolves.toBe(fresh)
+    invalidateThreadGeneratedImage('thread', 'turn-a', 'draw', old)
+    await expect(fetchThreadGeneratedImage('thread', 'turn-a', 'draw')).resolves.toBe(fresh)
+    expect(rpcRequests().map(request => request.params)).toEqual([
+      { threadId: 'thread', turnId: 'turn-a', itemId: 'draw', index: 0 },
+      { threadId: 'thread', turnId: 'turn-b', itemId: 'draw', index: 0 },
+      { threadId: 'thread', turnId: 'turn-a', itemId: 'draw', index: 0 },
+    ])
   })
 })
 

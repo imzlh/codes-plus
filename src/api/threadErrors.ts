@@ -23,6 +23,18 @@ function cleanText(value: string, limit: number): string {
     .trim()
 }
 
+/** Keep line boundaries in upstream diagnostics; the error card renders them as supplied. */
+function cleanDetails(value: string, limit: number): string {
+  return value
+    .replace(/\r\n?/gu, '\n')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/gu, ' ')
+    .split('\n')
+    .map((line) => line.replace(/[\t ]+/gu, ' ').trim())
+    .join('\n')
+    .slice(0, limit)
+    .trim()
+}
+
 export function turnErrorBrief(value: string): string {
   let message = value.trim()
   if (message.startsWith('{') && message.endsWith('}')) {
@@ -31,6 +43,13 @@ export function turnErrorBrief(value: string): string {
     } catch {}
   }
   return cleanText(message, BRIEF_LIMIT)
+}
+
+/** Status-only retry notices describe the spinner, not another provider failure. */
+export function isRetryStatusMessage(value: string): boolean {
+  const message = value.trim()
+  return /^Reconnecting(?:\.\.\.)?\s+\d+\/\d+$/u.test(message)
+    || /^Retrying(?:\.\.\.)?$/u.test(message)
 }
 
 export function isCapacityTurnError(error?: UiTurnError | null): boolean {
@@ -67,7 +86,7 @@ export function normalizeTurnError(payload: unknown, options: TurnErrorInput = {
 
   const turnId = readString(options.turnId) || readString(outer?.turnId)
   const itemId = readString(options.itemId)
-  const additionalDetails = cleanText(readString(source?.additionalDetails), DETAILS_LIMIT)
+  const additionalDetails = cleanDetails(readString(source?.additionalDetails), DETAILS_LIMIT)
   const codexErrorInfo = readCodexErrorInfo(source?.codexErrorInfo)
   const willRetry = options.willRetry === true || outer?.willRetry === true
 
@@ -97,5 +116,35 @@ export function turnErrorMessage(error: UiTurnError, turnIndex?: number): UiMess
     turnError: error,
     ...(error.turnId ? { turnId: error.turnId } : {}),
     ...(typeof turnIndex === 'number' ? { turnIndex } : {}),
+  }
+}
+
+let nextFallbackAttemptOrder = 0
+
+function errorFingerprint(error: UiTurnError): string {
+  const value = JSON.stringify([error.message, error.additionalDetails ?? '', error.codexErrorInfo ?? null])
+  let first = 0x811c9dc5
+  let second = 0x9e3779b9
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index)
+    first = Math.imul(first ^ code, 0x01000193)
+    second = Math.imul(second ^ code, 0x85ebca6b)
+  }
+  return (first >>> 0).toString(36) + (second >>> 0).toString(36)
+}
+
+/**
+ * A retryable upstream failure is an event in its own right. Key it by the
+ * bridge event timestamp and full diagnostic so multiple attempts in one turn
+ * remain visible while a replay of the same SSE event resolves to the same row.
+ */
+export function turnErrorAttemptMessage(error: UiTurnError, atIso: string, turnIndex?: number): UiMessage {
+  const eventTime = atIso.trim() || 'received-' + (++nextFallbackAttemptOrder)
+  const turnKey = error.turnId?.trim() || error.itemId?.trim() || 'unknown'
+  const id = [turnKey, eventTime, errorFingerprint(error)].map(encodeURIComponent).join(':')
+  return {
+    ...turnErrorMessage(error, turnIndex),
+    id: 'turn-error:attempt:' + id,
+    ...(atIso.trim() ? { sentAtIso: atIso.trim() } : {}),
   }
 }

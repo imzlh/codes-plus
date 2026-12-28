@@ -17,7 +17,10 @@
       @keydown.up.prevent="focusLiveMenu(true)"
     >
       <span class="file-change-label">{{ liveLabel }}</span>
-      <span v-for="part in liveCounts" :key="part.tone" :data-tone="part.tone" class="file-change-count">{{ t(part.label) }}</span>
+      <span v-for="part in liveCounts" :key="part.tone" :data-tone="part.tone" class="file-change-count">
+        <template v-if="textAnimationsEnabled && part.tone !== 'neutral'">{{ part.label[0] }}<RollingNumber :value="part.label.slice(1)" /></template>
+        <template v-else>{{ t(part.label) }}</template>
+      </span>
     </button>
     <Teleport to="body">
       <div
@@ -42,9 +45,7 @@
               :aria-label="[row.path, '+' + row.change.addedLineCount, '-' + row.change.removedLineCount].join(' · ')"
               @click="openLiveFile(row.change)"
             >
-              <span class="file-change-summary-path">
-                <span v-if="row.directory" class="file-change-summary-directory">{{ row.directory }}</span><span class="file-change-summary-name">{{ row.name }}</span>
-              </span>
+              <span class="file-change-summary-name" :title="row.name">{{ row.name }}</span>
               <span class="file-change-summary-totals">
                 <span data-tone="add">+{{ row.change.addedLineCount }}</span>
                 <span data-tone="remove">-{{ row.change.removedLineCount }}</span>
@@ -128,6 +129,7 @@ import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import type { UiFileChange } from '../../types/codex'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import { IconCodexArrowTopRight, IconCodexChevronRight, IconCodexUndo } from '../icons/codex'
+import RollingNumber from './RollingNumber.vue'
 import { getBasename } from './threadFileLinks'
 import {
   displayFileChangePath,
@@ -141,6 +143,7 @@ import {
 const props = defineProps<{
   summary: TurnFileChangeSummary | null
   live?: boolean
+  textAnimationsEnabled?: boolean
   cwd?: string
   readOnly?: boolean
   turnRunning?: boolean
@@ -261,7 +264,9 @@ function onLiveMenuKeydown(event: KeyboardEvent): void {
         : event.key === 'ArrowUp' ? (current - 1 + buttons.length) % buttons.length : -1
   if (next < 0 || !buttons.length) return
   event.preventDefault()
-  buttons[next]?.focus({ preventScroll: true })
+  const button = buttons[next]
+  button?.focus({ preventScroll: true })
+  button?.scrollIntoView({ block: 'nearest' })
 }
 
 function openLiveChanges(): void {
@@ -368,7 +373,7 @@ onBeforeUnmount(() => {
   color: var(--codex-change-removed);
 }
 .file-change-summary-row {
-  @apply inline-flex min-w-0 max-w-full shrink-0 cursor-pointer items-center gap-1.5 self-start border-0 bg-transparent p-0 text-left;
+  @apply inline-flex min-w-0 max-w-full shrink-0 cursor-pointer items-center gap-1 self-start border-0 bg-transparent p-0 text-left;
   color: var(--codex-muted-text);
   font-size: var(--codex-chat-font-size);
   line-height: calc(var(--codex-chat-font-size) + 8px);
@@ -379,7 +384,9 @@ onBeforeUnmount(() => {
   padding-inline: 4px;
 }
 .file-change-label { @apply min-w-0 truncate; }
-.file-change-count { @apply shrink-0 text-[13px] tabular-nums; }
+.file-change-count {
+  @apply inline-flex shrink-0 items-baseline gap-1 leading-none tracking-tight tabular-nums;
+}
 .file-change-summary-row:hover,
 .file-change-summary-row:focus-visible { color: var(--codex-text); }
 .file-change-live-menu {
@@ -390,10 +397,16 @@ onBeforeUnmount(() => {
   color: var(--codex-text);
   box-shadow: var(--codex-shadow), 0 12px 32px rgb(0 0 0 / 16%);
 }
-.file-change-live-files { @apply m-0 flex max-h-72 list-none flex-col gap-0.5 overflow-y-auto p-1; }
+.file-change-live-files {
+  @apply m-0 flex max-h-72 list-none flex-col gap-2 overflow-y-auto overscroll-contain p-1;
+  scrollbar-width: thin;
+  scrollbar-color: var(--codex-scrollbar-thumb) transparent;
+}
 .file-change-live-file { @apply m-0 min-w-0; }
 .file-change-live-file > button {
-  @apply flex min-h-8 w-full min-w-0 cursor-pointer items-center justify-between gap-4 rounded-md px-3 py-1.5 text-left text-sm;
+  @apply flex min-h-8 w-full min-w-0 cursor-pointer items-center justify-between gap-4 rounded-sm px-3 py-1.5 text-left;
+  font-size: var(--codex-chat-font-size);
+  line-height: 1.5;
 }
 .file-change-live-file > button:hover,
 .file-change-live-file > button:focus-visible { background: var(--codex-control-hover); outline: none; }

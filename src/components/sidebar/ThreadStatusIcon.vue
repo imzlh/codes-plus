@@ -4,10 +4,11 @@
     class="thread-status-indicator"
     :data-state="state"
     :data-unread="thread.unread || undefined"
+    :data-tooltip="label"
     role="img"
     :aria-label="label"
   >
-    <IconCodexInfo v-if="state === 'error'" />
+    <IconCodexAlert v-if="state === 'error'" />
     <IconCodexCheckCircle v-else-if="state === 'ready'" />
     <IconCodexShieldExclamation v-else-if="state === 'awaiting-approval'" />
     <IconCodexQuestionMarkCircle v-else-if="state === 'awaiting-response'" />
@@ -26,9 +27,9 @@ import { computed } from 'vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import type { UiThread } from '../../types/codex'
 import {
+  IconCodexAlert,
   IconCodexChat,
   IconCodexCheckCircle,
-  IconCodexInfo,
   IconCodexQuestionMarkCircle,
   IconCodexShieldExclamation,
 } from '../icons/codex'
@@ -47,7 +48,8 @@ const state = computed(() => {
   const { pendingRequestState, runtimeStatus, inProgress, unread } = props.thread
   if (pendingRequestState === 'response' || runtimeStatus === 'awaiting-response') return 'awaiting-response'
   if (pendingRequestState === 'approval' || runtimeStatus === 'awaiting-approval') return 'awaiting-approval'
-  if (runtimeStatus === 'error' || runtimeStatus === 'ready') return runtimeStatus
+  if (props.thread.systemError || runtimeStatus === 'error') return 'error'
+  if (runtimeStatus === 'ready') return runtimeStatus
   if (inProgress) return 'working'
   return unread ? 'unread' : null
 })

@@ -17,6 +17,9 @@ export function threadErrorSummary(error: UiTurnError, live: boolean): { key: st
     if (kind === 'server-overloaded') return { key: 'Server is busy, reconnecting', progress }
     return progress ? { key: 'Reconnecting', progress } : { key: error.message }
   }
+  // A completed retry attempt is diagnostic history. Keep the provider's
+  // exact wording in that row instead of replacing it with a generic summary.
+  if (!live && error.willRetry) return { key: error.message }
   if (kind === 'server-overloaded') return { key: 'Server is busy. Please try again.' }
   if (kind === 'model-unavailable') return { key: 'This model isn’t available' }
   return { key: error.message }

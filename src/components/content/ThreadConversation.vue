@@ -44,8 +44,6 @@
       <li
         class="conversation-item"
         :class="{
-          'has-unanswered-changes': unansweredChanges(entry),
-          'has-inline-turn-error': isLiveErrorEntry(entry),
           'conversation-item-arriving': entry === visibleEntries.at(-1) && arrivingEntryKey === entryStateKey(entry),
         }"
         :data-role="entryRole(entry)"
@@ -142,7 +140,7 @@
                         :thread-id="activeThreadId"
                         :message="message"
                         :animate="isTextAnimationEnabled && groupOwnsLiveActivity(group, liveState, liveOverlay)"
-                        @open-image="openImageModal([$event], 0)"
+                        @open-image="(url, owner) => openImageModal([url], 0, owner)"
                       >
                       </ThreadImageGeneration>
                       <ul
@@ -154,7 +152,7 @@
                         <li v-for="(image, index) in message.images" :key="index" class="message-image-item">
                           <ThreadImageThumbnail
                             :src="image"
-                            :owner="typeof image === 'string' ? undefined : imageOwner(message)"
+                            :owner="imageOwner(message)"
                             :alt="message.generatedImage ? t('Generated image') : t('User attachment')"
                             :variant="message.generatedImage ? 'generated' : message.role === 'user' ? 'attachment' : undefined"
                             @open="openImageModal(message.images!, index, imageOwner(message))"
@@ -301,27 +299,11 @@
         </div>
       </li>
       <li
-        v-if="reconnectChangesForEntry(entry)"
-        class="conversation-item conversation-item-turn-diff"
-        data-role="system"
-        data-message-type="turnDiff"
-        :data-turn-key="activityTurnKey(entry.groups[0].messages[0])"
-        :data-entry-key="entryStateKey(entry) + ':reconnect-turn-diff'"
-      >
-        <div class="message-row">
-          <ThreadFileChangeSummary
-            v-bind="changeCardProps(reconnectChangesForEntry(entry)!, true)"
-            @open-diff="openDiffViewer"
-            @undo="undoChanges"
-          />
-        </div>
-      </li>
-      <li
         v-for="row in answerChangeRows(entry)"
         :key="'turn-diff:' + transcriptItemKey(row.message)"
         class="conversation-item conversation-item-turn-diff"
         data-role="system"
-        :data-message-type="'turnDiff'"
+        data-message-type="turnDiff"
         :data-turn-key="activityTurnKey(row.message)"
         :data-entry-key="entryStateKey(entry) + ':turn-diff:' + row.message.id"
       >
@@ -347,14 +329,14 @@
       </li>
       <li
         v-if="isLiveErrorEntry(entry) && liveOverlay?.error"
-        class="conversation-item conversation-item-inline-error-row"
+        class="conversation-item"
         data-role="system"
         data-message-type="stream-error"
         :data-turn-key="activityTurnKey(entry.groups[0].messages[0])"
         :data-entry-key="entryStateKey(entry) + ':stream-error'"
       >
         <div class="message-row">
-          <ThreadErrorRow :error="liveOverlay.error" live />
+          <ThreadErrorRow :error="liveOverlay.error" :text-animations-enabled="isTextAnimationEnabled" live />
         </div>
       </li>
       </template>
@@ -378,7 +360,7 @@
                   :start-with-sweep="liveState.label === 'Compacting context'"
                 />
               </p>
-              <ThreadErrorRow v-if="liveOverlay.error" :error="liveOverlay.error" live />
+              <ThreadErrorRow v-if="liveOverlay.error" :error="liveOverlay.error" :text-animations-enabled="isTextAnimationEnabled" live />
               <div v-else-if="liveOverlay.errorText" class="live-overlay-error">
                 <span>{{ liveOverlay.errorText }}</span>
               </div>
@@ -409,6 +391,7 @@
         <ThreadFileChangeSummary
           :summary="turnChanges.live"
           :cwd="cwd"
+          :text-animations-enabled="isTextAnimationEnabled"
           live
           @open-diff="openDiffViewer"
         />
@@ -510,7 +493,7 @@ import { activityGroupNeedsDisclosure, buildConversationEntries, groupOwnsLiveAc
 import type { ConversationEntry, WorkedActivityGroup } from './threadWorkedGrouping'
 import { useThreadDisclosures } from './threadDisclosureState'
 import { useConversationScroll } from './useConversationScroll'
-import { activityTurnKey, isFinalAnswer, isImageGeneration, transcriptItemKey } from '../../utils/turnActivity'
+import { activityTurnKey, isImageGeneration, transcriptItemKey } from '../../utils/turnActivity'
 import {
   buildPlanCopyText,
   planStepStatusIcon,
@@ -940,34 +923,14 @@ const turnChanges = computed(() => summarizeTurnChanges(
   props.messages,
   liveTranscriptTurnId(props.liveOverlay),
 ))
-const reconnectTurnDiff = computed<TurnFileChangeSummary | null>(() => {
-  const liveTurnId = liveTranscriptTurnId(props.liveOverlay)
-  if (!props.liveOverlay?.error?.willRetry || !liveTurnId) return null
-  return turnChanges.value.live
-})
-
-const hasReconnectTurnEntry = computed(() => Boolean(
-  reconnectTurnDiff.value
-  && transcript.value.some(entry => reconnectChangesForEntry(entry) !== null),
-))
 
 const showLiveChangesDock = computed(() => Boolean(
   turnChanges.value.live
-  && liveTranscriptTurnId(props.liveOverlay)
-  && !hasReconnectTurnEntry.value
   && !props.isLoading
   && !props.writerLocked
   && props.pendingRequests.length === 0
   && !props.sleepCountdownVisible
 ))
-
-function reconnectChangesForEntry(entry: ConversationEntry): TurnFileChangeSummary | null {
-  const summary = reconnectTurnDiff.value
-  const liveTurnId = liveTranscriptTurnId(props.liveOverlay)
-  if (!summary || !liveTurnId || !isLiveErrorEntry(entry) || activityTurnKey(entry.groups[0]?.messages[0]) !== 'id:' + liveTurnId) return null
-  if (entry.groups.flatMap(group => group.messages).some(isFinalAnswer)) return null
-  return summary
-}
 
 function unansweredChanges(entry: ConversationEntry): TurnFileChangeSummary | null {
   const last = entry.groups.at(-1)?.messages.at(-1)
@@ -987,12 +950,12 @@ const undoErrors = ref(new Map<string, string>())
 const blockUndo = computed(() => props.turnRunning || props.isLoading || props.pendingRequests.length > 0
   || Boolean(props.liveOverlay && (!props.liveOverlay.errorText || props.liveOverlay.error?.willRetry)))
 
-function changeCardProps(summary: TurnFileChangeSummary, forceReadOnly = false) {
+function changeCardProps(summary: TurnFileChangeSummary) {
   const key = interactionStateKey('undo', summary.turnId)
   return {
     summary,
     cwd: props.cwd,
-    readOnly: forceReadOnly || props.readOnly || !props.activeThreadId.trim(),
+    readOnly: props.readOnly || !props.activeThreadId.trim(),
     turnRunning: blockUndo.value || Boolean(undoingKey.value),
     undoPending: undoingKey.value === key,
     undone: undoneKeys.value.has(key),
@@ -1857,8 +1820,13 @@ function viewedImages(messages: UiMessage[]): string[] {
 }
 
 function imageOwner(message: UiMessage): ThreadImageOwner | undefined {
-  if (message.messageType !== 'userMessage' || !message.turnId || !props.activeThreadId) return
-  return { threadId: props.activeThreadId, turnId: message.turnId, itemId: message.id }
+  if (!message.turnId || !props.activeThreadId) return
+  if (message.messageType === 'userMessage') {
+    return { threadId: props.activeThreadId, turnId: message.turnId, itemId: message.id }
+  }
+  if (message.messageType === 'imageView' && message.generatedImage === true && message.generatedImageRef === true) {
+    return { threadId: props.activeThreadId, turnId: message.turnId, itemId: message.id, kind: 'generated' }
+  }
 }
 
 function openImageModal(images: UiMessageImage[], index: number, owner?: ThreadImageOwner): void {
@@ -1982,9 +1950,6 @@ onBeforeUnmount(() => {
   100% { background-color: var(--codex-message-bubble-bg); }
 }
 
-.conversation-item.has-unanswered-changes { @apply flex-col; }
-.conversation-item.has-inline-turn-error { @apply flex-col; }
-.conversation-item-inline-error-row { @apply mt-5; }
 .conversation-item-turn-diff { @apply flex-col; }
 
 /* In-progress changes are a single composer-adjacent status row. Keep it

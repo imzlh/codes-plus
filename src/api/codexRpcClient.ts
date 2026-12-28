@@ -231,7 +231,7 @@ function openNotificationStream(): () => void {
     window.clearTimeout(timer)
     let stream: EventSource
     try {
-      stream = new EventSource('/codex-api/events?projection=1&deferDiff=1')
+      stream = new EventSource('/codex-api/events?projection=1&deferDiff=1&reuseText=1')
     } catch {
       retry()
       return

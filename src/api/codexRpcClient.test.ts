@@ -241,7 +241,7 @@ describe('SSE notification transport', () => {
   it('shares a single SSE connection between panels without opening an RPC socket', () => {
     vi.stubGlobal('fetch', vi.fn())
     const first = subscribe()
-    expect(sources[0].url).toBe('/codex-api/events?projection=1&deferDiff=1')
+    expect(sources[0].url).toBe('/codex-api/events?projection=1&deferDiff=1&reuseText=1')
     sources[0].send('ready', ready)
     const second = subscribe()
     expect(sources).toHaveLength(1)

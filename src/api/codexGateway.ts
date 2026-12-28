@@ -996,6 +996,12 @@ export function fetchThreadGeneratedImage(threadId: string, turnId: string, item
   return fetchThreadImage('generated', threadId, turnId, itemId, { index: 0 }, signal)
 }
 
+/** A native generated-image URL may point to a temporary file that was cleaned up. */
+export function invalidateThreadGeneratedImage(threadId: string, turnId: string, itemId: string, failedUrl: string): void {
+  const key = imageReadKey('generated', threadId, turnId, itemId, { index: 0 })
+  if (imageReadCache.get(key) === failedUrl) imageReadCache.delete(key)
+}
+
 export function fetchThreadUserImage(threadId: string, turnId: string, itemId: string, ref: UiImageRef, signal?: AbortSignal): Promise<string> {
   return fetchThreadImage('user', threadId, turnId, itemId, ref, signal)
 }

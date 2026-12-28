@@ -127,21 +127,39 @@ describe('activitySummary', () => {
       turnDiff,
     ]
     const translations: Record<string, string> = {
-      'Read {count} files': '读取了 {count} 个文件',
-      'Searched files {count} times': '搜索了 {count} 次文件',
-      'Listed files {count} times': '列出了 {count} 次文件',
-      'Ran {count} commands': '运行了 {count} 个命令',
+      'Read files': '已读取文件',
+      'read files': '读取文件',
+      'Ran commands': '运行了命令',
+      'ran commands': '运行了命令',
+      'Edited files': '编辑了文件',
+      'edited files': '编辑了文件',
       'Edited {count} files': '已编辑 {count} 个文件',
     }
     const translate = (text: string, values?: Record<string, string | number>) =>
       (translations[text] ?? text).replace(/\{(\w+)\}/gu, (_, key: string) => String(values?.[key]))
 
-    expect(activitySummary(messages, false, 'zh-CN', translate).label)
-      .toBe('读取了 7 个文件，搜索了 15 次文件，列出了 3 次文件，运行了 4 个命令')
+    expect(activitySummary(messages, false, 'zh-CN', translate, true).label)
+      .toBe('已读取文件，运行了命令')
     expect(activitySummary([{
       id: 'patch', role: 'system', text: '', messageType: 'fileChange', fileChangeStatus: 'completed',
       fileChanges: turnDiff.fileChanges,
-    }], false, 'zh-CN', translate).label).toBe('已编辑 2 个文件')
+    }], false, 'zh-CN', translate, true).label).toBe('编辑了文件')
+  })
+
+  it('condenses exploration actions only when the full activity run is folded', () => {
+    const messages = [
+      command('ls /app/src', { actions: [{ type: 'listFiles', command: 'ls /app/src', path: '/app/src' }] }),
+      command('rg TODO', { actions: [{ type: 'search', command: 'rg TODO' }] }),
+      command('cat README.md', { actions: [{ type: 'read', command: 'cat README.md', path: 'README.md' }] }),
+      command('bun test'),
+    ]
+    expect(activitySummary(messages, false, 'en', t, true)).toEqual({
+      label: 'Read files, ran a command', icon: 'list',
+    })
+    // Standalone output summaries keep the old precise operation counts.
+    expect(activitySummary(messages, false, 'en', t)).toEqual({
+      label: 'Read a file, searched files once, listed files once, ran a command', icon: 'read',
+    })
   })
 
   it('separates Chinese units and keeps a leading search capitalized in English', () => {

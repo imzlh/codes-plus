@@ -6741,7 +6741,8 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
           const frame = `data: ${JSON.stringify(notification)}\n\n`
           writeSse(frame, ssePerf?.method(notification))
         })
-        const encode = url.searchParams.get('projection') === '1' ? createSseSnapshotEncoder() : null
+        const encode = url.searchParams.get('projection') === '1'
+          ? createSseSnapshotEncoder({ reuseText: url.searchParams.get('reuseText') === '1' }) : null
         const deferDiff = url.searchParams.get('deferDiff') === '1'
         // Only an asynchronous image write holds up delivery. Keep snapshot
         // revisions and deltas in source order, even if later writes win.

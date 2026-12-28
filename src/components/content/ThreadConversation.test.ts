@@ -1,0 +1,83 @@
+import { describe, expect, it } from 'vitest'
+import { h } from 'vue'
+import { renderToString } from 'vue/server-renderer'
+import type { UiLiveOverlay, UiMessage, UiServerRequest } from '../../types/codex'
+import ThreadConversation from './ThreadConversation.vue'
+
+const turnId = 'turn-1'
+const active = { turnId, activityLabel: 'Thinking', errorText: '' }
+const error = { turnId, willRetry: true, message: 'Reconnecting 1/5', additionalDetails: 'Network unavailable' }
+const reconnecting = { ...active, errorText: error.message, error }
+const answer: UiMessage = { id: 'answer', turnId, role: 'assistant', text: 'Tests passed.', phase: 'final_answer' }
+const messages: UiMessage[] = [
+  { id: 'note', turnId, role: 'assistant', messageType: 'agentMessage', text: 'Checking changes.', phase: 'commentary' },
+  ...['cat README.md', 'bun test'].map((command, index): UiMessage => ({
+    id: 'check-' + index, turnId, role: 'system', text: command, messageType: 'commandExecution',
+    commandExecution: { command, cwd: '/app', status: 'completed', aggregatedOutput: 'OK', exitCode: 0 },
+  })),
+  {
+    id: 'diff', turnId, role: 'system', text: '', messageType: 'turnDiff',
+    fileChanges: [
+      { path: 'README.md', operation: 'update', diff: '-old\n+new', addedLineCount: 1, removedLineCount: 1 },
+      { path: 'docs/tests/threads-git.md', operation: 'update', diff: '-old\n+a\n+b\n+c\n+d', addedLineCount: 4, removedLineCount: 1 },
+    ],
+  },
+]
+
+function render(liveOverlay: UiLiveOverlay | null, items = messages, pendingRequests: UiServerRequest[] = []) {
+  return renderToString(h(ThreadConversation, {
+    activeThreadId: 'thread-1', cwd: '/app', isLoading: false, pendingRequests,
+    turnRunning: !!liveOverlay, liveOverlay, messages: items,
+  }))
+}
+
+describe('ThreadConversation turn changes', () => {
+  it.each([
+    ['while working', active],
+    ['while reconnecting', reconnecting],
+  ] as const)('keeps the compact summary outside the transcript %s', async (_, overlay) => {
+    const html = await render(overlay)
+    expect(html).toMatch(/activity-group-toggle[^>]*aria-expanded="false"/)
+    expect(html.match(/data-message-type="stream-error"/g) ?? []).toHaveLength(overlay === reconnecting ? 1 : 0)
+    if (overlay.error) expect(html).toContain(error.additionalDetails)
+    else expect(html).not.toContain(error.additionalDetails)
+    expect(html).not.toContain('file-change-summary-card')
+    expect(html.match(/file-change-summary-row/g)).toHaveLength(1)
+    expect(html).toMatch(/<\/ul>.*data-in-progress-fixed-content.*file-change-summary-row/s)
+    expect(html).toContain('+5 · -2')
+  })
+
+  it('anchors a retry after a partial answer without finalizing its changes', async () => {
+    const html = await render(reconnecting, [...messages, { ...answer, messageType: 'agentMessage.live' }])
+    expect(html).toMatch(/message-card-final-answer.*data-message-type="stream-error".*data-will-retry="true"/s)
+    expect(html).not.toContain('file-change-summary-card')
+    expect(html.match(/file-change-summary-row/g)).toHaveLength(1)
+  })
+
+  it('hides the summary without moving it into the transcript while approval is pending', async () => {
+    const html = await render(reconnecting, messages, [{
+      id: 42, method: 'item/commandExecution/requestApproval', threadId: 'thread-1', turnId,
+      itemId: 'check-2', receivedAtIso: '2026-12-27T12:00:00Z', params: { command: 'bun test' },
+    }])
+    expect(html).toContain('data-will-retry="true"')
+    expect(html).not.toContain('file-change-summary-row')
+    expect(html).not.toContain('file-change-summary-card')
+  })
+
+  it('keeps applied edits in a read-only card when interrupted before answering', async () => {
+    const html = await render(null)
+    expect(html).toMatch(/activity-group-toggle.*data-message-type="turnDiff".*file-change-summary-card/s)
+    expect(html).not.toContain('file-change-summary-row')
+    expect(html).not.toContain('file-change-undo')
+  })
+
+  it('places one full card after the completed answer', async () => {
+    const html = await render(null, [...messages, answer])
+    expect(html).not.toContain('file-change-summary-row')
+    expect(html).not.toContain('stream-error')
+    expect(html.match(/file-change-summary-card/g)).toHaveLength(1)
+    expect(html).toMatch(/message-card-final-answer.*<\/li>.*data-message-type="turnDiff".*file-change-summary-card/s)
+    expect(html).toContain('README.md')
+    expect(html).toContain('threads-git.md')
+  })
+})

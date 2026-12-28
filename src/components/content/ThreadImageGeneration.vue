@@ -30,9 +30,10 @@
       v-if="previewUrl"
       class="thread-image-generated-preview"
       :src="previewUrl"
+      :owner="imageOwner"
       :alt="t('Generated image')"
       variant="generated"
-      @open="emit('openImage', previewUrl)"
+      @open="emit('openImage', previewUrl, imageOwner)"
     />
   </div>
 </template>
@@ -46,9 +47,10 @@ import { IconCodexAlert, IconCodexImageSquare } from '../icons/codex'
 import ThinkingShimmer from './ThinkingShimmer.vue'
 import ThreadImageThumbnail from './ThreadImageThumbnail.vue'
 import ThreadToolOutput from './ThreadToolOutput.vue'
+import type { ThreadImageOwner } from './useThreadImageSource'
 
 const props = defineProps<{ threadId: string; message: UiMessage; animate: boolean }>()
-const emit = defineEmits<{ openImage: [url: string] }>()
+const emit = defineEmits<{ openImage: [url: string, owner: ThreadImageOwner] }>()
 const { t } = useUiLanguage()
 const status = computed(() => props.message.toolCall?.status ?? 'completed')
 const note = computed(() => {
@@ -65,6 +67,12 @@ const previewUrl = ref('')
 const previewState = ref<'idle' | 'loading' | 'failed'>('idle')
 const retryCount = ref(0)
 const isVisible = ref(false)
+const imageOwner = computed<ThreadImageOwner>(() => ({
+  threadId: props.threadId,
+  turnId: props.message.turnId ?? '',
+  itemId: props.message.id,
+  kind: 'generated',
+}))
 const needsPreview = computed(() => status.value === 'completed'
   && props.message.generatedImageRef === true
   && (props.message.images?.length ?? 0) === 0

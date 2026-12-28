@@ -1,9 +1,14 @@
 import { computed, ref, watch, type Ref } from 'vue'
-import { fetchThreadUserImage, invalidateThreadUserImage } from '../../api/codexGateway'
+import {
+  fetchThreadGeneratedImage,
+  fetchThreadUserImage,
+  invalidateThreadGeneratedImage,
+  invalidateThreadUserImage,
+} from '../../api/codexGateway'
 import type { UiMessageImage } from '../../types/codex'
 import { toRenderableImageUrl } from '../../utils/imageUrls'
 
-export type ThreadImageOwner = { threadId: string; turnId: string; itemId: string }
+export type ThreadImageOwner = { threadId: string; turnId: string; itemId: string; kind?: 'generated' }
 
 /** Resolve one attachment at a time. A modal needs its selected image now;
  * a transcript thumbnail waits until it approaches the scrolling viewport. */
@@ -17,8 +22,13 @@ export function useThreadImageSource(
   const retryCount = ref(0)
   const identity = computed(() => {
     const value = image()
-    if (!value || typeof value === 'string') return value
     const context = owner()
+    if (!value) return value
+    if (typeof value === 'string') {
+      return context?.kind === 'generated'
+        ? JSON.stringify([context.threadId, context.turnId, context.itemId, 'generated', value])
+        : value
+    }
     // Reloading a page can create new objects for the same image. Avoid
     // canceling a pending read or automatically retrying a failed one.
     return JSON.stringify([context?.threadId, context?.turnId, context?.itemId, value.index, value.sourceKey, value.fileId])
@@ -27,15 +37,21 @@ export function useThreadImageSource(
   const target = computed(() => typeof image() === 'object' ? thumbnail?.value : undefined)
   watch([identity, target, retryCount], ([, element, retries], previous, onCleanup) => {
     const value = image()
-    source.value = typeof value === 'string' ? toRenderableImageUrl(value) : ''
-    status.value = 'loading'
-    if (!value || typeof value === 'string') return
     const context = owner()
+    const retrying = retries > (previous?.[2] ?? 0)
+    const generatedSource = typeof value === 'string' && context?.kind === 'generated'
+    source.value = typeof value === 'string' ? toRenderableImageUrl(value) : ''
+    if (generatedSource && retrying) source.value = ''
+    status.value = 'loading'
+    if (!value) return
+    // Preserve ordinary URL-backed images until their owner explicitly asks
+    // for a retry. Generated URLs have a thread-scoped RPC source as fallback.
+    if (typeof value === 'string' && (!generatedSource || !retrying)) return
     if (!context) {
       status.value = 'failed'
       return
     }
-    if (thumbnail && !element) return
+    if (thumbnail && !element && typeof value === 'object') return
 
     const controller = new AbortController()
     const { signal } = controller
@@ -48,14 +64,15 @@ export function useThreadImageSource(
       if (signal.aborted) return
       observer?.disconnect()
       try {
-        const url = await fetchThreadUserImage(context.threadId, context.turnId, context.itemId, value, signal)
+        const url = generatedSource
+          ? await fetchThreadGeneratedImage(context.threadId, context.turnId, context.itemId, signal)
+          : await fetchThreadUserImage(context.threadId, context.turnId, context.itemId, value as Exclude<UiMessageImage, string>, signal)
         if (!signal.aborted) source.value = url
       } catch {
         if (!signal.aborted) status.value = 'failed'
       }
     }
 
-    const retrying = retries > 0 && previous[2] !== retries
     if (!element || retrying || typeof IntersectionObserver === 'undefined') {
       void load()
       return
@@ -76,8 +93,12 @@ export function useThreadImageSource(
     status.value = event.type === 'load' ? 'ready' : 'failed'
     const value = image()
     const context = owner()
-    if (status.value === 'failed' && context && typeof value === 'object') {
-      invalidateThreadUserImage(context.threadId, context.turnId, context.itemId, value, source.value)
+    if (status.value === 'failed' && context) {
+      if (context.kind === 'generated' && typeof value === 'string') {
+        invalidateThreadGeneratedImage(context.threadId, context.turnId, context.itemId, source.value)
+      } else if (typeof value === 'object') {
+        invalidateThreadUserImage(context.threadId, context.turnId, context.itemId, value, source.value)
+      }
     }
   }
 

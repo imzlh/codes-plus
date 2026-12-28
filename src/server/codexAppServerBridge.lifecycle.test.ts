@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createSseNotificationDecoder } from '../api/sseNotificationProjection'
 import { createCodexBridgeMiddleware } from './codexAppServerBridge'
 import { RuntimeTurns } from './runtimeTurns'
+import { MAX_SSE_DELTA_BYTES } from './sseNotificationBatch'
 
 const keeperMode = vi.hoisted(() => ({ enabled: false }))
 const titleGenerationControls = vi.hoisted(() => ({ deferCompletion: false, rejectNameForThreadId: '' }))
@@ -16,14 +17,10 @@ const watchDirectory = vi.hoisted(() => vi.fn((_directory: string, _options: unk
 const mediaDirectory = vi.hoisted(() => vi.fn(async () => {}))
 
 const perf = vi.hoisted(() => ({ enabled: false, log: vi.fn(async (_line: string) => {}) }))
-vi.mock(import('./apiPerfDiagnostics.js'), async importOriginal => {
-  const api = await importOriginal()
-  return {
-    ...api,
-    get API_PERF_LOGGING_ENABLED() { return perf.enabled || api.API_PERF_LOGGING_ENABLED },
-    logApiPerf: perf.log,
-  }
-})
+vi.mock(import('./apiPerfDiagnostics.js'), () => ({
+  get API_PERF_LOGGING_ENABLED() { return perf.enabled },
+  logApiPerf: perf.log,
+}))
 
 describe('SSE performance summary', () => {
   afterEach(() => {
@@ -31,7 +28,7 @@ describe('SSE performance summary', () => {
     perf.log.mockClear()
   })
 
-  it('keeps SSE summary logging disabled by default', async () => {
+  it('does not schedule or log SSE summaries when diagnostics are disabled', async () => {
     const bridge = createBridge()
     const timers = vi.getTimerCount()
     await request(bridge, 'events')
@@ -149,16 +146,16 @@ describe('SSE performance summary', () => {
     await request(bridge, 'rpc', 'thread/loaded/list')
     perf.enabled = true
     const { chunks, destroy } = await request(bridge, 'events', undefined, { writeResult: () => false })
-    sendAgentDelta('雪'.repeat(90_000))
-    sendAgentDelta('雪'.repeat(90_000))
+    // Distinct items prevent batching. READY was written; only 256 more frames fit.
+    for (let i = 0; i < 257; i++) sendAgentDelta('雪', String(i))
+    vi.advanceTimersByTime(32)
     expect(destroy).toHaveBeenCalledOnce()
     expect(perf.log).toHaveBeenCalledOnce()
     const line = perf.log.mock.calls[0][0]
     expect(line).toContain('reason=frame_or_byte_limit')
     expect(line).toContain('framesOut=1 applicationBytesOut=' + Buffer.byteLength(chunks[0]))
     expect(line).toContain('queueOverflows=1')
-    const scheduledFrames = Number(line.match(/scheduledFrames=(\d+)/u)?.[1] ?? 0)
-    expect(scheduledFrames).toBeGreaterThan(2)
+    expect(line).toContain(' scheduledFrames=257 ')
   })
 })
 
@@ -1972,18 +1969,18 @@ describe('app-server lifecycle', () => {
     await request(bridge, 'rpc', 'thread/loaded/list')
     const timersBefore = vi.getTimerCount()
     const { chunks, response } = await request(bridge, 'events')
-    const part = '雪\n'.repeat(400)
+    const timersWhileIdle = vi.getTimerCount()
+    // Two parts occupy 3,070 JSON bytes, leaving no room for a four-byte emoji.
+    const part = '雪\n'.repeat(307)
     sendAgentDelta(part)
     sendAgentDelta(part)
     sendAgentDelta('🧪'.repeat(25))
-    vi.advanceTimersByTime(32)
-    const deltas = eventDeltas(chunks)
-    expect(deltas.join('')).toBe(part + part + '🧪'.repeat(25))
-    expect(deltas.every((delta) => Buffer.byteLength(delta) <= 3 * 1024)).toBe(true)
+    expect(eventDeltas(chunks)).toEqual([part + part])
+    expect(vi.getTimerCount()).toBe(timersWhileIdle + 1)
     response.emit('close')
     expect(vi.getTimerCount()).toBe(timersBefore)
     vi.advanceTimersByTime(100)
-    expect(eventDeltas(chunks)).toHaveLength(2)
+    expect(eventDeltas(chunks)).toEqual([part + part])
   })
 
   it('delivers approvals, final text and lifecycle in order behind rapid deltas and 5 MiB tool output', async () => {
@@ -2014,27 +2011,26 @@ describe('app-server lifecycle', () => {
     expect(chunks).toHaveLength(1)
     response.emit('drain')
     const events = eventNotifications(chunks)
-    const methods = events.map((event) => event.method)
-    const index = (method: string) => methods.indexOf(method)
-    expect(index('turn/started')).toBeGreaterThanOrEqual(0)
-    expect(index('item/commandExecution/outputDelta')).toBeGreaterThan(index('turn/started'))
-    expect(index('item/completed')).toBeGreaterThan(index('item/commandExecution/outputDelta'))
-    expect(index('server/request')).toBeGreaterThan(index('item/completed'))
-    expect(index('serverRequest/resolved')).toBeGreaterThan(index('server/request'))
-    expect(index('turn/completed')).toBeGreaterThan(index('serverRequest/resolved'))
-    const commandDeltas = events
-      .filter((event) => event.method === 'item/commandExecution/outputDelta')
-      .map((event) => event.params.delta)
-      .join('')
-    expect(commandDeltas.startsWith('stdout: x')).toBe(true)
-    expect(events
-      .filter((event) => event.method === 'item/commandExecution/outputDelta')
-      .every((event) => Buffer.byteLength(event.params.delta) <= 3 * 1024)).toBe(true)
-    const answerDeltas = events
-      .filter((event) => event.method === 'item/agentMessage/delta' && event.params.itemId === 'answer')
-      .map((event) => event.params.delta)
-      .join('')
-    expect(answerDeltas).toBe('a'.repeat(2000) + 'after approval')
+    const commandDeltas = events.filter((event) => event.method === 'item/commandExecution/outputDelta')
+    const preview = commandDeltas.map((event) => event.params.delta).join('')
+    expect(preview).toMatch(/^stdout: x+$/u)
+    expect(Buffer.byteLength(preview)).toBe(4096 - 4) // Two JSON strings consume four quote bytes.
+    for (const [index, { params }] of commandDeltas.entries()) {
+      expect(Buffer.byteLength(JSON.stringify(params.delta)) - 2).toBeLessThanOrEqual(MAX_SSE_DELTA_BYTES)
+      expect(params.outputDeferred === true).toBe(index === commandDeltas.length - 1)
+    }
+    const answer = { threadId, turnId, itemId: final.id }
+    expect(events).toMatchObject([
+      { method: 'turn/started', params: { threadId, turn: { id: turnId } } },
+      ...commandDeltas.map(() => ({ method: 'item/commandExecution/outputDelta', params: { threadId, turnId, itemId } })),
+      { method: 'item/completed', params: { threadId, turnId, item: { id: itemId, status: 'completed', outputDeferred: true } } },
+      { method: 'item/agentMessage/delta', params: { ...answer, delta: 'a'.repeat(2000) } },
+      { method: 'server/request', params: approval },
+      { method: 'item/agentMessage/delta', params: { ...answer, delta: 'after approval' } },
+      { method: 'serverRequest/resolved', params: { requestId: approval.id } },
+      { method: 'item/completed', params: { threadId, turnId, item: final } },
+      { method: 'turn/completed', params: { threadId, turn: { id: turnId, items: [] } } },
+    ])
     expect(Buffer.byteLength(chunks.join(''))).toBeLessThan(10_000)
   })
 

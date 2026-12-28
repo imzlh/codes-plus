@@ -1,7 +1,7 @@
 import type { CommandExecutionData, UiCommandAction, UiMessage } from '../../types/codex'
 import { resolveRelativePath } from './threadFileLinks'
 
-export type ActivitySummaryIcon = 'read' | 'command' | 'tool' | 'search' | 'edit' | 'image'
+export type ActivitySummaryIcon = 'read' | 'list' | 'command' | 'tool' | 'search' | 'edit' | 'image'
 export type ActivitySummary = { label: string; icon: ActivitySummaryIcon }
 type Translator = (message: string, params?: Record<string, string | number>) => string
 type Operation = Pick<UiCommandAction, 'type' | 'name' | 'path' | 'query'>
@@ -88,7 +88,7 @@ function activeHeading(messages: readonly UiMessage[], t: Translator): ActivityS
         }
         case 'listFiles': {
           const path = single && action.path?.trim()
-          return { label: path ? t('Listing {path}', { path }) : t('Listing files'), icon: 'read' }
+          return { label: path ? t('Listing {path}', { path }) : t('Listing files'), icon: 'list' }
         }
         default: {
           const command = displayCommand(commandExecution.command)
@@ -119,35 +119,92 @@ export function activitySummary(
   live: boolean,
   locale: 'en' | 'zh-CN',
   t: Translator,
+  grouped = false,
 ): ActivitySummary {
   const active = live && activeHeading(messages, t)
   if (active) return active
   if (live) return { label: t('Working'), icon: 'tool' }
 
-  const reads = new Set<string>()
+  // Keep the old detailed summary for a single row. Only a folded run uses
+  // Codex's short, category-level summary.
+  if (!grouped) {
+    const reads = new Set<string>()
+    const edits = new Set<string>()
+    let failedEdits = 0
+    let declinedEdits = 0
+    let editing = false
+    let unknownReadCount = false
+    let searches = 0
+    let listings = 0
+    let commands = 0
+    let tools = 0
+    let webSearches = 0
+    let images = 0
+    for (const message of messages) {
+      const { commandExecution, toolCall } = message
+      if (commandExecution) {
+        let ordinaryCommand = false
+        for (const op of operations(commandExecution)) {
+          if (op.type === 'read') {
+            const path = op.path?.trim() || op.name?.trim()
+            if (!path || path === '-' || /[*?\[$]/u.test(path)) unknownReadCount = true
+            else reads.add(resolveRelativePath(path, commandExecution.cwd ?? ''))
+          } else if (op.type === 'search') searches += 1
+          else if (op.type === 'listFiles') listings += 1
+          else ordinaryCommand = true
+        }
+        if (ordinaryCommand) commands += 1
+      } else if (message.messageType === 'fileChange') {
+        if (message.fileChangeStatus === 'completed') {
+          for (const change of message.fileChanges ?? []) edits.add(resolveRelativePath(change.path, ''))
+        } else if (message.fileChangeStatus === 'failed') failedEdits += 1
+        else if (message.fileChangeStatus === 'declined') declinedEdits += 1
+        else if (message.fileChangeStatus === 'inProgress') editing = true
+      } else if (message.messageType === 'imageView' && !message.generatedImage) {
+        images += message.images?.length ?? 0
+      } else if (toolCall?.kind === 'webSearch') webSearches += 1
+      else if (toolCall?.kind === 'mcp' || toolCall?.kind === 'generic') tools += 1
+    }
+    const parts: ActivitySummary[] = []
+    function add(icon: ActivitySummaryIcon, count: number, one: string, many: string): void {
+      if (count > 0) parts.push({ icon, label: t(count === 1 ? one : many, { count }) })
+    }
+    add('tool', tools, 'Called a tool', 'Called {count} tools')
+    add('edit', edits.size, 'Edited a file', 'Edited {count} files')
+    add('edit', failedEdits, 'File edit failed', '{count} file edits failed')
+    add('edit', declinedEdits, 'File edit declined', '{count} file edits declined')
+    if (editing) parts.push({ icon: 'edit', label: t('Editing files') })
+    if (unknownReadCount) parts.push({ icon: 'read', label: t('Read files') })
+    else add('read', reads.size, 'Read a file', 'Read {count} files')
+    add('search', searches, 'Searched files once', 'Searched files {count} times')
+    add('list', listings, 'Listed files once', 'Listed files {count} times')
+    add('command', commands, 'Ran a command', 'Ran {count} commands')
+    add('search', webSearches, 'Searched the web', 'Searched the web {count} times')
+    add('image', images, 'Viewed an image', 'Viewed {count} images')
+    if (!parts.length) return { label: t('Worked'), icon: 'tool' }
+    const labels = parts.map(({ label }, index) => index && locale === 'en'
+      ? label.charAt(0).toLowerCase() + label.slice(1)
+      : label)
+    return { label: locale === 'en' ? englishList.format(labels) : labels.join('，'), icon: parts[0]!.icon }
+  }
+
+  let exploration: 'read' | 'list' | 'search' | undefined
   const edits = new Set<string>()
   let failedEdits = 0
   let declinedEdits = 0
   let editing = false
-  let unknownReadCount = false
-  let searches = 0
-  let listings = 0
   let commands = 0
   let tools = 0
-  let webSearches = 0
+  let searchedWeb = false
   let images = 0
   for (const message of messages) {
     const { commandExecution, toolCall } = message
     if (commandExecution) {
       let ordinaryCommand = false
       for (const op of operations(commandExecution)) {
-        if (op.type === 'read') {
-          const path = op.path?.trim() || op.name?.trim()
-          if (!path || path === '-' || /[*?\[$]/u.test(path)) unknownReadCount = true
-          else reads.add(resolveRelativePath(path, commandExecution.cwd ?? ''))
-        } else if (op.type === 'search') searches += 1
-        else if (op.type === 'listFiles') listings += 1
-        else ordinaryCommand = true
+        // A group has one exploration segment. Its first operation owns the icon.
+        if (op.type === 'unknown') ordinaryCommand = true
+        else exploration ??= op.type === 'listFiles' ? 'list' : op.type
       }
       if (ordinaryCommand) commands += 1
     } else if (message.messageType === 'fileChange') {
@@ -158,26 +215,29 @@ export function activitySummary(
       else if (message.fileChangeStatus === 'inProgress') editing = true
     } else if (message.messageType === 'imageView' && !message.generatedImage) {
       images += message.images?.length ?? 0
-    } else if (toolCall?.kind === 'webSearch') webSearches += 1
+    } else if (toolCall?.kind === 'webSearch') searchedWeb = true
     else if (toolCall?.kind === 'mcp' || toolCall?.kind === 'generic') tools += 1
   }
 
   const parts: ActivitySummary[] = []
   function add(icon: ActivitySummaryIcon, count: number, one: string, many: string): void {
-    if (count > 0) parts.push({ icon, label: t(count === 1 ? one : many, { count }) })
+    if (count <= 0) return
+    const leading = parts.length === 0
+    const key = count === 1 ? one : many
+    parts.push({ icon, label: t(leading ? key : key[0]!.toLowerCase() + key.slice(1), { count }) })
   }
-  add('tool', tools, 'Called a tool', 'Called {count} tools')
-  add('edit', edits.size, 'Edited a file', 'Edited {count} files')
+  add('tool', tools, 'Called a tool', 'Called tools')
+  add('edit', edits.size, 'Edited a file', 'Edited files')
   add('edit', failedEdits, 'File edit failed', '{count} file edits failed')
   add('edit', declinedEdits, 'File edit declined', '{count} file edits declined')
   if (editing) parts.push({ icon: 'edit', label: t('Editing files') })
-  if (unknownReadCount) parts.push({ icon: 'read', label: t('Read files') })
-  else add('read', reads.size, 'Read a file', 'Read {count} files')
-  add('search', searches, 'Searched files once', 'Searched files {count} times')
-  add('read', listings, 'Listed files once', 'Listed files {count} times')
-  add('command', commands, 'Ran a command', 'Ran {count} commands')
-  add('search', webSearches, 'Searched the web', 'Searched the web {count} times')
-  add('image', images, 'Viewed an image', 'Viewed {count} images')
+  if (exploration) {
+    const leading = parts.length === 0
+    parts.push({ icon: exploration === 'list' ? 'list' : exploration, label: t(leading ? 'Read files' : 'read files') })
+  }
+  add('image', images, 'Viewed an image', 'Viewed images')
+  add('command', commands, 'Ran a command', 'Ran commands')
+  if (searchedWeb) parts.push({ icon: 'search', label: t(parts.length ? 'searched the web' : 'Searched the web') })
   if (!parts.length) return { label: t('Worked'), icon: 'tool' }
   const labels = parts.map(({ label }, index) => index && locale === 'en'
     ? label.charAt(0).toLowerCase() + label.slice(1)

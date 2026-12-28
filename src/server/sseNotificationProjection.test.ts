@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createSseNotificationDecoder } from '../api/sseNotificationProjection'
-import { createSseNotificationProjection } from './sseNotificationProjection'
+import { createSseNotificationBatch } from './sseNotificationBatch'
+import { createSseNotificationProjection, createSseSnapshotEncoder } from './sseNotificationProjection'
 
 const ids = { threadId: 'thread', turnId: 'turn' }
 const large = 'x'.repeat(128 * 1024)
@@ -13,8 +14,8 @@ function turnDiff(diff: string, key = ids) {
   return notification('turn/diff/updated', { ...key, diff })
 }
 
-function connection() {
-  const project = createSseNotificationProjection()
+function connection(reuseText = false) {
+  const project = createSseNotificationProjection({ reuseText })
   const decode = createSseNotificationDecoder()
   let bytes = 0
   function encode(event: ReturnType<typeof notification>) {
@@ -29,6 +30,144 @@ function connection() {
   }
   return { project, decode, encode, roundTrip, get bytes() { return bytes } }
 }
+
+describe('streamed assistant text on completion', () => {
+  const item = { type: 'agentMessage', id: 'reply', phase: 'commentary' }
+  const start = (text = '', key = ids) => notification('item/started', { ...key, item: { ...item, text } })
+  const delta = (value: string, key = ids) => notification('item/agentMessage/delta', { ...key, itemId: item.id, delta: value })
+  const complete = (text: string, key = ids) => notification('item/completed', {
+    ...key, item: { ...item, text, phase: 'final_answer', citations: [{ index: 3 }] }, completedAtMs: 456,
+  })
+
+  it('sends the body only once across merged tokens, split Unicode deltas and a pending tail', () => {
+    const project = createSseNotificationProjection({ reuseText: true })
+    const decode = createSseNotificationDecoder()
+    const received: ReturnType<typeof decode>[] = []
+    const frames: string[] = []
+    const batch = createSseNotificationBatch((event) => {
+      const wire = JSON.stringify(event)
+      frames.push(wire)
+      received.push(decode(JSON.parse(wire)))
+    })
+    const prefix = '开始：'
+    const fragments = ['字'.repeat(1024), '🧪雪"'.repeat(16384), '末尾']
+    const done = complete(prefix + fragments.join(''))
+    for (const event of [start(prefix), ...fragments.map(part => delta(part)), done]) {
+      batch.enqueue(project(event)!)
+    }
+    expect(received[0]).toStrictEqual(start(prefix))
+    expect(received.at(-1)).toStrictEqual(done)
+    const delivered = received.slice(1, -1).map(event => (event?.params as { delta: string }).delta)
+    expect(delivered.join('')).toBe(fragments.join(''))
+    expect(Buffer.byteLength(frames.at(-1)!)).toBeLessThan(512)
+  })
+
+  it('keeps 262,144 one-character deltas bounded and reuses their exact merged completion', () => {
+    const encode = createSseSnapshotEncoder({ reuseText: true })
+    const decode = createSseNotificationDecoder()
+    const frames: string[] = []
+    let decodedCompletion: ReturnType<typeof decode> = null
+    const batch = createSseNotificationBatch(event => {
+      const frame = JSON.stringify(event)
+      frames.push(frame)
+      const decoded = decode(JSON.parse(frame))
+      if (decoded?.method === 'item/completed') decodedCompletion = decoded
+    })
+    const text = 'x'.repeat(262_144)
+    batch.enqueue(encode(start())!)
+    const began = performance.now()
+    for (let i = 0; i < text.length; i++) batch.enqueue(encode(delta('x'))!)
+    const completion = encode(complete(text))!
+    const elapsedMs = performance.now() - began
+    expect(completion.method).toBe('codes/snapshot')
+    expect(JSON.stringify(completion).length).toBeLessThan(512)
+    batch.enqueue(completion)
+    batch.flush()
+    expect(frames.length).toBeGreaterThan(80)
+    expect(frames.length).toBeLessThan(100)
+    expect(decodedCompletion).toStrictEqual(complete(text))
+    expect(elapsedMs).toBeLessThan(3000)
+  })
+
+  it('isolates interleaved conversations and revisions even when item IDs match', () => {
+    const stream = connection(true)
+    const keys = [ids, { ...ids, threadId: 'other' }, { ...ids, turnId: 'other' }]
+    const bodies = keys.map((_, i) => String(i).repeat(4096))
+    for (const key of keys) stream.roundTrip(start('', key))
+    keys.forEach((key, i) => stream.roundTrip(delta(bodies[i], key)))
+    stream.roundTrip(turnDiff(large))
+    const before = stream.bytes
+    keys.forEach((key, i) => stream.roundTrip(complete(bodies[i], key)))
+    stream.roundTrip(turnDiff(large + 'tail'))
+    expect(stream.bytes - before).toBeLessThan(2048)
+  })
+
+  it('preserves an equal-length edit and a final version after a mid-stream reconnect', () => {
+    const stream = connection(true)
+    stream.roundTrip(start())
+    stream.roundTrip(delta(large))
+    const corrected = complete(large.slice(0, -1) + 'y')
+    stream.roundTrip(corrected)
+    const resumed = connection(true)
+    resumed.roundTrip(delta('y'))
+    expect(resumed.encode(corrected)).toStrictEqual(corrected)
+  })
+
+  it('sends the full text after eviction, on revert and above the per-item space limit', () => {
+    const stream = connection(true)
+    stream.roundTrip(start())
+    stream.roundTrip(delta(large))
+    for (let i = 0; i < 40; i++) stream.roundTrip(turnDiff('body', { ...ids, threadId: String(i) }))
+    expect(stream.encode(complete(large))).toStrictEqual(complete(large))
+    for (const text of [large, large.repeat(5)]) {
+      stream.roundTrip(start())
+      stream.roundTrip(delta(text))
+      if (text === large) stream.roundTrip(notification('thread/reverted', { threadId: ids.threadId }))
+      const before = stream.bytes
+      stream.roundTrip(complete(text))
+      expect(stream.bytes - before).toBeGreaterThan(text.length)
+    }
+  })
+
+  it('evicts old accumulators before the per-connection text budget grows without bound', () => {
+    const project = createSseNotificationProjection({ reuseText: true })
+    const decode = createSseNotificationDecoder()
+    const body = 'z'.repeat(512 * 1024)
+    const keys = Array.from({ length: 9 }, (_, i) => ({ threadId: 'thread-' + i, turnId: 'turn-' + i }))
+    for (const key of keys) {
+      const initial = project(start(body, key))!
+      expect(initial.method).toBe('codes/snapshot')
+      decode(initial)
+    }
+    const latest = complete(body, keys.at(-1)!)
+    const early = complete(body, keys[0])
+    const fallback = project(early)
+    expect((fallback?.params as Record<string, unknown>)?.reuse).toBeUndefined()
+    expect(decode(fallback!)).toStrictEqual(early)
+    const reusable = project(latest)
+    expect(reusable).toMatchObject({ method: 'codes/snapshot', params: { reuse: expect.objectContaining({ length: body.length }) } })
+    expect(decode(reusable!)).toStrictEqual(latest)
+  })
+
+  it('rejects a missing or mismatched body and keeps the unnegotiated wire format complete', () => {
+    const stream = connection(true)
+    const first = stream.encode(start())
+    stream.encode(delta(large))
+    const done = stream.encode(complete(large))
+    for (const wrong of ['', 'x'.repeat(200), 'y'.repeat(large.length)]) {
+      const decode = createSseNotificationDecoder()
+      decode(first)
+      if (wrong) decode(delta(wrong))
+      expect(decode(done)).toBeNull()
+    }
+    const ordinary = connection()
+    ordinary.roundTrip(start())
+    ordinary.roundTrip(delta(large))
+    const before = ordinary.bytes
+    ordinary.roundTrip(complete(large))
+    expect(ordinary.bytes - before).toBeGreaterThan(large.length)
+  })
+})
 
 describe('browser SSE projection', () => {
   it('sends growth rather than the whole patch when hunk headers and tails both change', () => {

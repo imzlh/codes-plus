@@ -1,0 +1,58 @@
+import { describe, expect, it } from 'vitest'
+import { h } from 'vue'
+import { renderToString } from 'vue/server-renderer'
+import type { UiThread } from '../../types/codex'
+import ThreadStatusIcon from './ThreadStatusIcon.vue'
+
+function render(options: Partial<UiThread>): Promise<string> {
+  const thread = {
+    id: 'thread-1',
+    title: 'Thread',
+    projectName: 'project',
+    path: '',
+    cwd: '/project',
+    hasWorktree: false,
+    createdAtIso: '',
+    updatedAtIso: '',
+    preview: 'Prompt',
+    unread: false,
+    inProgress: false,
+    ...options,
+  } satisfies UiThread
+  return renderToString(h(ThreadStatusIcon, { thread }))
+}
+
+describe('ThreadStatusIcon', () => {
+  it.each([
+    ['terminal runtime error', { runtimeStatus: 'error' as const }],
+    // A separately recorded thread-level system error remains visible when a
+    // later stale runtime snapshot no longer reports it.
+    ['preserved system error', { systemError: true, runtimeStatus: 'ready' as const }],
+  ])('renders a distinct accessible red error marker for %s', async (_name, thread) => {
+    const html = await render(thread)
+    expect(html).toContain('data-state="error"')
+    expect(html).toContain('data-tooltip="Error"')
+    expect(html).toContain('aria-label="Error"')
+    expect(html).toContain('role="img"')
+    expect(html).toContain('viewbox="0 0 16 16"')
+    expect(html).not.toMatch(/>Error</u)
+  })
+
+  it('retains a visible Ready check without text or a working spinner', async () => {
+    const html = await render({ runtimeStatus: 'ready' })
+    expect(html).toContain('data-state="ready"')
+    expect(html).toContain('data-tooltip="Ready"')
+    expect(html).toContain('aria-label="Ready"')
+    expect(html).toContain('class="thread-status-indicator"')
+    expect(html).not.toContain('thread-spinner')
+    expect(html).not.toMatch(/>Ready</u)
+  })
+
+  it('keeps the actionable approval marker ahead of an overlapping thread error', async () => {
+    const html = await render({ runtimeStatus: 'error', pendingRequestState: 'approval' })
+    expect(html).toContain('data-state="awaiting-approval"')
+    expect(html).toContain('data-tooltip="Awaiting approval"')
+    expect(html).not.toContain('data-state="error"')
+    expect(html).not.toMatch(/>Awaiting approval</u)
+  })
+})
