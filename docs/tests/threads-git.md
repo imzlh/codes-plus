@@ -30,15 +30,15 @@
 
 ## 外部 TUI 会话增量
 
-1. 在隔离环境分别模拟 Codex 0.179 的 `paginated` 和 `legacy` 存储。让外部 TUI 持有会话 A 的写锁，打开 A 和子会话浮窗。向两者及后台会话 B 的模拟 JSONL 文件分批追加提问、说明、命令开始、后续说明和命令结束。拆开一行写入，另测本地回合、推理正文和用量记录。
+1. 在隔离环境让外部 TUI 持有会话 A 的写锁，打开 A 和子会话浮窗。向两者及后台会话 B 的模拟 JSONL 文件分批追加提问、说明、命令开始、正文和工具增量、后续说明和命令结束。拆开一行写入，另测本地回合、推理正文和用量记录。
 2. 让首屏末项为隐藏项，延迟增量响应，期间连续追加内容。快速切换 A → B → A，关闭再打开子会话。断线时继续写入，重连后让最终答复和结束记录同批落盘。另让下一轮复用工具 ID，再放行上一轮响应。
 3. 让历史页末轮为 `interrupted`、无结束时间且无活动回合。分别推送同轮、错轮的外部 `active` 通知；另测已有结束时间或标记为重启中断。
 4. 分别创建带 `parent_thread_id`、带 `source.subagent.thread_spawn.parent_thread_id` 的外部子会话，以及只有 `forked_from_id` 的普通分叉。检查新建通知和侧栏请求。
 
-- 运行中的外部回合有完整公开消息或工具记录落盘时，每批只发一次 `codes/thread/itemsChanged { threadId, turnId }`，不含原文。本地回合、半行、推理和用量不触发。只展示已写入、可读且能定位到该轮的条目。只写数据库不触发文件监听，不要求逐 token 更新。
-- 仅当前主会话和子浮窗内的运行中回合发只读 RPC `codes/thread/turnChanges { threadId, turnId, afterItemId, refreshItemIds }`。读取期间的连续通知合并处理，后台会话不取正文。
-- 历史页过滤隐藏尾项时，首个 `afterItemId` 取 `turn.lastItemId`，否则取末项原始 ID；无时间且未标记 `inProgress` 的旧正文不加入 `refreshItemIds`。分页用 `thread/items/list` 从锚点后开始。只刷新未结束工具时，状态原位更新，`lastItemId` 不变。legacy 用 `thread/turns/list` 仅读最新一轮，服务端截取增量；错轮或找不到指定锚点时返回空列表并保留游标。
-- 仅同轮外部 `active` 可启用未标结束时间的备用游标。历史页本身不恢复运行状态；已结束或重启中断的回合不提供备用游标。
+- 运行中的外部回合写入带条目 ID 的公开增量时，现有 SSE 直接推送 `item/agentMessage/delta`、`item/commandExecution/outputDelta` 或 `item/mcpToolCall/progress`。客户端不调用 `codes/thread/turnChanges`。本地回合、半行、隐藏项、推理正文和用量记录不触发外部增量。
+- 已落盘的公开条目只按 ID 批量读取（每批最多 100 项），多个 SSE 连接共享一次读取。服务端过滤私有字段、延迟输出与图片后，推送 `item/started` 或 `item/completed`；增长的正文只补新增段。命令预览不超过 4 KiB 或 32 个增量，长输出按需加载。到达顺序不同的增量与快照不得重复显示正文。
+- 无法定位或读取条目时才发送 `codes/thread/itemsChanged { threadId, turnId, unresolved: true }`。可见会话在同一运行回合至多补读一次历史页，重复提示不触发连续拉取；之后同轮增量仍须可见。
+- 仅同轮外部 `active` 可确认历史页中未标结束时间的中断回合仍在运行。历史页本身不恢复运行状态，已结束或重启中断的回合不得被迟到通知重新激活。
 - 两种子会话都推送活动与内容更新，但不带 `newThread: true`，不触发侧栏 `thread/list`。普通分叉带新建标记，可作为独立会话出现在侧栏。
 - 重连时每个可见会话用一次 `thread/turn-page` 校正，不依赖文件监听重放断线期间的通知。切回和重连后正文、命令按序各出现一次，迟到响应不覆盖同 ID 新项或恢复已结束的回合。`codes/thread/activity` 的 `idle` 只触发一次收尾校正，末条正文可见。同步期间不轮询、不发 `thread/resume`，外部写锁下仍可只读查看，草稿不自动发送。
 
@@ -121,6 +121,7 @@
 ## 限速与重连
 
 1. 设置 `CODES_API_PERF_LOGGING=1`。在临时 `CODEX_HOME` 的模拟 Web 与 Chromium 中，打开浏览器 DevTools Protocol 网络记录。将浏览器上下行各限至 1 Mbps（125,000 字节/秒），延迟设为 40 ms。分别记录冷加载、连续推送 3 分钟、前后空闲及每分钟字节。向同一中文长段落追加正文，同时更新命令输出和文件补丁。持续输入草稿，分三次展开命令。
+   自动检查：先运行 `bun run build`，再运行 `bun run profile:sse-low-bandwidth`。使用 Playwright Chromium 或本机 `chromium`，从临时回环端口加载 `dist/`、模拟 RPC 和 SSE，默认推送 180 秒。报告保存到 `output/playwright/`，包括冷加载、应用层 SSE 收发字节、连接数、输入响应、长任务和帧停顿。仅做短测可设置 `CODES_LOW_BANDWIDTH_DURATION_MS=10000`。重连、手动展开命令和 Web 进程重启须另测。
 2. 在补丁传输中断开再恢复 SSE，检查后续补丁与模拟服务最终内容一致。另按[后台回合重连](cli-runtime.md#bun-cli-重启时保留回合)重启 Web 进程。
 3. 已加载第 1–10 轮时断线，离线新增 12 轮，重连后向上翻两页。另测离线回滚到中途或清空历史，让断线前请求的旧页最后返回。
 4. 暂缓首次重连的历史响应，再次断线，更新正文、审批与队列，恢复连接后才放行旧响应。

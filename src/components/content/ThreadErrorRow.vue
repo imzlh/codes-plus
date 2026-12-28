@@ -36,6 +36,7 @@
           <p class="turn-error-details-content">{{ details }}</p>
         </ThreadDisclosure>
       </div>
+      <slot name="action" />
       <button
         v-if="action && !readOnly"
         type="button"

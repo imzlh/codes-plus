@@ -2,12 +2,14 @@
   <OverlayTransition kind="menu">
     <div
       v-if="isOpen"
+      :id="menuId"
       ref="menuRef"
       class="search-dropdown-menu-wrap"
+      :class="{ 'is-submenu': slashAnchor }"
       :style="floatingStyles"
       role="dialog"
       :aria-label="t('Skills and prompts')"
-      @keydown.esc.prevent.stop="close"
+      @keydown.stop="onMenuKeydown"
     >
       <div class="search-dropdown-search-wrap">
         <div class="search-dropdown-search-row">
@@ -84,7 +86,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, toRef, watch } from 'vue'
+import { computed, nextTick, ref, useId, watch } from 'vue'
+import type { Placement } from '@floating-ui/vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import OverlayTransition from '../ui/OverlayTransition.vue'
 import { useComposerPopover } from './useComposerPopover'
@@ -115,15 +118,21 @@ const emit = defineEmits<{
   toggle: [value: string, checked: boolean]
   create: []
   close: []
+  parentDismiss: []
+  parentReturn: []
   remove: [value: string]
 }>()
 
 const menuRef = ref<HTMLElement | null>(null)
+const menuId = useId()
+const slashAnchor = ref<HTMLButtonElement | null>(null)
 const searchRef = ref<HTMLInputElement | null>(null)
 const isOpen = ref(false)
 const searchQuery = ref('')
 const highlightIdx = ref(0)
-const { floatingStyles } = useComposerPopover(toRef(props, 'anchor'), menuRef)
+const anchor = computed(() => slashAnchor.value ?? props.anchor)
+const placement = computed<Placement>(() => slashAnchor.value ? 'right-start' : 'top-start')
+const { floatingStyles } = useComposerPopover(anchor, menuRef, placement)
 const { t } = useUiLanguage()
 
 const selected = computed(() => new Set(props.selectedValues))
@@ -138,8 +147,9 @@ const filtered = computed(() => {
   )
 })
 
-function open(): void {
+function open(trigger?: HTMLButtonElement): void {
   if (props.disabled) return
+  slashAnchor.value = trigger ?? null
   isOpen.value = true
   searchQuery.value = ''
   highlightIdx.value = 0
@@ -148,14 +158,33 @@ function open(): void {
 
 function close(): void {
   isOpen.value = false
-  emit('close')
+  slashAnchor.value = null
 }
 
-defineExpose({ open })
+defineExpose({ open, close, menuId })
 
 function onSelect(opt: SearchDropdownOption): void {
   emit('toggle', opt.value, !selected.value.has(opt.value))
   close()
+  emit('close')
+}
+
+function onMenuKeydown(event: KeyboardEvent): void {
+  if (event.defaultPrevented || isImeComposingKeydown(event)) return
+  const trigger = slashAnchor.value
+  const goBack = trigger && event.key === 'ArrowLeft' && event.target !== searchRef.value
+  if (event.key !== 'Escape' && !goBack) return
+  event.preventDefault()
+  if (trigger && event.key === 'Escape' && searchQuery.value) {
+    searchQuery.value = ''
+    searchRef.value?.focus({ preventScroll: true })
+    return
+  }
+  close()
+  if (trigger) {
+    emit('parentReturn')
+    trigger.focus({ preventScroll: true })
+  } else emit('close')
 }
 
 function moveHighlight(delta: number): void {
@@ -190,20 +219,31 @@ function selectHighlighted(): void {
   if (opt) onSelect(opt)
 }
 
-function onDocumentPointerDown(event: PointerEvent): void {
+function dismissOutside(event: Event): void {
   if (!isOpen.value) return
   const target = event.target
-  if (target instanceof Node && !menuRef.value?.contains(target)) isOpen.value = false
+  if (!(target instanceof Node) || menuRef.value?.contains(target)) return
+  const parent = slashAnchor.value?.closest('.thread-composer-slash-menu')
+  close()
+  if (parent?.contains(target)) emit('parentReturn')
+  else if (parent) emit('parentDismiss')
 }
 
 watch(searchQuery, () => { highlightIdx.value = 0 })
-watch(() => props.disabled, disabled => { if (disabled) isOpen.value = false })
+watch(() => props.disabled, disabled => { if (disabled) close() })
 watch(highlightIdx, () => {
   void nextTick(() => menuRef.value?.querySelector('.is-highlighted')?.scrollIntoView({ block: 'nearest' }))
 })
 
-onMounted(() => window.addEventListener('pointerdown', onDocumentPointerDown))
-onBeforeUnmount(() => window.removeEventListener('pointerdown', onDocumentPointerDown))
+watch(isOpen, (active, _, onCleanup) => {
+  if (!active) return
+  document.addEventListener('pointerdown', dismissOutside, true)
+  document.addEventListener('focusin', dismissOutside, true)
+  onCleanup(() => {
+    document.removeEventListener('pointerdown', dismissOutside, true)
+    document.removeEventListener('focusin', dismissOutside, true)
+  })
+})
 </script>
 
 <style scoped>
@@ -217,6 +257,8 @@ onBeforeUnmount(() => window.removeEventListener('pointerdown', onDocumentPointe
   color: var(--codex-text);
   box-shadow: var(--codex-shadow);
 }
+
+.search-dropdown-menu-wrap.is-submenu { width: 304px; }
 
 .search-dropdown-search-wrap {
   @apply p-2 border-b;

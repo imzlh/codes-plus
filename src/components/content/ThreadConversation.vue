@@ -8,7 +8,7 @@
     <p v-if="isLoading" class="conversation-loading">{{ t('Loading messages...') }}</p>
 
     <p
-      v-else-if="!writerLocked && displayMessages.length === 0 && pendingRequests.length === 0 && !liveOverlay && !retryHistoryEdit"
+      v-else-if="!writerLocked && displayMessages.length === 0 && pendingRequests.length === 0 && !liveOverlay && !goalRetry && !retryHistoryEdit"
       class="conversation-empty"
     >
       {{ t('No messages in this thread yet.') }}
@@ -368,6 +368,11 @@
           </div>
         </div>
       </li>
+      <li v-if="goalRetry" class="conversation-item" data-role="system">
+        <div class="message-row">
+          <GoalAutoRetryStatus :state="goalRetry" :text-animations-enabled="isTextAnimationEnabled" @cancel="emit('cancelGoalRetry')" />
+        </div>
+      </li>
       <li class="conversation-bottom-anchor" aria-hidden="true" />
     </ul>
 
@@ -485,6 +490,7 @@ import ThreadPlanCard from './ThreadPlanCard.vue'
 import ThreadToolCallCard from './ThreadToolCallCard.vue'
 import ThreadAutomationPrompt from './ThreadAutomationPrompt.vue'
 import ThreadErrorRow from './ThreadErrorRow.vue'
+import GoalAutoRetryStatus, { type GoalAutoRetryView } from './GoalAutoRetryStatus.vue'
 import ThreadWorkedTurn from './ThreadWorkedTurn.vue'
 import ThreadActivityGroup from './ThreadActivityGroup.vue'
 import { activityGroupNeedsDisclosure, buildConversationEntries, groupOwnsLiveActivity, isActivityInProgress, liveActivityState, liveTranscriptTurnId, liveTurnErrorEntryIndex } from './threadWorkedGrouping'
@@ -673,6 +679,7 @@ const props = defineProps<{
   loadEarlierMessages?: (threadId: string) => Promise<void>
   textAnimationsEnabled?: boolean
   goalDisplay?: ThreadGoalDisplay | null
+  goalRetry?: GoalAutoRetryView | null
 }>()
 
 const emit = defineEmits<{
@@ -684,6 +691,7 @@ const emit = defineEmits<{
   selectModel: []
   retryTurn: [turnId?: string]
   respondServerRequest: [payload: { id: number; result?: unknown; error?: { code?: number; message: string } }]
+  cancelGoalRetry: []
 }>()
 
 const isTextAnimationEnabled = computed(() => props.textAnimationsEnabled !== false)
@@ -742,7 +750,14 @@ function setBoundedCacheEntry<K, V>(cache: Map<K, V>, key: K, value: V, limit: n
   return value
 }
 
-const displayMessages = computed(() => withGoalMessage(props.messages, props.goalDisplay))
+const displayMessages = computed(() => {
+  // The pending retry owns the same failure's diagnostics. Keep the original
+  // row intact so canceling restores the terminal error and its manual action.
+  const retryTurn = props.goalRetry?.failedTurnId
+  const items = retryTurn ? props.messages.filter(message => !(message.turnId === retryTurn
+    && message.turnError && !message.turnError.willRetry && !message.turnError.itemId)) : props.messages
+  return withGoalMessage(items, props.goalDisplay)
+})
 const goalElapsedTime = computed(() => formatTurnDuration(
   Math.max(0, props.goalDisplay?.timeUsedSeconds ?? 0) * 1000,
 ))

@@ -308,6 +308,15 @@ export class ThreadHistoryReader {
     return itemIds.flatMap((id) => refreshed.get(id) ?? [])
   }
 
+  /** Read only items named by an external rollout append, with outputs deferred. */
+  async readChangedItems(threadId: string, turnId: string, itemIds: string[]): Promise<TurnItem[]> {
+    if (!threadId || !turnId || itemIds.length === 0) return []
+    if (itemIds.length > ITEM_BATCH_SIZE || itemIds.some(id => !id || id.trim() !== id)) {
+      throw new Error('Too many external turn items to refresh')
+    }
+    return this.refreshTurnItems(threadId, turnId, new Set(itemIds))
+  }
+
   async readTurnChanges(threadId: string, turnId: string, afterItemId: string, refreshItemIds: string[]): Promise<TurnChanges> {
     if (!threadId || !turnId) throw new Error('Missing thread or turn ID')
     const empty = { items: [], lastItemId: afterItemId }

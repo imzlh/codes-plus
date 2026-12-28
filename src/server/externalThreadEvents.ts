@@ -13,6 +13,12 @@ type Activity = {
 }
 
 type TranscriptTurn = { turnId: string }
+export type TranscriptDelta = {
+  method: 'item/agentMessage/delta' | 'item/commandExecution/outputDelta' | 'item/mcpToolCall/progress'
+  params: Record<string, unknown>
+}
+export type TranscriptEntry = string | TranscriptDelta
+type TranscriptChange = { turn: TranscriptTurn; entries: Set<TranscriptEntry> }
 
 type Rollout = {
   offset: number
@@ -37,6 +43,7 @@ const initialTailLimit = 4 * 1024 * 1024
 const debounceMs = 120
 const publicEvents = new Set([
   'user_message', 'agent_message', 'exec_command_begin', 'exec_command_end',
+  'agent_message_delta', 'exec_command_output_delta', 'mcp_tool_call_progress',
   'mcp_tool_call_begin', 'mcp_tool_call_end', 'patch_apply_begin', 'patch_apply_end',
   'web_search_begin', 'web_search_end', 'image_generation_end',
   'collab_agent_spawn_begin', 'collab_agent_spawn_end', 'collab_agent_interaction_begin', 'collab_agent_interaction_end',
@@ -59,8 +66,29 @@ function startedAt(value: unknown): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined
 }
 
-function applyLines(raw: string, threadId: string, state: Rollout, historyBefore: number, atEnd: boolean): TranscriptTurn | undefined {
-  let changed: TranscriptTurn | undefined
+function publicItemId(payload: Record<string, unknown>): string | undefined {
+  const item = payload.item as Record<string, unknown> | undefined
+  const id = item?.id ?? payload.item_id ?? payload.itemId ?? payload.call_id ?? payload.callId ?? payload.id
+  return typeof id === 'string' && /^[\w-]{1,256}$/u.test(id) ? id : undefined
+}
+
+function publicDelta(payload: Record<string, unknown>, threadId: string, turnId: string, itemId: string): TranscriptDelta | undefined {
+  const type = payload.type
+  if (type === 'agent_message_delta' && typeof payload.delta === 'string' && payload.delta) {
+    return {
+      method: 'item/agentMessage/delta',
+      params: { threadId, turnId, itemId, delta: payload.delta, ...(payload.phase === 'commentary' || payload.phase === 'final_answer' ? { phase: payload.phase } : {}) },
+    }
+  }
+  if (type === 'exec_command_output_delta' && typeof payload.delta === 'string' && payload.delta) {
+    return { method: 'item/commandExecution/outputDelta', params: { threadId, turnId, itemId, delta: payload.delta } }
+  }
+  if (type === 'mcp_tool_call_progress' && typeof payload.message === 'string' && payload.message) {
+    return { method: 'item/mcpToolCall/progress', params: { threadId, turnId, itemId, message: payload.message } }
+  }
+}
+
+function applyLines(raw: string, threadId: string, state: Rollout, historyBefore: number, atEnd: boolean, changed?: TranscriptChange): TranscriptChange | undefined {
   const lines = raw.split('\n')
   for (const [index, line] of lines.entries()) {
     if (!/"(?:event_msg|turn_context|session_meta|response_item)"/u.test(line)) continue
@@ -106,10 +134,23 @@ function applyLines(raw: string, threadId: string, state: Rollout, historyBefore
     if (publicEvent || publicResponse) {
       const current = state.activity?.status.type === 'active' ? state.activity : state.tailTurn
       if (!current || (current.turnId && current.turnId !== turnId)) continue
-      if (!current.turnId) current.turnId = turnId
       const timestamp = startedAt(row.timestamp)
       if (!historyBefore || (timestamp !== undefined ? timestamp >= historyBefore : lastLine)) {
-        changed = current
+        const display = payload.moderation?.display ?? payload.display
+        if (row.hidden || payload.hidden || payload.item?.hidden || (display != null && display.mode !== 'show')) continue
+        if ((payload.item?.thread_id != null && payload.item.thread_id !== threadId)
+          || (payload.item?.turn_id != null && payload.item.turn_id !== turnId)) continue
+        const id = publicItemId(payload)
+        const progress = publicEvent && (payload.type.endsWith('_delta') || payload.type === 'mcp_tool_call_progress')
+        const delta = progress && id ? publicDelta(payload, threadId, turnId, id) : undefined
+        if (progress && !delta) continue
+        if (!current.turnId) current.turnId = turnId
+        // A single append can span several read blocks, even multiple turns.
+        // Preserve earlier blocks of the same turn, never another turn's IDs.
+        if (changed?.turn !== current) changed = { turn: current, entries: new Set() }
+        // Keep the first position for repeated IDs. A delta is already public
+        // and ordered; it does not require a separate history read.
+        if (delta || id) changed.entries.add(delta ?? id!)
       }
       continue
     }
@@ -179,7 +220,7 @@ function oversizedImagePrefix(buffer: Buffer, previous = ''): string | undefined
   return prefix
 }
 
-async function readChange(path: string, threadId: string, state: Rollout, subscribedAt: number): Promise<TranscriptTurn | undefined> {
+async function readChange(path: string, threadId: string, state: Rollout, subscribedAt: number): Promise<TranscriptChange | undefined> {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const info = await file.stat()
@@ -199,7 +240,7 @@ async function readChange(path: string, threadId: string, state: Rollout, subscr
       state.tailTurn = { turnId: '' }
     }
     const buffer = Buffer.allocUnsafe(Math.min(info.size - state.offset, initialTailLimit))
-    let changed: TranscriptTurn | undefined
+    let changed: TranscriptChange | undefined
     let buffered = 0
     while (!state.stopped && state.offset + buffered < info.size) {
       const length = Math.min(readLimit, buffer.length - buffered, info.size - state.offset - buffered)
@@ -231,7 +272,7 @@ async function readChange(path: string, threadId: string, state: Rollout, subscr
       state.skippingLine = false
       state.offset += buffered + end + 1
       const raw = (state.imagePrefix ?? '') + buffer.toString('utf8', first, buffered + end)
-      changed = applyLines(raw, threadId, state, history ? subscribedAt : 0, state.offset === info.size) ?? changed
+      changed = applyLines(raw, threadId, state, history ? subscribedAt : 0, state.offset === info.size, changed)
       state.imagePrefix = undefined
       buffered = chunk.copy(buffer, 0, end + 1)
     }
@@ -245,7 +286,7 @@ export function watchExternalThreadEvents(
   codexHome: string,
   emit: (method: 'codes/thread/activity', params: Activity) => void,
   isLocalTurn?: (threadId: string, turnId: string) => boolean,
-  onTranscriptChanged?: (threadId: string, turnId: string) => void,
+  onTranscriptChanged?: (threadId: string, turnId: string, entries: TranscriptEntry[]) => void,
 ): () => void {
   const watchers = new Map<string, FSWatcher>()
   const rollouts = new Map<string, Rollout>()
@@ -262,7 +303,7 @@ export function watchExternalThreadEvents(
       const { turnId } = current
       const key = activity && JSON.stringify(activity)
       const activityChanged = activity && key !== state.lastSent
-      const transcriptChanged = onTranscriptChanged && changed === current
+      const transcriptChanged = onTranscriptChanged && changed?.turn === current
       if (!activityChanged && !transcriptChanged) return
       state.lastSent = key
       // Child agents update the open agent pane, but have no independent sidebar row.
@@ -273,7 +314,7 @@ export function watchExternalThreadEvents(
         return
       }
       if (activityChanged) emit('codes/thread/activity', { ...activity, ...(newThread ? { newThread: true } : {}) })
-      if (transcriptChanged && !disposed) onTranscriptChanged(threadId, turnId)
+      if (transcriptChanged && !disposed) onTranscriptChanged(threadId, turnId, [...changed.entries])
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') rollouts.delete(path)
     } finally {

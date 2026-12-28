@@ -82,7 +82,7 @@ it.each([
   expect(emit).toHaveBeenLastCalledWith(event, {
     threadId, turnId: 'turn-1', status: { type: 'active' }, activeTurnStartedAtMs: 1798027200000,
   })
-  expect(changed.mock.calls).toEqual([[threadId, 'turn-1']])
+  expect(changed.mock.calls).toEqual([[threadId, 'turn-1', []]])
 })
 
 it('reports a task_complete error as a system error instead of an idle completion', async () => {
@@ -154,7 +154,7 @@ it('signals committed public rows once per active batch, separately from lifecyc
     + row('event_msg', { type: 'user_message', message: 'private input' })
     + row('response_item', { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'private reply' }] }))
   await expectCount(1)
-  expect(changed.mock.calls).toEqual([[threadId, 'turn-1']])
+  expect(changed.mock.calls).toEqual([[threadId, 'turn-1', []]])
   appendFileSync(rollout, row('event_msg', { type: 'agent_message_delta', delta: 'private' }).repeat(100)
     + row('event_msg', { type: 'agent_reasoning', text: 'private' })
     + row('event_msg', { type: 'exec_command_output_delta', delta: 'private' })
@@ -174,12 +174,58 @@ it('signals committed public rows once per active batch, separately from lifecyc
   await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(2))
   appendFileSync(rollout, row('event_msg', { type: 'mcp_tool_call_end', call_id: 'tool', result: 'private' }).repeat(20))
   await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(3))
-  expect(changed.mock.calls).toEqual(Array(3).fill([threadId, 'turn-1']))
+  expect(changed.mock.calls).toEqual([
+    [threadId, 'turn-1', []], [threadId, 'turn-1', ['call']], [threadId, 'turn-1', ['tool']],
+  ])
   expect(emit).toHaveBeenCalledTimes(1)
   appendFileSync(rollout, row('event_msg', { type: 'agent_message', message: 'final' }) + lifecycle('task_complete'))
   await expectCount(2)
   expect(changed).toHaveBeenCalledTimes(3)
   expect(emit).toHaveBeenLastCalledWith(event, { threadId, turnId: 'turn-1', status: { type: 'idle' } })
+})
+
+it('streams identified public deltas in rollout order without scheduling reads for them', async () => {
+  mkdirSync(directory, { recursive: true })
+  stop = watchExternalThreadEvents(home, emit, undefined, changed)
+  writeFileSync(rollout, lifecycle('task_started')
+    + row('event_msg', {
+      type: 'agent_message_delta', turn_id: 'turn-1', item_id: 'answer', delta: 'Hel',
+    }))
+  await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(1))
+  expect(changed).toHaveBeenLastCalledWith(
+    threadId,
+    'turn-1',
+    [{
+      method: 'item/agentMessage/delta',
+      params: { threadId, turnId: 'turn-1', itemId: 'answer', delta: 'Hel' },
+    }],
+  )
+
+  appendFileSync(rollout,
+    row('event_msg', { type: 'agent_message_delta', item_id: 'invalid id', delta: 'secret' })
+    + row('event_msg', { type: 'agent_message_delta', item_id: 'other', delta: 'secret', hidden: true })
+    + row('event_msg', { type: 'agent_message_delta', item_id: 'other', delta: 'secret', moderation: { display: { mode: 'hide' } } })
+    + row('event_msg', {
+      type: 'agent_message_delta', turn_id: 'turn-1', item_id: 'answer', delta: 'lo', phase: 'final_answer',
+    })
+    + row('event_msg', {
+      type: 'exec_command_output_delta', turn_id: 'turn-1', call_id: 'command', delta: 'out',
+    }))
+  await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(2))
+  expect(changed).toHaveBeenLastCalledWith(
+    threadId,
+    'turn-1',
+    [
+      {
+        method: 'item/agentMessage/delta',
+        params: { threadId, turnId: 'turn-1', itemId: 'answer', delta: 'lo', phase: 'final_answer' },
+      },
+      {
+        method: 'item/commandExecution/outputDelta',
+        params: { threadId, turnId: 'turn-1', itemId: 'command', delta: 'out' },
+      },
+    ],
+  )
 })
 
 it('recognizes paginated command completions without exec events and coalesces a matching output', async () => {
@@ -200,14 +246,14 @@ it('recognizes paginated command completions without exec events and coalesces a
   stop = watchExternalThreadEvents(home, emit, undefined, changed)
   writeFileSync(rollout, lifecycle('task_started') + completed('CommandExecution'))
   await expectCount(1)
-  expect(changed.mock.calls).toEqual([[threadId, turnId]])
+  expect(changed.mock.calls).toEqual([[threadId, turnId, ['call_fixture_exec']]])
   appendFileSync(rollout, completed('Reasoning') + completed('AgentMessage', 'different-thread') + output('different-turn')
     + row('event_msg', { type: 'task_complete', thread_id: 'different-thread', turn_id: turnId }))
   await delay(250)
   expect(changed).toHaveBeenCalledTimes(1)
   expect(emit).toHaveBeenCalledTimes(1)
   appendFileSync(rollout, completed('CommandExecution') + output(turnId))
-  await vi.waitFor(() => expect(changed.mock.calls).toEqual([[threadId, turnId], [threadId, turnId]]))
+  await vi.waitFor(() => expect(changed.mock.calls).toEqual(Array(2).fill([threadId, turnId, ['call_fixture_exec']])))
   appendFileSync(rollout, completed('AgentMessage') + lifecycle('task_complete'))
   await expectCount(2)
   expect(emit).toHaveBeenLastCalledWith(event, { threadId, turnId, status: { type: 'idle' } })
@@ -225,7 +271,7 @@ it('notifies only the owning external turn when a generated image item is commit
   await expectCount(1)
   expect(changed).not.toHaveBeenCalled()
   appendFileSync(rollout, image('turn-1'))
-  await vi.waitFor(() => expect(changed.mock.calls).toEqual([[threadId, 'turn-1']]))
+  await vi.waitFor(() => expect(changed.mock.calls).toEqual([[threadId, 'turn-1', ['image-1']]]))
   appendFileSync(rollout, image('turn-1') + lifecycle('task_complete'))
   await expectCount(2)
   expect(changed).toHaveBeenCalledTimes(1)
@@ -240,12 +286,14 @@ it('refreshes the active turn when an image generation ends without explicit tur
   appendFileSync(rollout, row('event_msg', {
     type: 'image_generation_end', call_id: 'failed', status: 'failed', result: '',
   }))
-  await vi.waitFor(() => expect(changed.mock.calls).toEqual([[threadId, 'turn-1']]))
+  await vi.waitFor(() => expect(changed.mock.calls).toEqual([[threadId, 'turn-1', ['failed']]]))
   appendFileSync(rollout, row('event_msg', {
     type: 'image_generation_end', call_id: 'generated', status: 'completed', result: 'x'.repeat(4_800_000),
     saved_path: '/fixture/output.png',
   }))
-  await vi.waitFor(() => expect(changed.mock.calls).toEqual([[threadId, 'turn-1'], [threadId, 'turn-1']]))
+  await vi.waitFor(() => expect(changed.mock.calls).toEqual([
+    [threadId, 'turn-1', ['failed']], [threadId, 'turn-1', ['generated']],
+  ]))
   expect(emit).toHaveBeenCalledTimes(1)
 })
 
@@ -263,7 +311,7 @@ it('keeps attribution after a multi-block image result and waits for a complete 
   await delay(350)
   expect(changed).not.toHaveBeenCalled()
   appendFileSync(rollout, '\n' + row('event_msg', { type: 'token_count' }))
-  await vi.waitFor(() => expect(changed.mock.calls).toEqual([[threadId, 'turn-1']]))
+  await vi.waitFor(() => expect(changed.mock.calls).toEqual([[threadId, 'turn-1', ['image-1']]]))
   expect(emit).toHaveBeenCalledTimes(1)
 })
 
@@ -288,7 +336,7 @@ it('waits for the owning tool image row to finish across appends and ignores pri
   await delay(250)
   expect(changed).not.toHaveBeenCalled()
   appendFileSync(rollout, '\n' + row('event_msg', { type: 'token_count' }))
-  await vi.waitFor(() => expect(changed.mock.calls).toEqual([[threadId, 'turn-1']]))
+  await vi.waitFor(() => expect(changed.mock.calls).toEqual([[threadId, 'turn-1', ['call']]]))
   expect(emit).toHaveBeenCalledTimes(1)
 })
 
@@ -321,7 +369,7 @@ it('signals committed oversized dynamic, function and MCP images without emittin
     appendFileSync(rollout, line)
     await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(index + 1))
   }
-  expect(changed.mock.calls).toEqual(Array(records.length).fill([threadId, 'turn-1']))
+  expect(changed.mock.calls).toEqual(Array(records.length).fill([threadId, 'turn-1', []]))
   expect(emit).toHaveBeenCalledTimes(1)
 })
 
@@ -337,7 +385,7 @@ it('uses an existing running turn on the first append without replaying previous
   stop()
   stop = watchExternalThreadEvents(home, emit, undefined, changed)
   appendFileSync(rollout, row('response_item', { type: 'function_call', name: 'exec_command', call_id: 'new' }))
-  await vi.waitFor(() => expect(changed.mock.calls).toEqual([[threadId, 'running']]))
+  await vi.waitFor(() => expect(changed.mock.calls).toEqual([[threadId, 'running', ['new']]]))
 })
 
 it('recognizes fresh timestamped text before metadata and discards changes on turn switch or truncation', async () => {
@@ -348,7 +396,7 @@ it('recognizes fresh timestamped text before metadata and discards changes on tu
   appendFileSync(rollout, JSON.stringify({ type: 'response_item', timestamp: new Date().toISOString(), payload })
     + '\n' + row('event_msg', { type: 'token_count' }))
   await expectCount(1)
-  expect(changed.mock.calls).toEqual([[threadId, 'running']])
+  expect(changed.mock.calls).toEqual([[threadId, 'running', []]])
   appendFileSync(rollout, row('response_item', payload) + lifecycle('task_complete', 'running') + lifecycle('task_started', 'next'))
   await expectCount(2)
   expect(emit.mock.lastCall?.[1]).toMatchObject({ turnId: 'next', status: { type: 'active' } })
@@ -358,7 +406,7 @@ it('recognizes fresh timestamped text before metadata and discards changes on tu
   expect(changed).toHaveBeenCalledTimes(1)
   appendFileSync(rollout, lifecycle('task_started', 'another') + row('response_item', payload))
   await expectCount(3)
-  expect(changed).toHaveBeenLastCalledWith(threadId, 'another')
+  expect(changed).toHaveBeenLastCalledWith(threadId, 'another', [])
 })
 
 it('uses a bounded tail context for a running turn whose start is outside the initial window', async () => {
@@ -372,7 +420,7 @@ it('uses a bounded tail context for a running turn whose start is outside the in
   const payload = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'recent' }] }
   appendFileSync(rollout, JSON.stringify({ type: 'response_item', timestamp: new Date().toISOString(), payload })
     + '\n' + row('event_msg', { type: 'token_count' }))
-  await vi.waitFor(() => expect(changed.mock.calls).toEqual([[threadId, 'running']]))
+  await vi.waitFor(() => expect(changed.mock.calls).toEqual([[threadId, 'running', []]]))
   expect(emit).not.toHaveBeenCalled()
   appendFileSync(rollout, row('event_msg', { type: 'agent_message', turn_id: 'other', message: 'late' }))
   await delay(250)
@@ -394,7 +442,7 @@ it('requires a trustworthy turn id when the initial window contains no start or 
   await delay(250)
   expect(changed).not.toHaveBeenCalled()
   appendFileSync(rollout, row('event_msg', { type: 'exec_command_end', turn_id: 'running', call_id: 'command' }))
-  await vi.waitFor(() => expect(changed.mock.calls).toEqual([[threadId, 'running']]))
+  await vi.waitFor(() => expect(changed.mock.calls).toEqual([[threadId, 'running', ['command']]]))
   expect(emit).not.toHaveBeenCalled()
   appendFileSync(rollout, lifecycle('turn_aborted', 'running')
     + row('event_msg', { type: 'exec_command_end', turn_id: 'running', call_id: 'late' }))
@@ -423,7 +471,9 @@ it('signals 0.179 public responses and collaboration events, without sending raw
     appendFileSync(rollout, record)
     await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(index + 1))
   }
-  expect(changed.mock.calls).toEqual(Array(records.length).fill([threadId, 'long']))
+  expect(changed.mock.calls).toEqual([
+    ...Array(5).fill([threadId, 'long', ['item']]), [threadId, 'long', ['tool']], [threadId, 'long', []],
+  ])
   expect(emit).not.toHaveBeenCalled()
 })
 
@@ -457,7 +507,7 @@ it('observes a terminal record between large rows and skips the incomplete overs
   appendFileSync(rollout, lifecycle('task_started', 'not-a-line') + lifecycle('task_started', 'next')
     + row('response_item', { type: 'custom_tool_call', name: 'apply_patch', call_id: 'new' }))
   await expectCount(3)
-  expect(changed.mock.calls).toEqual([[threadId, 'next']])
+  expect(changed.mock.calls).toEqual([[threadId, 'next', ['new']]])
 })
 
 it('stops after the in-flight block, closes the file and suppresses pending notifications', async () => {

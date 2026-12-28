@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { effectScope } from 'vue'
+import { useGoalAutoRetryPreferences } from '../composables/usePreferences'
 import type { UiAccountEntry, UiMessage } from '../types/codex'
 import {
   formatAccountMeta,
@@ -153,6 +155,51 @@ describe('preferences', () => {
     expect(localStorage.getItem(GOAL_AUTO_RETRY_MAX_ATTEMPTS_KEY)).toBe('10')
     expect(normalizeGoalAutoRetryMaxAttempts(-4)).toBe(0)
     expect(normalizeGoalAutoRetryMaxAttempts(Number.NaN)).toBe(3)
+  })
+
+  it('keeps a positive Goal retry limit across toggles and treats zero as off even after reloading', () => {
+    const localStorage = createLocalStorage()
+    vi.stubGlobal('window', Object.assign(new EventTarget(), { localStorage }))
+    const scope = effectScope()
+    const settings = scope.run(useGoalAutoRetryPreferences)!
+    settings.toggleGoalAutoRetry()
+    settings.setGoalAutoRetryMaxAttempts(7)
+    settings.toggleGoalAutoRetry()
+    expect(loadGoalAutoRetryEnabledPref()).toBe(false)
+    settings.toggleGoalAutoRetry()
+    expect(loadGoalAutoRetryMaxAttemptsPref()).toBe(7)
+    settings.setGoalAutoRetryMaxAttempts(0)
+    expect(settings.goalAutoRetryEnabled.value).toBe(false)
+    expect(loadGoalAutoRetryEnabledPref()).toBe(false)
+    const reloaded = scope.run(useGoalAutoRetryPreferences)!
+    expect(reloaded.goalAutoRetryMaxAttempts.value).toBe(0)
+    reloaded.toggleGoalAutoRetry()
+    expect(loadGoalAutoRetryEnabledPref()).toBe(true)
+    expect(loadGoalAutoRetryMaxAttemptsPref()).toBe(3)
+    scope.stop()
+  })
+
+  it('reflects changes from other tabs without writing them back or keeping stale listeners', () => {
+    const localStorage = createLocalStorage({ [GOAL_AUTO_RETRY_ENABLED_KEY]: '1', [GOAL_AUTO_RETRY_MAX_ATTEMPTS_KEY]: '0' })
+    vi.stubGlobal('window', Object.assign(new EventTarget(), { localStorage }))
+    const scope = effectScope()
+    const settings = scope.run(useGoalAutoRetryPreferences)!
+    expect(settings.goalAutoRetryEnabled.value).toBe(false)
+    localStorage.setItem(GOAL_AUTO_RETRY_MAX_ATTEMPTS_KEY, '10')
+    const save = vi.spyOn(localStorage, 'setItem')
+    const notify = (key: string | null) => window.dispatchEvent(Object.assign(new Event('storage'), { key, storageArea: localStorage }))
+    notify(GOAL_AUTO_RETRY_MAX_ATTEMPTS_KEY)
+    expect(settings.goalAutoRetryEnabled.value).toBe(true)
+    expect(settings.goalAutoRetryMaxAttempts.value).toBe(10)
+    localStorage.clear()
+    notify(null)
+    expect(settings.goalAutoRetryEnabled.value).toBe(false)
+    expect(settings.goalAutoRetryMaxAttempts.value).toBe(3)
+    expect(save).not.toHaveBeenCalled()
+    scope.stop()
+    localStorage.setItem(GOAL_AUTO_RETRY_ENABLED_KEY, '1')
+    notify(GOAL_AUTO_RETRY_ENABLED_KEY)
+    expect(settings.goalAutoRetryEnabled.value).toBe(false)
   })
 
   it('normalizes Whisper language tags', () => {

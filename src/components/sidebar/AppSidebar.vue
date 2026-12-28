@@ -280,30 +280,34 @@
             <div class="sidebar-settings-row sidebar-settings-row--switch">
               <span class="sidebar-settings-label">
                 {{ t('Goal auto retry') }}
-                <small>{{ t('Retry recoverable errors before the final Goal response. This applies only to Goal runs.') }}</small>
+                <small id="goal-auto-retry-help">{{ t(goalRetryHelp) }}</small>
               </span>
               <CodexSwitch
+                id="goal-auto-retry-switch"
                 :checked="goalAutoRetryEnabled"
                 :ariaLabel="t('Goal auto retry')"
+                aria-describedby="goal-auto-retry-help"
                 @update:checked="$emit('toggle-goal-auto-retry')"
               />
             </div>
             <label class="sidebar-settings-row sidebar-settings-row--select">
               <span class="sidebar-settings-label">
                 {{ t('Maximum retry attempts') }}
-                <small>{{ t('Maximum automatic retries for the same Goal request before the AI final answer. Set to 0 to disable retries.') }}</small>
+                <small id="goal-auto-retry-limit-help">{{ t('Retries are counted per Goal request. The first attempt does not count. Choose 0 to turn off retries.') }}</small>
               </span>
-              <input
-                class="sidebar-settings-number-input"
-                type="number"
-                min="0"
-                max="10"
-                step="1"
-                inputmode="numeric"
+              <select
+                class="sidebar-settings-language-select"
                 :aria-label="t('Maximum retry attempts')"
+                aria-describedby="goal-auto-retry-limit-help"
+                :disabled="!goalAutoRetryEnabled"
                 :value="goalAutoRetryMaxAttempts"
-                @change="$emit('set-goal-auto-retry-max-attempts', Number(($event.target as HTMLInputElement).value))"
-              />
+                @change="$emit('set-goal-auto-retry-max-attempts', Number(($event.target as HTMLSelectElement).value))"
+              >
+                <option value="0">{{ t('0 (off)') }}</option>
+                <option v-for="count in GOAL_AUTO_RETRY_MAX_ATTEMPTS" :key="count" :value="count">
+                  {{ count === 1 ? t('1 retry') : t('{count} retries', { count }) }}
+                </option>
+              </select>
             </label>
           </section>
           <section v-if="activeSettingsSection === 'settings-appearance-section'" id="settings-appearance-section" class="sidebar-settings-section" aria-labelledby="settings-appearance-heading">
@@ -502,7 +506,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, ref, watch } from 'vue'
 import { loadBoolPref, saveBoolPref } from '../../app/preferences'
-import type { buildSettingsHelp } from '../../app/appConfig'
+import { GOAL_AUTO_RETRY_MAX_ATTEMPTS, type buildSettingsHelp } from '../../app/appConfig'
 import type { DarkModePreference, InProgressSendMode } from '../../app/appTypes'
 import type { UiLanguage, UiLanguagePreference } from '../../composables/useUiLanguage'
 import { useUiLanguage } from '../../composables/useUiLanguage'
@@ -686,8 +690,10 @@ const isModelCatalogOpen = ref(false)
 const activeSettingsSection = ref('settings-general-section')
 
 const settingsQuery = ref('')
+const goalRetryHelp = 'Only for Goal requests submitted in the conversation. Retry temporary send or turn errors before a final answer. Resume a native Goal manually if Codex marks it blocked.'
+const goalRetryKeywords = ['Goal auto retry', 'Maximum retry attempts', 'recoverable error', goalRetryHelp]
 const settingsSections = [
-  { id: 'settings-general-section', group: 'Application', label: 'General', icon: IconCodexSettingsCog, keywords: ['UI language', 'App language', 'Startup screen', 'Last opened chat', 'Show context usage', 'Keep screen awake while running', 'Goal auto retry', 'Maximum retry attempts', 'recoverable error', 'Permissions', 'Approval policy', 'Sandbox mode'] },
+  { id: 'settings-general-section', group: 'Application', label: 'General', icon: IconCodexSettingsCog, keywords: ['UI language', 'App language', 'Startup screen', 'Last opened chat', 'Show context usage', 'Keep screen awake while running', 'Permissions', 'Approval policy', 'Sandbox mode', ...goalRetryKeywords] },
   { id: 'settings-appearance-section', group: 'Application', label: 'Appearance', icon: IconCodexSun, keywords: ['Theme', 'Dark', 'Light', 'Chat width', 'Code block scrollbars', 'Text shimmer animations'] },
   { id: 'settings-configuration-section', group: 'Application', label: 'Configuration', icon: IconCodexShieldCode, keywords: ['Web search', 'Codex CLI', 'Restart Codex CLI'] },
   { id: 'settings-personalization-section', group: 'Application', label: 'Personalization', icon: IconCodexFace, keywords: ['Require ⌘ + enter to send', 'When busy, send as', 'Steer', 'Queue'] },
@@ -699,12 +705,12 @@ const settingsSections = [
   { id: 'settings-automations-section', group: 'Coding', label: 'Automations', icon: IconCodexClock },
   { id: 'settings-experimental-section', group: 'Coding', label: 'Experimental', icon: IconCodexFlask },
 ]
-const visibleSections = computed(() => {
+function matchingSetting(section: typeof settingsSections[number]): string | undefined {
   const query = settingsQuery.value.trim().toLowerCase()
-  if (!query) return settingsSections
-  return settingsSections.filter(section => [section.group, section.label, ...(section.keywords ?? [])]
-    .some(name => name.toLowerCase().includes(query) || t(name).toLowerCase().includes(query)))
-})
+  return [section.group, section.label, ...(section.keywords ?? [])]
+    .find(name => name.toLowerCase().includes(query) || t(name).toLowerCase().includes(query))
+}
+const visibleSections = computed(() => settingsSections.filter(matchingSetting))
 const modelCatalogVisibleOptions = computed(() => props.modelCatalogOptions.slice(0, 8))
 const modelCatalogHiddenCount = computed(() => props.modelCatalogOptions.filter((option) => option.isHidden).length)
 const modelCatalogStatusText = computed(() =>
@@ -777,8 +783,16 @@ function scrollSettingsTo(sectionId: string): void {
   activeSettingsSection.value = sectionId
   void nextTick(() => {
     const section = document.getElementById(sectionId)
-    settingsPanelRef.value?.querySelector('.settings-workspace-content')?.scrollTo(0, 0)
     settingsPanelRef.value?.querySelector('[aria-current="location"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    const entry = settingsSections.find(item => item.id === sectionId)
+    const match = entry && matchingSetting(entry)
+    if (match && goalRetryKeywords.includes(match)) {
+      const retrySwitch = section?.querySelector<HTMLElement>('#goal-auto-retry-switch')
+      retrySwitch?.scrollIntoView({ block: 'center' })
+      retrySwitch?.focus({ preventScroll: true })
+      return
+    }
+    settingsPanelRef.value?.querySelector('.settings-workspace-content')?.scrollTo(0, 0)
     section?.querySelector<HTMLElement>('.settings-section-heading')?.focus({ preventScroll: true })
   })
 }
@@ -1385,16 +1399,8 @@ button.sidebar-settings-row:hover {
   color: var(--codex-text);
 }
 
-.sidebar-settings-number-input {
-  @apply h-[30px] w-20 shrink-0 rounded-[10px] border px-2 text-center text-[13px] outline-none transition-colors;
-  border-color: var(--codex-border);
-  background-color: var(--codex-panel-surface);
-  color: var(--codex-text);
-}
-
-.sidebar-settings-number-input:focus {
-  border-color: var(--codex-border-heavy);
-  box-shadow: 0 0 0 2px var(--codex-focus-ring);
+.sidebar-settings-language-select:disabled {
+  @apply cursor-default opacity-50;
 }
 
 .sidebar-settings-context-row {

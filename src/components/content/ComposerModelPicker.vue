@@ -7,8 +7,8 @@
       :disabled="disabled"
       :aria-label="t('Select model') + ': ' + currentModelLabel"
       :data-tooltip="isOpen ? undefined : currentModelLabel"
-      :aria-expanded="isOpen && view === 'models'"
-      :aria-controls="isOpen ? menuId : undefined"
+      :aria-expanded="!isSlashSubmenu && view === 'models'"
+      :aria-controls="!isSlashSubmenu && isOpen ? menuId : undefined"
       aria-haspopup="dialog"
       @click="toggleView('models', modelTrigger)"
       @keydown.down.prevent="open('models', modelTrigger)"
@@ -24,8 +24,8 @@
       :disabled="disabled"
       :aria-label="[t('Reasoning effort'), reasoningEffortLabel(effort), fast ? t('Fast mode') : ''].join(', ')"
       :data-tooltip="isOpen ? undefined : t('Reasoning effort')"
-      :aria-expanded="isOpen && view === 'reasoning'"
-      :aria-controls="isOpen ? menuId : undefined"
+      :aria-expanded="!isSlashSubmenu && view === 'reasoning'"
+      :aria-controls="!isSlashSubmenu && isOpen ? menuId : undefined"
       aria-haspopup="dialog"
       @click="toggleView('reasoning', effortTrigger)"
       @keydown.down.prevent="open('reasoning', effortTrigger)"
@@ -69,8 +69,8 @@
             data-model-picker-view-toggle
             :aria-label="t('Select model') + ': ' + currentModelLabel"
             :data-tooltip="currentModelLabel"
-            @click="open('models')"
-            @keydown.right.prevent="open('models')"
+            @click="switchView('models')"
+            @keydown.right.prevent="switchView('models')"
           >
             <span v-if="displayEffort" class="power-label" aria-live="polite">{{ reasoningEffortLabel(displayEffort) }}</span>
             <span class="power-model">
@@ -102,19 +102,19 @@
             @preview="preview = $event"
             @holding="holding = $event"
             @commit="commitEffort"
-            @confirm="close(true)"
+            @confirm="confirm"
           />
         </div>
       </div>
       <div v-else class="model-panel" :style="{ '--rows': Math.max(1, filtered.length) }">
         <div class="model-search">
           <button
-            v-if="hasPowerPanel"
+            v-if="hasPowerPanel && !persistentOnly"
             class="accessory"
             type="button"
             :aria-label="t('Back to reasoning effort')"
             :data-tooltip="t('Back to reasoning effort')"
-            @click="open('reasoning')"
+            @click="switchView('reasoning')"
           >
             <IconCodexArrowLeft aria-hidden="true" />
           </button>
@@ -157,6 +157,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
+import type { Placement } from '@floating-ui/vue'
 import { t } from '../../composables/useUiLanguage'
 import OverlayTransition from '../ui/OverlayTransition.vue'
 import { resolveDefaultReasoningEffort } from '../../reasoningEffort'
@@ -170,6 +171,7 @@ import ComposerEffortSlider from './ComposerEffortSlider.vue'
 import { moveMenuIndex } from './modelMenuKeyboard'
 import { filterModelMenuOptions, modelSupportsFastMode, reasoningEffortLabel } from './modelMenuOptions'
 import { useComposerPopover } from './useComposerPopover'
+import { slashPickerKeyAction } from './slashSubmenu'
 
 const props = defineProps<{
   models: UiModelOption[]
@@ -179,17 +181,27 @@ const props = defineProps<{
   isUpdatingSpeedMode?: boolean
   disabled?: boolean
 }>()
-const emit = defineEmits<{ model: [id: string]; effort: [value: string]; speed: [value: SpeedMode] }>()
+const emit = defineEmits<{
+  model: [id: string]
+  effort: [value: string]
+  speed: [value: SpeedMode]
+  parentDismiss: []
+  parentReturn: []
+  parentConfirm: []
+}>()
 type View = 'reasoning' | 'models'
 const menuId = useId()
 const modelTrigger = ref<HTMLButtonElement | null>(null)
 const effortTrigger = ref<HTMLButtonElement | null>(null)
-const focusRestoreTarget = ref<HTMLButtonElement | null>(null)
 const menu = ref<HTMLElement | null>(null)
 const popoverAnchor = ref<HTMLElement | null>(null)
+const slashParentMenu = ref<HTMLElement | null>(null)
+const isSlashSubmenu = computed(() => Boolean(slashParentMenu.value))
+const popoverPlacement = computed<Placement>(() => isSlashSubmenu.value ? 'right-start' : 'top-end')
+const persistentOnly = ref(false)
 const search = ref<HTMLInputElement | null>(null)
 const list = ref<HTMLElement | null>(null)
-const { floatingStyles, placement } = useComposerPopover(popoverAnchor, menu, 'top-end', false)
+const { floatingStyles, placement } = useComposerPopover(popoverAnchor, menu, popoverPlacement, false)
 const view = ref<View | null>(null)
 const isOpen = computed(() => view.value !== null)
 const query = ref('')
@@ -211,7 +223,8 @@ function compactLabel(label: string): string {
 
 const current = computed(() => props.models.find(option => option.id === props.selectedModel))
 const currentModelLabel = computed(() => current.value ? modelLabel(current.value) : props.selectedModel || t('Model'))
-const options = computed(() => props.models.filter(option => option.isSelectable).map(option => ({
+const options = computed(() => props.models.filter(option => option.isSelectable
+  && (!persistentOnly.value || option.reasoningEfforts.includes('persistent'))).map(option => ({
   value: option.id, label: modelLabel(option),
 })))
 const filtered = computed(() => filterModelMenuOptions(options.value, query.value))
@@ -225,32 +238,50 @@ const hasPowerPanel = computed(() => hasSlider.value || supportsFast.value)
 
 function open(requested: View = 'models', restoreTarget?: HTMLButtonElement | null) {
   if (props.disabled) return
-  if (restoreTarget) {
-    focusRestoreTarget.value = restoreTarget
-    popoverAnchor.value = restoreTarget
-  } else if (!focusRestoreTarget.value) {
-    focusRestoreTarget.value = modelTrigger.value
-    popoverAnchor.value = modelTrigger.value
-  }
+  if (isSlashSubmenu.value) emit('parentDismiss')
+  slashParentMenu.value = null
+  persistentOnly.value = false
+  popoverAnchor.value = restoreTarget ?? modelTrigger.value
+  switchView(requested)
+}
+
+function openFromSlash(requested: View, restoreTarget: HTMLButtonElement, selectPersistentOnly = false): void {
+  if (props.disabled) return
+  popoverAnchor.value = restoreTarget
+  persistentOnly.value = selectPersistentOnly
+  slashParentMenu.value = restoreTarget.closest('.thread-composer-slash-menu')
+  switchView(requested)
+}
+
+function toggleView(requested: View, restoreTarget: HTMLButtonElement | null) {
+  if (!isSlashSubmenu.value && view.value === requested) close()
+  else open(requested, restoreTarget)
+}
+
+function close(restoreFocus = false) {
+  const anchor = popoverAnchor.value
+  view.value = null
   query.value = ''
+  popoverAnchor.value = null
+  slashParentMenu.value = null
+  persistentOnly.value = false
+  if (restoreFocus) anchor?.focus({ preventScroll: true })
+}
+
+function confirm() {
+  const fromSlash = isSlashSubmenu.value
+  close(!fromSlash)
+  if (fromSlash) emit('parentConfirm')
+}
+
+function switchView(requested: View): void {
   view.value = requested === 'reasoning' && hasPowerPanel.value ? 'reasoning' : 'models'
+  query.value = ''
   void nextTick(() => {
     const target = search.value ?? menu.value?.querySelector<HTMLElement>('[data-reasoning-slider]')
       ?? menu.value?.querySelector<HTMLButtonElement>('.view-toggle')
     target?.focus({ preventScroll: true })
   })
-}
-
-function toggleView(requested: View, restoreTarget: HTMLButtonElement | null) {
-  if (view.value === requested) close()
-  else open(requested, restoreTarget)
-}
-
-function close(restoreFocus = false) {
-  view.value = null
-  query.value = ''
-  if (restoreFocus) (focusRestoreTarget.value ?? modelTrigger.value)?.focus({ preventScroll: true })
-  focusRestoreTarget.value = null
 }
 
 function clearSearch() {
@@ -275,7 +306,8 @@ function revealModel() {
 
 function selectModel(id: string) {
   if (id !== props.selectedModel) emit('model', id)
-  close(true)
+  if (persistentOnly.value) emit('effort', 'persistent')
+  confirm()
 }
 
 function commitEffort(value: string) {
@@ -284,22 +316,41 @@ function commitEffort(value: string) {
   clearTimeout(reminderTimer)
   persistentReminder.value = value === 'persistent'
   if (persistentReminder.value) reminderTimer = setTimeout(() => { persistentReminder.value = false }, 2000)
+  if (isSlashSubmenu.value) confirm()
 }
 
 function onKeydown(event: KeyboardEvent) {
   if (event.defaultPrevented || isImeComposingKeydown(event)) return
   const key = event.key
   const editing = event.target === search.value
+  if (isSlashSubmenu.value) {
+    const slashAction = slashPickerKeyAction(key, editing, view.value ?? 'models', Boolean(query.value))
+    if (slashAction === 'clear-search') {
+      event.preventDefault()
+      clearSearch()
+      return
+    }
+    if (slashAction === 'return-to-parent') {
+      event.preventDefault()
+      returnToSlashParent()
+      return
+    }
+    if (slashAction === 'switch-to-models') {
+      event.preventDefault()
+      switchView('models')
+      return
+    }
+  }
   if (key === 'Escape' || (!editing && key === 'ArrowLeft' && view.value === 'models')) {
     event.preventDefault()
     if (query.value && key === 'Escape') clearSearch()
-    else if (view.value === 'models' && hasPowerPanel.value) open('reasoning')
+    else if (view.value === 'models' && hasPowerPanel.value) switchView('reasoning')
     else close(true)
     return
   }
   if (editing && key === 'Enter') {
     event.preventDefault()
-    const model = query.value.trim() ? filtered.value[0]?.value : props.selectedModel
+    const model = query.value.trim() || persistentOnly.value ? filtered.value[0]?.value : props.selectedModel
     if (model) selectModel(model)
     return
   }
@@ -317,10 +368,23 @@ function onKeydown(event: KeyboardEvent) {
   if (list.value?.contains(items[next])) revealModel()
 }
 
+function returnToSlashParent(): void {
+  close(true)
+  emit('parentReturn')
+}
+
 function dismissOutside(event: Event) {
   const target = event.target
-  if (!(target instanceof Node) || modelTrigger.value?.contains(target) || effortTrigger.value?.contains(target) || menu.value?.contains(target)) return
+  if (!isOpen.value || !(target instanceof Node) || menu.value?.contains(target)) return
+  if (!isSlashSubmenu.value && (modelTrigger.value?.contains(target) || effortTrigger.value?.contains(target))) return
+  if (slashParentMenu.value?.contains(target)) {
+    close()
+    emit('parentReturn')
+    return
+  }
+  const dismissParent = isSlashSubmenu.value
   close()
+  if (dismissParent) emit('parentDismiss')
 }
 
 watch(isOpen, (active, _, onCleanup) => {
@@ -341,9 +405,9 @@ watch(list, (container, _, onCleanup) => {
 }, { flush: 'post' })
 watch(() => props.selectedModel, () => { previousEffort.value = '' })
 watch(() => props.disabled, disabled => { if (disabled) close() })
-watch(hasPowerPanel, available => { if (!available && view.value === 'reasoning') open('models') })
+watch(hasPowerPanel, available => { if (!available && view.value === 'reasoning') switchView('models') })
 onBeforeUnmount(() => clearTimeout(reminderTimer))
-defineExpose({ open, isOpen })
+defineExpose({ open, openFromSlash, close, isOpen, menuId })
 </script>
 
 <style scoped>

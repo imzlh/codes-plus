@@ -280,7 +280,10 @@
                   <strong class="worktree-init-status-title">{{ worktreeInitStatus.title }}</strong>
                   <span class="worktree-init-status-message">{{ worktreeInitStatus.message }}</span>
                 </div>
-                <div v-if="homeLiveOverlay" class="new-thread-live-overlay" aria-live="polite">
+                <div v-if="goalRetry" class="new-thread-live-overlay">
+                  <GoalAutoRetryStatus :state="goalRetry" :text-animations-enabled="textAnimationsEnabled" @cancel="onCancelGoalRetry" />
+                </div>
+                <div v-else-if="homeLiveOverlay" class="new-thread-live-overlay" aria-live="polite">
                   <p class="new-thread-live-overlay-label">
                     <ThinkingShimmer :message="homeLiveOverlayDisplayLabel" :active="textAnimationsEnabled" />
                   </p>
@@ -392,7 +395,9 @@
                   <ThreadConversation ref="threadConversationRef" :messages="filteredMessages" :is-loading="isLoadingMessages"
                     :goal-display="selectedThreadGoalDisplay"
                     :active-thread-id="composerThreadContextId" :cwd="composerCwd" :parent-thread-id="selectedThread?.parentThreadId"
-                    :live-overlay="selectedLiveOverlay"
+                    :live-overlay="goalRetry ? null : selectedLiveOverlay"
+                    :goal-retry="goalRetry"
+                    @cancel-goal-retry="onCancelGoalRetry"
                     :sleep-countdown-visible="sleepCountdownVisible"
                     :read-only="selectedThreadWriterLocked"
                     :implement-disabled="!permissionsReady"
@@ -488,6 +493,7 @@
                     v-if="selectedThreadGoal || goalReplacement || goalActionError"
                     :key="composerThreadContextId"
                     :goal="selectedThreadGoal"
+                    :retry-pending="!!goalRetry"
                     :error="goalActionError"
                     :busy="isGoalBusy || isRollingBack || isContinuingInterruptedTurn"
                     :read-only="selectedThreadWriterLocked"
@@ -511,7 +517,7 @@
                       :active-thread-id="composerThreadContextId"
                       :permission-context-ready="permissionContextReady"
                       :sent-message-history="composerSentMessageHistory"
-                      :is-submitting="isContinuingInterruptedTurn || draftSubmissions.isPending(composerThreadContextId)"
+                      :is-submitting="goalRetry?.status === 'running' || isContinuingInterruptedTurn || draftSubmissions.isPending(composerThreadContextId)"
                       @draft-edited="draftSubmissions.noteEdit"
                       :has-more-sent-message-history="hasMoreOlderMessages"
                       :is-loading-sent-message-history="isLoadingOlderMessages"
@@ -529,7 +535,8 @@
                       :thread-token-usage="selectedThreadTokenUsage"
                       :show-context-window-usage="showContextWindowUsage"
                       :codex-quota="codexQuota"
-                      :is-turn-in-progress="isSelectedThreadInProgress"
+                      :is-turn-in-progress="!goalRetry && isSelectedThreadInProgress"
+                      :goal-retry-pending="!!goalRetry"
                       :is-compaction-pending="selectedThreadCompactionPending"
                       :is-stop-pending="isSelectedThreadInterruptPending"
                       :is-interrupting-turn="isInterruptingTurn"
@@ -640,6 +647,7 @@ import ThreadHistoryMessageEditor from './components/content/ThreadHistoryMessag
 import ThreadPendingRequestPanel from './components/content/ThreadPendingRequestPanel.vue'
 import QueuedMessages from './components/content/QueuedMessages.vue'
 import ThreadGoalRow from './components/content/ThreadGoalRow.vue'
+import GoalAutoRetryStatus from './components/content/GoalAutoRetryStatus.vue'
 import WriterConflictAlert from './components/content/WriterConflictAlert.vue'
 import PersistentTurnStatusPill from './components/content/PersistentTurnStatusPill.vue'
 import ThinkingShimmer from './components/content/ThinkingShimmer.vue'
@@ -722,7 +730,7 @@ import {
   type TurnDraft,
 } from './app/turnHistoryActions'
 import type { ComposerServiceTier, ReasoningEffort, SpeedMode, UiMessage, UiServerRequest, UiServerRequestReply, UiThreadTokenUsage } from './types/codex'
-import { goalCommandAction, goalObjectiveError, type ThreadGoal, type ThreadGoalEdit, type ThreadGoalStatus } from './api/threadGoal'
+import { goalCommandAction, goalObjectiveError, type ThreadGoal, type ThreadGoalEdit } from './api/threadGoal'
 import type { ComposerDraftPayload, SubmitPayload as ThreadSubmitPayload, ThreadComposerExposed } from './components/content/ThreadComposer.vue'
 import type { ComposerHistoryMessage } from './components/content/composerInputHistory'
 import { createDraftSubmissions, discardStoredDraft, newThreadDraftId, persistDraftForThread } from './components/content/threadComposerDraft'
@@ -870,6 +878,9 @@ const {
   continueActiveGoalOnOpen,
   ensureThreadGoal,
   submitGoalCommand,
+  getGoalAutoRetryState,
+  cancelGoalAutoRetry,
+  reconcileGoalAutoRetrySettings,
   updateThreadGoal,
   clearThreadGoalForThread,
   startRealtimeSync,
@@ -911,6 +922,7 @@ const {
   toggleGoalAutoRetry,
   setGoalAutoRetryMaxAttempts,
 } = usePreferences()
+watch([goalAutoRetryEnabled, goalAutoRetryMaxAttempts], () => reconcileGoalAutoRetrySettings())
 type HistoryMessageEditState = {
   messageId: string
   turnId: string
@@ -1113,6 +1125,20 @@ const canSendHistoryEdit = computed(() => !isHomeRoute.value && !selectedThreadW
 const composerThreadContextId = computed(() => (isHomeRoute.value || isDirectoryRoute.value ? '__new-thread__' : selectedThreadId.value))
 const composerDraftId = computed(() => isHomeRoute.value ? newThreadDraftId(newThreadCwd.value) : composerThreadContextId.value)
 const homeLiveOverlay = computed(() => isHomeRoute.value && draftSubmissions.isPending(composerDraftId.value) ? newThreadLiveOverlay.value : null)
+// A new goal stays on its draft until the first turn is accepted. Keep its
+// retry bound to that draft even when switching between home workspaces.
+const newGoalThreads = ref(new Map<string, string>())
+const goalRetry = computed(() => {
+  const threadId = isHomeRoute.value ? newGoalThreads.value.get(composerDraftId.value) : selectedThreadId.value
+  if (!threadId || !goalAutoRetryEnabled.value || !goalAutoRetryMaxAttempts.value) return null
+  const retry = getGoalAutoRetryState(threadId)
+  return retry.pending ? { ...retry, threadId } : null
+})
+
+function onCancelGoalRetry(): void {
+  if (goalRetry.value) cancelGoalAutoRetry(goalRetry.value.threadId)
+}
+
 let homeDraftRevision = 0
 watch([composerDraftId, () => route.fullPath], () => { homeDraftRevision += 1 }, { flush: 'sync' })
 const composerSelectedModelId = computed(() => readModelIdForThread(composerThreadContextId.value))
@@ -1174,7 +1200,7 @@ const isVirtualKeyboardOpen = computed(() => {
   if (visualViewportHeight.value <= 0 || layoutViewportHeight.value <= 0) return false
   return layoutViewportHeight.value - visualViewportHeight.value > 120
 })
-const isSelectedThreadInProgress = computed(() => !isHomeRoute.value && selectedThreadInProgress.value)
+const isSelectedThreadInProgress = computed(() => !isHomeRoute.value && (!!goalRetry.value || selectedThreadInProgress.value))
 function cancelHistoryReads(): void {
   historyImageRead.value?.abort()
   historyImageError.value = false
@@ -2857,6 +2883,7 @@ async function onComposerCommand(command: ComposerSlashCommand): Promise<void> {
 }
 
 function onInterruptTurn(): void {
+  if (goalRetry.value) return onCancelGoalRetry()
   void interruptSelectedThreadTurn()
 }
 
@@ -2958,10 +2985,9 @@ async function runGoalAction(action: () => Promise<unknown>): Promise<boolean> {
   }
 }
 
-function onToggleThreadGoal(): void {
+function onToggleThreadGoal(status: 'paused' | 'active'): void {
   const goal = selectedThreadGoal.value
   if (!goal) return
-  const status: ThreadGoalStatus = goal.status === 'active' ? 'paused' : 'active'
   if (status === 'paused') void runGoalAction(() => updateThreadGoal(goal.threadId, { status }))
   else void runGoalAction(() => activateThreadGoal(goal.threadId))
 }
@@ -3268,6 +3294,7 @@ async function submitFirstMessageForNewThread(
   // Different projects share the home URL. A late send must not navigate
   // away from a new draft, even if the user has since switched back.
   const revision = homeDraftRevision
+  const draftId = composerDraftId.value
   const runConfig = captureNewThreadSendOptions()
   try {
     worktreeInitStatus.value = { phase: 'idle', title: '', message: '' }
@@ -3296,7 +3323,10 @@ async function submitFirstMessageForNewThread(
       targetCwd = directory.cwd
     }
     const threadId = await sendMessageToNewThread(text, targetCwd, imageUrls, skills, fileAttachments,
-      goalDraft ? { ...runConfig, goalObjective: text, collaborationMode: 'default' } : runConfig)
+      goalDraft ? {
+        ...runConfig, goalObjective: text, collaborationMode: 'default',
+        onThreadCreated: id => newGoalThreads.value.set(draftId, id),
+      } : runConfig)
     if (!threadId) return false
     pendingPermissions.consume(runConfig.permissionOverrides)
     if (homeDraftRevision !== revision) return true
@@ -3322,6 +3352,8 @@ async function submitFirstMessageForNewThread(
     if (goalDraft) throw error
     // Error is already reflected in state.
     return false
+  } finally {
+    if (goalDraft) newGoalThreads.value.delete(draftId)
   }
 }
 

@@ -228,7 +228,7 @@ For a queued message, `codes/queue/steer` adds `queueId`. Steering, automatic di
 | `turn/started` | Track the active turn; a repeated start must preserve its live items |
 | `turn/completed` | Retain visible items and settle the matching turn |
 | `thread/status/changed`, `codes/thread/activity` | Update runtime status, including activity from an external writer |
-| `codes/thread/itemsChanged` | Request item changes for `{ threadId, turnId }` if the turn is running in the selected thread or open subagent view. |
+| `codes/thread/itemsChanged` | For `{ threadId, turnId, unresolved: true }`, reconcile a visible thread at most once during the running turn. |
 | `thread/queue/changed` | Apply the queued messages for the affected thread |
 | `thread/goal/updated`, `thread/goal/cleared` | Update the goal row independently of the composer mode |
 | `item/started`, `item/completed` | Reconcile items by turn and item ID. Update a tool result in its original position. |
@@ -244,18 +244,20 @@ For a queued message, `codes/queue/steer` adds `queueId`. Steering, automatic di
 
 ### External TUI turns
 
-The bridge watches rollout files and ignores turns owned by CodeS. For a running external turn it sends one signal per batch of complete public messages or tool records written to disk. The SSE parameters contain only the thread and turn IDs. The browser can show only items the server can read and associate with that turn. File notifications do not cover database-only writes or guarantee token-by-token updates.
+The bridge watches rollout files and ignores turns owned by CodeS. For a running external turn it forwards identified public text, command output and MCP progress deltas over the existing SSE connection. File notifications do not cover database-only writes or guarantee token-by-token updates.
 
-If the history page omits a hidden tail item, start with `turn.lastItemId`; otherwise use the last raw item ID or an empty string. Use each response's `lastItemId` as the next `afterItemId`. `refreshItemIds` can name up to 100 items to update in place, such as unfinished tools. Untimed legacy text without an explicit `inProgress` status stays out of the refresh list. Refreshes alone do not advance the cursor.
+For persisted items the bridge shares `thread/items/read` requests across SSE clients, up to 100 IDs per batch, with large tool output and images deferred. It filters private fields and sends public snapshots as `item/started` or `item/completed`. Later deltas wait for earlier reads in the same turn. If an item cannot be identified or read, `codes/thread/itemsChanged` requests a single page correction for that turn. Later deltas continue even if a read fails.
 
-Codex 0.179 supports both storage modes:
+The browser merges live items by thread, turn and item ID. On reconnect, each visible thread gets one `thread/turn-page` read to catch up without relying on the watcher to replay missed events. When `codes/thread/activity` reports `idle`, the browser reconciles the visible transcript once. Following an external writer requires no polling, `thread/resume` or `codes/thread/turnChanges` calls.
+
+An external turn can appear as `interrupted` in the latest history page without a completion time. If the page has no active turn and the interruption was not caused by a restart, only external activity confirming the same turn can restore its running state.
+
+### Compatibility RPC: `codes/thread/turnChanges`
+
+If the history page omits a hidden tail item, start with `turn.lastItemId`; otherwise use the last raw item ID or an empty string. Use each response's `lastItemId` as the next `afterItemId`. `refreshItemIds` can name up to 100 items to update in place, such as unfinished tools. Refreshes alone do not advance the cursor. Codex 0.179 supports both storage modes:
 
 - **Paginated history**: Read `thread/items/list` strictly after the anchor and `thread/items/read` for requested updates.
 - **Legacy history**: Read only the latest turn with `thread/turns/list` (`limit: 1`, `itemsView: 'full'`) and select changes on the bridge. If the turn differs or the supplied anchor is missing, return no items and keep the cursor.
-
-An external turn can appear as `interrupted` in the latest history page without a completion time. If the page has no active turn and the interruption was not caused by a restart, retain its cursor as a fallback. Use it only if external activity confirms that same turn is active. The snapshot alone does not establish that a turn is running.
-
-The browser coalesces signals during a read and merges public items by thread, turn and item ID. Switching views or reconnecting cancels outstanding reads. On reconnect, each visible thread gets one `thread/turn-page` read to catch up without relying on the watcher to replay missed events. When `codes/thread/activity` reports `idle`, the browser reconciles the visible transcript once. Following an external writer requires neither polling nor `thread/resume`.
 
 ## State Management
 

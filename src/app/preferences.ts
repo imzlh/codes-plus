@@ -47,8 +47,8 @@ export function normalizeGoalAutoRetryMaxAttempts(value: number): number {
 
 export function loadGoalAutoRetryMaxAttemptsPref(): number {
   if (typeof window === 'undefined') return GOAL_AUTO_RETRY_DEFAULT_MAX_ATTEMPTS
-  const raw = window.localStorage.getItem(GOAL_AUTO_RETRY_MAX_ATTEMPTS_KEY)
-  return normalizeGoalAutoRetryMaxAttempts(raw === null ? GOAL_AUTO_RETRY_DEFAULT_MAX_ATTEMPTS : Number(raw))
+  const raw = window.localStorage.getItem(GOAL_AUTO_RETRY_MAX_ATTEMPTS_KEY)?.trim()
+  return raw ? normalizeGoalAutoRetryMaxAttempts(Number(raw)) : GOAL_AUTO_RETRY_DEFAULT_MAX_ATTEMPTS
 }
 
 export function saveGoalAutoRetryMaxAttemptsPref(value: number): void {

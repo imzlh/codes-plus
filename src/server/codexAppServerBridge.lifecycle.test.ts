@@ -265,7 +265,7 @@ function createBridge() {
 async function request(bridge: Bridge, path: string, rpcMethod?: string, options?: {
   method?: 'GET' | 'POST' | 'PUT'
   body?: unknown
-  writeResult?: () => boolean
+  writeResult?: (chunk: string) => boolean
   deferTermination?: boolean
 }) {
   const body = rpcMethod ? { method: rpcMethod } : options?.body
@@ -289,7 +289,7 @@ async function request(bridge: Bridge, path: string, rpcMethod?: string, options
     setHeader: vi.fn(),
     write: (chunk: string) => {
       chunks.push(chunk)
-      return options?.writeResult?.() ?? true
+      return options?.writeResult?.(chunk) ?? true
     },
     end,
     destroy,
@@ -493,7 +493,7 @@ describe('shared bridge RPC dispatch', () => {
     files.set(rollout, start + message.repeat(2))
     notify('change', file)
     await vi.advanceTimersByTimeAsync(150)
-    const signal = { method: 'codes/thread/itemsChanged', params: ids, atIso: expect.any(String) }
+    const signal = { method: 'codes/thread/itemsChanged', params: { ...ids, unresolved: true }, atIso: expect.any(String) }
     for (const stream of [first, second]) {
       const events = eventNotifications(stream.chunks)
       expect(events[0]).toMatchObject({ method: 'codes/thread/activity', params: { ...ids, status: { type: 'active' } } })
@@ -973,6 +973,122 @@ describe('shared bridge RPC dispatch', () => {
 describe('external turn changes', () => {
   const method = 'codes/thread/turnChanges'
   const ids = { threadId: 'live', turnId: 'current' }
+
+  async function watchRollout() {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    const stream = await request(bridge, 'events')
+    const [directory, , notify] = watchDirectory.mock.calls.at(-1)!
+    const file = 'rollout-live.jsonl'
+    const path = join(directory, file)
+    const append = async (...payloads: Record<string, unknown>[]) => {
+      const rows = payloads.map(payload => JSON.stringify({ type: 'event_msg', payload }) + '\n')
+      const previous = files.get(path)
+      files.set(path, (previous ?? '') + rows.join(''))
+      notify(previous === undefined ? 'rename' : 'change', file)
+      await vi.advanceTimersByTimeAsync(160)
+    }
+    return { bridge, stream, append }
+  }
+
+  it('shares each projected tool read and drops a late result from the previous external turn', async () => {
+    const { bridge, stream, append } = await watchRollout()
+    const projected = await request(bridge, 'events?projection=1&deferDiff=1&reuseText=2')
+    const calls: Array<{ id: number; method: string; params: Record<string, unknown> }> = []
+    children[0].stdin.on('data', chunk => calls.push(JSON.parse(chunk.toString())))
+    const snapshot = { type: 'exec_command_begin', call_id: 'cmd' }
+    await append({ type: 'task_started', turn_id: 'old' }, snapshot)
+    await append({ type: 'task_complete', turn_id: 'old' }, { type: 'task_started', turn_id: ids.turnId }, snapshot)
+    expect(calls.map(call => call.method)).toEqual(['thread/items/read', 'thread/items/read'])
+    expect(calls[1].params).toMatchObject({ ...ids, itemIds: ['cmd'], deferImages: true, deferOutput: { commandExecution: true } })
+    const item = { id: 'cmd', type: 'commandExecution', command: 'pwd', status: 'inProgress', rawReasoning: 'hidden' }
+    children[0].send({ id: calls[1].id, result: { data: [{ ...ids, item }] } })
+    children[0].send({ id: calls[0].id, result: { data: [{ ...ids, turnId: 'old', item: { ...item, command: 'stale' } }] } })
+    await vi.advanceTimersByTimeAsync(40)
+    await append({ type: 'exec_command_output_delta', call_id: 'cmd', delta: 'x'.repeat(50_000) })
+    expect(calls).toHaveLength(2)
+    for (const client of [stream, projected]) {
+      const events = eventNotifications(client.chunks).map(createSseNotificationDecoder())
+      expect(events).not.toContain(null)
+      const items = events.filter(event => event?.method.startsWith('item/'))
+      expect(items[0]).toMatchObject({ method: 'item/started', params: { ...ids, item: { command: 'pwd' } } })
+      for (const event of items.slice(1)) {
+        expect(event).toMatchObject({ method: 'item/commandExecution/outputDelta', params: { ...ids, itemId: 'cmd' } })
+      }
+      expect(items.at(-1)).toMatchObject({ params: { outputDeferred: true } })
+      expect(items.slice(1).map(event => (event?.params as { delta: string }).delta).join('')).toMatch(/^x{1,4096}$/u)
+      expect(client.chunks.join('')).not.toMatch(/stale|hidden|itemsChanged/u)
+    }
+  })
+
+  it('does not replay streamed text when its next external snapshot arrives', async () => {
+    const { stream, append } = await watchRollout()
+    const snapshot = { type: 'agent_message', item_id: 'answer' }
+    const answer = { id: 'answer', type: 'agentMessage', phase: 'final_answer', text: 'Hel', status: 'inProgress' }
+    children[0].stdin.on('data', chunk => {
+      const { id } = JSON.parse(chunk.toString())
+      children[0].send({ id, result: { data: [{ ...ids, item: answer }] } })
+    })
+    await append({ type: 'task_started', turn_id: ids.turnId }, snapshot)
+    answer.text += 'lo'
+    await append({ type: 'agent_message_delta', item_id: answer.id, delta: 'lo' }, snapshot)
+    answer.text += '!'
+    await append(snapshot)
+    answer.status = 'completed'
+    await append(snapshot)
+    expect(eventDeltas(stream.chunks)).toEqual(['lo', '!'])
+    expect(eventNotifications(stream.chunks).map(event => event.method)).toEqual([
+      'codes/thread/activity', 'item/started', 'item/agentMessage/delta', 'item/agentMessage/delta', 'item/completed',
+    ])
+    expect(eventNotifications(stream.chunks).at(-1)?.params.item).toEqual(answer)
+  })
+
+  it('orders external text around a delayed tool read across rollout appends', async () => {
+    const { stream, append } = await watchRollout()
+    const calls: number[] = []
+    children[0].stdin.on('data', chunk => calls.push(JSON.parse(chunk.toString()).id))
+    await append(
+      { type: 'task_started', turn_id: ids.turnId },
+      { type: 'agent_message_delta', item_id: 'before', delta: 'Checking' },
+      { type: 'exec_command_begin', call_id: 'cmd' },
+      { type: 'agent_message_delta', item_id: 'after', delta: 'Done' },
+    )
+    await append({ type: 'agent_message_delta', item_id: 'after', delta: '!' })
+    expect(calls).toHaveLength(1)
+    expect(eventDeltas(stream.chunks)).toEqual(['Checking'])
+    const item = { id: 'cmd', type: 'commandExecution', command: 'pwd', status: 'inProgress' }
+    children[0].send({ id: calls[0], result: { data: [{ ...ids, item }] } })
+    await vi.advanceTimersByTimeAsync(100)
+    const events = eventNotifications(stream.chunks).filter(event => event.method.startsWith('item/'))
+    expect(events[0].params.delta).toBe('Checking')
+    expect(events[1]).toMatchObject({ method: 'item/started', params: { ...ids, item } })
+    expect(events.slice(2).map(event => event.params.delta).join('')).toBe('Done!')
+  })
+
+  it('retains queued text after a failed external read and reports only missing IDs from a partial response', async () => {
+    const { stream, append } = await watchRollout()
+    const calls: number[] = []
+    children[0].stdin.on('data', chunk => calls.push(JSON.parse(chunk.toString()).id))
+    await append({ type: 'task_started', turn_id: ids.turnId }, { type: 'exec_command_begin', call_id: 'missing' })
+    await append(
+      { type: 'agent_message_delta', item_id: 'answer', delta: 'Still here' },
+      { type: 'exec_command_begin', call_id: 'present' },
+      { type: 'exec_command_begin', call_id: 'delayed' },
+    )
+    children[0].send({ id: calls[0], error: { code: -32602, message: 'Item unavailable' } })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(eventDeltas(stream.chunks)).toEqual(['Still here'])
+    expect(calls).toHaveLength(2)
+    const item = { id: 'present', type: 'commandExecution', command: 'pwd', status: 'inProgress' }
+    children[0].send({ id: calls[1], result: { data: [{ ...ids, item }] } })
+    await vi.advanceTimersByTimeAsync(100)
+    const events = eventNotifications(stream.chunks)
+    expect(events.filter(event => event.method === 'codes/thread/itemsChanged')).toMatchObject([
+      { params: { ...ids, unresolved: true, itemIds: ['missing'] } },
+      { params: { ...ids, unresolved: true, itemIds: ['delayed'] } },
+    ])
+    expect(events).toContainEqual(expect.objectContaining({ method: 'item/started', params: { ...ids, item } }))
+  })
 
   it('rejects invalid requests before starting the CLI', async () => {
     const bridge = createBridge()
@@ -2208,6 +2324,125 @@ describe('app-server lifecycle', () => {
     ])
     expect(Buffer.byteLength(chunks.join(''))).toBeLessThan(10_000)
   })
+
+  it('keeps a three-minute mixed SSE stream intact at 1 Mbps with delayed drain', async () => {
+    const bridge = createBridge()
+    await request(bridge, 'rpc', 'thread/loaded/list')
+    const ids = { threadId: 'live', turnId: 'turn' }
+    const tickMs = 100
+    const bytesPerSecond = 125_000
+    const budget = bytesPerSecond * tickMs / 1000
+    const queue: Buffer[] = []
+    let buffered = 0
+    let delivered = 0
+    let drains = 0
+    const { response, destroy, end } = await request(bridge, 'events?projection=1&deferDiff=1&reuseText=2', undefined, {
+      writeResult(chunk) {
+        const bytes = Buffer.from(chunk)
+        queue.push(bytes)
+        buffered += bytes.length
+        return buffered < 16 * 1024
+      },
+    })
+    const decode = createSseNotificationDecoder()
+    const utf8 = new TextDecoder('utf-8', { fatal: true })
+    const lifecycle: string[] = []
+    const received: string[] = []
+    const expected: string[] = []
+    const diffs: string[] = []
+    const expectedDiffs: string[] = []
+    let partial = ''
+    let toolOutput = ''
+    let deferred = false
+    let maxLagMs = 0
+    let finalText = ''
+    const network = setInterval(() => {
+      let remaining = budget
+      while (remaining && queue.length) {
+        const first = queue[0]
+        const count = Math.min(first.length, remaining)
+        partial += utf8.decode(first.subarray(0, count), { stream: true })
+        if (count === first.length) queue.shift()
+        else queue[0] = first.subarray(count)
+        buffered -= count
+        delivered += count
+        remaining -= count
+      }
+      const frames = partial.split('\n\n')
+      partial = frames.pop()!
+      for (const frame of frames) {
+        if (frame.startsWith('event: heartbeat')) continue
+        if (frame.startsWith('event: ready')) {
+          lifecycle.push('ready')
+          continue
+        }
+        const event = decode(JSON.parse(frame.slice('data: '.length)))
+        if (!event) throw new Error('Invalid SSE snapshot: client would have reconnected')
+        const params = event.params as { delta: string; outputDeferred?: boolean; diff: string; item: { id: string; text: string } }
+        if (event.method === 'item/agentMessage/delta') {
+          received.push(params.delta)
+          maxLagMs = Math.max(maxLagMs, Date.now() - Date.parse(event.atIso))
+        } else if (event.method === 'item/commandExecution/outputDelta') {
+          toolOutput += params.delta
+          deferred ||= params.outputDeferred === true
+        } else if (event.method === 'turn/diff/updated') {
+          diffs.push(params.diff)
+        } else if (event.method === 'item/completed') {
+          if (params.item.id === 'answer') finalText = params.item.text
+          lifecycle.push(event.method + ':' + params.item.id)
+        } else if (event.method.startsWith('turn/')) lifecycle.push(event.method)
+      }
+      if (buffered === 0 && response.listenerCount('drain')) {
+        setTimeout(() => {
+          drains++
+          response.emit('drain')
+        }, 40)
+      }
+    }, tickMs)
+    const send = (method: string, params: object) => children[0].send({ method, params: { ...ids, ...params } })
+    const tool = { id: 'tool', type: 'commandExecution', command: 'build' }
+    const answer = { id: 'answer', type: 'agentMessage', phase: 'final_answer' }
+    send('turn/started', { turn: { id: ids.turnId } })
+    send('item/started', { item: { ...tool, status: 'inProgress' } })
+    send('item/started', { item: { ...answer, text: '' } })
+    // Start with a burst larger than the socket buffer, then offer ~93 KB/s
+    // before projection. Multi-byte characters can straddle network ticks.
+    expected.push('突发'.repeat(5000))
+    sendAgentDelta(expected[0])
+    const output = 'o'.repeat(3000)
+    for (let i = 0; i < 1800; i++) {
+      const text = String(i) + '：' + '上下文'.repeat(700) + '🧪'
+      expected.push(text)
+      sendAgentDelta(text)
+      send('item/commandExecution/outputDelta', { itemId: tool.id, delta: output })
+      if (i % 10 === 0) {
+        const diff = '--- a/app.js\n+++ b/app.js\n@@ -1 +1 @@\n-old\n+new-' + i + '\n'
+        expectedDiffs.push(diff)
+        send('turn/diff/updated', { diff })
+      }
+      await vi.advanceTimersByTimeAsync(tickMs)
+    }
+    const body = expected.join('')
+    send('item/completed', { item: { ...tool, status: 'completed', outputDeferred: true } })
+    send('item/completed', { item: { ...answer, text: body } })
+    send('turn/completed', { turn: { id: ids.turnId, status: 'completed' } })
+    await vi.advanceTimersByTimeAsync(1000)
+    clearInterval(network)
+
+    expect(destroy).not.toHaveBeenCalled()
+    expect(end).not.toHaveBeenCalled()
+    expect(drains).toBeGreaterThan(0)
+    expect(buffered).toBe(0)
+    expect(partial + utf8.decode()).toBe('')
+    expect(lifecycle).toEqual(['ready', 'turn/started', 'item/completed:tool', 'item/completed:answer', 'turn/completed'])
+    expect(received.join('') === body).toBe(true)
+    expect(finalText === body).toBe(true)
+    expect(toolOutput).toBe('o'.repeat(4096 - 4)) // Two preview strings include two pairs of JSON quotes.
+    expect(deferred).toBe(true)
+    expect(diffs).toEqual(expectedDiffs)
+    expect(maxLagMs).toBeLessThan(1000)
+    expect(delivered).toBeLessThan(bytesPerSecond * 180)
+  }, 30_000)
 
   it.each(['frames', 'UTF-8 bytes'])('disconnects a blocked SSE client that exceeds the queued %s limit', async (limit) => {
     const bridge = createBridge()

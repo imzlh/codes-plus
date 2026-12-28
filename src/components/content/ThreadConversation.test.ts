@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
+import { turnErrorMessage } from '../../api/threadErrors'
 import type { UiLiveOverlay, UiMessage, UiServerRequest } from '../../types/codex'
 import ThreadConversation from './ThreadConversation.vue'
 
@@ -59,6 +60,33 @@ describe('ThreadConversation user attachments', () => {
 })
 
 describe('ThreadConversation turn changes', () => {
+  it('shows a single Goal retry countdown, restoring the terminal action on cancellation', async () => {
+    const failure = { turnId, message: 'Selected model is at capacity.', willRetry: false, codexErrorInfo: 'serverOverloaded' }
+    const items = [
+      turnErrorMessage({ turnId: 'previous', message: 'Earlier failure', willRetry: false }),
+      { id: 'prompt', turnId, role: 'user' as const, text: 'Continue' },
+      turnErrorMessage(failure),
+    ]
+    const base = {
+      activeThreadId: 'thread-1', cwd: '/app', isLoading: false, pendingRequests: [],
+      liveOverlay: null, messages: items, retryTurnId: turnId,
+    }
+    const html = await renderToString(h(ThreadConversation, { ...base, goalRetry: {
+      status: 'scheduled', attempt: 2, maxAttempts: 3, retryAtMs: Date.now() + 12_000,
+      failedTurnId: turnId, failure,
+    } }))
+    expect(html).toContain('Earlier failure')
+    expect(html).toContain('Continue')
+    expect(html).toContain('Retrying goal in 12s · 2/3')
+    expect(html).toMatch(/data-goal-auto-retry-status.*aria-expanded="false".*data-error-action="cancel-retry"/s)
+    expect(html).not.toContain('data-error-action="retry"')
+    expect(html).not.toContain(failure.message)
+    const canceled = await renderToString(h(ThreadConversation, base))
+    expect(canceled).not.toContain('data-goal-auto-retry-status')
+    expect(canceled).toContain(failure.message)
+    expect(canceled).toContain('data-error-action="retry"')
+  })
+
   it.each([
     ['while working', active],
     ['while reconnecting', reconnecting],

@@ -78,14 +78,24 @@ export function isCapacityTurnError(error?: UiTurnError | null): boolean {
       && asRecord(info?.responseStreamDisconnected)?.httpStatusCode === 429)
 }
 
-/** Only supplement the rendered text: a progress notice must still parse as progress. */
-export function missingHttpStatus(error: UiTurnError): string {
+export function validHttpStatus(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599 ? value : undefined
+}
+
+/** Distinguish a transport failure with no HTTP response (null) from an unrelated error. */
+export function turnErrorHttpStatus(error: UiTurnError): number | null | undefined {
   const info = asRecord(error.codexErrorInfo)
-  if (!info) return ''
+  if (!info) return undefined
   const variant = info.httpConnectionFailed ?? info.responseStreamConnectionFailed
     ?? info.responseStreamDisconnected ?? info.responseTooManyFailedAttempts
   const status = asRecord(variant)?.httpStatusCode
-  if (typeof status !== 'number' || !Number.isInteger(status) || status < 100 || status > 599) return ''
+  return status === null ? null : validHttpStatus(status)
+}
+
+/** Only supplement the rendered text: a progress notice must still parse as progress. */
+export function missingHttpStatus(error: UiTurnError): string {
+  const status = turnErrorHttpStatus(error)
+  if (status == null) return ''
   const shown = error.message + '\n' + (error.additionalDetails ?? '')
   const statuses = /(?:^|\bhttp(?:\/\d+(?:\.\d+)?)?|\bstatus(?:\s*code)?|\()\s*[:=]?\s*(\d{3})\b/gimu
   for (const match of shown.matchAll(statuses)) {
@@ -111,8 +121,7 @@ function readCodexErrorInfo(value: unknown): UiTurnError['codexErrorInfo'] {
   if (key !== 'httpConnectionFailed' && key !== 'responseStreamConnectionFailed'
     && key !== 'responseStreamDisconnected' && key !== 'responseTooManyFailedAttempts') return undefined
   const { httpStatusCode } = details
-  if (httpStatusCode !== null && (typeof httpStatusCode !== 'number' || !Number.isInteger(httpStatusCode)
-    || httpStatusCode < 100 || httpStatusCode > 599)) return undefined
+  if (httpStatusCode !== null && !validHttpStatus(httpStatusCode)) return undefined
   return { [key]: { httpStatusCode } }
 }
 
@@ -159,7 +168,9 @@ export function normalizeTurnError(payload: unknown, options: TurnErrorInput = {
       additionalDetails = additionalDetails ? additionalDetails + '\n' + line : line
     }
   }
-  const codexErrorInfo = readCodexErrorInfo(source?.codexErrorInfo)
+  const info = readCodexErrorInfo(source?.codexErrorInfo)
+  const httpStatusCode = validHttpStatus(source?.httpStatusCode)
+  const codexErrorInfo = httpStatusCode && (!info || info === 'other') ? { httpConnectionFailed: { httpStatusCode } } : info
   const willRetry = options.willRetry === true || outer?.willRetry === true
 
   return {

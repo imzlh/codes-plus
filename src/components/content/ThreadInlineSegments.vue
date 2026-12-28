@@ -48,16 +48,19 @@ defineProps<{
 // paragraphs from scratch. Keep completed Text nodes and the user's selection
 // intact. Adjacent Text nodes share the same inline flow, with no extra breaks.
 const chunkSize = 1024
-function renderText(span: HTMLSpanElement, { value, oldValue }: DirectiveBinding<string>): void {
-  if (value === oldValue) return
-  let tail: Text | null = null
-  let text = value
-  if (oldValue && value.startsWith(oldValue) && span.lastChild instanceof Text) {
-    tail = span.lastChild
-    text = value.slice(oldValue.length - tail.length)
-  } else {
-    span.replaceChildren()
-  }
+const longTextThreshold = 4096
+const streamBatchDelayMs = 250
+
+type StreamTextState = {
+  renderedValue: string
+  pendingValue: string | null
+  timer: ReturnType<typeof setTimeout> | null
+}
+
+const streamTextStates = new WeakMap<HTMLSpanElement, StreamTextState>()
+
+function appendText(span: HTMLSpanElement, text: string, tail: Text | null = null): void {
+  if (!text) return
 
   // Only segment the unfinished suffix when it crosses a chunk boundary.
   const breaks = text.length > chunkSize && typeof Intl.Segmenter === 'function'
@@ -75,7 +78,80 @@ function renderText(span: HTMLSpanElement, { value, oldValue }: DirectiveBinding
   }
 }
 
-const vStreamText = { beforeMount: renderText, beforeUpdate: renderText }
+function renderText(span: HTMLSpanElement, value: string, oldValue: string): void {
+  if (value === oldValue) return
+  let tail: Text | null = null
+  let text = value
+  if (oldValue && value.startsWith(oldValue) && span.lastChild instanceof Text) {
+    tail = span.lastChild
+    text = value.slice(oldValue.length - tail.length)
+  } else {
+    span.replaceChildren()
+  }
+  appendText(span, text, tail)
+}
+
+function clearStreamTimer(state: StreamTextState): void {
+  if (state.timer !== null) {
+    clearTimeout(state.timer)
+    state.timer = null
+  }
+}
+
+function flushStreamText(span: HTMLSpanElement, state: StreamTextState): void {
+  clearStreamTimer(state)
+  const value = state.pendingValue
+  state.pendingValue = null
+  if (value === null || value === state.renderedValue) return
+  renderText(span, value, state.renderedValue)
+  state.renderedValue = value
+}
+
+function queueStreamText(span: HTMLSpanElement, state: StreamTextState, value: string): void {
+  state.pendingValue = value
+  if (state.timer !== null) return
+  state.timer = setTimeout(() => flushStreamText(span, state), streamBatchDelayMs)
+}
+
+function updateStreamText(span: HTMLSpanElement, value: string): void {
+  const state = streamTextStates.get(span)
+  if (!state || value === state.renderedValue || value === state.pendingValue) return
+
+  const previousValue = state.pendingValue ?? state.renderedValue
+  const isLongAppend = state.renderedValue.length >= longTextThreshold
+    && previousValue.length >= longTextThreshold
+    && value.length > previousValue.length
+    && value.startsWith(previousValue)
+  if (isLongAppend) {
+    queueStreamText(span, state, value)
+    return
+  }
+
+  clearStreamTimer(state)
+  state.pendingValue = null
+  renderText(span, value, state.renderedValue)
+  state.renderedValue = value
+}
+
+function mountStreamText(span: HTMLSpanElement, value: string): void {
+  const state: StreamTextState = { renderedValue: '', pendingValue: null, timer: null }
+  streamTextStates.set(span, state)
+  renderText(span, value, '')
+  state.renderedValue = value
+}
+
+function unmountStreamText(span: HTMLSpanElement): void {
+  const state = streamTextStates.get(span)
+  if (!state) return
+  clearStreamTimer(state)
+  streamTextStates.delete(span)
+}
+
+const vStreamText = {
+  beforeMount: (span: HTMLSpanElement, binding: DirectiveBinding<string>) => mountStreamText(span, binding.value),
+  beforeUpdate: (span: HTMLSpanElement, binding: DirectiveBinding<string>) => updateStreamText(span, binding.value),
+  beforeUnmount: unmountStreamText,
+}
 </script>
 
 <style scoped>

@@ -2,7 +2,6 @@
   <section class="account-settings" :aria-label="t('Accounts')">
     <div class="account-manager">
       <header class="account-heading">
-        <h4>{{ t('Accounts') }}</h4>
         <div class="account-actions">
           <button
             type="button"
@@ -66,6 +65,7 @@
               </span>
               <span v-else-if="account.isActive" class="account-current" :data-tooltip="t('Current account: {name}', { name: accountName(account) })">
                 <IconCodexCheckMd aria-hidden="true" />
+                <span>{{ t('Current account') }}</span>
               </span>
               <span v-else-if="isAccountUnavailable(account)" class="account-state-icon" :data-tooltip="t('Unavailable account')">
                 <IconAlertCircle aria-hidden="true" />
@@ -176,18 +176,14 @@ function confirmationId(accountId: string): string {
 @reference "tailwindcss";
 
 .account-settings {
-  @apply min-w-0 pt-4 text-sm;
+  @apply min-w-0 pt-1 text-sm;
   color: var(--codex-text);
 }
 
 .account-manager { @apply min-w-0; }
 
 .account-heading {
-  @apply mb-2 flex min-w-0 items-center justify-between gap-3;
-}
-
-.account-heading h4 {
-  @apply m-0 text-sm font-medium;
+  @apply mb-2 flex min-h-8 min-w-0 items-center justify-end gap-2;
 }
 
 .account-actions {
@@ -196,11 +192,12 @@ function confirmationId(accountId: string): string {
 
 .account-add,
 .account-icon-button {
-  @apply inline-flex items-center justify-center rounded-full transition-colors disabled:cursor-default disabled:opacity-45;
+  @apply inline-flex items-center justify-center rounded-[9px] transition-colors disabled:cursor-default disabled:opacity-45;
 }
 
 .account-add {
-  @apply min-h-8 gap-1.5 px-3 text-[13px] font-medium;
+  @apply min-h-8 gap-1.5 border px-3 text-[13px] font-medium;
+  border-color: var(--codex-border);
   background: var(--codex-control-bg);
   color: var(--codex-text);
 }
@@ -258,6 +255,10 @@ function confirmationId(accountId: string): string {
   @apply flex min-h-[58px] min-w-0 flex-1 items-center gap-3 rounded-xl px-2.5 py-2 text-left transition-colors;
 }
 
+.account-switch:not(:disabled):hover {
+  background: var(--codex-control-hover);
+}
+
 .account-row.is-current .account-switch {
   background: var(--codex-control-bg);
 }
@@ -300,8 +301,9 @@ function confirmationId(accountId: string): string {
 :global(.dark) .account-error { color: var(--color-red-400); }
 
 .account-current {
-  @apply inline-flex shrink-0 items-center gap-1 text-xs;
+  @apply inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-1 text-xs;
   color: var(--codex-muted-text);
+  background: var(--codex-surface);
 }
 
 .account-current svg { @apply size-4; }

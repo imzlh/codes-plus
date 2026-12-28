@@ -223,6 +223,28 @@ describe('ThreadHistoryReader', () => {
 })
 
 describe('ThreadHistoryReader paginated turn changes', () => {
+  it('reads only distinct changed rollout IDs, restores their order and defers tool output and images', async () => {
+    const requests: unknown[] = []
+    const reader = new ThreadHistoryReader(async (method, params) => {
+      requests.push([method, params])
+      return { data: [
+        { turnId: 'turn', item: { id: 'cmd', type: 'commandExecution' }, outputDeferred: true },
+        { turnId: 'turn', item: { id: 'note', type: 'agentMessage', text: 'Hi' }, completedAtMs: 12 },
+      ] }
+    })
+    const read = (itemIds: string[]) => reader.readChangedItems('thread', 'turn', itemIds)
+    expect(await read([])).toEqual([])
+    expect(await read(['note', 'cmd', 'cmd'])).toEqual([
+      { id: 'note', type: 'agentMessage', text: 'Hi', completedAtMs: 12 },
+      { id: 'cmd', type: 'commandExecution', outputDeferred: true },
+    ])
+    await expect(read(Array.from({ length: 101 }, (_, i) => 'item-' + i))).rejects.toThrow('Too many')
+    expect(requests).toEqual([['thread/items/read', {
+      threadId: 'thread', turnId: 'turn', itemIds: ['note', 'cmd'],
+      deferOutput: { commandExecution: true, mcpToolCall: true }, deferImages: true,
+    }]])
+  })
+
   it('continues from an exclusive anchor and joins refreshed tools before new items without expanding output', async () => {
     const common = { threadId: 'thread', turnId: 'turn', deferImages: true, deferOutput: { commandExecution: true, mcpToolCall: true } }
     const list = { ...common, limit: 100, sortDirection: 'asc' }

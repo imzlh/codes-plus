@@ -23,8 +23,12 @@
         role="option"
         tabindex="-1"
         :aria-selected="index === highlighted"
+        :aria-haspopup="submenuFor(command) ? 'dialog' : undefined"
+        :aria-expanded="openSubmenuId === command.id ? true : undefined"
+        :aria-controls="openSubmenuId === command.id ? submenuId : undefined"
         @pointermove="onPointerMove($event, index)"
-        @click="emit('select', command)"
+        @keydown="onCommandKeydown($event, command, index)"
+        @click="activate(command, index, $event.currentTarget as HTMLButtonElement)"
       >
         <svg
           v-if="command.id === 'compact'"
@@ -60,7 +64,7 @@
         </span>
         <span v-if="command.description" class="composer-suggestion-description">{{ command.description }}</span>
         <IconCodexChevronRight
-          v-if="command.id === 'model' || command.id === 'reasoning' || command.id === 'prompt' || (command.id === 'persistent' && showPersistentModels)"
+          v-if="submenuFor(command)"
           class="slash-chevron"
         />
       </button>
@@ -69,7 +73,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, toRef, watch, type Component } from 'vue'
+import { nextTick, ref, toRef, watch, type Component } from 'vue'
 import { IconBrain, IconInfinity, IconRotateClockwise, IconSlash } from '@tabler/icons-vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import {
@@ -83,6 +87,8 @@ import {
 import ComposerActionIcon from './ComposerActionIcon.vue'
 import type { ComposerSlashCommand } from './slashCommands'
 import { useComposerPopover } from './useComposerPopover'
+import { moveMenuIndex } from './modelMenuKeyboard'
+import { slashSubmenuFor, slashSubmenuKeyAction, type SlashSubmenuRequest } from './slashSubmenu'
 
 const props = defineProps<{
   anchor: HTMLElement | null
@@ -91,8 +97,16 @@ const props = defineProps<{
   contextUsedPercent?: number
   showPersistentModels: boolean
   highlighted: number
+  openSubmenuId?: string
+  submenuId?: string
 }>()
-const emit = defineEmits<{ select: [command: ComposerSlashCommand]; highlight: [index: number] }>()
+const emit = defineEmits<{
+  select: [command: ComposerSlashCommand]
+  highlight: [index: number]
+  openSubmenu: [command: ComposerSlashCommand, anchor: HTMLButtonElement, submenu: SlashSubmenuRequest]
+  dismiss: []
+  returnToEditor: []
+}>()
 const { t } = useUiLanguage()
 const menu = ref<HTMLElement | null>(null)
 const { floatingStyles } = useComposerPopover(toRef(props, 'anchor'), menu)
@@ -112,6 +126,47 @@ function commandIcon(command: ComposerSlashCommand): Component {
   return icons[command.id] ?? IconSlash
 }
 
+function submenuFor(command: ComposerSlashCommand): SlashSubmenuRequest | null {
+  return slashSubmenuFor(command.id, props.showPersistentModels)
+}
+
+function activate(command: ComposerSlashCommand, index: number, anchor: HTMLButtonElement): void {
+  emit('highlight', index)
+  const submenu = submenuFor(command)
+  if (submenu) emit('openSubmenu', command, anchor, submenu)
+  else emit('select', command)
+}
+
+function onCommandKeydown(event: KeyboardEvent, command: ComposerSlashCommand, index: number): void {
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+    event.preventDefault()
+    event.stopPropagation()
+    const next = moveMenuIndex(index, event.key === 'ArrowDown' ? 1 : -1, props.commands.length)
+    emit('highlight', next)
+    void nextTick(() => {
+      const target = props.commands[next]?.id
+      if (target) getOptionElement(target)?.focus({ preventScroll: true })
+    })
+    return
+  }
+  const action = slashSubmenuKeyAction(event.key, submenuFor(command) !== null)
+  if (action === 'none') return
+  event.preventDefault()
+  event.stopPropagation()
+  if (action === 'open') {
+    const anchor = event.currentTarget
+    const submenu = submenuFor(command)
+    if (anchor instanceof HTMLButtonElement && submenu) emit('openSubmenu', command, anchor, submenu)
+    return
+  }
+  if (action === 'select') {
+    if (event.key === ' ' && event.repeat) return
+    emit('select', command)
+  } else if (action === 'dismiss') emit('dismiss')
+  else if (action === 'return-to-editor') emit('returnToEditor')
+}
+
 function titleParts(title: string) {
   const query = props.query.toLowerCase()
   const index = query ? title.toLowerCase().indexOf(query) : -1
@@ -125,8 +180,19 @@ function titleParts(title: string) {
 }
 
 function onPointerMove(event: PointerEvent, index: number): void {
-  if (event.pointerType === 'mouse' && (event.movementX || event.movementY)) emit('highlight', index)
+  if (!props.openSubmenuId && event.pointerType === 'mouse' && (event.movementX || event.movementY)) emit('highlight', index)
 }
+
+function getOptionElement(id: string): HTMLButtonElement | null {
+  return Array.from(menu.value?.querySelectorAll<HTMLButtonElement>('[data-command]') ?? [])
+    .find((candidate) => candidate.dataset.command === id) ?? null
+}
+
+function contains(target: EventTarget | null): boolean {
+  return target instanceof Node && menu.value?.contains(target) === true
+}
+
+defineExpose({ contains, getOptionElement })
 
 watch(() => [props.highlighted, props.query], () => {
   const list = menu.value

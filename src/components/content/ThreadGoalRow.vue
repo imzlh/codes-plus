@@ -19,7 +19,7 @@
       </button>
       <button ref="goalToggleRef" type="button" class="thread-goal-action" :aria-label="toggleLabel" :data-tooltip="budgetGoal ? undefined : toggleLabel" :disabled="busy"
         :aria-haspopup="goal.status === 'budgetLimited' ? 'dialog' : undefined" :aria-expanded="goal.status === 'budgetLimited' ? !!budgetGoal : undefined" @click="toggleGoal">
-        <svg v-if="goal.status === 'active'" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7.3" stroke="currentColor" stroke-width="1.35"/><path d="M8 7v6M12 7v6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+        <svg v-if="canPauseGoal" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7.3" stroke="currentColor" stroke-width="1.35"/><path d="M8 7v6M12 7v6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
         <svg v-else viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7.3" stroke="currentColor" stroke-width="1.35"/><path d="m8.1 6.6 5.1 3.4-5.1 3.4V6.6Z" fill="currentColor"/></svg>
       </button>
       <button type="button" class="thread-goal-action" :aria-label="t('Edit goal')" :data-tooltip="t('Edit goal')" :disabled="busy" @click="openEditor">
@@ -122,13 +122,14 @@ import { useComposerPopover } from './useComposerPopover'
 const props = defineProps<{
   goal?: ThreadGoal | null
   busy?: boolean
+  retryPending?: boolean
   readOnly?: boolean
   turnRunning?: boolean
   error?: string
   replacement?: string
 }>()
 const emit = defineEmits<{
-  toggle: []
+  toggle: [status: 'paused' | 'active']
   clear: []
   edit: [objective: string, saved: () => void, edit: ThreadGoalEdit]
   'resume-budget': [tokenBudget: number | null, saved: () => void, expected: ThreadGoal]
@@ -152,12 +153,13 @@ const canSave = computed(() => !!initialGoal.value && !props.busy && !props.read
   && draft.value.trim() !== initialGoal.value.objective.trim())
 let timer: ReturnType<typeof setInterval> | undefined
 
-const statusLabel = computed(() => t(({
+const canPauseGoal = computed(() => props.goal?.status === 'active' || (props.goal?.status === 'blocked' && props.retryPending))
+const statusLabel = computed(() => props.retryPending && canPauseGoal.value ? t('Waiting to retry') : t(({
   active: 'Pursuing goal', paused: 'Paused goal', blocked: 'Goal stalled',
   usageLimited: 'Goal usage limited', budgetLimited: 'Goal limited', complete: 'Goal achieved',
 } as Record<ThreadGoal['status'], string>)[props.goal?.status ?? 'active']))
 const toggleLabel = computed(() => t(props.goal?.status === 'budgetLimited' ? 'Adjust goal budget'
-  : props.goal?.status === 'active' ? 'Pause goal' : 'Resume goal'))
+  : canPauseGoal.value ? 'Pause goal' : 'Resume goal'))
 const budgetMinimum = computed(() => {
   const goal = props.goal
   if (goal?.status !== 'budgetLimited') return null
@@ -198,7 +200,7 @@ function openEditor(): void {
 function toggleGoal(): void {
   if (props.busy || props.readOnly || !props.goal) return
   if (props.goal.status !== 'budgetLimited') {
-    emit('toggle')
+    emit('toggle', canPauseGoal.value ? 'paused' : 'active')
     return
   }
   if (budgetGoal.value) {

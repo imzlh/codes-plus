@@ -1,5 +1,14 @@
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { CHAT_WIDTH_PRESETS, KEEP_SCREEN_AWAKE_KEY, RESTORE_LAST_CHAT_KEY, SHOW_CONTEXT_WINDOW_USAGE_KEY, WHISPER_LANGUAGES } from '../app/appConfig'
+import { computed, onMounted, onScopeDispose, onUnmounted, ref, watch } from 'vue'
+import {
+  CHAT_WIDTH_PRESETS,
+  GOAL_AUTO_RETRY_DEFAULT_MAX_ATTEMPTS,
+  GOAL_AUTO_RETRY_ENABLED_KEY,
+  GOAL_AUTO_RETRY_MAX_ATTEMPTS_KEY,
+  KEEP_SCREEN_AWAKE_KEY,
+  RESTORE_LAST_CHAT_KEY,
+  SHOW_CONTEXT_WINDOW_USAGE_KEY,
+  WHISPER_LANGUAGES,
+} from '../app/appConfig'
 import {
   loadBoolPref,
   loadChatWidthPref,
@@ -34,6 +43,41 @@ import type { ChatWidthMode, DarkModePreference, InProgressSendMode } from '../a
 import { applyPwaThemeColor, resolvePwaThemeColor } from '../utils/pwaTheme'
 import { t } from './useUiLanguage'
 
+export function useGoalAutoRetryPreferences() {
+  const goalAutoRetryMaxAttempts = ref(loadGoalAutoRetryMaxAttemptsPref())
+  const goalAutoRetryEnabled = ref(goalAutoRetryMaxAttempts.value > 0 && loadGoalAutoRetryEnabledPref())
+
+  function toggleGoalAutoRetry(): void {
+    if (goalAutoRetryMaxAttempts.value === 0) setGoalAutoRetryMaxAttempts(GOAL_AUTO_RETRY_DEFAULT_MAX_ATTEMPTS)
+    goalAutoRetryEnabled.value = !goalAutoRetryEnabled.value
+    saveGoalAutoRetryEnabledPref(goalAutoRetryEnabled.value)
+  }
+
+  function setGoalAutoRetryMaxAttempts(value: number): void {
+    const next = normalizeGoalAutoRetryMaxAttempts(value)
+    goalAutoRetryMaxAttempts.value = next
+    saveGoalAutoRetryMaxAttemptsPref(next)
+    if (next === 0) {
+      goalAutoRetryEnabled.value = false
+      saveGoalAutoRetryEnabledPref(false)
+    }
+  }
+
+  // The retry scheduler reads localStorage at dispatch time, including changes from another tab.
+  function syncFromStorage(event: StorageEvent): void {
+    if (event.storageArea !== window.localStorage || (event.key !== null
+      && event.key !== GOAL_AUTO_RETRY_ENABLED_KEY && event.key !== GOAL_AUTO_RETRY_MAX_ATTEMPTS_KEY)) return
+    goalAutoRetryMaxAttempts.value = loadGoalAutoRetryMaxAttemptsPref()
+    goalAutoRetryEnabled.value = goalAutoRetryMaxAttempts.value > 0 && loadGoalAutoRetryEnabledPref()
+  }
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('storage', syncFromStorage)
+    onScopeDispose(() => window.removeEventListener('storage', syncFromStorage))
+  }
+  return { goalAutoRetryEnabled, goalAutoRetryMaxAttempts, toggleGoalAutoRetry, setGoalAutoRetryMaxAttempts }
+}
+
 /**
  * 用户偏好设置：发送方式、外观、聊天宽度、动画、语音听写等。
  * 状态读写均落地到 localStorage；暗色模式的系统主题监听在此自管。
@@ -45,8 +89,7 @@ export function usePreferences() {
   const restoreLastChat = ref(loadBoolPref(RESTORE_LAST_CHAT_KEY, false))
   const showContextWindowUsage = ref(loadBoolPref(SHOW_CONTEXT_WINDOW_USAGE_KEY, true))
   const keepScreenAwake = ref(loadBoolPref(KEEP_SCREEN_AWAKE_KEY, false))
-  const goalAutoRetryEnabled = ref(loadGoalAutoRetryEnabledPref())
-  const goalAutoRetryMaxAttempts = ref(loadGoalAutoRetryMaxAttemptsPref())
+  const goalAutoRetry = useGoalAutoRetryPreferences()
   watch(restoreLastChat, value => saveBoolPref(RESTORE_LAST_CHAT_KEY, value))
   watch(showContextWindowUsage, value => saveBoolPref(SHOW_CONTEXT_WINDOW_USAGE_KEY, value))
   watch(keepScreenAwake, value => saveBoolPref(KEEP_SCREEN_AWAKE_KEY, value))
@@ -108,17 +151,6 @@ export function usePreferences() {
   function toggleDictationAutoSend(): void {
     dictationAutoSend.value = !dictationAutoSend.value
     saveDictationAutoSendPref(dictationAutoSend.value)
-  }
-
-  function toggleGoalAutoRetry(): void {
-    goalAutoRetryEnabled.value = !goalAutoRetryEnabled.value
-    saveGoalAutoRetryEnabledPref(goalAutoRetryEnabled.value)
-  }
-
-  function setGoalAutoRetryMaxAttempts(value: number): void {
-    const nextValue = normalizeGoalAutoRetryMaxAttempts(value)
-    goalAutoRetryMaxAttempts.value = nextValue
-    saveGoalAutoRetryMaxAttemptsPref(nextValue)
   }
 
   function onDictationLanguageChange(nextValue: string): void {
@@ -196,8 +228,7 @@ export function usePreferences() {
     restoreLastChat,
     showContextWindowUsage,
     keepScreenAwake,
-    goalAutoRetryEnabled,
-    goalAutoRetryMaxAttempts,
+    ...goalAutoRetry,
     chatWidth,
     codeBlockScrollbarsEnabled,
     textAnimationsEnabled,
@@ -216,8 +247,6 @@ export function usePreferences() {
     toggleDictationEnabled,
     toggleDictationClickToToggle,
     toggleDictationAutoSend,
-    toggleGoalAutoRetry,
-    setGoalAutoRetryMaxAttempts,
     onDictationLanguageChange,
     applyDarkMode,
   }

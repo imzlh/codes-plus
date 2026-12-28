@@ -3703,13 +3703,21 @@ describe('external turn item changes', () => {
   const ids = { threadId, turnId }
   const activity = 'codes/thread/activity'
   const changed = 'codes/thread/itemsChanged'
+  const active = { ...ids, status: { type: 'active' } }
   const initial = {
     messages: [], inProgress: true, runtimeStatus: 'working', activeTurnId: turnId,
     turnIndexByTurnId: { [turnId]: 3 }, hasMoreOlder: true, startTurnIndex: 3,
   }
-  beforeEach(() => {
-    gatewayMocks.getThreadTurnChanges.mockReset()
+
+  function reply(id: string, text = id): UiMessage {
+    return uiMessage({ id, turnId, role: 'assistant', text, phase: 'commentary' })
+  }
+
+  afterEach(() => {
+    expect(gatewayMocks.getThreadTurnChanges).not.toHaveBeenCalled()
+    expect(gatewayMocks.resumeThread).not.toHaveBeenCalled()
   })
+
   function open() {
     const { emit } = installRealtimeWindow()
     const state = useDesktopState()
@@ -3717,153 +3725,104 @@ describe('external turn item changes', () => {
     state.startRealtimeSync()
     return { state, emit }
   }
-  function reply(id: string, text: string = id): UiMessage {
-    return uiMessage({ id, turnId, role: 'assistant', text, phase: 'commentary' })
-  }
-  function command(id: string, running = true): UiMessage {
-    return uiMessage({
-      id, turnId, role: 'system', messageType: 'commandExecution', text: 'pwd',
-      commandExecution: {
-        command: 'pwd', cwd: null, status: running ? 'inProgress' : 'completed',
-        aggregatedOutput: running ? '' : 'Output', exitCode: running ? null : 0,
-      },
-    })
-  }
 
-  it('waits for the first real cursor, preserves page order and refreshes only unfinished items', async () => {
+  it('streams external text once and ignores duplicate snapshots and late deltas', async () => {
     const { state, emit } = open()
-    let finish!: () => void
-    const previous = { ...reply('previous'), turnId: 'before', turnIndex: 2 }
-    const prompt = uiMessage({ id: 'prompt', role: 'user', text: 'Start', turnId })
-    gatewayMocks.getThreadDetail.mockImplementationOnce(() => new Promise(resolve => {
-      finish = () => resolve({
-        ...initial, messages: [prompt, command('cmd'), reply('note')], activeTurnLastItemId: 'hidden-anchor',
-      })
-    }))
-    gatewayMocks.getOlderThreadMessages.mockResolvedValueOnce({
-      messages: [previous], turnIndexByTurnId: { before: 2 }, hasMoreOlder: true, startTurnIndex: 2,
-    })
-    gatewayMocks.getThreadTurnChanges.mockResolvedValueOnce({
-      messages: [command('cmd', false), reply('tail', 'Writing')], lastItemId: 'tail', refreshTextItemId: 'tail',
-    }).mockResolvedValueOnce({
-      messages: [reply('tail', 'Writing done'), command('cmd', true), reply('after')], lastItemId: 'after',
-    }).mockResolvedValueOnce({ messages: [], lastItemId: 'after' })
-    const loading = state.loadMessages(threadId)
-    emit(activity, { ...ids, status: { type: 'active' } })
+    const item = { id: 'reply', type: 'agentMessage', phase: 'commentary', text: 'Hello from TUI' }
+    emit(activity, active)
+    emit('item/started', { ...ids, item: { ...item, text: '' } })
+    for (const delta of ['Hello', ' from TUI']) emit('item/agentMessage/delta', { ...ids, itemId: item.id, delta })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(state.messages.value).toMatchObject([{ id: item.id, turnId, text: item.text, phase: item.phase }])
+    emit('item/completed', { ...ids, item })
+    emit('item/completed', { ...ids, item })
+    emit('item/agentMessage/delta', { ...ids, itemId: item.id, delta: ' stale' })
     for (let index = 0; index < 20; index++) emit(changed, ids)
-    await vi.advanceTimersByTimeAsync(1000)
-    expect(gatewayMocks.getThreadTurnChanges).not.toHaveBeenCalled()
-    finish()
-    await loading
-    await state.loadOlderMessages()
-    await vi.advanceTimersByTimeAsync(1000)
-    expect(gatewayMocks.getThreadTurnChanges).toHaveBeenCalledExactlyOnceWith(threadId, turnId, 'hidden-anchor', ['cmd'], expect.any(AbortSignal))
-    expect(state.messages.value.map(row => row.id)).toEqual(['previous', 'prompt', 'cmd', 'note', 'tail'])
-    expect(state.messages.value[2]?.commandExecution).toMatchObject({ status: 'completed', aggregatedOutput: 'Output' })
-    emit(changed, ids)
-    await vi.advanceTimersByTimeAsync(600)
-    expect(gatewayMocks.getThreadTurnChanges).toHaveBeenLastCalledWith(threadId, turnId, 'tail', ['tail'], expect.any(AbortSignal))
-    expect(state.messages.value.map(row => row.id)).toEqual(['previous', 'prompt', 'cmd', 'note', 'tail', 'after'])
-    expect(state.messages.value[2]?.commandExecution?.status).toBe('completed')
-    expect(state.messages.value[4]).toMatchObject({ text: 'Writing done', turnIndex: 3 })
-    expect(state.hasMoreOlderMessages.value).toBe(true)
-    emit(changed, ids)
     await vi.advanceTimersByTimeAsync(60_000)
-    expect(gatewayMocks.getThreadTurnChanges).toHaveBeenLastCalledWith(threadId, turnId, 'after', [], expect.any(AbortSignal))
-    expect(gatewayMocks.getThreadTurnChanges).toHaveBeenCalledTimes(3)
-    expect(gatewayMocks.getThreadDetail).toHaveBeenCalledOnce()
-    expect(gatewayMocks.resumeThread).not.toHaveBeenCalled()
+    expect(state.messages.value).toMatchObject([{ id: item.id, turnId, text: item.text }])
+    expect(gatewayMocks.getThreadDetail).not.toHaveBeenCalled()
     state.stopRealtimeSync()
   })
 
-  it.each(['reply', 'command', 'live summary'])('retires only the snapshot summary when a new external item arrives (%s)', async mode => {
+  it('keeps a streamed command preview when only the final output is deferred', async () => {
+    const { state, emit } = open()
+    const item = { id: 'cmd', type: 'commandExecution', command: 'pwd', status: 'inProgress', aggregatedOutput: '' }
+    emit(activity, active)
+    emit('item/commandExecution/outputDelta', { ...ids, itemId: item.id, delta: '/tmp\n' })
+    emit('item/started', { ...ids, item })
+    expect(state.messages.value[0]?.commandExecution?.aggregatedOutput).toBe('/tmp\n')
+    emit('item/completed', { ...ids, item: { ...item, status: 'completed', outputDeferred: true, exitCode: 0 } })
+    emit('item/started', { ...ids, item })
+    emit('item/commandExecution/outputDelta', { ...ids, itemId: item.id, delta: 'stale' })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(state.messages.value).toMatchObject([{
+      id: item.id, outputDeferred: true, commandExecution: { status: 'completed', aggregatedOutput: '/tmp\n' },
+    }])
+    expect(gatewayMocks.getThreadDetail).not.toHaveBeenCalled()
+    state.stopRealtimeSync()
+  })
+
+  it('merges external command completion and new text with a delayed initial page and earlier turns', async () => {
+    const { state, emit } = open()
+    const earlier = { ...reply('previous'), turnId: 'before', turnIndex: 2 }
+    const command = { command: 'pwd', cwd: null, status: 'inProgress' as const, aggregatedOutput: '', exitCode: null }
+    const prompt = uiMessage({ id: 'prompt', role: 'user', text: 'Start', turnId })
+    const cmd = uiMessage({ id: 'cmd', turnId, role: 'system', messageType: 'commandExecution', text: 'pwd', commandExecution: command })
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce({ ...initial, messages: [prompt, cmd, reply('note')] })
+    gatewayMocks.getOlderThreadMessages.mockResolvedValueOnce({
+      messages: [earlier], turnIndexByTurnId: { before: 2 }, hasMoreOlder: true, startTurnIndex: 2,
+    })
+    const loading = state.loadMessages(threadId)
+    emit(activity, active)
+    emit('item/completed', { ...ids, item: {
+      type: 'commandExecution', id: 'cmd', command: 'pwd', status: 'completed', aggregatedOutput: 'Output', exitCode: 0,
+    } })
+    emit('item/agentMessage/delta', { ...ids, itemId: 'tail', delta: 'Writing' })
+    await loading
+    await state.loadOlderMessages()
+    emit('item/agentMessage/delta', { ...ids, itemId: 'tail', delta: ' done' })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(state.messages.value.map(row => row.id)).toEqual(['previous', 'prompt', 'cmd', 'note', 'tail'])
+    expect(state.messages.value[2]?.commandExecution).toMatchObject({ status: 'completed', aggregatedOutput: 'Output' })
+    expect(state.messages.value[4]).toMatchObject({ text: 'Writing done', turnIndex: 3 })
+    expect(state.hasMoreOlderMessages.value).toBe(true)
+    expect(gatewayMocks.getThreadDetail).toHaveBeenCalledOnce()
+    state.stopRealtimeSync()
+  })
+
+  it.each(['reply', 'command', 'live summary'])('retires only the snapshot summary on a newly completed external item (%s)', async mode => {
     const { state, emit } = open()
     const summary = 'Checking earlier work'
-    gatewayMocks.getThreadDetail.mockResolvedValueOnce({
-      ...initial, messages: [command('old')], activeTurnLastItemId: 'reason', activeTurnReasoningSummary: summary,
-    })
+    const command = { command: 'pwd', cwd: null, status: 'inProgress' as const, aggregatedOutput: '', exitCode: null }
+    const old = uiMessage({ id: 'old', turnId, role: 'system', messageType: 'commandExecution', text: 'pwd', commandExecution: command })
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce({ ...initial, messages: [old], activeTurnReasoningSummary: summary })
     await state.loadMessages(threadId)
-    const next = mode === 'command' ? command('new') : reply('new')
-    gatewayMocks.getThreadTurnChanges.mockResolvedValueOnce({ messages: [], lastItemId: 'reason' })
-      .mockResolvedValueOnce({ messages: [command('old', false)], lastItemId: 'reason' })
-      .mockResolvedValueOnce({ messages: [next], lastItemId: 'new' })
-    for (let index = 0; index < 2; index++) {
-      emit(changed, ids)
-      await vi.advanceTimersByTimeAsync(600)
-      expect(state.selectedLiveOverlay.value?.activityLabel).toBe(summary)
-    }
+    emit(activity, active)
+    const completed = { type: 'commandExecution', command: 'pwd', status: 'completed', exitCode: 0 }
+    emit('item/completed', { ...ids, item: { ...completed, id: 'old' } })
+    expect(state.selectedLiveOverlay.value?.activityLabel).toBe(summary)
     if (mode === 'live summary') {
       emit('item/reasoning/summaryTextDelta', { ...ids, itemId: 'live', summaryIndex: 0, delta: 'New live progress' })
     }
-    emit(changed, ids)
-    await vi.advanceTimersByTimeAsync(600)
+    const next = mode === 'command' ? completed : { type: 'agentMessage', phase: 'commentary', text: 'New reply' }
+    emit('item/completed', { ...ids, item: { ...next, id: 'new' } })
     expect(state.messages.value.map(message => message.id)).toEqual(['old', 'new'])
     expect(state.selectedLiveOverlay.value).toMatchObject({ turnId, activityLabel: mode === 'live summary' ? 'New live progress' : 'Working' })
     state.stopRealtimeSync()
   })
 
-  it('coalesces changes during a read and cancels a delayed result when the turn ends', async () => {
+  it.each(['before', 'during', 'after'])('keeps SSE output and activity arriving %s a stale interrupted page', async timing => {
     const { state, emit } = open()
-    const final = { ...reply('one', 'Final'), phase: 'final_answer' }
-    gatewayMocks.getThreadDetail.mockResolvedValueOnce(initial).mockResolvedValueOnce({
-      ...initial, messages: [final], inProgress: false, activeTurnId: '', runtimeStatus: 'ready',
-    })
-    await state.loadMessages(threadId)
-    state.lockThreadForActiveWriter(threadId, new Error('thread already has an active writer'))
-    emit(activity, { ...ids, status: { type: 'active' } })
-    emit(changed, { ...ids, turnId: 'wrong' })
-    emit(changed, { ...ids, threadId: 'unknown' })
-    await vi.advanceTimersByTimeAsync(60_000)
-    expect(gatewayMocks.getThreadTurnChanges).not.toHaveBeenCalled()
-    let finish!: () => void
-    const pending = (text: string) => new Promise(resolve => {
-      finish = () => resolve({ messages: [reply('one', text)], lastItemId: 'one' })
-    })
-    gatewayMocks.getThreadTurnChanges.mockImplementationOnce(() => pending('Partial')).mockImplementationOnce(() => pending('Stale'))
-    emit(changed, ids)
-    await vi.advanceTimersByTimeAsync(10)
-    expect(gatewayMocks.getThreadTurnChanges).toHaveBeenCalledExactlyOnceWith(threadId, turnId, '', [], expect.any(AbortSignal))
-    for (let index = 0; index < 20; index++) emit(changed, ids)
-    finish()
-    await vi.advanceTimersByTimeAsync(250)
-    expect(state.messages.value).toMatchObject([{ text: 'Partial', turnId }])
-    expect(state.selectedThreadWriterLocked.value).toBe(true)
-    expect(gatewayMocks.getThreadTurnChanges).toHaveBeenCalledOnce()
-    await vi.advanceTimersByTimeAsync(1000)
-    expect(gatewayMocks.getThreadTurnChanges).toHaveBeenCalledTimes(2)
-    const signal = gatewayMocks.getThreadTurnChanges.mock.calls[1][4] as AbortSignal
-    emit(changed, ids)
-    emit(activity, { ...ids, status: { type: 'idle' } })
-    expect(signal.aborted).toBe(true)
-    await vi.advanceTimersByTimeAsync(1000)
-    finish()
-    emit(changed, ids)
-    await vi.advanceTimersByTimeAsync(60_000)
-    expect(state.messages.value).toMatchObject([final])
-    expect(state.selectedThreadInProgress.value).toBe(false)
-    expect(gatewayMocks.getThreadTurnChanges).toHaveBeenCalledTimes(2)
-    expect(gatewayMocks.getThreadDetail).toHaveBeenCalledTimes(2)
-    expect(gatewayMocks.resumeThread).not.toHaveBeenCalled()
-    state.stopRealtimeSync()
-  })
-
-  it.each(['before', 'during', 'after'])('uses the raw interrupted cursor when external activity arrives %s the first read', async timing => {
-    const { state, emit } = open()
-    const previous = reply('visible', 'Earlier output')
-    const page = {
-      ...initial, messages: [previous], inProgress: false, activeTurnId: '', runtimeStatus: 'interrupted',
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce({
+      ...initial, messages: [reply('visible')], inProgress: false, activeTurnId: '', runtimeStatus: 'interrupted',
       turnTimingById: { [turnId]: { status: 'interrupted', startedAt: 1, completedAt: null } },
       interruptedTurnCursor: { turnId, lastItemId: 'raw-end' },
-    }
-    gatewayMocks.getThreadDetail.mockResolvedValueOnce(page)
-    gatewayMocks.getThreadTurnChanges.mockResolvedValueOnce({ messages: [reply('fresh')], lastItemId: 'fresh' })
+    })
     function notify() {
-      emit(activity, { ...ids, status: { type: 'active' } })
-      emit(changed, ids)
+      emit(activity, active)
+      emit('item/agentMessage/delta', { ...ids, itemId: 'fresh', delta: 'New text' })
     }
     if (timing === 'before') notify()
-    await vi.advanceTimersByTimeAsync(1000)
-    expect(gatewayMocks.getThreadTurnChanges).not.toHaveBeenCalled()
     const loading = state.loadMessages(threadId)
     if (timing === 'during') notify()
     await loading
@@ -3872,176 +3831,83 @@ describe('external turn item changes', () => {
       notify()
     }
     await vi.advanceTimersByTimeAsync(1000)
-    expect(gatewayMocks.getThreadTurnChanges).toHaveBeenCalledExactlyOnceWith(threadId, turnId, 'raw-end', [], expect.any(AbortSignal))
     expect(state.messages.value.map(row => row.id)).toEqual(['visible', 'fresh'])
     expect(state.selectedThreadInProgress.value).toBe(true)
     expect(gatewayMocks.getThreadDetail).toHaveBeenCalledOnce()
     state.stopRealtimeSync()
   })
 
-  it('refreshes a hidden dirty conversation once on quick return and ignores its retired request', async () => {
+  it('isolates a read-only agent pane from its parent even with matching item and turn IDs', async () => {
     const { state, emit } = open()
-    gatewayMocks.getThreadDetail.mockResolvedValueOnce({ ...initial, activeTurnLastItemId: 'first' })
-    await state.loadMessages(threadId)
-    let finish!: () => void
-    gatewayMocks.getThreadTurnChanges.mockImplementationOnce(() => new Promise(resolve => {
-      finish = () => resolve({ messages: [reply('late')], lastItemId: 'late' })
-    })).mockResolvedValueOnce({ messages: [reply('after')], lastItemId: 'after' })
-    emit(changed, ids)
-    await vi.advanceTimersByTimeAsync(1)
-    const signal = gatewayMocks.getThreadTurnChanges.mock.calls[0][4] as AbortSignal
-    state.primeSelectedThread('other')
-    expect(signal.aborted).toBe(true)
-    emit(changed, ids)
-    await vi.advanceTimersByTimeAsync(750)
-    expect(gatewayMocks.getThreadTurnChanges).toHaveBeenCalledOnce()
-    expect(state.messages.value).toEqual([])
-    await state.selectThread(threadId)
-    await vi.advanceTimersByTimeAsync(500)
-    finish()
-    await vi.advanceTimersByTimeAsync(1000)
-    expect(gatewayMocks.getThreadTurnChanges).toHaveBeenCalledTimes(2)
-    expect(gatewayMocks.getThreadTurnChanges).toHaveBeenLastCalledWith(threadId, turnId, 'first', [], expect.any(AbortSignal))
-    expect(state.messages.value.map(row => row.id)).toEqual(['after'])
-    expect(gatewayMocks.getThreadDetail).toHaveBeenCalledOnce()
-    state.stopRealtimeSync()
-  })
-
-  it('tracks the read-only inspector independently and abandons its reads on close', async () => {
-    const { state, emit } = open()
-    const child = { ...ids, threadId: 'child' }
-    gatewayMocks.getThreadDetail.mockResolvedValueOnce(initial).mockResolvedValueOnce({ ...initial, activeTurnLastItemId: 'child-anchor' })
+    const child = { threadId: 'child', turnId }
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(initial).mockResolvedValueOnce(initial)
     await state.loadMessages(threadId)
     await state.inspectAgent(child.threadId)
-    const load = async (id: string) => ({ messages: [reply('same-id', id)], lastItemId: 'same-id' })
-    gatewayMocks.getThreadTurnChanges.mockImplementationOnce(load).mockImplementationOnce(load)
-    emit(changed, child)
-    emit(changed, ids)
+    for (const target of [ids, child]) {
+      emit(activity, { ...target, status: { type: 'active' } })
+      emit('item/agentMessage/delta', { ...target, itemId: 'identical-id', delta: target.threadId })
+    }
     await vi.advanceTimersByTimeAsync(500)
-    expect(gatewayMocks.getThreadTurnChanges).toHaveBeenCalledWith(child.threadId, turnId, 'child-anchor', [], expect.any(AbortSignal))
     expect(state.messages.value).toMatchObject([{ text: threadId }])
     expect(state.agentTranscript.value.messages).toMatchObject([{ text: child.threadId }])
-    gatewayMocks.getThreadTurnChanges.mockImplementationOnce(() => new Promise(() => {}))
-    emit(changed, child)
-    await vi.advanceTimersByTimeAsync(1)
-    const signal = gatewayMocks.getThreadTurnChanges.mock.calls[2][4] as AbortSignal
     await state.inspectAgent('')
-    expect(signal.aborted).toBe(true)
-    emit(changed, child)
-    await vi.advanceTimersByTimeAsync(60_000)
-    expect(gatewayMocks.getThreadTurnChanges).toHaveBeenCalledTimes(3)
-    expect(gatewayMocks.resumeThread).not.toHaveBeenCalled()
+    emit('item/agentMessage/delta', { ...child, itemId: 'identical-id', delta: ' hidden' })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(state.messages.value).toMatchObject([{ text: threadId }])
+    expect(gatewayMocks.getThreadDetail).toHaveBeenCalledTimes(2)
     state.stopRealtimeSync()
   })
 
-  it('reads external items after a blocked first page without claiming the writer or retrying on a timer', async () => {
+  it('receives external items after a blocked first page without claiming the writer', async () => {
     const { state, emit } = open()
-    const conflict = new Error('thread already has an active writer')
-    gatewayMocks.getThreadDetail.mockRejectedValueOnce(conflict)
+    gatewayMocks.getThreadDetail.mockRejectedValueOnce(new Error('thread already has an active writer'))
     await state.loadMessages(threadId)
     expect(state.selectedThreadWriterLocked.value).toBe(true)
-    gatewayMocks.getThreadTurnChanges.mockRejectedValueOnce(conflict)
-      .mockResolvedValueOnce({ messages: [reply('fresh')], lastItemId: 'fresh' })
-    emit(activity, { ...ids, status: { type: 'active' } })
-    emit(changed, ids)
+    emit(activity, active)
+    emit('item/agentMessage/delta', { ...ids, itemId: 'fresh', delta: 'Fresh' })
     await vi.advanceTimersByTimeAsync(60_000)
-    expect(gatewayMocks.getThreadTurnChanges).toHaveBeenCalledOnce()
-    emit(changed, ids)
-    await vi.advanceTimersByTimeAsync(1000)
-    expect(state.messages.value).toMatchObject([{ text: 'fresh' }])
+    expect(state.messages.value).toMatchObject([{ text: 'Fresh' }])
     expect(state.selectedThreadWriterLocked.value).toBe(true)
     expect(gatewayMocks.getThreadDetail).toHaveBeenCalledOnce()
-    expect(gatewayMocks.resumeThread).not.toHaveBeenCalled()
     expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
     state.stopRealtimeSync()
   })
 
-  it('cancels the pre-conflict read but follows later external content while locked', async () => {
+  it('tracks a loaded thread while hidden without rereading it on a quick return', async () => {
     const { state, emit } = open()
-    gatewayMocks.getThreadDetail.mockResolvedValueOnce({ ...initial, activeTurnLastItemId: 'anchor' })
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce({ ...initial, messages: [reply('first')] })
     await state.loadMessages(threadId)
-    let release!: () => void
-    gatewayMocks.getThreadTurnChanges.mockImplementationOnce(() => new Promise(resolve => {
-      release = () => resolve({ messages: [reply('stale')], lastItemId: 'stale' })
-    })).mockResolvedValueOnce({ messages: [reply('current')], lastItemId: 'current' })
-    emit(changed, ids)
-    await vi.advanceTimersByTimeAsync(1)
-    const signal = gatewayMocks.getThreadTurnChanges.mock.calls[0][4] as AbortSignal
-    state.lockThreadForActiveWriter(threadId, new Error('thread already has an active writer'))
-    expect(signal.aborted).toBe(true)
-    release()
-    await vi.advanceTimersByTimeAsync(1000)
-    expect(state.messages.value).toEqual([])
-    expect(gatewayMocks.getThreadTurnChanges).toHaveBeenCalledOnce()
-    emit(changed, ids)
-    await vi.advanceTimersByTimeAsync(1000)
-    expect(gatewayMocks.getThreadTurnChanges).toHaveBeenLastCalledWith(threadId, turnId, 'anchor', [], expect.any(AbortSignal))
-    expect(state.messages.value).toMatchObject([{ text: 'current' }])
-    expect(state.selectedThreadWriterLocked.value).toBe(true)
-    expect(gatewayMocks.resumeThread).not.toHaveBeenCalled()
-    state.stopRealtimeSync()
-  })
-
-  it.each(['covered', 'unchanged', 'during'])('rechecks only outstanding changes on return (%s)', async mode => {
-    const { state, emit } = open()
-    const previous = { ...initial, messages: [reply('first')], activeTurnLastItemId: 'first' }
-    const advanced = { ...initial, messages: [reply('first'), reply('second')], activeTurnLastItemId: 'second' }
-    gatewayMocks.getThreadDetail.mockResolvedValueOnce(previous).mockResolvedValueOnce(mode === 'unchanged' ? previous : advanced)
-    gatewayMocks.getThreadTurnChanges.mockResolvedValueOnce({ messages: [reply('third')], lastItemId: 'third' })
-    await state.loadMessages(threadId)
+    emit(activity, active)
     state.primeSelectedThread('other')
-    emit(changed, ids)
-    await vi.advanceTimersByTimeAsync(3000)
-    expect(gatewayMocks.getThreadTurnChanges).not.toHaveBeenCalled()
-    const loading = state.selectThread(threadId)
-    if (mode === 'during') emit(changed, ids)
-    await loading
-    await vi.advanceTimersByTimeAsync(1000)
-    expect(gatewayMocks.getThreadDetail).toHaveBeenCalledTimes(2)
-    if (mode === 'covered') {
-      expect(gatewayMocks.getThreadTurnChanges).not.toHaveBeenCalled()
-      expect(state.messages.value.map(item => item.id)).toEqual(['first', 'second'])
-    } else {
-      const anchor = mode === 'unchanged' ? 'first' : 'second'
-      expect(gatewayMocks.getThreadTurnChanges).toHaveBeenCalledExactlyOnceWith(threadId, turnId, anchor, [], expect.any(AbortSignal))
-      expect(state.messages.value.at(-1)?.id).toBe('third')
-    }
+    emit('item/agentMessage/delta', { ...ids, itemId: 'second', delta: 'While hidden' })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(state.messages.value).toEqual([])
+    await state.selectThread(threadId)
+    expect(state.messages.value.map(message => message.text)).toEqual(['first', 'While hidden'])
+    expect(gatewayMocks.getThreadDetail).toHaveBeenCalledOnce()
     state.stopRealtimeSync()
   })
 
-  it.each(['same runtime', 'restart', 'stop', 'new turn'])('discards a stale turn response on %s', async mode => {
+  it.each([true, false])('coalesces unresolved external changes into one page correction (active: %s)', async running => {
     const { state, emit } = open()
-    setupRefreshMocks([{ projectName: 'fixtures', threads: [thread(threadId, '/fixtures')] }])
-    goalMocks.getThreadGoal.mockResolvedValue(null)
-    emit('ready', { runtimeId: 'first' })
-    gatewayMocks.getThreadDetail.mockResolvedValueOnce(initial)
+    const page = running ? initial : { ...initial, inProgress: false, activeTurnId: '', runtimeStatus: 'ready' }
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce({ ...page, messages: [reply('first')] })
+      .mockResolvedValueOnce({ ...page, messages: [reply('first'), reply('second')] })
     await state.loadMessages(threadId)
-    let finish!: () => void
-    gatewayMocks.getThreadTurnChanges.mockImplementationOnce(() => new Promise(resolve => {
-      finish = () => resolve({ messages: [reply('reply', 'Stale')], lastItemId: 'reply' })
-    }))
-    emit(changed, ids)
-    await vi.advanceTimersByTimeAsync(1)
-    const signal = gatewayMocks.getThreadTurnChanges.mock.calls[0][4] as AbortSignal
-    if (mode === 'stop') state.stopRealtimeSync()
-    else if (mode === 'new turn') emit(activity, { ...ids, turnId: 'next', status: { type: 'active' } })
-    else {
-      gatewayMocks.getThreadDetail.mockResolvedValueOnce({ ...initial, messages: [reply('reply', 'Current')], activeTurnLastItemId: 'reply' })
-      gatewayMocks.getThreadTurnChanges.mockResolvedValueOnce({ messages: [reply('additional')], lastItemId: 'additional' })
-      emit('ready', { runtimeId: mode === 'restart' ? 'second' : 'first' })
-      emit(changed, ids)
+    if (running) emit(activity, active)
+    for (let index = 0; index < 20; index++) emit(changed, { ...ids, unresolved: true })
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(gatewayMocks.getThreadDetail).toHaveBeenCalledTimes(2)
+    expect(state.messages.value.map(message => message.id)).toEqual(['first', 'second'])
+    expect(state.selectedThreadInProgress.value).toBe(running)
+    if (running) {
+      emit(changed, { ...ids, unresolved: true })
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(gatewayMocks.getThreadDetail).toHaveBeenCalledTimes(2)
+      emit('item/agentMessage/delta', { ...ids, itemId: 'third', delta: 'Still running' })
+      await vi.advanceTimersByTimeAsync(100)
+      expect(state.messages.value.at(-1)?.text).toBe('Still running')
     }
-    expect(signal.aborted).toBe(true)
-    finish()
-    await vi.advanceTimersByTimeAsync(1000)
-    if (mode === 'stop' || mode === 'new turn') {
-      expect(state.messages.value).toEqual([])
-      expect(gatewayMocks.getThreadTurnChanges).toHaveBeenCalledOnce()
-    } else {
-      expect(gatewayMocks.getThreadTurnChanges).toHaveBeenLastCalledWith(threadId, turnId, 'reply', [], expect.any(AbortSignal))
-      expect(state.messages.value.map(row => row.text)).toEqual(['Current', 'additional'])
-    }
-    expect(gatewayMocks.resumeThread).not.toHaveBeenCalled()
     state.stopRealtimeSync()
   })
 })
@@ -11027,9 +10893,129 @@ describe('goal automatic retry', () => {
     state.startRealtimeSync()
     emit('thread/goal/updated', { threadId, goal })
     gatewayMocks.resumeThread.mockResolvedValue(idle)
-    gatewayMocks.startThreadTurn.mockResolvedValueOnce('goal-turn-1')
+    gatewayMocks.startThreadTurn.mockReset().mockResolvedValueOnce('goal-turn-1')
     return { state, emit, threadId, goal }
   }
+
+  it('does not locally restart a Goal after Codex marks its native turn blocked', async () => {
+    const { state, emit, threadId, goal } = openGoal()
+    await state.sendMessageToThread(threadId, 'Continue')
+    const blocked = { ...goal, status: 'blocked' as const }
+    emit('thread/goal/updated', { threadId, turnId: 'goal-turn-1', goal: blocked })
+    emit('turn/completed', {
+      threadId,
+      turn: {
+        id: 'goal-turn-1', status: 'failed',
+        error: {
+          message: 'Too many requests',
+          codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 429 } },
+        },
+      },
+    })
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledOnce()
+    expect(gatewayMocks.revertThread).not.toHaveBeenCalled()
+    expect(goalMocks.getThreadGoal).not.toHaveBeenCalled()
+    expect(goalMocks.setThreadGoal).not.toHaveBeenCalled()
+    expect(state.getGoalAutoRetryState(threadId).status).toBe('idle')
+    state.stopRealtimeSync()
+  })
+
+  it('retries a pre-ID home start failure once and preserves the original Goal prompt', async () => {
+    const { emit } = installRealtimeWindow()
+    setupRefreshMocks([])
+    const threadId = 'new-blocked-goal'
+    const goal = goalSnapshot(threadId, 'Audit the tests')
+    const state = useDesktopState({ goalAutoRetryEnabled: true, goalAutoRetryMaxAttempts: 2 })
+    const onThreadCreated = vi.fn()
+    gatewayMocks.startThread.mockResolvedValueOnce({ threadId, model: 'gpt-5.4' })
+    gatewayMocks.startThreadTurn.mockReset().mockRejectedValueOnce(new Error('HTTP 429')).mockResolvedValueOnce('start')
+    goalMocks.setThreadGoal.mockResolvedValueOnce(goal)
+    goalMocks.getThreadGoal.mockResolvedValueOnce(null)
+    state.startRealtimeSync()
+    const sending = state.sendMessageToNewThread(goal.objective, '/tmp/project', [], [], [], {
+      goalObjective: goal.objective, onThreadCreated, selectCreatedThread: false,
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(onThreadCreated).toHaveBeenCalledExactlyOnceWith(threadId)
+    await vi.advanceTimersByTimeAsync(750)
+    await expect(sending).resolves.toBe(threadId)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(2)
+    expect(goalMocks.setThreadGoal).toHaveBeenCalledOnce()
+    expect(gatewayMocks.revertThread).not.toHaveBeenCalled()
+    state.stopRealtimeSync()
+  })
+
+  it.each([
+    { label: 'disabled by default', goalAutoRetryEnabled: undefined },
+    { label: 'disabled explicitly', goalAutoRetryEnabled: false },
+    { label: 'limited to zero', goalAutoRetryEnabled: true, goalAutoRetryMaxAttempts: 0 },
+  ])('leaves a failed Goal intact when retries are $label', async ({ label: _, ...options }) => {
+    const { state, emit, threadId } = openGoal(options)
+    await state.sendMessageToThread(threadId, 'Continue')
+    emit('turn/completed', {
+      threadId, turn: { id: 'goal-turn-1', status: 'failed', error: { message: 'HTTP 429' } },
+    })
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(gatewayMocks.revertThread).not.toHaveBeenCalled()
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(1)
+    expect(state.getGoalAutoRetryState(threadId).status).toBe('idle')
+    state.stopRealtimeSync()
+  })
+
+  it('honors an HTTP 429 start status even when the error text contains no retry hint', async () => {
+    const { state, threadId } = openGoal()
+    gatewayMocks.startThreadTurn.mockReset()
+      .mockRejectedValueOnce(Object.assign(new Error('Request rejected'), { status: 429 }))
+      .mockResolvedValueOnce('goal-turn-2')
+    const sending = state.sendMessageToThread(threadId, 'Continue')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(state.getGoalAutoRetryState(threadId)).toMatchObject({ status: 'scheduled', attempt: 1 })
+    await vi.advanceTimersByTimeAsync(750)
+    await expect(sending).resolves.toBe(true)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(2)
+    expect(gatewayMocks.revertThread).not.toHaveBeenCalled()
+    state.stopRealtimeSync()
+  })
+
+  it.each(['commentary', 'final_answer'])('respects the first streamed %s delta before item/completed', async phase => {
+    const { state, emit, threadId } = openGoal()
+    await state.sendMessageToThread(threadId, 'Continue')
+    const ids = { threadId, turnId: 'goal-turn-1' }
+    emit('item/started', { ...ids, item: { id: 'answer', type: 'agentMessage', phase, text: '' } })
+    emit('item/agentMessage/delta', { ...ids, itemId: 'answer', delta: 'Here is ' })
+    emit('turn/completed', {
+      threadId, turn: { id: ids.turnId, status: 'failed', error: { message: 'HTTP 429' } },
+    })
+
+    if (phase === 'commentary') gatewayMocks.startThreadTurn.mockResolvedValueOnce('goal-turn-2')
+    await vi.advanceTimersByTimeAsync(750)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(phase === 'commentary' ? 2 : 1)
+    if (phase === 'final_answer') {
+      expect(gatewayMocks.revertThread).not.toHaveBeenCalled()
+      expect(state.messages.value).toContainEqual(expect.objectContaining({ id: 'answer', text: 'Here is ' }))
+    }
+    state.stopRealtimeSync()
+  })
+
+  it('waits for Codex to exhaust its own retries, then consumes one attempt for duplicate terminal notifications', async () => {
+    const { state, emit, threadId } = openGoal({ goalAutoRetryMaxAttempts: 1 })
+    await state.sendMessageToThread(threadId, 'Continue')
+    const turnId = 'goal-turn-1'
+    const error = { message: 'Request rejected', codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } } }
+    emit('error', { threadId, turnId, error, willRetry: true })
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(1)
+    expect(state.getGoalAutoRetryState(threadId).status).toBe('idle')
+    emit('error', { threadId, turnId, error, willRetry: false })
+    emit('turn/completed', { threadId, turn: { id: turnId, status: 'failed', error } })
+    gatewayMocks.startThreadTurn.mockResolvedValueOnce('goal-turn-2')
+    await vi.advanceTimersByTimeAsync(750)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(2)
+    expect(state.getGoalAutoRetryState(threadId)).toMatchObject({ status: 'running', attempt: 1 })
+    state.stopRealtimeSync()
+  })
 
   it('replays a recoverable Goal failure after backoff without adding a second optimistic prompt', async () => {
     const { state, emit, threadId } = openGoal()
@@ -11078,7 +11064,7 @@ describe('goal automatic retry', () => {
       turn: {
         id: 'goal-turn-1', status: 'failed',
         error: {
-          message: 'The upstream is temporarily unavailable.',
+          message: 'Request rejected',
           codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 429 } },
         },
       },
@@ -11092,19 +11078,57 @@ describe('goal automatic retry', () => {
     state.stopRealtimeSync()
   })
 
-  it('retries the first turn of a new Goal before thread/goal exists', async () => {
-    installRealtimeWindow()
+  it('does not revive a failed turn when SSE completes it before the start receipt', async () => {
+    const { state, emit, threadId } = openGoal()
+    gatewayMocks.startThreadTurn.mockReset().mockImplementationOnce(async () => {
+      const id = 'goal-turn-1'
+      emit('turn/started', { threadId, turn: { id } })
+      emit('turn/completed', { threadId, turn: { id, status: 'failed', error: { message: 'HTTP 429' } } })
+      return id
+    }).mockResolvedValueOnce('goal-turn-2')
+    await state.sendMessageToThread(threadId, 'Continue')
+    await vi.advanceTimersByTimeAsync(750)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(2)
+    expect(state.selectedLiveOverlay.value?.turnId).toBe('goal-turn-2')
+    state.stopRealtimeSync()
+  })
+
+  it.each(['replaced', 'answered', 'revert rejected'])('does not replay a Goal if %s during backoff', async reason => {
+    const { state, emit, threadId, goal } = openGoal()
+    const turnId = 'goal-turn-1'
+    await state.sendMessageToThread(threadId, 'Continue')
+    emit('error', { threadId, turnId, error: { message: 'HTTP 429' }, willRetry: false })
+    expect(state.getGoalAutoRetryState(threadId).status).toBe('scheduled')
+    if (reason === 'replaced') {
+      emit('thread/goal/updated', { threadId, goal: { ...goal, createdAt: goal.createdAt + 1, objective: 'Another goal' } })
+    } else if (reason === 'answered') {
+      emit('item/completed', { threadId, turnId, item: { id: 'late', type: 'agentMessage', phase: 'final_answer', text: 'Done' } })
+    } else {
+      gatewayMocks.revertThread.mockRejectedValueOnce(new Error('Invalid request'))
+    }
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(1)
+    expect(gatewayMocks.revertThread).toHaveBeenCalledTimes(reason === 'revert rejected' ? 1 : 0)
+    expect(state.getGoalAutoRetryState(threadId).status).toBe('idle')
+    expect(state.messages.value).toContainEqual(expect.objectContaining({ role: 'user', text: 'Continue' }))
+    if (reason === 'answered') expect(state.messages.value).toContainEqual(expect.objectContaining({ id: 'late', text: 'Done' }))
+    state.stopRealtimeSync()
+  })
+
+  it.each([1, 2])('shares the new Goal retry limit (%i) across saving its objective', async maxAttempts => {
+    const { emit } = installRealtimeWindow()
     setupRefreshMocks([])
     const threadId = 'goal-auto-retry-new-thread'
     const objective = 'Keep working on the new thread'
     gatewayMocks.startThread.mockResolvedValueOnce({ threadId, model: 'gpt-5.4' })
-    gatewayMocks.startThreadTurn
+    gatewayMocks.resumeThread.mockResolvedValue(idle)
+    gatewayMocks.startThreadTurn.mockReset()
       .mockRejectedValueOnce(new Error('HTTP 503 Service Unavailable'))
       .mockResolvedValueOnce('goal-turn-2')
     const goal = goalSnapshot(threadId, objective)
     goalMocks.getThreadGoal.mockResolvedValueOnce(null)
     goalMocks.setThreadGoal.mockResolvedValueOnce(goal)
-    const state = useDesktopState({ goalAutoRetryEnabled: true, goalAutoRetryMaxAttempts: 2 })
+    const state = useDesktopState({ goalAutoRetryEnabled: true, goalAutoRetryMaxAttempts: maxAttempts })
     state.startRealtimeSync()
     const sending = state.sendMessageToNewThread(objective, '/tmp/project', [], [], [], { goalObjective: objective })
 
@@ -11117,6 +11141,12 @@ describe('goal automatic retry', () => {
     expect(goalMocks.setThreadGoal).toHaveBeenCalledExactlyOnceWith(threadId, {
       objective, status: 'active', tokenBudget: null,
     })
+    emit('turn/completed', { threadId, turn: { id: 'goal-turn-2', status: 'failed', error: { message: 'HTTP 429' } } })
+    if (maxAttempts === 2) gatewayMocks.startThreadTurn.mockResolvedValueOnce('goal-turn-3')
+    await vi.advanceTimersByTimeAsync(1499)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(1 + maxAttempts)
     state.stopRealtimeSync()
   })
 
@@ -11449,7 +11479,7 @@ describe('goal automatic retry', () => {
     state.stopRealtimeSync()
   })
 
-  it('reads the enabled flag and attempt bound from localStorage at retry time', async () => {
+  it.each(['unchanged', 'disabled', 'limited to zero'])('rechecks saved preferences during backoff: %s', async change => {
     const { emit } = installRealtimeWindow({
       'codes.goal-auto-retry-enabled': '1',
       'codes.goal-auto-retry-max-attempts': '1',
@@ -11463,13 +11493,20 @@ describe('goal automatic retry', () => {
     gatewayMocks.startThreadTurn.mockResolvedValueOnce('storage-turn-1')
     await state.sendMessageToThread(threadId, 'Continue')
     emit('turn/completed', { threadId, turn: { id: 'storage-turn-1', status: 'failed', error: { message: 'Capacity reached', codexErrorInfo: 'serverOverloaded' } } })
-    gatewayMocks.startThreadTurn.mockResolvedValueOnce('storage-turn-2')
+    expect(state.getGoalAutoRetryState(threadId)).toMatchObject({ status: 'scheduled', attempt: 1, maxAttempts: 1 })
+    if (change === 'disabled') window.localStorage.setItem('codes.goal-auto-retry-enabled', '0')
+    else if (change === 'limited to zero') window.localStorage.setItem('codes.goal-auto-retry-max-attempts', '0')
+    else gatewayMocks.startThreadTurn.mockResolvedValueOnce('storage-turn-2')
     await vi.advanceTimersByTimeAsync(1000)
-    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(2)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(change === 'unchanged' ? 2 : 1)
+    if (change !== 'unchanged') {
+      expect(gatewayMocks.revertThread).not.toHaveBeenCalled()
+      expect(state.getGoalAutoRetryState(threadId).status).toBe('idle')
+    }
     state.stopRealtimeSync()
   })
 
-  it('cancels a scheduled retry when the Goal is paused or the thread changes', async () => {
+  it('cancels a scheduled retry when the Goal is paused', async () => {
     const { state, emit, threadId, goal } = openGoal()
     await state.sendMessageToThread(threadId, 'Continue')
     emit('turn/completed', { threadId, turn: { id: 'goal-turn-1', status: 'failed', error: { message: 'Capacity reached', codexErrorInfo: 'serverOverloaded' } } })
@@ -11490,6 +11527,7 @@ describe('Goal automatic retry Retry-After delay', () => {
 
   it.each([
     { name: 'delta seconds', diagnostic: 'Retry-After: 2', expectedDelayMs: 2_000, now: undefined },
+    { name: 'longer than one timer', diagnostic: 'Retry-After: 2147485', expectedDelayMs: 2_147_485_000, now: undefined },
     {
       name: 'HTTP date', diagnostic: 'Retry-After: Tue, 29 Dec 2026 12:00:05 GMT',
       expectedDelayMs: 5_000, now: '2026-12-29T12:00:00.000Z',

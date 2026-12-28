@@ -129,14 +129,21 @@
         <OverlayTransition kind="menu">
           <ComposerSlashMenu
             v-if="isSlashCommandOpen"
+            ref="slashMenuRef"
             :anchor="composerShellRef"
             :commands="visibleSlashCommands"
             :query="slashToken?.token.slice(1) ?? ''"
             :context-used-percent="contextUsageView?.percentUsed"
             :highlighted="slashCommandHighlightedIndex"
-            :show-persistent-models="!currentSupportsPersistent"
+            :show-persistent-models="persistentModelChoiceAvailable"
+            :open-submenu-id="openSlashSubmenuId"
+            :submenu-id="openSlashSubmenuId === 'prompt' ? skillDropdownRef?.menuId : modelPickerRef?.menuId"
             @highlight="slashCommandHighlightedIndex = $event"
             @select="executeSlashCommand"
+            @open-submenu="openSlashSubmenu"
+            @dismiss="dismissSlashMenuFromRow"
+            @focusout="onEditorBlur"
+            @return-to-editor="inputRef?.focus({ preventScroll: true })"
           />
         </OverlayTransition>
         <textarea
@@ -151,7 +158,7 @@
           :aria-activedescendant="isSlashCommandOpen && slashCommandHighlightedIndex >= 0
             ? 'thread-composer-slash-command-' + slashCommandHighlightedIndex : addMenuRef?.activeId"
           @selectionchange="onMentionSelectionChange"
-          @blur="dismissSlashCommands"
+          @blur="onEditorBlur"
           @input="onInputChange"
           @compositionstart="onDraftEdit"
           @keydown="onInputKeydown"
@@ -263,6 +270,8 @@
             :remove-label="t('Remove prompt')"
             :disabled="isComposerConfigDisabled"
             @close="inputRef?.focus()"
+            @parent-dismiss="dismissSlashCommands"
+            @parent-return="openSlashSubmenuId = ''"
             @toggle="onSkillDropdownToggle"
             @create="onCreatePrompt"
             @remove="onRemovePrompt"
@@ -311,6 +320,9 @@
             @model="emit('update:selected-model', $event)"
             @effort="emit('update:selected-reasoning-effort', $event)"
             @speed="emit('update:selected-speed-mode', $event)"
+            @parent-dismiss="dismissSlashCommands"
+            @parent-return="openSlashSubmenuId = ''"
+            @parent-confirm="consumeSlashSubmenuToken"
           />
 
           <button
@@ -493,6 +505,7 @@ import {
   slashTokenAtCaret,
   type ComposerSlashCommand,
 } from './slashCommands'
+import { removeSlashSubmenuToken, slashSubmenuFor, type SlashSubmenuRequest } from './slashSubmenu'
 import { isImeComposingKeydown } from '../../utils/keyboard'
 import ComposerModelPicker from './ComposerModelPicker.vue'
 import {
@@ -538,6 +551,7 @@ const props = withDefaults(defineProps<{
   showContextWindowUsage?: boolean
   codexQuota?: UiRateLimitSnapshot | null
   isTurnInProgress?: boolean
+  goalRetryPending?: boolean
   isCompactionPending?: boolean
   isStopPending?: boolean
   isInterruptingTurn?: boolean
@@ -599,7 +613,6 @@ const emit = defineEmits<{
   'permission-error': [threadId: string, error: unknown]
 }>()
 const { t } = useUiLanguage()
-type SearchDropdownExposed = { open: () => void }
 
 const PASTED_TEXT_FILE_THRESHOLD = 2000
 const PROMPT_OPTION_PREFIX = 'prompt:'
@@ -679,7 +692,7 @@ const photoLibraryInputRef = ref<HTMLInputElement | null>(null)
 const cameraCaptureInputRef = ref<HTMLInputElement | null>(null)
 const folderPickerInputRef = ref<HTMLInputElement | null>(null)
 const inputRef = ref<HTMLTextAreaElement | null>(null)
-const skillDropdownRef = ref<SearchDropdownExposed | null>(null)
+const skillDropdownRef = ref<InstanceType<typeof ComposerSearchDropdown> | null>(null)
 const { isMobile } = useMobile()
 const isSketchComposerOpen = ref(false)
 const addMenuId = useId()
@@ -689,12 +702,13 @@ const isAttachMenuOpen = computed(() => mention.value !== null)
 const slashCommandHighlightedIndex = ref(0)
 const isSlashCommandDismissed = ref(true)
 const slashToken = ref<ReturnType<typeof slashTokenAtCaret>>(null)
-const showPersistentModels = ref(false)
 const isStatusOpen = ref(false)
 const isGoalMode = ref(false)
 const isComposerExpanded = ref(false)
 const isDraftOverflowing = ref(false)
 const modelPickerRef = ref<InstanceType<typeof ComposerModelPicker> | null>(null)
+const slashMenuRef = ref<InstanceType<typeof ComposerSlashMenu> | null>(null)
+const openSlashSubmenuId = ref('')
 let composerOverflowMeasurementQueued = false
 const draftGeneration = ref(0)
 let isHoldPressActive = false
@@ -719,6 +733,7 @@ const selectedSkillPaths = computed(() => selectedSkills.value.map((s) => s.path
 const slashCurrentModel = computed(() => props.models.find(model => model.id === props.selectedModel && model.isSelectable))
 const currentSupportsPersistent = computed(() => slashCurrentModel.value?.reasoningEfforts.includes('persistent') === true)
 const persistentModels = computed(() => props.models.filter(model => model.isSelectable && model.reasoningEfforts.includes('persistent')))
+const persistentModelChoiceAvailable = computed(() => !currentSupportsPersistent.value && persistentModels.value.length > 0)
 const slashCommandContext = computed(() => ({
   hasActiveThread: Boolean(props.activeThreadId.trim()) && props.activeThreadId !== '__new-thread__',
   // The command token itself is not a draft. Restrict chat actions in a longer message.
@@ -727,7 +742,7 @@ const slashCommandContext = computed(() => ({
   hasReasoningChoice: (slashCurrentModel.value?.reasoningEfforts.length ?? 0) > 1,
   supportsPersistent: persistentModels.value.length > 0,
   supportsFast: modelSupportsFastMode(slashCurrentModel.value),
-  isTurnInProgress: props.isTurnInProgress,
+  isTurnInProgress: props.isTurnInProgress || props.goalRetryPending,
 }))
 const slashRegistry = computed(() => normalizeSlashRegistry(
   props.slashCommands ?? [],
@@ -750,12 +765,6 @@ const slashRegistry = computed(() => normalizeSlashRegistry(
 ))
 const visibleSlashCommands = computed<ComposerSlashCommand[]>(() => {
   if (!slashToken.value || isSlashCommandDismissed.value || isAttachMenuOpen.value) return []
-  if (showPersistentModels.value) {
-    return persistentModels.value.map(model => ({
-      id: 'persistent:' + model.id, modelId: model.id, name: '/persistent',
-      label: model.label || model.id, group: 'Persistent', description: '',
-    }))
-  }
   return findSlashCommands(slashToken.value.token, slashCommandContext.value, slashRegistry.value)
 })
 const isSlashCommandOpen = computed(() => visibleSlashCommands.value.length > 0)
@@ -1109,10 +1118,48 @@ function onSubmit(mode: 'steer' | 'queue' = 'steer'): void {
   nextTick(() => inputRef.value?.focus())
 }
 
+function onEditorBlur(event: FocusEvent): void {
+  if (openSlashSubmenuId.value || event.relatedTarget === inputRef.value || slashMenuRef.value?.contains(event.relatedTarget)) return
+  dismissSlashCommands()
+}
+
 function dismissSlashCommands(): void {
+  if (openSlashSubmenuId.value === 'prompt') skillDropdownRef.value?.close()
+  else if (openSlashSubmenuId.value) modelPickerRef.value?.close()
   isSlashCommandDismissed.value = true
   slashToken.value = null
-  showPersistentModels.value = false
+  openSlashSubmenuId.value = ''
+}
+
+function openSlashSubmenu(
+  command: ComposerSlashCommand,
+  anchor: HTMLButtonElement,
+  submenu: SlashSubmenuRequest,
+): void {
+  if (isInteractionDisabled.value || isUpdatingPermissions.value) return
+  openSlashSubmenuId.value = command.id
+  if (submenu.view === 'prompts') skillDropdownRef.value?.open(anchor)
+  else modelPickerRef.value?.openFromSlash(submenu.view, anchor, submenu.persistentOnly)
+}
+
+function dismissSlashMenuFromRow(): void {
+  dismissSlashCommands()
+  void nextTick(() => inputRef.value?.focus({ preventScroll: true }))
+}
+
+function consumeSlashSubmenuToken(insert = ''): void {
+  if (!openSlashSubmenuId.value) return
+  const result = removeSlashSubmenuToken(draft.value, slashToken.value, insert)
+  dismissSlashCommands()
+  if (result.consumed) {
+    draft.value = result.text
+    resetComposerHistory()
+  }
+  closeFileMention()
+  void nextTick(() => {
+    inputRef.value?.focus({ preventScroll: true })
+    if (result.consumed) inputRef.value?.setSelectionRange(result.caret, result.caret)
+  })
 }
 
 function executeSlashCommand(command: ComposerSlashCommand): void {
@@ -1125,11 +1172,23 @@ function executeSlashCommand(command: ComposerSlashCommand): void {
     return
   }
 
-  if (command.id === 'persistent' && !currentSupportsPersistent.value) {
-    inputRef.value?.focus()
-    slashToken.value ??= slashTokenAtCaret(draft.value, draft.value.trimEnd().length)
+  const submenu = slashSubmenuFor(command.id, persistentModelChoiceAvailable.value)
+  if (submenu) {
+    const anchor = slashMenuRef.value?.getOptionElement(command.id)
+    if (anchor) {
+      openSlashSubmenu(command, anchor, submenu)
+      return
+    }
+    // An exact command can also be submitted from a restored draft or after
+    // Escape. Mount its row again before asking the child to position itself.
+    const token = slashTokenAtCaret(draft.value, draft.value.trimEnd().length)
+    if (!token) return
+    slashToken.value = token
     isSlashCommandDismissed.value = false
-    showPersistentModels.value = true
+    void nextTick(() => {
+      const restoredAnchor = slashMenuRef.value?.getOptionElement(command.id)
+      if (restoredAnchor) openSlashSubmenu(command, restoredAnchor, submenu)
+    })
     return
   }
 
@@ -1178,10 +1237,7 @@ function executeSlashCommand(command: ComposerSlashCommand): void {
   }
   switch (command.id) {
     case 'status': isStatusOpen.value = true; break
-    case 'prompt': void nextTick(openPromptPicker); break
     case 'sketch': openSketchComposer(); break
-    case 'model': modelPickerRef.value?.open('models'); break
-    case 'reasoning': modelPickerRef.value?.open('reasoning'); break
     default: emit('command', command)
   }
 }
@@ -1659,7 +1715,7 @@ function onInputChange(event?: Event): void {
     ? slashTokenAtCaret(input.value, input.selectionStart, input.selectionEnd)
     : null
   isSlashCommandDismissed.value = !slashToken.value
-  showPersistentModels.value = false
+  openSlashSubmenuId.value = ''
   slashCommandHighlightedIndex.value = -1
   if (dictationFeedback.value) {
     dictationFeedback.value = ''
@@ -1691,9 +1747,19 @@ function onInputKeydown(event: KeyboardEvent): void {
     if (event.key === 'Escape') {
       event.preventDefault()
       event.stopPropagation()
-      if (showPersistentModels.value) showPersistentModels.value = false
-      else dismissSlashCommands()
+      dismissSlashCommands()
       return
+    }
+    if (event.key === 'ArrowRight') {
+      const command = visibleSlashCommands.value[slashCommandHighlightedIndex.value]
+      const submenu = command ? slashSubmenuFor(command.id, persistentModelChoiceAvailable.value) : null
+      const anchor = command ? slashMenuRef.value?.getOptionElement(command.id) : null
+      if (command && submenu && anchor) {
+        event.preventDefault()
+        event.stopPropagation()
+        openSlashSubmenu(command, anchor, submenu)
+        return
+      }
     }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
@@ -1892,10 +1958,13 @@ async function onCreatePrompt(): Promise<void> {
   const content = window.prompt(t('Prompt content')) ?? ''
   if (!content.trim()) return
   const generation = draftGeneration.value
+  const fromSlash = openSlashSubmenuId.value === 'prompt'
   const created = await createComposerPrompt(name, content)
   if (!created) return
   await reloadPrompts()
-  if (generation === draftGeneration.value) appendTextToDraft(created.content)
+  if (generation !== draftGeneration.value) return
+  if (!fromSlash) appendTextToDraft(created.content)
+  else if (openSlashSubmenuId.value === 'prompt') consumeSlashSubmenuToken(created.content)
 }
 
 async function onRemovePrompt(path: string): Promise<void> {
@@ -1911,7 +1980,8 @@ async function onRemovePrompt(path: string): Promise<void> {
 function onPromptDropdownToggle(path: string): void {
   const prompt = savedPrompts.value.find((entry) => entry.path === path)
   if (!prompt) return
-  appendTextToDraft(prompt.content)
+  if (openSlashSubmenuId.value === 'prompt') consumeSlashSubmenuToken(prompt.content)
+  else appendTextToDraft(prompt.content)
 }
 
 function skillSourceBadge(skill: SkillItem): SkillSourceBadge {
@@ -1931,6 +2001,7 @@ function onSkillDropdownToggle(path: string, checked: boolean): void {
     return
   }
 
+  if (openSlashSubmenuId.value === 'prompt') consumeSlashSubmenuToken()
   if (checked) {
     const skill = (props.skills ?? []).find((s) => s.path === path)
     if (skill && !selectedSkills.value.some((s) => s.path === path)) {
@@ -2025,7 +2096,10 @@ watch([draft, isComposerExpanded], () => {
 })
 
 watch(isInteractionDisabled, disabled => {
-  if (disabled) closeFileMention()
+  if (disabled) {
+    closeFileMention()
+    dismissSlashCommands()
+  }
 })
 
 watch(
