@@ -1498,6 +1498,7 @@ type TurnCompletedInfo = {
   turnId: string
   completedAtMs: number
   startedAtMs?: number
+  confirmedSuccess: boolean
   cancelled: boolean
   failed: boolean
   interrupted: boolean
@@ -5801,11 +5802,8 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       `${threadId}:unknown`
     if (!turnId) return null
 
-    const completedAtMs =
-      readTimestampMs(turnPayload?.completedAt) ??
-      readTimestampMs(params.completedAt) ??
-      parseIsoTimestamp(notification.atIso) ??
-      Date.now()
+    const reportedEnd = readTimestampMs(turnPayload?.completedAt) ?? readTimestampMs(params.completedAt)
+    const completedAtMs = reportedEnd ?? parseIsoTimestamp(notification.atIso) ?? Date.now()
 
     const startedAtMs =
       readTimestampMs(turnPayload?.startedAt) ??
@@ -5818,6 +5816,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       turnId,
       completedAtMs,
       startedAtMs,
+      confirmedSuccess: status === 'completed' && reportedEnd !== null && startedAtMs !== undefined && reportedEnd >= startedAtMs,
       cancelled: !!status && status !== 'completed',
       failed: status === 'failed',
       interrupted: status === 'interrupted' || status === 'aborted',
@@ -6973,15 +6972,25 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
         && lastSettledTurnByThreadId.get(completedTurn.threadId) === completedTurn.turnId) return
       if (activeId && activeId !== completedTurn.turnId && !completedTurn.turnId.endsWith(':unknown')) return
       const turnId = completedTurn.turnId.endsWith(':unknown') ? activeId : completedTurn.turnId
+      // A retry may finish before the send receipt or while disconnected.
+      // Receipt time is not evidence that a replay finished after the fault.
+      const failure = listedFailures.get(completedThreadId)
+      if (!completedTurn.cancelled && failure && failure.kind !== 'superseded') {
+        const newer = turnId && completedTurn.confirmedSuccess && completedTurn.startedAtMs !== undefined
+          && completedTurn.startedAtMs > Date.parse(failure.updatedAtIso)
+        if (!newer && !pendingTurnRequestByThreadId.value[completedThreadId]?.awaitingReceipt) {
+          // Reconcile the transcript without recording this unconfirmed ID
+          // as the last settled turn ahead of the known failure.
+          queueTranscriptRefresh(completedThreadId)
+          return
+        }
+        supersedeListedFailure(completedThreadId)
+      }
       stopPendingImageGeneration(completedTurn.threadId, turnId,
         completedTurn.failed || turnError ? 'failed' : completedTurn.cancelled ? 'interrupted' : 'completed')
       observeWriterProgress(completedTurn.threadId, false)
       updateActiveTurnMetadata(completedTurn.threadId, '', '', null)
       const outcome = completedTurn.failed ? 'error' : completedTurn.cancelled ? 'interrupted' : 'ready'
-      // A short retry can finish before its start receipt or any active event.
-      if (outcome === 'ready' && pendingTurnRequestByThreadId.value[completedThreadId]?.awaitingReceipt) {
-        supersedeListedFailure(completedThreadId)
-      }
       const childOutcome = subagentTurnOutcome(readString(asRecord(eventParams?.turn)?.status) || readString(eventParams?.status))
       if (childOutcome) observeSubagentProgress(completedTurn.threadId, completedTurn.turnId, childOutcome, completedTurn.completedAtMs, notification.atIso ?? '')
       setThreadRuntimeStatus(completedTurn.threadId, outcome, { preserveLive: true })
@@ -8029,7 +8038,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       const listedFailure = listedFailures.get(threadId)
       const previousFailure = failedPage && (timings?.[latestPageTurnId]?.status === 'failed'
         || !timings && listedFailure?.kind === 'superseded' && latestPageTiming.completedAt !== null
-          && latestPageTiming.completedAt * 1000 < Date.parse(listedFailure.updatedAtIso))
+          && latestPageTiming.completedAt * 1000 <= Date.parse(listedFailure.updatedAtIso))
       const settledId = lastSettledTurnByThreadId.get(threadId)
       if (previousFailure && current === 'ready'
         && (listedFailure?.kind === 'superseded' || (settledId && !(settledId in turnIndexByTurnId)))) return
@@ -8041,18 +8050,39 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       // notLoaded describes writer ownership. Only a completed last turn on
       // this page can supply the missing sidebar outcome on a cold read.
       let completedUnloaded = completedPage && !keepActive && !pending
-      if (unloaded && !replace && (current === 'error' || current === 'interrupted')) {
+      // A disconnect can hide the entire retry. A later completed turn, not
+      // just an idle thread or a preview, can retire the old list failure.
+      const listedError = listedFailure && listedFailure.kind !== 'superseded' ? listedFailure : undefined
+      const checkRetry = !replace && listedError && !pending && !inProgress && !activeTurnId
+        && (completedUnloaded || detail.runtimeStatus === 'ready' && latestPageTiming?.status === 'completed')
+      let recoveredFailure = false
+      if (checkRetry || unloaded && !replace && (current === 'error' || current === 'interrupted')) {
         const previous = turnIndexByTurnIdByThreadId.value[threadId] ?? {}
         const last = latestTurnId(previous)
-        const lastStatus = turnTimingByTurnIdByThreadId.value[threadId]?.[last]?.status
-        const outcomeId = turnErrorByThreadId.value[threadId]?.turnId ?? lastSettledTurnByThreadId.get(threadId)
+        const lastStatus = timings?.[last]?.status
+        // turn/completed may have already settled the retry without a start.
+        const priorSettled = current === 'ready' && settledId === latestPageTurnId ? undefined : settledId
+        const outcomeId = turnErrorByThreadId.value[threadId]?.turnId ?? priorSettled
           ?? (lastStatus === 'failed' || lastStatus === 'interrupted' || lastStatus === 'aborted' ? last : '')
         const outcomeIndex = outcomeId ? turnIndexByTurnId[outcomeId] ?? previous[outcomeId] : undefined
         // Reject a truncated read before replacing the index map: otherwise
         // it would also remove the newer error row from the transcript.
         if (outcomeId && previous[outcomeId] !== undefined && !(outcomeId in turnIndexByTurnId)
           && previous[outcomeId] >= (turnIndexByTurnId[latestPageTurnId] ?? -1)) return
-        if (outcomeIndex === undefined || turnIndexByTurnId[latestPageTurnId] <= outcomeIndex) completedUnloaded = false
+        let laterTurn = outcomeIndex !== undefined && turnIndexByTurnId[latestPageTurnId] > outcomeIndex
+        if (checkRetry) {
+          const failedAt = Date.parse(listedError.updatedAtIso)
+          // On a cold read there is no prior outcome in memory. The page can
+          // still prove that an earlier failed turn preceded this retry.
+          if (!outcomeId && latestPageTiming?.startedAt != null && latestPageTiming.startedAt * 1000 > failedAt) {
+            laterTurn = Object.entries(detail.turnTimingById ?? {}).some(([id, timing]) =>
+              timing.status === 'failed' && timing.completedAt != null && timing.completedAt * 1000 <= failedAt
+              && turnIndexByTurnId[id] < turnIndexByTurnId[latestPageTurnId])
+          }
+          const completedAt = latestPageTiming?.completedAt ?? latestPageTiming?.startedAt
+          recoveredFailure = laterTurn && completedAt != null && completedAt * 1000 >= failedAt
+        }
+        if (!laterTurn) completedUnloaded = false
       }
       // A reconnect may miss every compact event. Reconcile only the request
       // already acknowledged when this read began, never an in-flight resume.
@@ -8107,7 +8137,13 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
         }
         const finished = completedUnloaded || wasRunning && runtimeStatus === 'idle'
         const keepOutcome = idleTurnAtRequest && runtimeStatus === 'idle' && (current === 'ready' || current === 'error')
-        if (completedUnloaded && current === 'error') setTurnErrorForThread(threadId, null)
+          || checkRetry && !recoveredFailure
+        if (recoveredFailure) {
+          supersedeListedFailure(threadId)
+          lastSettledTurnByThreadId.set(threadId, latestPageTurnId)
+          if (current === 'ready') applyThreadFlags()
+        }
+        if (recoveredFailure || !keepOutcome && completedUnloaded && current === 'error') setTurnErrorForThread(threadId, null)
         // An already-ready list row acquires a confirmed outcome even when
         // the status setter would otherwise see no change.
         if (completedUnloaded && current === 'ready' && !threadProgressRevisionById.has(threadId)) {

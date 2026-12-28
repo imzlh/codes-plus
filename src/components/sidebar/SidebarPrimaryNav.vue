@@ -2,6 +2,7 @@
   <nav ref="navRef" class="sidebar-primary-nav" @keydown="onKeydown" @focusout="onFocusOut">
     <div class="sidebar-brand-row">
       <button
+        ref="brandRef"
         class="sidebar-brand"
         type="button"
         aria-label="Codex"
@@ -61,7 +62,7 @@
           <button type="button" @click="$emit('start-new-thread-toolbar')">
             <SidebarNavIcon name="compose" />{{ t('New chat') }}
           </button>
-          <button type="button" @click="$emit('add-project')">
+          <button type="button" @click="focusBrand(); $emit('add-project')">
             <IconCodexFolder />{{ t('Add project') }}
           </button>
           <button type="button" :aria-current="isSkillsActive ? 'page' : undefined" @click="$emit('navigate-skills')">
@@ -114,6 +115,7 @@ defineEmits<{
 
 const { t } = useUiLanguage()
 const navRef = ref<HTMLElement | null>(null)
+const brandRef = ref<HTMLButtonElement | null>(null)
 const panelRef = ref<HTMLElement | null>(null)
 type Menu = 'brand'
 const menu = ref<Menu | null>(null)
@@ -142,12 +144,17 @@ function toggleMenu(next: Menu): void {
   if (menu.value) void nextTick(() => panelRef.value?.querySelector('button')?.focus())
 }
 
+// The menu item disappears before the folder dialog can restore focus to it.
+function focusBrand(): void {
+  brandRef.value?.focus({ preventScroll: true })
+}
+
 function onKeydown(event: KeyboardEvent): void {
   if (!menu.value || event.isComposing) return
   if (event.key === 'Escape') {
     event.preventDefault()
     event.stopPropagation()
-    navRef.value?.querySelector<HTMLButtonElement>('[aria-expanded="true"]')?.focus()
+    focusBrand()
     menu.value = null
     return
   }

@@ -1410,7 +1410,7 @@ describe('thread lifecycle notifications', () => {
     const threadId = 'status-only-recovery'
     const failed = {
       ...thread(threadId, '/tmp/project'), runtimeStatus: 'error' as const, systemError: true,
-      updatedAtIso: new Date(3000).toISOString(),
+      updatedAtIso: new Date(2000).toISOString(),
     }
     setupRefreshMocks([{ projectName: 'project', threads: [failed] }])
     const oldPage = {
@@ -1441,14 +1441,98 @@ describe('thread lifecycle notifications', () => {
     await state.reloadThreadMessages(threadId)
     expect(state.selectedThread.value?.runtimeStatus).toBe('ready')
     expect(state.selectedThread.value?.systemError).not.toBe(true)
+    // Both attempts may have the same second-resolution timestamp. Their
+    // distinct turn IDs are enough to identify a genuinely new failure.
     gatewayMocks.getThreadDetail.mockResolvedValueOnce({
       ...oldPage, turnIndexByTurnId: { old: 0, retry: 1 },
-      turnTimingById: { ...oldPage.turnTimingById, retry: { startedAt: 3, completedAt: 4, status: 'failed' } },
+      turnTimingById: { ...oldPage.turnTimingById, retry: { startedAt: 2, completedAt: 2, status: 'failed' } },
     })
     await state.reloadThreadMessages(threadId)
     expect(state.selectedThread.value?.runtimeStatus).toBe('error')
     state.stopRealtimeSync()
   })
+
+  it.each([
+    'ready', 'notLoaded', 'completion first', 'undated completion', 'end time only', 'cold ready', 'cold notLoaded',
+  ])('retires a listed error when history confirms a missed retry (%s)', async mode => {
+    const { emit } = installRealtimeWindow()
+    const threadId = 'missed-retry'
+    const failure = {
+      ...thread(threadId, '/tmp/project'), runtimeStatus: 'error' as const, systemError: true,
+      updatedAtIso: new Date(2000).toISOString(),
+    }
+    setupRefreshMocks([{ projectName: 'project', threads: [failure] }])
+    const oldPage = {
+      runtimeStatus: 'error', inProgress: false, activeTurnId: '', hasMoreOlder: false, messages: [],
+      turnIndexByTurnId: { old: 0 }, turnTimingById: { old: { startedAt: 1, completedAt: 2, status: 'failed' } },
+    }
+    const cold = mode.startsWith('cold')
+    if (!cold) gatewayMocks.getThreadDetail.mockResolvedValueOnce(oldPage)
+    const state = useDesktopState()
+    state.primeSelectedThread(threadId)
+    await state.refreshAll({ includeSelectedThreadMessages: !cold, awaitAncillaryRefreshes: true })
+    state.startRealtimeSync()
+    expect(state.selectedThread.value?.systemError).toBe(true)
+
+    const incompleteTiming = mode === 'undated completion' || mode === 'end time only'
+    if (mode === 'completion first') {
+      emit('turn/completed', { threadId, turn: { id: 'retry', status: 'completed', startedAt: 3, completedAt: 4 } })
+      expect(state.selectedThread.value?.systemError).not.toBe(true)
+      expect(state.selectedThread.value?.runtimeStatus).toBe('ready')
+    } else if (incompleteTiming) {
+      const timing = mode === 'end time only' ? { completedAt: 4 } : {}
+      emit('turn/completed', { threadId, turn: { id: 'retry', status: 'completed', ...timing } })
+      expect(state.selectedThread.value?.runtimeStatus).toBe('error')
+    } else if (!cold) {
+      emit('error', { threadId, error: { message: 'Old failure' }, willRetry: false })
+      expect(state.selectedLiveOverlay.value?.errorText).toBe('Old failure')
+    }
+    const unloaded = mode.endsWith('notLoaded')
+    const completedPage = {
+      ...oldPage, runtimeStatus: unloaded ? 'notLoaded' : 'ready', unloaded,
+      messages: [uiMessage({ id: 'answer', role: 'assistant', text: 'Done', turnId: 'retry', turnIndex: 1 })],
+      turnIndexByTurnId: { old: 0, retry: 1 },
+      turnTimingById: { ...oldPage.turnTimingById, retry: { startedAt: 3, completedAt: 4, status: 'completed' } },
+    }
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(completedPage)
+    if (incompleteTiming) {
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(gatewayMocks.getThreadDetail).toHaveBeenCalledTimes(2) // Initial page plus one automatic reconciliation.
+      expect(state.messages.value).toContainEqual(expect.objectContaining({ turnId: 'retry', text: 'Done' }))
+    } else await state.reloadThreadMessages(threadId)
+    expect(state.selectedThread.value?.runtimeStatus).toBe('ready')
+    expect(state.selectedThread.value?.systemError).not.toBe(true)
+    expect(state.selectedLiveOverlay.value).toBeNull()
+    state.insertThreadSummaries([failure])
+    expect(state.selectedThread.value?.runtimeStatus).toBe('ready')
+    expect(state.selectedThread.value?.systemError).not.toBe(true)
+
+    // The same history is insufficient to dismiss a newer system error.
+    state.insertThreadSummaries([{ ...failure, updatedAtIso: new Date(5000).toISOString() }])
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(completedPage)
+    await state.reloadThreadMessages(threadId)
+    expect(state.selectedThread.value).toMatchObject({ runtimeStatus: 'error', systemError: true })
+    state.stopRealtimeSync()
+  })
+
+  it.each([{ startedAt: 1, completedAt: 2 }, { startedAt: 3 }, { completedAt: 4 }])(
+    'does not date an unconfirmed retry by the time its notification arrived (%o)', async timing => {
+      const { emit } = installRealtimeWindow()
+      const threadId = 'unconfirmed-retry'
+      const failure = {
+        ...thread(threadId, '/tmp/project'), runtimeStatus: 'error' as const, systemError: true,
+        updatedAtIso: new Date(2000).toISOString(),
+      }
+      setupRefreshMocks([{ projectName: 'project', threads: [failure] }])
+      const state = useDesktopState()
+      state.primeSelectedThread(threadId)
+      await state.refreshAll({ includeSelectedThreadMessages: false, awaitAncillaryRefreshes: true })
+      state.startRealtimeSync()
+      emit('turn/completed', { threadId, turn: { id: 'uncertain', status: 'completed', ...timing } })
+      expect(state.selectedThread.value).toMatchObject({ runtimeStatus: 'error', systemError: true })
+      state.stopRealtimeSync()
+    },
+  )
 
   it('rejects a previously failed page after a successful retry without a listed error', async () => {
     const { emit } = installRealtimeWindow()

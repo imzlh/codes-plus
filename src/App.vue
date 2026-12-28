@@ -82,7 +82,7 @@
         @select-thread="onSelectThread"
         @refresh-thread-list="refreshAll"
         @start-new-thread="onStartNewThread"
-        @add-project="onOpenExistingFolder"
+        @add-project="onOpenExistingFolder()"
         @rename-project="onRenameProject"
         @browse-project-files="onBrowseProjectFiles"
         @request-project-git-status="onRequestProjectGitStatus"
@@ -588,132 +588,13 @@
       </section>
     </template>
   </DesktopLayout>
-  <Teleport to="body">
-    <div v-if="isExistingFolderPickerOpen" class="new-thread-open-folder-overlay" @click.self="onCloseExistingFolderPanel">
-      <div class="new-thread-open-folder" role="dialog" aria-modal="true" :aria-label="t('Select folder')" @keydown.esc.prevent="onCloseExistingFolderPanel">
-        <div class="new-thread-open-folder-header">
-          <p class="new-thread-open-folder-title">{{ t('Select folder') }}</p>
-          <button class="new-thread-open-folder-close" type="button" @click="onCloseExistingFolderPanel">
-            {{ t('Cancel') }}
-          </button>
-        </div>
-        <p class="new-thread-open-folder-label">{{ t('Current folder') }}</p>
-        <div class="new-thread-open-folder-current">
-          <input
-            ref="existingFolderPathInputRef"
-            v-model="existingFolderPathDraft"
-            class="new-thread-open-folder-path"
-            type="text"
-            :aria-label="t('Current folder')"
-            :placeholder="t('Current folder')"
-            :data-tooltip="existingFolderPathDraft || t('Unavailable')"
-            :disabled="isExistingFolderLoading || isOpeningExistingFolder"
-            @blur="onExistingFolderPathBlur"
-            @keydown="onExistingFolderPathKeydown"
-          />
-          <button
-            class="new-thread-folder-action new-thread-folder-action-primary"
-            type="button"
-            :disabled="!resolvedExistingFolderPath || isExistingFolderLoading || isOpeningExistingFolder"
-            @click="onConfirmExistingFolder()"
-          >
-            {{ isOpeningExistingFolder ? t('Opening…') : t('Open') }}
-          </button>
-        </div>
-        <div class="new-thread-open-folder-actions">
-          <label class="new-thread-open-folder-toggle">
-            <input
-              v-model="showHiddenFolders"
-              class="new-thread-open-folder-toggle-input"
-              type="checkbox"
-              @change="onToggleHiddenFolders"
-            />
-            <span>{{ t('Show hidden folders') }}</span>
-          </label>
-          <button
-            class="new-thread-folder-action"
-            :class="{ 'new-thread-folder-action-primary': isCreateFolderOpen }"
-            type="button"
-            :aria-pressed="isCreateFolderOpen"
-            :disabled="!existingFolderBrowsePath || isExistingFolderLoading || isOpeningExistingFolder || isCreatingFolder || (!!existingFolderError && !isCreateFolderOpen)"
-            @click="onOpenCreateFolderPanel"
-          >
-            {{ t('New folder') }}
-          </button>
-        </div>
-        <div v-if="isCreateFolderOpen" class="new-thread-open-folder-create">
-          <div class="new-thread-open-folder-create-composer">
-            <input
-              ref="createFolderInputRef"
-              v-model="createFolderDraft"
-              class="new-thread-open-folder-create-input"
-              type="text"
-              :placeholder="t('Folder name')"
-              @keydown="onCreateFolderInputKeydown"
-            />
-            <button
-              class="new-thread-folder-action new-thread-folder-action-primary new-thread-open-folder-create-submit"
-              type="button"
-              :disabled="!canCreateFolder || isCreatingFolder"
-              @click="onCreateFolder"
-            >
-              {{ createFolderSubmitLabel }}
-            </button>
-          </div>
-          <div v-if="createFolderError" class="new-thread-open-folder-error">
-            <span>{{ createFolderError }}</span>
-          </div>
-        </div>
-        <input
-          ref="existingFolderFilterInputRef"
-          v-model="existingFolderFilter"
-          class="new-thread-open-folder-filter"
-          type="text"
-          :placeholder="t('Filter folders...')"
-          @keydown.esc.prevent="onCloseExistingFolderPanel"
-        />
-        <div v-if="existingFolderError" class="new-thread-open-folder-error-actions">
-          <div class="new-thread-open-folder-error">
-            <span>{{ existingFolderError }}</span>
-          </div>
-          <button
-            class="new-thread-folder-action"
-            type="button"
-            :disabled="isExistingFolderLoading || isOpeningExistingFolder"
-            @click="onRetryExistingFolderBrowse"
-          >
-            {{ t('Retry') }}
-          </button>
-        </div>
-        <p v-if="isExistingFolderLoading" class="new-thread-open-folder-status">{{ t('Loading folders…') }}</p>
-        <p v-else-if="!existingFolderError && existingFolderFilteredEntries.length === 0" class="new-thread-open-folder-status">
-          {{ existingFolderFilter.trim() ? t('No folders match this filter.') : t('No subfolders found here.') }}
-        </p>
-        <ul v-else-if="existingFolderFilteredEntries.length > 0" class="new-thread-open-folder-list">
-          <li v-for="entry in existingFolderFilteredEntries" :key="entry.key" class="new-thread-open-folder-item">
-            <button
-              class="new-thread-open-folder-item-main"
-              type="button"
-              :data-tooltip="entry.path"
-              :disabled="isExistingFolderLoading || isOpeningExistingFolder"
-              @click="onBrowseExistingFolder(entry.path)"
-            >
-              <span class="new-thread-open-folder-item-name">{{ entry.name }}</span>
-            </button>
-            <button
-              v-if="entry.kind === 'directory'"
-              class="new-thread-open-folder-item-open"
-              type="button"
-              :disabled="isExistingFolderLoading || isOpeningExistingFolder"
-              @click="onConfirmExistingFolder(entry.path)"
-            >
-              {{ t('Open') }}
-            </button>
-          </li>
-        </ul>
-      </div>
-    </div>
-  </Teleport>
+  <ProjectFolderPicker
+    v-if="existingFolderPicker && existingFolderPicker.initialPath !== null"
+    v-model:show-hidden="showHiddenFolders"
+    :initial-path="existingFolderPicker.initialPath"
+    :open-folder="onConfirmExistingFolder"
+    @close="onCloseExistingFolderPanel"
+  />
   <div v-if="forkError" class="conversation-action-toast" role="alert">
     <span>{{ t(forkError) }}</span>
     <button type="button" :aria-label="t('Close')" @click="forkError = ''"><IconCodexX class="size-4" /></button>
@@ -800,9 +681,7 @@ import {
   getGitBranchState,
   getGitRepositoryStatus,
   getWorktreeBranchOptions,
-  createLocalDirectory,
   getProjectRootSuggestion,
-  listLocalDirectories,
   openProjectRoot,
   openTerminalAtDirectory,
   searchThreads,
@@ -822,11 +701,11 @@ import type { ComposerHistoryMessage } from './components/content/composerInputH
 import { createDraftSubmissions, discardStoredDraft, newThreadDraftId, persistDraftForThread } from './components/content/threadComposerDraft'
 import { retryablePrompt } from './components/content/threadErrorPresentation'
 import { parseGoalCommand, type ComposerSlashCommand } from './components/content/slashCommands'
-import type { LocalDirectoryEntry, ThreadQueueRemoval, WorktreeBranchOption } from './api/codexGateway'
+import type { ThreadQueueRemoval, WorktreeBranchOption } from './api/codexGateway'
 import type {
   DirectoryTryItemPayload,
 } from './app/appTypes'
-import { encodeBrowsePath, getPathLeafName, getPathParent, normalizePathForUi } from './pathUtils.js'
+import { encodeBrowsePath, getPathLeafName } from './pathUtils.js'
 import { projectKey, projectTitle } from './utils/threadOrder'
 import { isImeComposingKeydown, shouldHandleEnterKeydown } from './utils/keyboard'
 import { isEditableShortcutTarget, matchesCodexShortcut } from './utils/shortcuts'
@@ -837,6 +716,7 @@ import { createPendingComposerPermissions, pendingComposerPermissionsKey } from 
 
 const ThreadConversation = defineAsyncComponent(() => import('./components/content/ThreadConversation.vue'))
 const AgentPanel = defineAsyncComponent(() => import('./components/content/AgentPanel.vue'))
+const ProjectFolderPicker = defineAsyncComponent(() => import('./components/content/ProjectFolderPicker.vue'))
 const ReviewPane = defineAsyncComponent(() => import('./components/content/ReviewPane.vue'))
 const PluginsHub = defineAsyncComponent(() => import('./components/content/PluginsHub.vue'))
 const SkillsHub = defineAsyncComponent(() => import('./components/content/SkillsHub.vue'))
@@ -1068,7 +948,6 @@ let hasPendingRouteSync = false
 const hasInitialized = ref(false)
 const newThreadCwd = ref('')
 const newThreadRuntime = ref<'local' | 'worktree'>('local')
-let existingFolderFromComposer = false
 const gitRepoStatusByCwd = ref<Record<string, boolean>>({})
 const gitRepoStatusRequestByCwd = new Map<string, Promise<boolean>>()
 const newWorktreeBaseBranch = ref('')
@@ -1085,7 +964,6 @@ const isSidebarSearchVisible = ref(false)
 const serverMatchedThreadIds = ref<string[] | null>(null)
 let threadSearchTimer: ReturnType<typeof setTimeout> | null = null
 let threadBranchesRequestId = 0
-const defaultNewProjectName = ref('New Project (1)')
 const isSettingsOpen = ref(false)
 const automationTarget = ref<{ scope: 'thread' | 'project'; threadId: string; cwd: string } | null>(null)
 const automationThreadTargetId = computed(() => {
@@ -1106,11 +984,6 @@ const currentThreadHeadSubject = ref<string | null>(null)
 const isThreadDetachedHead = ref(false)
 const isThreadWorktreeDirty = ref(false)
 const isLoadingThreadBranches = ref(false)
-const createFolderInputRef = ref<HTMLInputElement | null>(null)
-const isCreateFolderOpen = ref(false)
-const createFolderDraft = ref('')
-const createFolderError = ref('')
-const isCreatingFolder = ref(false)
 const isProjectSetupModalOpen = ref(false)
 const projectSetupMode = ref<'create' | 'clone'>('create')
 const projectSetupBaseDir = ref('')
@@ -1119,22 +992,11 @@ const githubCloneUrlDraft = ref('')
 const projectSetupError = ref('')
 const isProjectSetupSubmitting = ref(false)
 const projectSetupPrimaryInputRef = ref<HTMLInputElement | null>(null)
-const isExistingFolderPickerOpen = ref(false)
-const existingFolderPathInputRef = ref<HTMLInputElement | null>(null)
-const existingFolderFilterInputRef = ref<HTMLInputElement | null>(null)
-const existingFolderPathDraft = ref('')
-const existingFolderBrowsePath = ref('')
-const existingFolderParentPath = ref('')
-const existingFolderEntries = ref<LocalDirectoryEntry[]>([])
-const existingFolderError = ref('')
-const isExistingFolderLoading = ref(false)
-const isOpeningExistingFolder = ref(false)
+const existingFolderPicker = shallowRef<{ fromComposer: boolean; initialPath: string | null } | null>(null)
 const showHiddenFolders = ref(false)
-const existingFolderFilter = ref('')
 const visualViewportHeight = ref(typeof window !== 'undefined' ? window.visualViewport?.height ?? window.innerHeight : 0)
 const visualViewportOffsetTop = ref(typeof window !== 'undefined' ? window.visualViewport?.offsetTop ?? 0 : 0)
 const layoutViewportHeight = ref(typeof window !== 'undefined' ? window.innerHeight : 0)
-let existingFolderBrowseRequestId = 0
 const showInspectorPanel = ref(false)
 
 watch(isSettingsOpen, (isOpen) => {
@@ -1322,6 +1184,7 @@ const {
 } = useTelegramConfig()
 const { homeDirectory, loadHomeDirectory } = useHomeDirectory()
 watch(() => route.fullPath, () => {
+  onCloseExistingFolderPanel()
   showInspectorPanel.value = false
   forkError.value = ''
 })
@@ -1482,16 +1345,6 @@ const newWorktreeBranchDropdownOptions = computed<Array<{ value: string; label: 
   }
   return options
 })
-const createFolderParentPath = computed(() => existingFolderBrowsePath.value.trim())
-const isCreateFolderNameValid = computed(() => {
-  const draft = createFolderDraft.value.trim()
-  if (!draft) return false
-  if (draft === '.' || draft === '..') return false
-  return !/[\\/]/u.test(draft)
-})
-const canCreateFolder = computed(() => {
-  return isCreateFolderNameValid.value && createFolderParentPath.value.trim().length > 0 && !existingFolderError.value
-})
 const isProjectNameDraftValid = computed(() => {
   const draft = projectNameDraft.value.trim()
   if (!draft) return false
@@ -1504,52 +1357,11 @@ const canSubmitProjectSetup = computed(() => {
   if (projectSetupMode.value === 'create') return isProjectNameDraftValid.value
   return githubCloneUrlDraft.value.trim().length > 0
 })
-const resolvedExistingFolderPath = computed(() => {
-  const draftedPath = normalizePathForUi(existingFolderPathDraft.value).trim()
-  if (draftedPath) return draftedPath
-  return existingFolderBrowsePath.value.trim()
-})
-const createFolderSubmitLabel = computed(() => {
-  if (isCreatingFolder.value) return 'Creating…'
-  return 'Create'
-})
 const projectSetupSubmitLabel = computed(() => {
   if (isProjectSetupSubmitting.value) {
     return projectSetupMode.value === 'clone' ? t('Cloning…') : t('Creating…')
   }
   return projectSetupMode.value === 'clone' ? t('Clone repository') : t('Create project')
-})
-const canBrowseExistingFolderParent = computed(() => {
-  const current = existingFolderBrowsePath.value.trim()
-  const parent = existingFolderParentPath.value.trim()
-  return Boolean(current && parent && current !== parent)
-})
-const existingFolderDisplayEntries = computed(() => {
-  const entries: Array<{ key: string; name: string; path: string; kind: 'parent' | 'directory' }> = []
-  if (canBrowseExistingFolderParent.value) {
-    entries.push({
-      key: `parent:${existingFolderParentPath.value}`,
-      name: '..',
-      path: existingFolderParentPath.value,
-      kind: 'parent',
-    })
-  }
-  for (const entry of existingFolderEntries.value) {
-    entries.push({
-      key: `directory:${entry.path}`,
-      name: entry.name,
-      path: entry.path,
-      kind: 'directory',
-    })
-  }
-  return entries
-})
-const existingFolderFilteredEntries = computed(() => {
-  const filter = existingFolderFilter.value.trim().toLowerCase()
-  if (!filter) return existingFolderDisplayEntries.value
-  return existingFolderDisplayEntries.value.filter((entry) =>
-    entry.kind === 'parent' || entry.name.toLowerCase().includes(filter),
-  )
 })
 const contentStyle = computed(() => {
   const preset = CHAT_WIDTH_PRESETS[chatWidth.value]
@@ -1576,10 +1388,10 @@ onMounted(() => {
   startRealtimeSync()
   void initialize()
   void loadWorkspaceRootOptionsState()
-  void refreshDefaultProjectName()
 })
 
 onUnmounted(() => {
+  onCloseExistingFolderPanel()
   window.removeEventListener('keydown', onWindowKeyDown)
   window.removeEventListener('focus', onWindowFocus)
   window.removeEventListener('resize', updateVisualViewportState)
@@ -1826,7 +1638,6 @@ async function onCreateProjectWorktree(projectName: string): Promise<void> {
     newThreadRuntime.value = 'local'
     pinProjectToTop(normalizedPath)
     await loadWorkspaceRootOptionsState()
-    await refreshDefaultProjectName()
     if (isMobile.value) setSidebarCollapsed(true)
     if (!isHomeRoute.value) {
       await router.push({ name: 'home' })
@@ -1884,14 +1695,12 @@ function onRenameProject(payload: { projectName: string; displayName: string }):
 async function onHideProject(projectName: string): Promise<void> {
   await removeProject(projectName)
   await loadWorkspaceRootOptionsState()
-  void refreshDefaultProjectName()
 }
 
 async function onDeleteProject(projectName: string): Promise<void> {
   const cwd = getProjectCwd(projectName)
   await deleteProjectSessionsByCwd(projectName, cwd)
   await loadWorkspaceRootOptionsState()
-  void refreshDefaultProjectName()
 }
 
 function onRequestProjectGitStatus(projectName: string): void {
@@ -1949,7 +1758,8 @@ function onWindowKeyDown(event: KeyboardEvent): void {
     isSettingsOpen.value = false
     return
   }
-  if (event.key === 'Escape' && isExistingFolderPickerOpen.value) {
+  // Escape can also cancel while resolving the start path or loading the dialog chunk.
+  if (event.key === 'Escape' && existingFolderPicker.value) {
     event.preventDefault()
     onCloseExistingFolderPanel()
     return
@@ -2050,7 +1860,6 @@ function shouldInterruptSelectedTurnFromEscape(event: KeyboardEvent): boolean {
 function onWindowFocus(): void {
   if (route.name === 'home') {
     void loadWorkspaceRootOptionsState()
-    void refreshDefaultProjectName()
   }
 }
 
@@ -2432,7 +2241,6 @@ function onSelectNewThreadFolder(cwd: string): void {
     homeThreadComposerRef.value?.assignDraftToProject(cwd)
   }
   newThreadCwd.value = cwd.trim()
-  createFolderError.value = ''
 }
 
 function onSelectNewWorktreeBranch(branch: string): void {
@@ -2489,9 +2297,9 @@ async function onOpenProjectSetupModal(): Promise<void> {
   const baseDir = await resolveProjectBaseDirectory()
   if (!baseDir) return
 
-  await refreshDefaultProjectName()
+  const suggestion = await getProjectRootSuggestion(baseDir).catch(() => null)
   projectSetupBaseDir.value = baseDir
-  projectNameDraft.value = defaultNewProjectName.value.trim() || 'New Project (1)'
+  projectNameDraft.value = suggestion?.name || 'New Project (1)'
   githubCloneUrlDraft.value = ''
   projectSetupError.value = ''
   projectSetupMode.value = 'create'
@@ -2543,7 +2351,6 @@ async function onSubmitProjectSetup(): Promise<void> {
     onSelectNewThreadFolder(normalizedPath)
     pinProjectToTop(normalizedPath)
     await loadWorkspaceRootOptionsState()
-    await refreshDefaultProjectName()
     isProjectSetupModalOpen.value = false
   } catch (error) {
     projectSetupError.value = error instanceof Error ? error.message : 'Failed to create or clone project.'
@@ -2563,198 +2370,31 @@ function onProjectSetupInputKeydown(event: KeyboardEvent): void {
 }
 
 async function onOpenExistingFolder(fromComposer = false): Promise<void> {
-  existingFolderFromComposer = fromComposer
-  const startPath = newThreadCwd.value.trim() || await resolveProjectBaseDirectory()
-  if (!startPath) return
-  isCreateFolderOpen.value = false
-  isExistingFolderPickerOpen.value = true
-  existingFolderFilter.value = ''
-  await loadExistingFolderListing(startPath)
-  if (!existingFolderError.value) {
-    void nextTick(() => existingFolderPathInputRef.value?.focus())
-  }
+  if (existingFolderPicker.value) return
+  const picker = { fromComposer, initialPath: null }
+  existingFolderPicker.value = picker
+  const initialPath = newThreadCwd.value.trim() || await resolveProjectBaseDirectory()
+  if (existingFolderPicker.value === picker) existingFolderPicker.value = { fromComposer, initialPath }
 }
 
 function onCloseExistingFolderPanel(): void {
-  existingFolderBrowseRequestId += 1
-  isExistingFolderPickerOpen.value = false
-  isExistingFolderLoading.value = false
-  existingFolderError.value = ''
-  existingFolderFilter.value = ''
-  existingFolderPathDraft.value = ''
-  onCloseCreateFolderPanel()
+  existingFolderPicker.value = null
 }
 
-async function onBrowseExistingFolder(path: string): Promise<void> {
-  if (!path || isExistingFolderLoading.value) return
-  existingFolderFilter.value = ''
-  await loadExistingFolderListing(path)
-}
+async function onConfirmExistingFolder(path: string): Promise<void> {
+  const picker = existingFolderPicker.value
+  if (!picker) return
+  const normalizedPath = await openProjectRoot(path, { createIfMissing: false, label: '' })
+  if (existingFolderPicker.value !== picker) return
+  if (!normalizedPath) throw new Error('Failed to open the selected folder.')
 
-function onToggleHiddenFolders(): void {
-  const currentPath = existingFolderBrowsePath.value.trim()
-  if (!isExistingFolderPickerOpen.value || !currentPath) return
-  void loadExistingFolderListing(currentPath)
-}
-
-function onRetryExistingFolderBrowse(): void {
-  const currentPath = resolvedExistingFolderPath.value
-  if (!isExistingFolderPickerOpen.value || !currentPath || isExistingFolderLoading.value) return
-  void loadExistingFolderListing(currentPath)
-}
-
-function onExistingFolderPathBlur(): void {
-  if (!isExistingFolderPickerOpen.value || isExistingFolderLoading.value || isOpeningExistingFolder.value) return
-  const draftedPath = resolvedExistingFolderPath.value
-  const currentPath = existingFolderBrowsePath.value.trim()
-  if (!draftedPath || draftedPath === currentPath) return
-  void loadExistingFolderListing(draftedPath)
-}
-
-function onSubmitExistingFolderPath(): void {
-  const draftedPath = resolvedExistingFolderPath.value
-  const currentPath = existingFolderBrowsePath.value.trim()
-  if (!draftedPath) return
-  if (draftedPath !== currentPath) {
-    void loadExistingFolderListing(draftedPath)
-    return
-  }
-  void onConfirmExistingFolder(draftedPath)
-}
-
-function onExistingFolderPathKeydown(event: KeyboardEvent): void {
-  if (isImeComposingKeydown(event)) {
-    event.stopPropagation()
-    return
-  }
-  if (shouldHandleEnterKeydown(event)) {
-    event.preventDefault()
-    onSubmitExistingFolderPath()
-    return
-  }
-  if (event.key === 'Escape') {
-    event.preventDefault()
-    event.stopPropagation()
-    onCloseExistingFolderPanel()
-  }
-}
-
-async function onConfirmExistingFolder(path = resolvedExistingFolderPath.value): Promise<void> {
-  const targetPath = normalizePathForUi(path).trim()
-  if (!targetPath) return
-
-  existingFolderError.value = ''
-  isOpeningExistingFolder.value = true
-  try {
-    const normalizedPath = await openProjectRoot(targetPath, {
-      createIfMissing: false,
-      label: '',
-    })
-    if (!normalizedPath) {
-      existingFolderError.value = 'Failed to open the selected folder.'
-      return
-    }
-
-    if (existingFolderFromComposer) onSelectNewThreadFolder(normalizedPath)
-    else newThreadCwd.value = normalizedPath
-    pinProjectToTop(normalizedPath)
-    await loadWorkspaceRootOptionsState()
-    await refreshDefaultProjectName()
-    onCloseExistingFolderPanel()
-    if (isMobile.value) setSidebarCollapsed(true)
-    if (!isHomeRoute.value) await router.push({ name: 'home' })
-  } catch (error) {
-    existingFolderError.value = error instanceof Error ? error.message : 'Failed to open the selected folder.'
-  } finally {
-    isOpeningExistingFolder.value = false
-  }
-}
-
-async function onOpenCreateFolderPanel(): Promise<void> {
-  createFolderError.value = ''
-  if (isCreateFolderOpen.value) {
-    onCloseCreateFolderPanel()
-    return
-  }
-  if (!isExistingFolderPickerOpen.value) {
-    const startPath = newThreadCwd.value.trim() || await resolveProjectBaseDirectory()
-    if (!startPath) return
-    isExistingFolderPickerOpen.value = true
-    existingFolderFilter.value = ''
-    await loadExistingFolderListing(startPath)
-    if (existingFolderError.value) return
-  }
-  if (existingFolderError.value) return
-  createFolderDraft.value = defaultNewProjectName.value
-  isCreateFolderOpen.value = true
-  void nextTick(() => createFolderInputRef.value?.focus())
-}
-
-function onCloseCreateFolderPanel(): void {
-  createFolderError.value = ''
-  createFolderDraft.value = ''
-  isCreateFolderOpen.value = false
-}
-
-async function onCreateFolder(): Promise<void> {
-  const normalizedInput = createFolderDraft.value.trim()
-  if (!normalizedInput) return
-
-  createFolderError.value = ''
-  if (existingFolderError.value) {
-    createFolderError.value = 'Reload the current folder before creating a new one.'
-    return
-  }
-  isCreatingFolder.value = true
-
-  const baseDir = createFolderParentPath.value.trim()
-  const targetPath = normalizeAbsolutePath(joinPath(baseDir, normalizedInput))
-
-  if (!targetPath) {
-    createFolderError.value = 'Unable to determine where the new folder should be created.'
-    isCreatingFolder.value = false
-    return
-  }
-
-  if (!isCreateFolderNameValid.value) {
-    createFolderError.value = 'Enter a single folder name.'
-    isCreatingFolder.value = false
-    return
-  }
-
-  try {
-    const normalizedPath = await createLocalDirectory(targetPath)
-    if (!normalizedPath) {
-      createFolderError.value = 'Failed to create the folder.'
-      return
-    }
-
-    createFolderError.value = ''
-    existingFolderFilter.value = ''
-    await loadExistingFolderListing(normalizedPath)
-    onCloseCreateFolderPanel()
-  } catch (error) {
-    createFolderError.value = error instanceof Error ? error.message : 'Failed to create folder.'
-  } finally {
-    isCreatingFolder.value = false
-  }
-}
-
-function onCreateFolderInputKeydown(event: KeyboardEvent): void {
-  if (isImeComposingKeydown(event)) {
-    event.stopPropagation()
-    return
-  }
-  if (shouldHandleEnterKeydown(event)) {
-    event.preventDefault()
-    void onCreateFolder()
-    return
-  }
-  if (event.key === 'Escape') {
-    event.preventDefault()
-    event.stopPropagation()
-    onCloseCreateFolderPanel()
-  }
+  if (picker.fromComposer) onSelectNewThreadFolder(normalizedPath)
+  else newThreadCwd.value = normalizedPath
+  pinProjectToTop(normalizedPath)
+  await loadWorkspaceRootOptionsState()
+  if (existingFolderPicker.value !== picker) return
+  if (isMobile.value) setSidebarCollapsed(true)
+  if (!isHomeRoute.value) await router.push({ name: 'home' })
 }
 
 async function applyLaunchProjectPathFromUrl(): Promise<boolean> {
@@ -2782,68 +2422,9 @@ async function applyLaunchProjectPathFromUrl(): Promise<boolean> {
 }
 
 async function resolveProjectBaseDirectory(): Promise<string> {
-  const baseDir = getProjectBaseDirectory()
-  if (baseDir) return baseDir
-  try {
-    const loadedHomeDirectory = await loadHomeDirectory()
-    if (loadedHomeDirectory) {
-      return loadedHomeDirectory
-    }
-  } catch {
-    // Fallback handled by empty return.
-  }
-  return ''
-}
-
-async function refreshDefaultProjectName(): Promise<void> {
-  const baseDir = getProjectBaseDirectory()
-  if (!baseDir) {
-    defaultNewProjectName.value = 'New Project (1)'
-    return
-  }
-
-  try {
-    const suggestion = await getProjectRootSuggestion(baseDir)
-    defaultNewProjectName.value = suggestion.name || 'New Project (1)'
-  } catch {
-    defaultNewProjectName.value = 'New Project (1)'
-  }
-}
-
-function getProjectBaseDirectory(): string {
-  const selected = newThreadCwd.value.trim()
-  if (selected) return getPathParent(selected)
-  const first = newThreadFolderOptions.value[0]?.value?.trim() ?? ''
-  if (first) return getPathParent(first)
-  return homeDirectory.value.trim()
-}
-
-async function loadExistingFolderListing(path: string): Promise<void> {
-  const requestId = ++existingFolderBrowseRequestId
-  const normalizedRequestedPath = normalizePathForUi(path).trim()
-  existingFolderPathDraft.value = normalizedRequestedPath
-  existingFolderBrowsePath.value = normalizedRequestedPath
-  existingFolderError.value = ''
-  isExistingFolderLoading.value = true
-
-  try {
-    const listing = await listLocalDirectories(path, { showHidden: showHiddenFolders.value })
-    if (requestId !== existingFolderBrowseRequestId) return
-    existingFolderPathDraft.value = listing.path
-    existingFolderBrowsePath.value = listing.path
-    existingFolderParentPath.value = listing.parentPath
-    existingFolderEntries.value = listing.entries
-  } catch (error) {
-    if (requestId !== existingFolderBrowseRequestId) return
-    existingFolderError.value = error instanceof Error ? error.message : 'Failed to load local folders.'
-    existingFolderParentPath.value = getPathParent(existingFolderBrowsePath.value)
-    existingFolderEntries.value = []
-    onCloseCreateFolderPanel()
-  } finally {
-    if (requestId === existingFolderBrowseRequestId) {
-      isExistingFolderLoading.value = false
-    }
-  }
+  const project = newThreadCwd.value.trim() || newThreadFolderOptions.value[0]?.value?.trim()
+  if (project) return normalizeAbsolutePath(joinPath(project, '..'))
+  return homeDirectory.value.trim() || loadHomeDirectory()
 }
 
 function onReorderQueuedMessage(payload: { draggedId: string; targetId: string }): void {
@@ -3300,19 +2881,8 @@ watch(
 watch(
   () => newThreadFolderOptions.value,
   (options) => {
-    if (options.length === 0) {
-      newThreadCwd.value = ''
-      void refreshDefaultProjectName()
-      return
-    }
     const selected = newThreadCwd.value.trim()
-    if (selected) {
-      const hasSelected = options.some((option) => option.value === selected)
-      if (!hasSelected) {
-        newThreadCwd.value = ''
-      }
-    }
-    void refreshDefaultProjectName()
+    if (selected && !options.some((option) => option.value === selected)) newThreadCwd.value = ''
   },
   { immediate: true },
 )
@@ -3321,7 +2891,6 @@ watch(
   () => newThreadCwd.value,
   () => {
     worktreeInitStatus.value = { phase: 'idle', title: '', message: '' }
-    void refreshDefaultProjectName()
   },
 )
 
@@ -3953,13 +3522,6 @@ async function loadWorktreeBranches(sourceCwd: string): Promise<void> {
   @apply fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4;
 }
 
-.new-thread-open-folder {
-  @apply flex w-full max-w-3xl max-h-[90vh] flex-col gap-2 overflow-y-auto rounded-2xl border px-4 py-4 text-left shadow-xl;
-  border-color: var(--codex-border-heavy);
-  background-color: var(--codex-panel-surface);
-  color: var(--codex-text);
-}
-
 .new-thread-project-modal {
   @apply flex w-full max-w-xl max-h-[90vh] flex-col gap-3 overflow-y-auto rounded-2xl border px-4 py-4 text-left shadow-xl;
   border-color: var(--codex-border-heavy);
@@ -3990,10 +3552,6 @@ async function loadWorktreeBranches(sourceCwd: string): Promise<void> {
   color: var(--codex-muted-text);
 }
 
-.new-thread-open-folder-current {
-  @apply flex items-start gap-2;
-}
-
 .new-thread-open-folder-path {
   @apply min-w-0 flex-1 rounded-xl border px-3 py-2 font-mono text-xs outline-none transition;
   border-color: var(--codex-border-heavy);
@@ -4003,10 +3561,6 @@ async function loadWorktreeBranches(sourceCwd: string): Promise<void> {
 
 .new-thread-open-folder-path:focus {
   box-shadow: 0 0 0 2px var(--codex-focus-ring);
-}
-
-.new-thread-open-folder-actions {
-  @apply flex flex-wrap items-center gap-2;
 }
 
 .new-thread-project-mode-tabs {
@@ -4039,62 +3593,6 @@ async function loadWorktreeBranches(sourceCwd: string): Promise<void> {
   @apply mt-1 flex flex-wrap justify-end gap-2;
 }
 
-.new-thread-open-folder-toggle {
-  @apply inline-flex items-center gap-2 text-sm;
-  color: var(--codex-muted-text);
-}
-
-.new-thread-open-folder-toggle-input {
-  @apply relative h-4 w-4 shrink-0 appearance-none rounded-[4px] border outline-none transition;
-  border-color: var(--codex-border-heavy);
-  background-color: var(--codex-control-bg);
-}
-
-.new-thread-open-folder-toggle-input:focus-visible {
-  box-shadow: 0 0 0 3px var(--codex-focus-ring);
-}
-
-.new-thread-open-folder-toggle-input:checked {
-  border-color: var(--codex-primary);
-  background-color: var(--codex-primary);
-}
-
-.new-thread-open-folder-toggle-input::after {
-  content: '';
-  position: absolute;
-  left: 4px;
-  top: 1px;
-  width: 4px;
-  height: 8px;
-  border-right: 2px solid var(--codex-checkbox-check);
-  border-bottom: 2px solid var(--codex-checkbox-check);
-  transform: rotate(45deg);
-  opacity: 0;
-}
-
-.new-thread-open-folder-toggle-input:checked::after {
-  opacity: 1;
-}
-
-.new-thread-open-folder-filter {
-  @apply w-full rounded-xl border px-3 py-2 text-sm outline-none transition;
-  border-color: var(--codex-border-heavy);
-  background-color: var(--codex-control-bg);
-  color: var(--codex-text);
-}
-
-.new-thread-open-folder-filter:focus {
-  box-shadow: 0 0 0 2px var(--codex-focus-ring);
-}
-
-.new-thread-open-folder-create {
-  @apply flex flex-col gap-2;
-}
-
-.new-thread-open-folder-create-composer {
-  @apply flex items-center gap-2;
-}
-
 .new-thread-open-folder-create-input {
   @apply w-full min-w-0 flex-1 rounded-xl border px-3 py-2 text-sm outline-none transition;
   border-color: var(--codex-border-heavy);
@@ -4106,94 +3604,8 @@ async function loadWorktreeBranches(sourceCwd: string): Promise<void> {
   box-shadow: 0 0 0 2px var(--codex-focus-ring);
 }
 
-.new-thread-open-folder-create-submit {
-  @apply shrink-0;
-}
-
-.new-thread-folder-action[aria-pressed='true'] {
-  border-color: var(--codex-primary);
-  background-color: var(--codex-primary);
-  color: var(--codex-primary-fg);
-}
-
-.new-thread-folder-action[aria-pressed='true']:hover {
-  background-color: var(--codex-primary-hover);
-}
-
-.new-thread-open-folder-status {
-  @apply m-0 rounded-xl border px-3 py-2 text-sm;
-  border-color: var(--codex-border-heavy);
-  background-color: var(--codex-control-bg);
-  color: var(--codex-muted-text);
-}
-
 .new-thread-open-folder-error {
   @apply m-0 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-zinc-700;
-}
-
-.new-thread-open-folder-error-actions {
-  @apply flex flex-wrap items-start gap-2;
-}
-
-.new-thread-open-folder-list {
-  @apply m-0 flex max-h-72 list-none flex-col gap-1 overflow-y-auto p-0 pr-3;
-  scrollbar-gutter: stable;
-  scrollbar-color: var(--codex-scrollbar-thumb) var(--codex-scrollbar-track);
-  scrollbar-width: thin;
-}
-
-.new-thread-open-folder-list::-webkit-scrollbar {
-  width: 10px;
-}
-
-.new-thread-open-folder-list::-webkit-scrollbar-track {
-  background: var(--codex-scrollbar-track);
-  border-radius: 9999px;
-}
-
-.new-thread-open-folder-list::-webkit-scrollbar-thumb {
-  background: var(--codex-scrollbar-thumb);
-  border-radius: 9999px;
-  border: 2px solid var(--codex-scrollbar-track);
-}
-
-.new-thread-open-folder-list::-webkit-scrollbar-thumb:hover {
-  background: var(--codex-scrollbar-thumb-hover);
-}
-
-.new-thread-open-folder-item {
-  @apply grid grid-cols-[minmax(0,1fr)_auto] items-center gap-1;
-}
-
-.new-thread-open-folder-item-main {
-  @apply min-w-0 truncate rounded-xl border px-2.5 py-1 text-left text-sm font-medium leading-5 transition;
-  border-color: var(--codex-border-heavy);
-  background-color: var(--codex-control-bg);
-  color: var(--codex-text);
-}
-
-.new-thread-open-folder-item-main:hover {
-  background-color: var(--codex-control-hover);
-}
-
-.new-thread-open-folder-item-main:disabled,
-.new-thread-open-folder-item-open:disabled {
-  @apply cursor-default opacity-60;
-}
-
-.new-thread-open-folder-item-name {
-  @apply block truncate;
-}
-
-.new-thread-open-folder-item-open {
-  @apply inline-flex h-7 items-center justify-center rounded-xl border px-2.5 text-xs font-medium transition;
-  border-color: var(--codex-border-heavy);
-  background-color: var(--codex-control-bg);
-  color: var(--codex-text);
-}
-
-.new-thread-open-folder-item-open:hover {
-  background-color: var(--codex-control-hover);
 }
 
 .worktree-init-status {
