@@ -71,17 +71,17 @@
       </span>
       <span class="file-change-summary-hint" aria-hidden="true">{{ t('View changes') }} <IconCodexArrowTopRight /></span>
     </button>
-    <span v-if="undone" role="status" class="file-change-undone">{{ t('Undone') }}</span>
     <button
-      v-else-if="canUndo"
+      v-if="canUndo"
       type="button"
       class="file-change-undo"
-      :disabled="undoPending || turnRunning"
-      :data-tooltip="undoPending ? t('Undoing…') : turnRunning ? t('Wait for the current turn to finish before undoing it.') : t('Undo')"
-      @click="undoChanges"
+      :disabled="actionPending || turnRunning"
+      :data-tooltip="actionPending ? actionPendingLabel : turnRunning ? t(undone ? 'Wait for the current turn to finish before reapplying it.' : 'Wait for the current turn to finish before undoing it.') : actionLabel"
+      @click="runAction"
     >
-      <span>{{ undoPending ? t('Undoing…') : t('Undo') }}</span>
-      <IconCodexUndo aria-hidden="true" />
+      <span>{{ actionPending ? actionPendingLabel : actionLabel }}</span>
+      <IconCodexArrowRotateCcw v-if="undone" aria-hidden="true" />
+      <IconCodexUndo v-else aria-hidden="true" />
     </button>
     <p v-if="undoError" class="file-change-undo-error" role="alert">{{ undoError }}</p>
   </div>
@@ -92,7 +92,7 @@ import { autoUpdate, flip, offset, shift, useFloating } from '@floating-ui/vue'
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import type { UiFileChange } from '../../types/codex'
 import { useUiLanguage } from '../../composables/useUiLanguage'
-import { IconCodexArrowTopRight, IconCodexUndo } from '../icons/codex'
+import { IconCodexArrowRotateCcw, IconCodexArrowTopRight, IconCodexUndo } from '../icons/codex'
 import RollingNumber from './RollingNumber.vue'
 import { getBasename } from './threadFileLinks'
 import {
@@ -112,12 +112,14 @@ const props = defineProps<{
   readOnly?: boolean
   turnRunning?: boolean
   undoPending?: boolean
+  reapplyPending?: boolean
   undone?: boolean
   undoError?: string
 }>()
 const emit = defineEmits<{
   'open-diff': [summary: TurnFileChangeSummary, change?: UiFileChange]
   undo: [summary: TurnFileChangeSummary]
+  reapply: [summary: TurnFileChangeSummary]
 }>()
 
 const { t } = useUiLanguage()
@@ -138,6 +140,9 @@ const liveCounts = computed(() => fileChangeSummaryStatusParts(props.summary))
 const totals = computed(() => fileChangeSummaryTotals(props.summary))
 const changes = computed(() => props.summary?.changes ?? [])
 const canUndo = computed(() => props.summary?.source === 'metadata' && props.summary.turnId && !props.readOnly)
+const actionPending = computed(() => Boolean(props.undoPending || props.reapplyPending))
+const actionLabel = computed(() => props.undone ? t('Reapply') : t('Undo'))
+const actionPendingLabel = computed(() => props.undone ? t('Reapplying…') : t('Undoing…'))
 const singlePath = computed(() => changes.value.length === 1 ? changePath(changes.value[0]) : undefined)
 const title = computed(() => singlePath.value
   ? t('Edited {name}', { name: getBasename(singlePath.value) })
@@ -241,8 +246,10 @@ function openChanges(): void {
   if (props.summary) emit('open-diff', props.summary, changes.value.length === 1 ? changes.value[0] : undefined)
 }
 
-function undoChanges(): void {
-  if (props.summary && canUndo.value && !props.undoPending && !props.turnRunning) emit('undo', props.summary)
+function runAction(): void {
+  if (!props.summary || !canUndo.value || actionPending.value || props.turnRunning) return
+  if (props.undone) emit('reapply', props.summary)
+  else emit('undo', props.summary)
 }
 
 watch(() => props.live, (live) => {

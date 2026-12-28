@@ -15,7 +15,7 @@ export type GlobalEditableTarget = {
 }
 
 export type GlobalLinkTarget = {
-  element: HTMLAnchorElement
+  element: HTMLAnchorElement | SVGAElement
   href: string
   rawHref: string
   filePath: string
@@ -38,6 +38,13 @@ export type GlobalContextMenuDetails = {
   image: GlobalImageTarget | null
 }
 
+const globalContextMenuEventPaths = new WeakMap<Event, readonly EventTarget[]>()
+
+export function rememberGlobalContextMenuEventPath(event: MouseEvent | KeyboardEvent): void {
+  if (typeof event.composedPath !== 'function') return
+  globalContextMenuEventPaths.set(event, event.composedPath())
+}
+
 export function isGlobalContextMenuKey(event: KeyboardEvent): boolean {
   if (event.repeat || event.isComposing || isImeComposingKeydown(event)) return false
   if (event.ctrlKey || event.altKey || event.metaKey) return false
@@ -48,10 +55,27 @@ export function isContextActionMenuTarget(target: EventTarget | null): boolean {
   return target instanceof Element && Boolean(target.closest('.context-action-menu'))
 }
 
-function eventElement(event: MouseEvent | KeyboardEvent): HTMLElement | null {
+function eventPathElement(event: MouseEvent | KeyboardEvent): Element | null {
+  const path = globalContextMenuEventPaths.get(event)
+    ?? (typeof event.composedPath === 'function' ? event.composedPath() : [])
+  for (const entry of path) {
+    if (entry instanceof Element) return entry
+    if (entry instanceof Node && entry.parentElement instanceof Element) return entry.parentElement
+  }
   const target = event.target
-  if (target instanceof HTMLElement) return target
-  if (target instanceof Node && target.parentElement instanceof HTMLElement) return target.parentElement
+  if (target instanceof Element) return target
+  if (target instanceof Node && target.parentElement instanceof Element) return target.parentElement
+  return null
+}
+
+function eventElement(event: MouseEvent | KeyboardEvent): HTMLElement | null {
+  const element = eventPathElement(event)
+  if (element instanceof HTMLElement) return element
+  let current: Node | null = element
+  while (current) {
+    if (current instanceof HTMLElement) return current
+    current = current.parentNode
+  }
   return null
 }
 
@@ -82,7 +106,7 @@ function selectionRangeWithin(target: Node, event: MouseEvent | KeyboardEvent): 
   return text ? { text, range: range.cloneRange() } : { text: '', range: null }
 }
 
-function textControlTarget(target: HTMLElement): HTMLInputElement | HTMLTextAreaElement | null {
+function textControlTarget(target: Element): HTMLInputElement | HTMLTextAreaElement | null {
   const control = target.closest('input, textarea')
   if (control instanceof HTMLTextAreaElement) return control
   if (!(control instanceof HTMLInputElement)) return null
@@ -91,12 +115,12 @@ function textControlTarget(target: HTMLElement): HTMLInputElement | HTMLTextArea
   return control
 }
 
-function contentEditableTarget(target: HTMLElement): HTMLElement | null {
+function contentEditableTarget(target: Element): HTMLElement | null {
   const candidate = target.closest<HTMLElement>('[contenteditable]:not([contenteditable="false"])')
   return candidate?.isContentEditable ? candidate : null
 }
 
-function readEditableTarget(target: HTMLElement, event: MouseEvent | KeyboardEvent): GlobalEditableTarget | null {
+function readEditableTarget(target: Element, event: MouseEvent | KeyboardEvent): GlobalEditableTarget | null {
   const control = textControlTarget(target)
   if (control) {
     const selectionStart = control.selectionStart
@@ -141,9 +165,10 @@ function filePathFromHref(url: URL): string {
   }
 }
 
-function readLinkTarget(target: HTMLElement): GlobalLinkTarget | null {
-  const element = target.closest<HTMLAnchorElement>('a[href]')
-  if (!element) return null
+function readLinkTarget(target: Element, path: readonly EventTarget[] = []): GlobalLinkTarget | null {
+  const element = target.closest('a[href]')
+    ?? path.find(entry => entry instanceof HTMLAnchorElement || entry instanceof SVGAElement)
+  if (!(element instanceof HTMLAnchorElement) && !(element instanceof SVGAElement)) return null
   const rawHref = element.getAttribute('href')?.trim() ?? ''
   if (!rawHref || rawHref === '#') return null
   let url: URL
@@ -152,7 +177,7 @@ function readLinkTarget(target: HTMLElement): GlobalLinkTarget | null {
   } catch {
     return null
   }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+  if (url.protocol !== 'http:' && url.protocol !== 'https:' && url.protocol !== 'mailto:' && url.protocol !== 'tel:') return null
   return { element, href: url.href, rawHref, filePath: filePathFromHref(url) }
 }
 
@@ -169,6 +194,7 @@ function imageSourceIsSafe(source: string): boolean {
 
 function imageName(source: string, alt: string): string {
   const fallback = alt.trim() || 'image'
+  if (/^(?:data:|blob:)/iu.test(source)) return fallback
   try {
     const url = new URL(source, window.location.href)
     const path = url.pathname === '/codex-local-image'
@@ -181,8 +207,9 @@ function imageName(source: string, alt: string): string {
   }
 }
 
-function readImageTarget(target: HTMLElement): GlobalImageTarget | null {
+function readImageTarget(target: Element, path: readonly EventTarget[] = []): GlobalImageTarget | null {
   const element = target.closest<HTMLImageElement>('img')
+    ?? path.find((entry): entry is HTMLImageElement => entry instanceof HTMLImageElement)
   if (!element) return null
   const source = element.currentSrc || element.src || element.getAttribute('src') || ''
   const safe = imageSourceIsSafe(source)
@@ -197,10 +224,14 @@ function readImageTarget(target: HTMLElement): GlobalImageTarget | null {
 
 export function createGlobalContextMenuDetails(event: MouseEvent | KeyboardEvent): GlobalContextMenuDetails | null {
   const target = eventElement(event)
+    ?? (typeof document !== 'undefined' && document.body instanceof HTMLElement ? document.body : null)
   if (!target || !target.isConnected) return null
-  const editable = readEditableTarget(target, event)
-  const image = editable ? null : readImageTarget(target)
-  const link = editable || image ? null : readLinkTarget(target)
+  const path = globalContextMenuEventPaths.get(event)
+    ?? (typeof event.composedPath === 'function' ? event.composedPath() : [])
+  const source = eventPathElement(event) ?? target
+  const editable = readEditableTarget(source, event)
+  const image = editable ? null : readImageTarget(source, path)
+  const link = editable ? null : readLinkTarget(source, path)
   const selection = editable?.selectionText
     ? { text: editable.selectionText, range: editable.selectionRange }
     : selectionRangeWithin(target, event)

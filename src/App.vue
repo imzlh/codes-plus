@@ -664,6 +664,7 @@ import {
   createGlobalContextMenuDetails,
   isContextActionMenuTarget,
   isGlobalContextMenuKey,
+  rememberGlobalContextMenuEventPath,
   type GlobalContextMenuDetails,
   type GlobalEditableTarget,
 } from './components/common/globalContextMenu'
@@ -1863,10 +1864,15 @@ function onWindowKeyDown(event: KeyboardEvent): void {
 
 function globalEditableIsActive(editable: GlobalEditableTarget): boolean {
   if (!editable.element.isConnected || editable.disabled) return false
+  const root = editable.element.getRootNode()
+  const shadowActive = root instanceof ShadowRoot && root.activeElement === editable.element
   if (editable.contentEditable) {
-    return document.activeElement === editable.element || editable.element.contains(document.activeElement)
+    return editable.element === document.activeElement
+      || editable.element.contains(document.activeElement)
+      || shadowActive
   }
   return document.activeElement === editable.element
+    || shadowActive
 }
 
 function restoreGlobalEditableSelection(editable: GlobalEditableTarget): boolean {
@@ -1935,6 +1941,9 @@ function buildGlobalContextMenuItems(details: GlobalContextMenuDetails, pasteAll
     if (!editable.disabled) {
       items.push({ id: 'select-all', label: t('Select all'), dividerBefore: items.length > 0, shortcut: '⌘A' })
     }
+    if (items.length === 0) {
+      items.push({ id: 'no-actions', label: t('No actions available'), disabled: true })
+    }
     return items
   }
 
@@ -1952,12 +1961,25 @@ function buildGlobalContextMenuItems(details: GlobalContextMenuDetails, pasteAll
     if (details.image.canCopy) items.push({ id: 'copy-image', label: t('Copy image'), icon: IconCodexCopy, dividerBefore: items.length > 0 })
     if (details.image.canDownload) items.push({ id: 'download-image', label: t('Download image'), icon: IconCodexDownload })
   }
+  if (items.length === 0) {
+    items.push({ id: 'no-actions', label: t('No actions available'), disabled: true })
+  }
   return items
 }
 
 function openGlobalContextMenu(event: MouseEvent | KeyboardEvent): void {
-  const details = createGlobalContextMenuDetails(event)
-  if (!details) return
+  const details = createGlobalContextMenuDetails(event) ?? {
+    anchor: {
+      x: event instanceof MouseEvent ? event.clientX : 0,
+      y: event instanceof MouseEvent ? event.clientY : 0,
+      target: document.body,
+    },
+    target: document.body,
+    selectionText: '',
+    editable: null,
+    link: null,
+    image: null,
+  } satisfies GlobalContextMenuDetails
   const items = buildGlobalContextMenuItems(details, false)
   globalContextMenu.value = items.length > 0 ? { details, items } : null
   if (!details.editable || !canUseClipboardRead()) return
@@ -1970,6 +1992,7 @@ function openGlobalContextMenu(event: MouseEvent | KeyboardEvent): void {
 }
 
 function scheduleGlobalContextMenu(event: MouseEvent | KeyboardEvent): void {
+  rememberGlobalContextMenuEventPath(event)
   queueMicrotask(() => {
     if (event.defaultPrevented || isContextActionMenuTarget(event.target)) return
     event.preventDefault()

@@ -15,7 +15,7 @@ import { writeFile } from 'node:fs/promises'
 import { handleAccountRoutes, type AccountChange } from './accountRoutes.js'
 import { AutomationScheduler, handleAutomationRoutes, removeAutomationsForThreadIds } from './automationRoutes.js'
 import { handleThreadPermissionsRoutes } from './threadPermissionsRoutes.js'
-import { undoTurnFiles } from './undoTurnFiles.js'
+import { reapplyTurnFiles, undoTurnFiles } from './undoTurnFiles.js'
 import { buildAppServerArgs } from './appServerRuntimeConfig.js'
 import { RuntimeTurns } from './runtimeTurns.js'
 import { watchExternalThreadEvents } from './externalThreadEvents.js'
@@ -6565,6 +6565,8 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         break
       case 'thread/undo-turn-files':
         return undoTurnFiles(appServer, params)
+      case 'thread/reapply-turn-files':
+        return reapplyTurnFiles(appServer, params)
       case 'codes/thread/turnChanges': {
         const { threadId, turnId, afterItemId = '', refreshItemIds = [] } = asRecord(params) ?? {}
         if (typeof threadId !== 'string' || !threadId.trim() || threadId.trim() !== threadId
@@ -6685,9 +6687,11 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
     } catch (error) {
       const code = asRecord(error)?.code
       const busy = method === 'codes/appServer/restart' && error instanceof Error && error.message === CODEX_RESTART_BUSY_MESSAGE
-      const status = busy || error instanceof QueueConflict || method === 'thread/undo-turn-files' ? 409 : error instanceof InvalidRpcParams ? 400 : 502
+      const fileAction = method === 'thread/undo-turn-files' || method === 'thread/reapply-turn-files'
+      const status = busy || error instanceof QueueConflict || fileAction ? 409 : error instanceof InvalidRpcParams ? 400 : 502
       let fallback = 'Unknown bridge error'
       if (method === 'thread/undo-turn-files') fallback = '无法安全撤销此回合。'
+      if (method === 'thread/reapply-turn-files') fallback = '无法恢复此回合的文件改动。'
       if (method === 'thread/turn-page') fallback = 'Failed to load thread turn page'
       if (method === 'thread/items/read') fallback = 'Failed to load thread items'
       if (method === 'thread/read' && asRecord(params)?.includeTurns === true) fallback = 'Failed to load thread'

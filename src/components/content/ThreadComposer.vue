@@ -44,39 +44,56 @@
         <span v-for="group in folderUploadGroups" :key="group.id" class="thread-composer-folder-chip">
           <IconCodexFolder class="thread-composer-folder-chip-icon" />
           <span class="thread-composer-folder-chip-name" :data-tooltip="group.name">{{ group.name }}</span>
-          <span class="thread-composer-folder-chip-meta">
-            <template v-if="group.isUploading">
-              {{ t('Uploading {percent}% ({done}/{total})', { percent: getFolderUploadPercent(group), done: group.processed, total: group.total }) }}
-            </template>
-            <template v-else-if="group.filePaths.length !== group.total">
-              {{ t('{done} of {total} files attached', { done: group.filePaths.length, total: group.total }) }}
-            </template>
-            <template v-else>
-              {{ formatAttachmentFileCount(group.filePaths.length) }}
-            </template>
-          </span>
+          <span class="thread-composer-folder-chip-meta">{{ getFolderUploadMeta(group) }}</span>
           <button
             class="thread-composer-folder-chip-remove"
             type="button"
             :aria-label="t('Remove folder {name}', { name: group.name })"
             :disabled="isInteractionDisabled"
-            @click="removeFolderAttachment(group.id)"
+            @click="removeFileUploadGroup(group.id)"
           >×</button>
         </span>
       </div>
 
-      <div v-if="standaloneFileAttachments.length > 0" class="thread-composer-file-chips">
-        <span v-for="att in standaloneFileAttachments" :key="att.fsPath" class="thread-composer-file-chip">
-          <IconCodexEdit class="thread-composer-file-chip-icon" />
-          <span class="thread-composer-file-chip-name" :data-tooltip="att.fsPath">{{ att.label }}</span>
+      <div v-if="fileUploadItems.length > 0" class="thread-composer-file-chips">
+        <div
+          v-for="upload in fileUploadItems"
+          :key="upload.id"
+          class="thread-composer-file-chip"
+          :class="{ 'thread-composer-file-chip--failed': upload.status === 'failed', 'thread-composer-file-chip--pending': upload.status === 'uploading' || upload.status === 'processing' }"
+          :data-upload-status="upload.status"
+        >
+          <IconCodexFolder v-if="upload.groupId" class="thread-composer-file-chip-icon" />
+          <IconCodexEdit v-else class="thread-composer-file-chip-icon" />
+          <span class="thread-composer-file-chip-name" :data-tooltip="upload.label">{{ upload.label }}</span>
+          <progress
+            v-if="upload.status === 'uploading' && upload.percent !== null"
+            class="thread-composer-file-chip-progress"
+            :value="upload.percent"
+            max="100"
+            :aria-label="t('Uploading · {percent}%', { percent: upload.percent })"
+          />
+          <span v-if="upload.status === 'uploading'" class="thread-composer-file-chip-status">
+            {{ upload.percent === null ? t('Uploading…') : t('Uploading · {percent}%', { percent: upload.percent }) }}
+          </span>
+          <span v-else-if="upload.status === 'processing'" class="thread-composer-file-chip-status">{{ t('Processing…') }}</span>
+          <span v-else-if="upload.status === 'failed'" class="thread-composer-file-chip-status" role="alert">{{ t('Upload failed') }}</span>
           <button
-            class="thread-composer-file-chip-remove"
+            v-if="upload.status === 'failed'"
+            class="thread-composer-file-chip-action"
             type="button"
-            :aria-label="t('Remove {name}', { name: att.label })"
+            :aria-label="t('Retry uploading')"
             :disabled="isInteractionDisabled"
-            @click="removeFileAttachment(att.fsPath)"
-          >×</button>
-        </span>
+            @click="retryFileUpload(upload.id)"
+          >{{ t('Retry uploading') }}</button>
+          <button
+            class="thread-composer-file-chip-action thread-composer-file-chip-remove"
+            type="button"
+            :aria-label="t('Remove {name}', { name: upload.label })"
+            :disabled="isInteractionDisabled"
+            @click="removeFileUpload(upload.id)"
+          >{{ t('Remove') }}</button>
+        </div>
       </div>
 
       <div v-if="selectedSkills.length > 0" class="thread-composer-skill-chips">
@@ -272,6 +289,9 @@
             data-tooltip-kind="context"
             :data-tooltip="contextUsageView.tooltipText"
             :style="{ '--context-usage-used': contextUsageView.percentUsed + '%' }"
+            @click="openStatusDialog"
+            @keydown.enter.prevent="openStatusDialog"
+            @keydown.space.prevent="openStatusDialog"
           >
             <span class="thread-composer-context-ring-gauge" aria-hidden="true">
               <span class="thread-composer-context-ring-core" />
@@ -425,6 +445,11 @@ import {
   persistDraftForThread, type ComposerDraftSnapshot,
 } from './threadComposerDraft'
 import { isImageFile, useComposerImages } from './useComposerImages'
+import {
+  useComposerFileUploads,
+  type ComposerFileAttachment,
+  type ComposerFileUploadGroup,
+} from './useComposerFileUploads'
 import ComposerImageAttachment from './ComposerImageAttachment.vue'
 import ThreadImagePreview from './ThreadImagePreview.vue'
 import { useMobile } from '../../composables/useMobile'
@@ -434,7 +459,6 @@ import {
   createComposerPrompt,
   getComposerPrompts,
   removeComposerPrompt,
-  uploadFile,
   type ComposerPromptInfo,
 } from '../../api/codexGateway'
 import IconTablerMicrophone from '../icons/IconTablerMicrophone.vue'
@@ -537,7 +561,7 @@ const props = withDefaults(defineProps<{
   slashCommands?: ComposerSlashCommand[]
 }>(), { permissionContextReady: true })
 
-export type FileAttachment = { label: string; path: string; fsPath: string }
+export type FileAttachment = ComposerFileAttachment
 
 export type ComposerDraftPayload = ComposerDraftSnapshot
 
@@ -577,21 +601,6 @@ const emit = defineEmits<{
 const { t } = useUiLanguage()
 type SearchDropdownExposed = { open: () => void }
 
-type FolderUploadGroup = {
-  id: string
-  name: string
-  total: number
-  processed: number
-  filePaths: string[]
-  isUploading: boolean
-}
-
-type AttachmentBatchStats = {
-  total: number
-  succeeded: number
-  failed: number
-}
-
 const PASTED_TEXT_FILE_THRESHOLD = 2000
 const PROMPT_OPTION_PREFIX = 'prompt:'
 
@@ -604,6 +613,21 @@ const {
   selectedImages, hasIncompleteImages, imageDraft, attachImage, retryImage, removeImage, replaceImages,
   previewImages, previewIndex, replacePreviewImage,
 } = useComposerImages()
+const {
+  items: fileUploadItems,
+  groups: folderUploadGroups,
+  attachments: fileAttachments,
+  pendingCount: pendingFileUploadCount,
+  failedCount: failedFileUploadCount,
+  addExistingAttachment,
+  addFiles,
+  addFolder,
+  retry: retryFileUpload,
+  remove: removeFileUpload,
+  removeGroup: removeFileUploadGroup,
+  groupItems,
+  reset: resetFileUploads,
+} = useComposerFileUploads()
 const imageRow = ref<HTMLElement | null>(null)
 const imageSubmitHint = computed(() => {
   if (!hasIncompleteImages.value) return ''
@@ -612,12 +636,8 @@ const imageSubmitHint = computed(() => {
 })
 const selectedSkills = ref<SkillItem[]>([])
 const savedPrompts = ref<ComposerPromptInfo[]>([])
-const fileAttachments = ref<FileAttachment[]>([])
-const folderUploadGroups = ref<FolderUploadGroup[]>([])
 
 const dictationFeedback = ref('')
-const pendingAttachmentCount = ref(0)
-const attachmentBatchStats = ref<AttachmentBatchStats | null>(null)
 const isDragActive = ref(false)
 const {
   state: dictationState,
@@ -679,7 +699,6 @@ let composerOverflowMeasurementQueued = false
 const draftGeneration = ref(0)
 let isHoldPressActive = false
 let dragDepth = 0
-let attachmentSessionToken = 0
 const draftId = computed(() => props.draftId ?? props.activeThreadId)
 let loadedDraftId = ''
 let restoredProjectlessDraft = false
@@ -798,8 +817,9 @@ const isComposerReadyToSubmit = computed(() => {
   if (!props.activeThreadId) return false
   if (isPlanModeWaitingForModel.value) return false
   if (isSelectedModelUnavailable.value) return false
-  if (pendingAttachmentCount.value > 0) return false
-  return !folderUploadGroups.value.some((group) => group.isUploading)
+  if (pendingFileUploadCount.value > 0) return false
+  if (failedFileUploadCount.value > 0) return false
+  return true
 })
 const hasSubmitContent = computed(() =>
   draft.value.trim().length > 0 || selectedImages.value.length > 0 || fileAttachments.value.length > 0,
@@ -809,15 +829,8 @@ const hasUnsavedDraft = computed(() =>
   hasSubmitContent.value
   || isGoalMode.value
   || selectedSkills.value.length > 0
-  || folderUploadGroups.value.length > 0,
+  || fileUploadItems.value.length > 0,
 )
-const standaloneFileAttachments = computed(() => {
-  const grouped = new Set<string>()
-  for (const group of folderUploadGroups.value) {
-    for (const path of group.filePaths) grouped.add(path)
-  }
-  return fileAttachments.value.filter((att) => !grouped.has(att.fsPath))
-})
 const isInteractionDisabled = computed(() => props.disabled || !props.activeThreadId)
 const isComposerConfigDisabled = computed(() => props.disabled || !props.activeThreadId)
 const inProgressMode = computed<'steer' | 'queue'>(() =>
@@ -843,27 +856,15 @@ const dictationErrorText = computed(() =>
   dictationState.value === 'idle' ? dictationFeedback.value.trim() : '',
 )
 const attachmentFeedbackText = computed(() => {
-  const stats = attachmentBatchStats.value
-  if (stats) {
-    const completed = stats.succeeded + stats.failed
-    const remaining = Math.max(0, stats.total - completed)
-    if (remaining > 0) {
-      if (stats.failed > 0) {
-        return `${stats.failed} ${t('failed')}, ${t('attaching')} ${formatAttachmentFileCount(remaining)}...`
-      }
-      return remaining === 1 ? t('Attaching file...') : `${t('Attaching')} ${remaining} ${t('files...')}`
-    }
-    if (stats.failed > 0) {
-      if (stats.succeeded > 0) {
-        return `${stats.succeeded} ${t('attached')}, ${stats.failed} ${t('failed')}.`
-      }
-      return stats.failed === 1 ? t('Could not attach file.') : `${t('Could not attach')} ${stats.failed} ${t('files.')}`
-    }
+  if (failedFileUploadCount.value > 0) {
+    return failedFileUploadCount.value === 1
+      ? t('Could not attach file.')
+      : `${t('Could not attach')} ${failedFileUploadCount.value} ${t('files.')}`
   }
-  if (pendingAttachmentCount.value <= 0) return ''
-  return pendingAttachmentCount.value === 1
+  if (pendingFileUploadCount.value <= 0) return ''
+  return pendingFileUploadCount.value === 1
     ? t('Attaching file...')
-    : `${t('Attaching')} ${pendingAttachmentCount.value} ${t('files...')}`
+    : `${t('Attaching')} ${pendingFileUploadCount.value} ${t('files...')}`
 })
 const dictationDurationLabel = computed(() => {
   const totalSeconds = Math.max(0, Math.floor(recordingDurationMs.value / 1000))
@@ -1084,6 +1085,7 @@ function buildContextUsageView(
 
 function onSubmit(mode: 'steer' | 'queue' = 'steer'): void {
   if (hasIncompleteImages.value) return
+  if (pendingFileUploadCount.value > 0 || failedFileUploadCount.value > 0) return
   if (isUpdatingPermissions.value) return
   const text = draft.value.trim()
   const slashCommand = resolveSlashCommand(text, slashRegistry.value) ?? selectedComposerCommand.value
@@ -1184,6 +1186,11 @@ function executeSlashCommand(command: ComposerSlashCommand): void {
   }
 }
 
+function openStatusDialog(): void {
+  if (props.showContextWindowUsage !== true || !contextUsageView.value) return
+  isStatusOpen.value = true
+}
+
 function openPromptPicker(): void {
   skillDropdownRef.value?.open()
 }
@@ -1204,13 +1211,9 @@ function replaceDraftState(payload: ComposerDraftPayload): void {
     (props.skills ?? []).find((item) => item.path === skill.path)
     ?? { name: skill.name, displayName: undefined, description: '', path: skill.path }
   ))
-  fileAttachments.value = payload.fileAttachments.map((attachment) => ({ ...attachment }))
-  folderUploadGroups.value = []
+  resetFileUploads(payload.fileAttachments.map((attachment) => ({ ...attachment })))
   dictationFeedback.value = ''
-  attachmentBatchStats.value = null
-  pendingAttachmentCount.value = 0
   closeFileMention()
-  attachmentSessionToken += 1
 }
 
 function clearDraftState(): void {
@@ -1501,73 +1504,13 @@ function openSkillMarkdown(skill: SkillItem): void {
   window.open(`/codex-local-browse${encodeURI(markdownPath)}`, '_blank', 'noopener,noreferrer')
 }
 
-function removeFileAttachment(fsPath: string): void {
-  fileAttachments.value = fileAttachments.value.filter((a) => a.fsPath !== fsPath)
-}
-
-function removeFolderAttachment(groupId: string): void {
-  const group = folderUploadGroups.value.find((item) => item.id === groupId)
-  if (!group) return
-  const toRemove = new Set(group.filePaths)
-  fileAttachments.value = fileAttachments.value.filter((a) => !toRemove.has(a.fsPath))
-  folderUploadGroups.value = folderUploadGroups.value.filter((item) => item.id !== groupId)
-}
-
-function getFolderUploadPercent(group: FolderUploadGroup): number {
-  if (group.total <= 0) return 0
-  return Math.round((group.processed / group.total) * 100)
-}
-
 function addFileAttachment(filePath: string, customLabel?: string): void {
-  const normalized = filePath.replace(/\\/g, '/')
-  if (fileAttachments.value.some((a) => a.fsPath === normalized)) return
-  const parts = normalized.split('/').filter(Boolean)
-  const label = customLabel?.trim() || parts[parts.length - 1] || normalized
-  fileAttachments.value = [...fileAttachments.value, { label, path: normalized, fsPath: normalized }]
+  addExistingAttachment(filePath, customLabel)
 }
 
 function normalizeSelectedFiles(files: FileList | File[] | null | undefined): File[] {
   if (!files) return []
   return Array.from(files)
-}
-
-function formatAttachmentFileCount(count: number): string {
-  return count === 1 ? t('1 file') : t('{count} files', { count })
-}
-
-function beginAttachmentWork(sessionToken: number): boolean {
-  if (sessionToken !== attachmentSessionToken) return false
-  pendingAttachmentCount.value += 1
-  return true
-}
-
-function finishAttachmentWork(sessionToken: number): void {
-  if (sessionToken !== attachmentSessionToken) return
-  pendingAttachmentCount.value = Math.max(0, pendingAttachmentCount.value - 1)
-}
-
-function beginAttachmentBatch(total: number): void {
-  if (total <= 0) return
-  const current = attachmentBatchStats.value
-  const completed = current ? current.succeeded + current.failed : 0
-  if (!current || completed >= current.total) {
-    attachmentBatchStats.value = { total, succeeded: 0, failed: 0 }
-    return
-  }
-  attachmentBatchStats.value = {
-    ...current,
-    total: current.total + total,
-  }
-}
-
-function recordAttachmentBatchResult(result: 'success' | 'failure'): void {
-  const current = attachmentBatchStats.value
-  if (!current) return
-  attachmentBatchStats.value = {
-    ...current,
-    succeeded: current.succeeded + (result === 'success' ? 1 : 0),
-    failed: current.failed + (result === 'failure' ? 1 : 0),
-  }
 }
 
 function createPastedTextFileName(): string {
@@ -1583,33 +1526,12 @@ function createPastedTextFileName(): string {
   return `pasted-text-${timestamp}.txt`
 }
 
-async function attachUploadedFile(file: File, sessionToken: number): Promise<void> {
-  if (!beginAttachmentWork(sessionToken)) return
-  try {
-    const serverPath = await uploadFile(file)
-    if (sessionToken !== attachmentSessionToken) return
-    if (!serverPath) {
-      recordAttachmentBatchResult('failure')
-      return
-    }
-    addFileAttachment(serverPath)
-    recordAttachmentBatchResult('success')
-  } catch {
-    if (sessionToken === attachmentSessionToken) {
-      recordAttachmentBatchResult('failure')
-    }
-  } finally {
-    finishAttachmentWork(sessionToken)
-  }
-}
-
 function attachIncomingFiles(files: FileList | File[] | null | undefined): void {
   const normalizedFiles = normalizeSelectedFiles(files)
   if (isInteractionDisabled.value || normalizedFiles.length === 0) return
   closeFileMention()
   const documents = normalizedFiles.filter(file => !isImageFile(file))
-  beginAttachmentBatch(documents.length)
-  for (const file of documents) void attachUploadedFile(file, attachmentSessionToken)
+  addFiles(documents.map(file => ({ file })))
   for (const file of normalizedFiles.filter(isImageFile)) attachImage(file)
   void nextTick(() => {
     if (imageRow.value) imageRow.value.scrollLeft = imageRow.value.scrollWidth
@@ -1626,55 +1548,21 @@ function hasFilePayload(dataTransfer: DataTransfer | null): boolean {
   return Array.from(dataTransfer.types ?? []).includes('Files')
 }
 
-async function addFolderFiles(files: FileList | null): Promise<void> {
+function addFolderFiles(files: FileList | null): void {
   if (!files || files.length === 0) return
-  const generation = draftGeneration.value
   const rows = Array.from(files)
-  const firstRelativePath = (rows[0] as File & { webkitRelativePath?: string }).webkitRelativePath || rows[0].name
-  const folderName = firstRelativePath.split('/').filter(Boolean)[0] || 'Folder'
-  const groupId = `${Date.now()}-${Math.random().toString(36).slice(2)}`
-  folderUploadGroups.value = [
-    ...folderUploadGroups.value,
-    {
-      id: groupId,
-      name: folderName,
-      total: rows.length,
-      processed: 0,
-      filePaths: [],
-      isUploading: true,
-    },
-  ]
+  addFolder(rows)
+}
 
-  const updateGroup = (updater: (group: FolderUploadGroup) => FolderUploadGroup): void => {
-    if (generation !== draftGeneration.value) return
-    folderUploadGroups.value = folderUploadGroups.value.map((group) => (
-      group.id === groupId ? updater(group) : group
-    ))
-  }
-
-  for (const file of rows) {
-    if (!folderUploadGroups.value.some((group) => group.id === groupId)) return
-    try {
-      const serverPath = await uploadFile(file)
-      if (generation !== draftGeneration.value) return
-      if (!folderUploadGroups.value.some((group) => group.id === groupId)) return
-      if (serverPath) {
-        const relativePath = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name
-        addFileAttachment(serverPath, relativePath)
-        updateGroup((group) => ({
-          ...group,
-          processed: group.processed + 1,
-          filePaths: [...group.filePaths, serverPath],
-        }))
-        continue
-      }
-      updateGroup((group) => ({ ...group, processed: group.processed + 1 }))
-    } catch {
-      updateGroup((group) => ({ ...group, processed: group.processed + 1 }))
-    }
-  }
-
-  updateGroup((group) => ({ ...group, isUploading: false }))
+function getFolderUploadMeta(group: ComposerFileUploadGroup): string {
+  const groupRows = groupItems(group)
+  const total = groupRows.length
+  const done = groupRows.filter(item => item.status === 'ready').length
+  const failed = groupRows.filter(item => item.status === 'failed').length
+  const pending = groupRows.some(item => item.status === 'uploading' || item.status === 'processing')
+  if (pending) return `${t('Uploading…')} (${done}/${total})`
+  if (failed > 0) return `${failed} ${t('failed')} · ${done}/${total}`
+  return t('{done} of {total} files attached', { done, total })
 }
 
 function onAttachmentPickerChange(event: Event): void {
@@ -2092,6 +1980,7 @@ defineExpose<ThreadComposerExposed>({
 onBeforeUnmount(() => {
   restoringThreadDraft = true
   replaceImages({ imageUrls: [] })
+  resetFileUploads()
   document.removeEventListener('keydown', onDocumentKeydown)
   window.removeEventListener('drop', onWindowDragCleanup)
   window.removeEventListener('dragend', onWindowDragCleanup)
@@ -2120,11 +2009,11 @@ watch(
 
 // A user can edit, attach a file, or leave and come back before the server replies.
 // Detect the edit immediately even if the final text happens to match the old text.
-watch([draft, isGoalMode, selectedImages, fileAttachments, selectedSkills, folderUploadGroups, pendingAttachmentCount],
-  onDraftEdit, { flush: 'sync' })
+watch([draft, isGoalMode, selectedImages, fileAttachments, selectedSkills, fileUploadItems, pendingFileUploadCount],
+  onDraftEdit, { deep: true, flush: 'sync' })
 
 // Restore several fields together; never write an intermediate draft into either conversation.
-watch([draft, isGoalMode, imageDraft, fileAttachments, selectedSkills], () => {
+watch([draft, isGoalMode, imageDraft, fileAttachments, fileUploadItems, selectedSkills], () => {
   if (restoringThreadDraft || !loadedDraftId) return
   const payload = getCurrentDraftPayload()
   if (!hasComposerDraftContent(payload)) restoredProjectlessDraft = false
@@ -2222,6 +2111,14 @@ watch(
   color: var(--codex-text);
 }
 
+.thread-composer-file-chip--pending {
+  border-style: dashed;
+}
+
+.thread-composer-file-chip--failed {
+  border-color: color-mix(in srgb, var(--codex-danger-text, #b91c1c) 55%, var(--codex-border-heavy));
+}
+
 .thread-composer-folder-chip-icon,
 .thread-composer-file-chip-icon {
   @apply size-3.5 shrink-0;
@@ -2236,6 +2133,29 @@ watch(
 .thread-composer-folder-chip-name,
 .thread-composer-file-chip-name {
   @apply min-w-0 max-w-48 truncate;
+}
+
+.thread-composer-file-chip-status {
+  @apply shrink-0 font-normal;
+  color: var(--codex-muted-text);
+}
+
+.thread-composer-file-chip--failed .thread-composer-file-chip-status {
+  color: var(--codex-danger-text, #b91c1c);
+}
+
+.thread-composer-file-chip-progress {
+  @apply h-1.5 w-16 shrink-0 overflow-hidden rounded-full;
+  accent-color: var(--codex-text);
+}
+
+.thread-composer-file-chip-action {
+  @apply shrink-0 border-0 bg-transparent p-0 text-xs font-medium underline underline-offset-2 transition-colors;
+  color: var(--codex-text);
+}
+
+.thread-composer-file-chip-action:hover {
+  color: var(--codex-muted-text);
 }
 
 .thread-composer-skill-chip-name {

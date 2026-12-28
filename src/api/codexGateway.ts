@@ -1621,6 +1621,19 @@ export async function undoTurnFiles(threadId: string, turnId: string): Promise<{
   return { revertedPaths }
 }
 
+export async function reapplyTurnFiles(threadId: string, turnId: string): Promise<{ reappliedPaths: string[] }> {
+  if (!threadId.trim() || !turnId.trim()) throw new Error('缺少会话或回合标识')
+
+  const response = await callRpc<{ reappliedPaths?: unknown }>('thread/reapply-turn-files', {
+    threadId: threadId.trim(), turnId: turnId.trim(),
+  })
+  const reappliedPaths = response?.reappliedPaths
+  if (!Array.isArray(reappliedPaths) || !reappliedPaths.length || reappliedPaths.some(path => typeof path !== 'string' || !path.trim())) {
+    throw new Error('没有可恢复的文件改动')
+  }
+  return { reappliedPaths }
+}
+
 function normalizeThreadIdFromPayload(payload: unknown): string {
   if (!payload || typeof payload !== 'object') return ''
   const record = payload as Record<string, unknown>

@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { undoTurnFiles } from './undoTurnFiles'
+import { reapplyTurnFiles, undoTurnFiles } from './undoTurnFiles'
 
 const ids = { threadId: 'thread-1', turnId: 'turn-2' }
 let root: string
@@ -160,5 +160,43 @@ describe('undoTurnFiles', () => {
     await writeFile(path, 'match')
     await expect(undoTurnFiles(source, ids)).rejects.toThrow('已撤销')
     expect(await readFile(path, 'utf8')).toBe('match')
+  })
+
+  it('reapplies a successful undo from the saved forward patch and allows undoing again', async () => {
+    const path = join(cwd, 'changed')
+    await writeFile(path, 'before\n')
+    git('add', path)
+    await writeFile(path, 'after\n')
+    const source = fixture([], [git('diff')])
+
+    await expect(undoTurnFiles(source, ids)).resolves.toEqual({ revertedPaths: ['changed'] })
+    expect(await readFile(path, 'utf8')).toBe('before\n')
+    await writeFile(path, 'manual\n')
+    await expect(reapplyTurnFiles(source, ids)).rejects.toThrow()
+    expect(await readFile(path, 'utf8')).toBe('manual\n')
+    await writeFile(path, 'before\n')
+    await expect(reapplyTurnFiles(source, ids)).resolves.toEqual({ reappliedPaths: ['changed'] })
+    expect(await readFile(path, 'utf8')).toBe('after\n')
+    await expect(undoTurnFiles(source, ids)).resolves.toEqual({ revertedPaths: ['changed'] })
+    expect(await readFile(path, 'utf8')).toBe('before\n')
+  })
+
+  it('reapplies additions and deletions from one saved turn patch', async () => {
+    await writeFile(join(cwd, 'deleted'), 'gone\n')
+    git('add', 'deleted')
+    await rm(join(cwd, 'added'), { force: true })
+    const source = fixture([
+      change('added', 'add', 'new\n'),
+      change('deleted', 'delete', 'gone\n'),
+    ])
+    await writeFile(join(cwd, 'added'), 'new\n')
+    await rm(join(cwd, 'deleted'))
+
+    await undoTurnFiles(source, ids)
+    await expect(readFile(join(cwd, 'added'))).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(await readFile(join(cwd, 'deleted'), 'utf8')).toBe('gone\n')
+    await reapplyTurnFiles(source, ids)
+    expect(await readFile(join(cwd, 'added'), 'utf8')).toBe('new\n')
+    await expect(readFile(join(cwd, 'deleted'))).rejects.toMatchObject({ code: 'ENOENT' })
   })
 })

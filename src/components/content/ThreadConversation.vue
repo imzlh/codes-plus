@@ -322,6 +322,7 @@
             v-bind="changeCardProps(row.summary)"
             @open-diff="openDiffViewer"
             @undo="undoChanges"
+            @reapply="reapplyChanges"
           />
         </div>
       </li>
@@ -469,7 +470,7 @@ import type { ThreadImageOwner } from './useThreadImageSource'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import OverlayTransition from '../ui/OverlayTransition.vue'
 import { isActiveWriterError } from '../../composables/useDesktopState'
-import { undoTurnFiles } from '../../api/codexGateway'
+import { reapplyTurnFiles, undoTurnFiles } from '../../api/codexGateway'
 import ThinkingShimmer from './ThinkingShimmer.vue'
 import ThreadCommandExecution from './ThreadCommandExecution.vue'
 import ThreadDiffViewer from './ThreadDiffViewer.vue'
@@ -942,48 +943,80 @@ function answerChangeRows(entry: ConversationEntry): Array<{ message: UiMessage;
   )
 }
 
-const undoingKey = ref('')
-const undoneKeys = ref(new Set<string>())
-const undoErrors = ref(new Map<string, string>())
+type TurnFileChangeAction = 'undo' | 'reapply'
+type TurnFileChangeActionState = {
+  undone: boolean
+  pending?: TurnFileChangeAction
+  error?: string
+}
+const turnFileChangeActions = ref(new Map<string, TurnFileChangeActionState>())
 const blockUndo = computed(() => props.turnRunning || props.isLoading || props.pendingRequests.length > 0
   || Boolean(props.liveOverlay && (!props.liveOverlay.errorText || props.liveOverlay.error?.willRetry)))
 
 function changeCardProps(summary: TurnFileChangeSummary) {
-  const key = interactionStateKey('undo', summary.turnId)
+  const key = interactionStateKey('file-change-action', summary.turnId)
+  const state = turnFileChangeActions.value.get(key)
   return {
     summary,
     cwd: props.cwd,
     readOnly: props.readOnly || !props.activeThreadId.trim(),
-    turnRunning: blockUndo.value || Boolean(undoingKey.value),
-    undoPending: undoingKey.value === key,
-    undone: undoneKeys.value.has(key),
-    undoError: undoErrors.value.get(key),
+    turnRunning: blockUndo.value,
+    undoPending: state?.pending === 'undo',
+    reapplyPending: state?.pending === 'reapply',
+    undone: state?.undone === true,
+    undoError: state?.error,
   }
 }
 
-async function undoChanges(summary: TurnFileChangeSummary): Promise<void> {
+function setTurnFileChangeAction(key: string, state: TurnFileChangeActionState | null): void {
+  const next = new Map(turnFileChangeActions.value)
+  if (state) next.set(key, state)
+  else next.delete(key)
+  turnFileChangeActions.value = next
+}
+
+async function applyTurnFileChangeAction(summary: TurnFileChangeSummary, action: TurnFileChangeAction): Promise<void> {
   const threadId = props.activeThreadId.trim()
   const turnId = summary.turnId
-  if (!threadId || !turnId || props.readOnly || blockUndo.value || undoingKey.value) return
-  if (summary.source !== 'metadata' || turnChanges.value.byTurnId.get(turnId) !== summary) return
-  const key = interactionStateKey('undo', turnId)
-  if (undoneKeys.value.has(key)) return
-  undoingKey.value = key
-  undoErrors.value.delete(key)
+  if (!threadId || !turnId || props.readOnly || blockUndo.value) return
+  const currentSummary = turnChanges.value.byTurnId.get(turnId)
+  if (summary.source !== 'metadata' || !currentSummary || currentSummary.source !== 'metadata') return
+  const key = interactionStateKey('file-change-action', turnId)
+  const previous = turnFileChangeActions.value.get(key)
+  if (previous?.pending || (action === 'undo' ? previous?.undone : !previous?.undone)) return
+  setTurnFileChangeAction(key, {
+    undone: previous?.undone === true,
+    pending: action,
+  })
   try {
-    await undoTurnFiles(threadId, turnId)
-    undoneKeys.value.add(key)
-    if (props.activeThreadId === threadId && activeDiffSummary.value?.turnId === turnId) closeDiffViewer()
+    if (action === 'undo') await undoTurnFiles(threadId, turnId)
+    else await reapplyTurnFiles(threadId, turnId)
+    setTurnFileChangeAction(key, { undone: action === 'undo' })
+    if (action === 'undo' && props.activeThreadId === threadId && activeDiffSummary.value?.turnId === turnId) closeDiffViewer()
   } catch (error) {
     if (isActiveWriterError(error)) {
+      const message = error instanceof Error ? error.message.trim() : ''
+      setTurnFileChangeAction(key, {
+        undone: previous?.undone === true,
+        error: message || t(action === 'undo' ? 'Could not undo these changes.' : 'Could not reapply these changes.'),
+      })
       emit('undoError', threadId, error)
       return
     }
     const message = error instanceof Error ? error.message.trim() : ''
-    undoErrors.value.set(key, message || t('Could not undo these changes.'))
-  } finally {
-    undoingKey.value = ''
+    setTurnFileChangeAction(key, {
+      undone: previous?.undone === true,
+      error: message || t(action === 'undo' ? 'Could not undo these changes.' : 'Could not reapply these changes.'),
+    })
   }
+}
+
+async function undoChanges(summary: TurnFileChangeSummary): Promise<void> {
+  await applyTurnFileChangeAction(summary, 'undo')
+}
+
+async function reapplyChanges(summary: TurnFileChangeSummary): Promise<void> {
+  await applyTurnFileChangeAction(summary, 'reapply')
 }
 
 function buildFileChangeCopyText(summary: TurnFileChangeSummary | null): string {

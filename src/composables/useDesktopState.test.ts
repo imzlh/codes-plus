@@ -11000,6 +11000,52 @@ describe('goal automatic retry', () => {
     state.stopRealtimeSync()
   })
 
+  it('retries a recoverable start failure before a turn receipt without duplicating the optimistic prompt', async () => {
+    const { state, threadId } = openGoal()
+    gatewayMocks.startThreadTurn.mockReset()
+    gatewayMocks.startThreadTurn.mockRejectedValueOnce(new Error('HTTP 503 Service Unavailable'))
+
+    await state.sendMessageToThread(threadId, 'Continue')
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(1)
+    expect(state.messages.value.filter((message) => message.role === 'user')).toHaveLength(1)
+    expect(state.getGoalAutoRetryState(threadId)).toMatchObject({ status: 'scheduled', attempt: 1 })
+
+    gatewayMocks.startThreadTurn.mockResolvedValueOnce('goal-turn-2')
+    await vi.advanceTimersByTimeAsync(749)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(2)
+    expect(state.messages.value.filter((message) => message.role === 'user')).toHaveLength(1)
+    state.stopRealtimeSync()
+  })
+
+  it('clears the optimistic prompt and does not retry a nonrecoverable start failure', async () => {
+    const { state, threadId } = openGoal()
+    gatewayMocks.startThreadTurn.mockReset()
+    gatewayMocks.startThreadTurn.mockRejectedValueOnce(new Error('Invalid request'))
+
+    await expect(state.sendMessageToThread(threadId, 'Continue')).rejects.toThrow('Invalid request')
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(1)
+    expect(state.messages.value.filter((message) => message.role === 'user')).toHaveLength(0)
+    expect(state.getGoalAutoRetryState(threadId).status).toBe('idle')
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(1)
+    state.stopRealtimeSync()
+  })
+
+  it('clears the optimistic prompt when an automatic retry start fails', async () => {
+    const { state, emit, threadId } = openGoal()
+    await state.sendMessageToThread(threadId, 'Continue')
+    emit('turn/completed', { threadId, turn: { id: 'goal-turn-1', status: 'failed', error: { message: 'Capacity reached', codexErrorInfo: 'serverOverloaded' } } })
+    gatewayMocks.startThreadTurn.mockRejectedValueOnce(new Error('HTTP 503 Service Unavailable'))
+
+    await vi.advanceTimersByTimeAsync(750)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(2)
+    expect(state.messages.value.filter((message) => message.role === 'user')).toHaveLength(0)
+    expect(state.getGoalAutoRetryState(threadId).status).toBe('idle')
+    state.stopRealtimeSync()
+  })
+
   it('honors the retry bound and ignores nonrecoverable or non-Goal failures', async () => {
     const { state, emit, threadId } = openGoal({ goalAutoRetryMaxAttempts: 1 })
     await state.sendMessageToThread(threadId, 'Continue')

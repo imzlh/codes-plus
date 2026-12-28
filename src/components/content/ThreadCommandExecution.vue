@@ -34,11 +34,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, useId } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import type { UiMessage } from '../../types/codex'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import { IconCodexChevronRight, IconCodexFolder, IconCodexNotebook, IconCodexSearch, IconCodexTerminal } from '../icons/codex'
-import { formatTurnDuration } from '../../utils/turnDuration'
+import { formatTurnDuration, readTimestampMs } from '../../utils/turnDuration'
+import { formatLiveOverlayDuration } from '../../utils/liveOverlay'
 import ThreadToolOutput from './ThreadToolOutput.vue'
 import ActivityLabelTransition from './ActivityLabelTransition.vue'
 import ThreadDisclosure from './ThreadDisclosure.vue'
@@ -56,6 +57,8 @@ defineEmits<{ toggle: [] }>()
 const { t, uiLanguage } = useUiLanguage()
 const outputId = useId()
 const execution = computed(() => props.message.commandExecution)
+const nowMs = ref(Date.now())
+let elapsedTimer: ReturnType<typeof setInterval> | undefined
 const command = computed(() => displayCommand(execution.value?.command || props.message.text))
 const action = computed(() => execution.value?.actions?.length === 1 ? execution.value.actions[0] : null)
 const summary = computed(() => activitySummary(
@@ -88,10 +91,43 @@ const failure = computed(() => {
   if (ce.exitCode != null && ce.exitCode !== 0) return t('Exit {code}', { code: ce.exitCode })
   return ce.status === 'failed' ? t('Failed') : ''
 })
+const startedAtMs = computed(() => {
+  const timing = execution.value as (typeof execution.value & { startedAtMs?: unknown; startedAt?: unknown })
+  const explicitMs = timing?.startedAtMs
+  if (typeof explicitMs === 'number' && Number.isFinite(explicitMs)) return explicitMs
+  if (typeof explicitMs === 'string' && explicitMs.trim()) {
+    const numericMs = Number(explicitMs)
+    if (Number.isFinite(numericMs)) return numericMs
+  }
+  return readTimestampMs(timing?.startedAt)
+})
+const running = computed(() => execution.value?.status === 'inProgress')
+const runningDuration = computed(() => {
+  if (!running.value || startedAtMs.value === null) return ''
+  return t('Running for {time}', { time: formatLiveOverlayDuration(Math.max(0, nowMs.value - startedAtMs.value)) })
+})
 const duration = computed(() => {
   const ce = execution.value
-  if (!ce || props.live || ce.status === 'inProgress' || ce.durationMs == null) return ''
+  if (runningDuration.value || !ce || ce.status === 'inProgress' || ce.durationMs == null) return runningDuration.value
   return ce.durationMs < 1000 ? '<1s' : formatTurnDuration(ce.durationMs)
+})
+
+function syncElapsedTimer(): void {
+  if (elapsedTimer !== undefined) {
+    clearInterval(elapsedTimer)
+    elapsedTimer = undefined
+  }
+  if (!running.value || startedAtMs.value === null) return
+  nowMs.value = Date.now()
+  elapsedTimer = setInterval(() => {
+    nowMs.value = Date.now()
+  }, 1000)
+}
+
+watch([running, startedAtMs], syncElapsedTimer)
+onMounted(syncElapsedTimer)
+onBeforeUnmount(() => {
+  if (elapsedTimer !== undefined) clearInterval(elapsedTimer)
 })
 
 const interactionText = computed(() => (execution.value?.terminalInteractions ?? [])

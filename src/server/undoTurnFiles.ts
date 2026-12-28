@@ -18,6 +18,11 @@ type Change = {
   hunks: string
   content?: string
 }
+type ReapplyPatch = {
+  cwd: string
+  patch: string
+  paths: string[]
+}
 
 const missingPatch = '此回合缺少可核验的完整补丁，无法安全撤销。'
 const invalidPath = '文件路径不安全或不在当前工作目录内，无法撤销。'
@@ -260,6 +265,20 @@ function applyReverse(cwd: string, patch: string, check: boolean): Promise<strin
   })
 }
 
+function applyForward(cwd: string, patch: string, check: boolean): Promise<string> {
+  const args = ['--git-dir', devNull, '--work-tree', cwd, 'apply', '--no-unsafe-paths', '--no-ignore-whitespace', '--whitespace=nowarn']
+  if (check) args.push('--check', '--numstat', '-z')
+  return new Promise((resolve, reject) => {
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: '1' }
+    const child = execFile('git', [...args, '-'], { cwd, env, timeout: 15_000, encoding: 'utf8' }, (error, stdout) => {
+      if (error) reject(new Error(error.code === 'ENOENT' ? '未找到 Git，无法恢复。' : conflict))
+      else resolve(stdout)
+    })
+    child.stdin?.on('error', () => reject(new Error(conflict)))
+    child.stdin?.end(patch)
+  })
+}
+
 async function revertChanges(cwd: string, changes: Change[]) {
   const grouped = new Map<string, Change[]>()
   for (const change of changes) {
@@ -287,19 +306,42 @@ async function revertChanges(cwd: string, changes: Change[]) {
     if (info?.ino !== verified?.ino || info?.ctimeMs !== verified?.ctimeMs) throw new Error(conflict)
   }
   await applyReverse(cwd, patch, false)
-  return { revertedPaths: [...patches.keys()] }
+  return { revertedPaths: [...patches.keys()], forwardPatch: patch }
 }
 
 const processedTurns = new WeakMap<UndoSource, Set<string>>()
+const reapplyPatches = new WeakMap<UndoSource, Map<string, ReapplyPatch>>()
 let reverting = false
 
-export async function undoTurnFiles(source: UndoSource, params: unknown): Promise<{ revertedPaths: string[] }> {
+function validatedIds(params: unknown): { threadId: string; turnId: string } {
   const args = record(params)
   const { threadId, turnId } = args
   if (typeof threadId !== 'string' || !threadId.trim() || typeof turnId !== 'string' || !turnId.trim()
     || Object.keys(args).some(key => key !== 'threadId' && key !== 'turnId')) {
     throw new Error('仅接受会话和回合标识。')
   }
+  return { threadId, turnId }
+}
+
+async function readTurnForAction(source: UndoSource, threadId: string, turnId: string): Promise<string> {
+  const response = record(await source.rpc('thread/read', { threadId, includeTurns: true }))
+  const thread = record(response.thread)
+  const turns = Array.isArray(thread.turns) ? thread.turns.map(record) : []
+  const target = turns.find(turn => turn.id === turnId)
+  if (thread.id !== threadId || !target || turns.filter(turn => turn.id === turnId).length !== 1) {
+    throw new Error('找不到对应的会话或回合。')
+  }
+  if (target.status !== 'completed' || record(thread.status).type === 'active'
+    || turns.some(turn => turn.status === 'inProgress')) throw new Error('请在回合完成后再恢复。')
+  if (typeof thread.cwd !== 'string' || !isAbsolute(thread.cwd)) throw new Error(invalidPath)
+  const cwd = await realpath(thread.cwd)
+  if (cwd !== resolve(thread.cwd) || cwd === resolve(cwd, '..') || !(await lstat(cwd)).isDirectory()) throw new Error(invalidPath)
+  if (target.cwd != null && target.cwd !== cwd) throw new Error(invalidPath)
+  return cwd
+}
+
+export async function undoTurnFiles(source: UndoSource, params: unknown): Promise<{ revertedPaths: string[] }> {
+  const { threadId, turnId } = validatedIds(params)
   if (reverting) throw new Error('正在撤销文件改动，请稍后重试。')
   const processed = processedTurns.get(source) ?? new Set<string>()
   const key = JSON.stringify([threadId, turnId])
@@ -321,9 +363,31 @@ export async function undoTurnFiles(source: UndoSource, params: unknown): Promis
     if (turns[target].cwd != null && turns[target].cwd !== cwd) throw new Error(invalidPath)
     const changes = selectChanges(source, threadId, cwd, turns.slice(target))
     const result = await revertChanges(cwd, changes)
+    const patches = reapplyPatches.get(source) ?? new Map<string, ReapplyPatch>()
+    patches.set(key, { cwd, patch: result.forwardPatch, paths: result.revertedPaths })
+    reapplyPatches.set(source, patches)
     processed.add(key)
     processedTurns.set(source, processed)
-    return result
+    return { revertedPaths: result.revertedPaths }
+  } finally {
+    reverting = false
+  }
+}
+
+export async function reapplyTurnFiles(source: UndoSource, params: unknown): Promise<{ reappliedPaths: string[] }> {
+  const { threadId, turnId } = validatedIds(params)
+  if (reverting) throw new Error('正在恢复文件改动，请稍后重试。')
+  const key = JSON.stringify([threadId, turnId])
+  const patch = reapplyPatches.get(source)?.get(key)
+  if (!patch) throw new Error('此回合没有可恢复的文件改动。')
+  reverting = true
+  try {
+    const cwd = await readTurnForAction(source, threadId, turnId)
+    if (cwd !== patch.cwd) throw new Error(invalidPath)
+    await applyForward(patch.cwd, patch.patch, true)
+    await applyForward(patch.cwd, patch.patch, false)
+    processedTurns.get(source)?.delete(key)
+    return { reappliedPaths: patch.paths }
   } finally {
     reverting = false
   }

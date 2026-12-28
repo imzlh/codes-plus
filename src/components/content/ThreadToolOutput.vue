@@ -62,11 +62,12 @@ function readOutput(key: string, threadId: string, turnId: string, itemId: strin
 </script>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import type { UiMessage } from '../../types/codex'
 import { isImageGeneration } from '../../utils/turnActivity'
 import type { ItemDisclosure } from './threadDisclosureState'
+import { commandOutputBottom, isOutputAtBottom } from './threadOutputScroll'
 
 const PAGE_SIZE = 32_000
 
@@ -79,6 +80,10 @@ const loading = ref(false)
 const loadFailed = ref(false)
 const retry = ref(0)
 const page = ref(0)
+const followsOutput = ref(true)
+let followTimer: ReturnType<typeof setTimeout> | undefined
+let outputResizeObserver: ResizeObserver | undefined
+const outputFollowState = new WeakMap<ItemDisclosure, boolean>()
 
 const isCommand = computed(() => Boolean(props.message?.commandExecution))
 const running = computed(() => props.message?.commandExecution?.status === 'inProgress'
@@ -111,13 +116,60 @@ function textBoundary(value: string, offset: number): number {
 }
 
 function rememberOutputPosition(): void {
-  if (props.disclosure && outputPre.value) props.disclosure.outputScrollTop = outputPre.value.scrollTop
+  const output = outputPre.value
+  if (!output) return
+  followsOutput.value = isOutputAtBottom(output)
+  if (props.disclosure) {
+    props.disclosure.outputScrollTop = output.scrollTop
+    outputFollowState.set(props.disclosure, followsOutput.value)
+  }
+}
+
+function scrollOutputToBottom(): void {
+  const output = outputPre.value
+  if (!output || !followsOutput.value) return
+  const bottom = commandOutputBottom(output, followsOutput.value)
+  if (bottom === undefined) return
+  output.scrollTop = bottom
+  if (props.disclosure) {
+    props.disclosure.outputScrollTop = output.scrollTop
+    outputFollowState.set(props.disclosure, true)
+  }
+}
+
+function scheduleOutputFollow(allowCompleted = false): void {
+  if (!isCommand.value || (!running.value && !allowCompleted) || !followsOutput.value || !outputPre.value) return
+  if (followTimer !== undefined) clearTimeout(followTimer)
+  followTimer = setTimeout(() => {
+    followTimer = undefined
+    scrollOutputToBottom()
+  }, 0)
+}
+
+function observeOutput(output: HTMLPreElement | null): void {
+  outputResizeObserver?.disconnect()
+  outputResizeObserver = undefined
+  if (!output || typeof ResizeObserver === 'undefined') return
+  const observer = new ResizeObserver(() => scheduleOutputFollow())
+  observer.observe(output)
+  outputResizeObserver = observer
 }
 
 onMounted(() => {
   const position = props.disclosure?.outputScrollTop
-  if (position && outputPre.value) outputPre.value.scrollTop = position
+  const output = outputPre.value
+  if (output) {
+    if (position !== undefined) output.scrollTop = position
+    const rememberedFollow = props.disclosure ? outputFollowState.get(props.disclosure) : undefined
+    followsOutput.value = rememberedFollow ?? (position === undefined || position === 0 || isOutputAtBottom(output))
+    observeOutput(output)
+    if (running.value) scheduleOutputFollow()
+  }
 })
+
+watch(outputPre, (output) => {
+  observeOutput(output)
+}, { flush: 'post' })
 
 watch(cacheKey, () => { expandedNote.value = false })
 watch([cacheKey, deferred, running, previewOnly, retry], async ([key], _, onCleanup) => {
@@ -150,6 +202,18 @@ watch(pageCount, (count) => { page.value = Math.min(page.value, count - 1) })
 watch([page, previewOnly], () => {
   if (outputPre.value) outputPre.value.scrollTop = 0
 }, { flush: 'post' })
+watch([displayedOutput, running], ([, nowRunning], [, wasRunning]) => {
+  if (isCommand.value && (nowRunning || wasRunning)) scheduleOutputFollow(wasRunning)
+}, { flush: 'post' })
+
+onBeforeUnmount(() => {
+  if (followTimer !== undefined) {
+    clearTimeout(followTimer)
+    followTimer = undefined
+  }
+  outputResizeObserver?.disconnect()
+  outputResizeObserver = undefined
+})
 </script>
 
 <style scoped>

@@ -1305,6 +1305,9 @@ function onProjectMenuSelect(action: ProjectMenuAction): void {
   const trigger = menu.anchor.target.closest('.project-row')?.querySelector<HTMLElement>('.project-main-button') ?? menu.anchor.target
   closeProjectMenu()
   switch (action) {
+    case 'collapse-all-projects':
+      collapseAllProjects()
+      break
     case 'pin':
       pinnedProjects.value = projectPinRanks.value.has(projectName)
         ? pinnedProjects.value.filter((name) => name !== projectName)
@@ -1341,6 +1344,20 @@ function toggleProjectExpansion(projectName: string): void {
   }
 }
 
+function setProjectCollapsed(projectName: string, collapsed: boolean): void {
+  projectCollapseState.value[projectName] = collapsed
+}
+
+function toggleProjectCollapsed(projectName: string): void {
+  setProjectCollapsed(projectName, !isCollapsed(projectName))
+}
+
+function collapseAllProjects(): void {
+  for (const projectName of filteredGroups.value.map(group => group.projectName)) {
+    setProjectCollapsed(projectName, true)
+  }
+}
+
 function toggleChatsListExpansion(): void {
   isChatsListExpanded.value = !isChatsListExpanded.value
 }
@@ -1357,7 +1374,7 @@ function onProjectHeaderClick(projectName: string): void {
     suppressNextProjectToggleId.value = ''
     return
   }
-  projectCollapseState.value[projectName] = !isCollapsed(projectName)
+  toggleProjectCollapsed(projectName)
 }
 
 const nonemptyProjects = computed(() => new Set(filteredGroups.value.filter(hasThreads).map((group) => group.projectName)))

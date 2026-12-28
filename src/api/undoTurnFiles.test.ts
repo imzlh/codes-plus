@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CodexApiError } from './codexErrors'
-import { undoTurnFiles } from './codexGateway'
+import { reapplyTurnFiles, undoTurnFiles } from './codexGateway'
 import { rpcCall } from './codexRpcClient'
 
 vi.mock('./codexRpcClient')
@@ -29,5 +29,23 @@ describe('undoTurnFiles', () => {
     })
     rpc.mockRejectedValueOnce(error)
     await expect(undoTurnFiles('thread-1', 'turn-1')).rejects.toBe(error)
+  })
+})
+
+describe('reapplyTurnFiles', () => {
+  afterEach(() => vi.resetAllMocks())
+
+  it('sends only threadId and turnId through the reapply RPC endpoint', async () => {
+    rpc.mockResolvedValueOnce({ reappliedPaths: ['src/a.ts'] })
+
+    await expect(reapplyTurnFiles(' thread-1 ', ' turn-1 ')).resolves.toEqual({
+      reappliedPaths: ['src/a.ts'],
+    })
+    expect(rpc).toHaveBeenCalledExactlyOnceWith('thread/reapply-turn-files', { threadId: 'thread-1', turnId: 'turn-1' })
+  })
+
+  it('rejects a response without a non-empty reapplied path', async () => {
+    rpc.mockResolvedValueOnce({ reappliedPaths: ['', 3, '  '] })
+    await expect(reapplyTurnFiles('thread-1', 'turn-1')).rejects.toThrow('没有可恢复的文件改动')
   })
 })
