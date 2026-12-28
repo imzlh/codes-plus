@@ -178,6 +178,7 @@ describe('WebSocket JSON-RPC', () => {
     const client = await connect()
     const requests = [
       { jsonrpc: '2.0', id: 10, method: 'thread/turn-page', params: { threadId: 'thread-secret', beforeTurnId: 'turn-secret' } },
+      { jsonrpc: '2.0', id: 12, method: 'turn/settings/update', params: { threadId: 'thread-secret', turnId: 'turn-secret', model: 'private-model' } },
       { jsonrpc: '2.0', id: 11, method: 'not/a/real/method', params: { content: 'private' } },
     ]
     const requestText = JSON.stringify(requests)
@@ -192,6 +193,7 @@ describe('WebSocket JSON-RPC', () => {
     expect(summary).toContain(`applicationBytesIn=${Buffer.byteLength(requestText)}`)
     expect(summary).toContain(`applicationBytesOut=${Buffer.byteLength(JSON.stringify(reply))}`)
     expect(summary).toContain('thread/turn-page:in=1')
+    expect(summary).toContain('turn/settings/update:in=1')
     expect(summary).toContain('other:in=1')
     expect(summary).not.toContain('not/a/real/method')
     expect(summary).not.toContain('thread-secret')

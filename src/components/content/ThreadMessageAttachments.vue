@@ -24,6 +24,8 @@
             :aria-label="t('Open {name}', { name: file.name })"
             :data-tooltip="file.name"
             @click="emit('open', images.length + index)"
+            @contextmenu="onFileContextMenu($event, index)"
+            @keydown="onFileContextKeydown($event, index)"
           >
             <component :is="file.icon" />
             <span class="attachment-file-details">
@@ -37,14 +39,26 @@
         </li>
       </ul>
     </div>
+    <ContextActionMenu
+      v-if="contextMenu"
+      :anchor="contextMenu.anchor"
+      :items="contextMenu.items"
+      @select="selectContextAction"
+      @close="contextMenu = null"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, shallowRef } from 'vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import type { UiFileAttachment, UiMessageImage } from '../../types/codex'
-import { IconCodexArchive, IconCodexCode, IconCodexDocumentSearch, IconCodexImageSquare } from '../icons/codex'
+import ContextActionMenu from '../common/ContextActionMenu.vue'
+import type { ContextMenuAnchor, ContextMenuItem } from '../common/contextActionMenu'
+import { IconCodexArchive, IconCodexCode, IconCodexCopy, IconCodexDocumentSearch, IconCodexDownload, IconCodexImageSquare } from '../icons/codex'
+import { attachmentContextAnchor, hasTextSelectionWithin, triggerDownload } from './attachmentContext'
+import { attachmentFileUrl } from './attachmentFileUrl'
+import { copyText } from './threadConversationContext'
 import { attachmentFileName } from './threadFileLinks'
 import ThreadImageThumbnail from './ThreadImageThumbnail.vue'
 import type { ThreadImageOwner } from './useThreadImageSource'
@@ -52,10 +66,12 @@ import type { ThreadImageOwner } from './useThreadImageSource'
 const props = defineProps<{
   images: UiMessageImage[]
   files: UiFileAttachment[]
+  cwd: string
   owner?: ThreadImageOwner
 }>()
 const emit = defineEmits<{ open: [index: number] }>()
 const { t } = useUiLanguage()
+const contextMenu = shallowRef<{ anchor: ContextMenuAnchor; items: ContextMenuItem[]; index: number } | null>(null)
 
 function revealAttachment(event: FocusEvent): void {
   const button = event.target
@@ -75,6 +91,45 @@ const fileCards = computed(() => props.files.map(file => {
   const extension = name.match(/.(\.[a-z0-9]{1,12})$/iu)?.[1] ?? ''
   return { name, stem: name.slice(0, name.length - extension.length), extension, icon: fileIcon(extension) }
 }))
+
+function fileContextItems(index: number): ContextMenuItem[] {
+  const file = props.files[index]
+  const url = file ? attachmentFileUrl(file.path, props.cwd) : ''
+  return [
+    { id: 'open', label: t('Open file'), icon: IconCodexDocumentSearch },
+    { id: 'copy', label: t('Copy file name'), icon: IconCodexCopy },
+    { id: 'download', label: t('Download file'), icon: IconCodexDownload, disabled: !url },
+  ]
+}
+
+function onFileContextMenu(event: MouseEvent, index: number): void {
+  const target = event.currentTarget
+  if (!(target instanceof HTMLElement) || hasTextSelectionWithin(target)) return
+  const anchor = attachmentContextAnchor(event)
+  if (!anchor) return
+  event.preventDefault()
+  event.stopPropagation()
+  contextMenu.value = { anchor, items: fileContextItems(index), index }
+}
+
+function onFileContextKeydown(event: KeyboardEvent, index: number): void {
+  if ((event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) || event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return
+  const anchor = attachmentContextAnchor(event)
+  if (!anchor) return
+  event.preventDefault()
+  event.stopPropagation()
+  contextMenu.value = { anchor, items: fileContextItems(index), index }
+}
+
+async function selectContextAction(id: string): Promise<void> {
+  const menu = contextMenu.value
+  if (!menu) return
+  const file = props.files[menu.index]
+  if (!file) return
+  if (id === 'open') emit('open', props.images.length + menu.index)
+  if (id === 'copy') await copyText(fileCards.value[menu.index]?.name ?? '')
+  if (id === 'download') triggerDownload(attachmentFileUrl(file.path, props.cwd), fileCards.value[menu.index]?.name ?? '')
+}
 </script>
 
 <style scoped>

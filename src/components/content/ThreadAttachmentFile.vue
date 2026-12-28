@@ -1,5 +1,5 @@
 <template>
-  <section class="attachment-file">
+  <section class="attachment-file" @contextmenu="onContextMenu" @keydown="onContextKeydown">
     <div v-if="preview.kind === 'loading'" class="file-state" role="status">
       <IconLoader2 class="motion-safe:animate-spin" aria-hidden="true" />
       {{ t('Loading…') }}
@@ -55,6 +55,13 @@
         <IconCodexDownload /> {{ t('Download file') }}
       </a>
     </footer>
+    <ContextActionMenu
+      v-if="contextMenu"
+      :anchor="contextMenu.anchor"
+      :items="contextMenu.items"
+      @select="selectContextAction"
+      @close="contextMenu = null"
+    />
   </section>
 </template>
 
@@ -63,8 +70,12 @@ import { computed, ref, shallowRef, watch } from 'vue'
 import { IconLoader2 } from '@tabler/icons-vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import type { UiFileAttachment } from '../../types/codex'
-import { IconCodexAlert, IconCodexArrowRotateCcw, IconCodexDocumentSearch, IconCodexDownload } from '../icons/codex'
+import ContextActionMenu from '../common/ContextActionMenu.vue'
+import type { ContextMenuAnchor, ContextMenuItem } from '../common/contextActionMenu'
+import { IconCodexAlert, IconCodexArrowRotateCcw, IconCodexCopy, IconCodexDocumentSearch, IconCodexDownload } from '../icons/codex'
+import { attachmentContextAnchor, hasTextSelectionWithin, triggerDownload } from './attachmentContext'
 import { attachmentFileUrl, loadAttachmentFile, type AttachmentFilePreview } from './attachmentFile'
+import { copyText } from './threadConversationContext'
 import { attachmentFileName } from './threadFileLinks'
 
 const props = defineProps<{ file: UiFileAttachment; cwd: string }>()
@@ -74,6 +85,38 @@ const url = computed(() => attachmentFileUrl(props.file.path, props.cwd))
 const retryCount = ref(0)
 const media = ref<HTMLMediaElement | null>(null)
 const preview = shallowRef<AttachmentFilePreview | { kind: 'loading' | 'error' }>({ kind: 'loading' })
+const contextMenu = shallowRef<{ anchor: ContextMenuAnchor; items: ContextMenuItem[] } | null>(null)
+
+const contextItems = computed<ContextMenuItem[]>(() => [
+  { id: 'copy-name', label: t('Copy file name'), icon: IconCodexCopy },
+  { id: 'download', label: t('Download file'), icon: IconCodexDownload, disabled: !url.value || preview.value.kind === 'error' },
+])
+
+function onContextMenu(event: MouseEvent): void {
+  const target = event.target
+  if (!(target instanceof Node) || hasTextSelectionWithin(event.currentTarget as Node)) return
+  if (target instanceof Element && target.closest('audio, video, input, textarea, select')) return
+  const anchor = attachmentContextAnchor(event)
+  if (!anchor) return
+  event.preventDefault()
+  event.stopPropagation()
+  contextMenu.value = { anchor, items: contextItems.value }
+}
+
+function onContextKeydown(event: KeyboardEvent): void {
+  if ((event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) || event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return
+  if (event.target instanceof Element && event.target.closest('audio, video, input, textarea, select, iframe')) return
+  const anchor = attachmentContextAnchor(event)
+  if (!anchor) return
+  event.preventDefault()
+  event.stopPropagation()
+  contextMenu.value = { anchor, items: contextItems.value }
+}
+
+async function selectContextAction(id: string): Promise<void> {
+  if (id === 'copy-name') await copyText(filename.value)
+  if (id === 'download' && url.value) triggerDownload(url.value, filename.value)
+}
 
 watch([url, retryCount], async ([path], _, onCleanup) => {
   const controller = new AbortController()

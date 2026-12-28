@@ -61,6 +61,8 @@ const gatewayMocks = vi.hoisted(() => ({
   startThread: vi.fn(),
   startThreadTurn: vi.fn(),
   steerThreadTurn: vi.fn(),
+  updateThreadRunSettings: vi.fn(),
+  updateTurnRunSettings: vi.fn(),
   updateThreadGoalSettings: vi.fn(),
   subscribeCodexNotifications: vi.fn(),
 }))
@@ -6321,6 +6323,42 @@ describe('context compaction', () => {
     return { state, emit, started }
   }
 
+  it('updates the selected model before compacting a loaded thread and reuses the acknowledged settings', async () => {
+    installTestWindow()
+    setupRefreshMocks([{ projectName: 'project', threads: [thread(threadId, '/tmp/project')] }])
+    gatewayMocks.getEffectiveModelCatalog.mockResolvedValue({ options: [modelOption('gpt-5.4'), modelOption('new-model')] })
+    gatewayMocks.getThreadDetail.mockResolvedValue({ messages: [], inProgress: false, activeTurnId: '', hasMoreOlder: false,
+      turnIndexByTurnId: {}, context: { model: 'gpt-5.4', effort: 'medium', cwd: '/tmp/project', parentThreadId: '', agentNickname: '' } })
+    gatewayMocks.updateThreadRunSettings.mockResolvedValue(undefined)
+    gatewayMocks.compactThread.mockResolvedValue(undefined)
+    const state = useDesktopState()
+    await state.refreshAll({ awaitAncillaryRefreshes: true })
+    state.setSelectedModelId('new-model')
+    await state.compactSelectedThread()
+    expect(gatewayMocks.updateThreadRunSettings).toHaveBeenCalledExactlyOnceWith(threadId, {
+      modelId: 'new-model', reasoningEffort: 'medium', collaborationMode: 'default',
+    })
+    expect(gatewayMocks.compactThread).toHaveBeenCalledExactlyOnceWith(threadId)
+    await state.compactSelectedThread()
+    expect(gatewayMocks.updateThreadRunSettings).toHaveBeenCalledTimes(1)
+    expect(gatewayMocks.compactThread).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not compact when applying the selected model settings fails', async () => {
+    installTestWindow()
+    setupRefreshMocks([{ projectName: 'project', threads: [thread(threadId, '/tmp/project')] }])
+    gatewayMocks.getEffectiveModelCatalog.mockResolvedValue({ options: [modelOption('gpt-5.4'), modelOption('new-model')] })
+    gatewayMocks.getThreadDetail.mockResolvedValue({ messages: [], inProgress: false, activeTurnId: '', hasMoreOlder: false,
+      turnIndexByTurnId: {}, context: { model: 'gpt-5.4', effort: 'medium', cwd: '/tmp/project', parentThreadId: '', agentNickname: '' } })
+    gatewayMocks.updateThreadRunSettings.mockRejectedValueOnce(new Error('settings unavailable'))
+    const state = useDesktopState()
+    await state.refreshAll({ awaitAncillaryRefreshes: true })
+    state.setSelectedModelId('new-model')
+    await state.compactSelectedThread()
+    expect(gatewayMocks.compactThread).not.toHaveBeenCalled()
+    expect(state.selectedThreadCompactionPending.value).toBe(false)
+  })
+
   it('keeps /compact pending through a cold resume and the empty start ACK, then renders just one confirmed result', async () => {
     const { state, emit, started } = open()
     gatewayMocks.resumeThread.mockImplementationOnce(async () => {
@@ -9124,6 +9162,54 @@ describe('Codex CLI availability', () => {
 })
 
 describe('model selection', () => {
+  it('updates both future and active turn settings before a steer after switching models', async () => {
+    installTestWindow()
+    setupRefreshMocks([{ projectName: 'project', threads: [thread('running-model', '/tmp/project')] }])
+    gatewayMocks.getEffectiveModelCatalog.mockResolvedValue({ options: [modelOption('gpt-5.4'), modelOption('new-model')] })
+    gatewayMocks.getThreadDetail.mockResolvedValue({
+      context: { model: 'gpt-5.4', effort: 'medium', cwd: '/tmp/project', parentThreadId: '', agentNickname: '' },
+      messages: [], inProgress: true, activeTurnId: 'turn-running', hasMoreOlder: false, turnIndexByTurnId: { 'turn-running': 0 },
+    })
+    gatewayMocks.updateThreadRunSettings.mockResolvedValue(undefined)
+    gatewayMocks.updateTurnRunSettings.mockResolvedValue(undefined)
+    gatewayMocks.steerThreadTurn.mockResolvedValue('turn-running')
+    const state = useDesktopState()
+    await state.refreshAll({ awaitAncillaryRefreshes: true })
+    state.startRealtimeSync()
+    state.setSelectedModelId('new-model')
+    await state.sendMessageToThread('running-model', 'Use the new model')
+    expect(gatewayMocks.updateTurnRunSettings).toHaveBeenCalledExactlyOnceWith('running-model', 'turn-running', {
+      modelId: 'new-model', reasoningEffort: 'medium',
+    })
+    expect(gatewayMocks.updateThreadRunSettings).toHaveBeenCalledExactlyOnceWith('running-model', {
+      modelId: 'new-model', reasoningEffort: 'medium', collaborationMode: 'default',
+    })
+    expect(gatewayMocks.steerThreadTurn).toHaveBeenCalledTimes(1)
+    expect(gatewayMocks.updateTurnRunSettings.mock.invocationCallOrder[0]).toBeLessThan(gatewayMocks.steerThreadTurn.mock.invocationCallOrder[0])
+    await state.sendMessageToThread('running-model', 'Use the new model again')
+    expect(gatewayMocks.updateThreadRunSettings).toHaveBeenCalledTimes(1)
+    expect(gatewayMocks.updateTurnRunSettings).toHaveBeenCalledTimes(1)
+    expect(gatewayMocks.steerThreadTurn).toHaveBeenCalledTimes(2)
+    state.stopRealtimeSync()
+  })
+
+  it('removes the optimistic steer and does not steer when active turn settings are unavailable', async () => {
+    installTestWindow()
+    setupRefreshMocks([{ projectName: 'project', threads: [thread('failed-model', '/tmp/project')] }])
+    gatewayMocks.getEffectiveModelCatalog.mockResolvedValue({ options: [modelOption('gpt-5.4'), modelOption('new-model')] })
+    gatewayMocks.getThreadDetail.mockResolvedValue({ messages: [], inProgress: true, activeTurnId: 'turn-failed', hasMoreOlder: false,
+      turnIndexByTurnId: { 'turn-failed': 0 }, context: { model: 'gpt-5.4', effort: 'medium', cwd: '/tmp/project', parentThreadId: '', agentNickname: '' } })
+    gatewayMocks.updateTurnRunSettings.mockRejectedValueOnce(new Error('target unavailable'))
+    const state = useDesktopState()
+    await state.refreshAll({ awaitAncillaryRefreshes: true })
+    state.startRealtimeSync()
+    state.setSelectedModelId('new-model')
+    await expect(state.sendMessageToThread('failed-model', 'Keep this draft')).rejects.toThrow('target unavailable')
+    expect(gatewayMocks.steerThreadTurn).not.toHaveBeenCalled()
+    expect(state.messages.value).toEqual([])
+    state.stopRealtimeSync()
+  })
+
   it('uses the thread configuration for the first send, separately from the running turn, catalog and local choices', async () => {
     const { emit } = installRealtimeWindow()
     setupRefreshMocks([{ projectName: 'project', threads: [thread('old', '/tmp/project')] }])

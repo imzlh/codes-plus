@@ -45,7 +45,7 @@
               :aria-label="[row.path, '+' + row.change.addedLineCount, '-' + row.change.removedLineCount].join(' · ')"
               @click="openLiveFile(row.change)"
             >
-              <span class="file-change-summary-name" :title="row.name">{{ row.name }}</span>
+              <span class="file-change-summary-name" :data-tooltip="row.path">{{ row.name }}</span>
               <span class="file-change-summary-totals">
                 <span data-tone="add">+{{ row.change.addedLineCount }}</span>
                 <span data-tone="remove">-{{ row.change.removedLineCount }}</span>
@@ -56,71 +56,35 @@
       </div>
     </Teleport>
   </template>
-  <article v-else-if="summary?.changes.length" class="file-change-summary-card">
-    <header class="file-change-summary-header">
-      <button class="file-change-summary-main" type="button" :aria-label="[t('View changes'), title, '+' + totals.added, '-' + totals.removed].join(' · ')" aria-haspopup="dialog" @click="openChanges">
-        <span class="file-change-summary-icon" aria-hidden="true">
-          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round">
-            <rect x="2.5" y="2" width="15" height="16" rx="2.75" />
-            <path d="M7.5 7.5h5M10 5v5M7.5 13.5h5" />
-          </svg>
-        </span>
-        <span class="file-change-summary-heading">
-          <strong>{{ title }}</strong>
-          <span class="file-change-summary-totals">
-            <span data-tone="add">+{{ totals.added }}</span>
-            <span data-tone="remove">-{{ totals.removed }}</span>
-          </span>
-          <span class="file-change-summary-hint" aria-hidden="true">{{ t('View changes') }} <IconCodexArrowTopRight /></span>
-        </span>
-      </button>
-      <span v-if="undone" role="status" class="file-change-undone">{{ t('Undone') }}</span>
-      <button
-        v-else-if="canUndo"
-        type="button"
-        class="file-change-undo"
-        :disabled="undoPending || turnRunning"
-        :data-tooltip="turnRunning ? t('Wait for the current turn to finish before undoing it.') : t('Undo')"
-        @click="undoChanges"
-      >
-        <span>{{ undoPending ? t('Undoing…') : t('Undo') }}</span>
-        <IconCodexUndo aria-hidden="true" />
-      </button>
-      <button type="button" class="file-change-view" aria-haspopup="dialog" @click="openChanges">
-        {{ t('View changes') }}
-      </button>
-    </header>
+  <div v-else-if="summary?.changes.length" class="file-change-summary-footer">
+    <button
+      type="button"
+      class="file-change-summary-row file-change-summary-row--completed"
+      :aria-label="[t('View changes'), title, '+' + totals.added, '-' + totals.removed].join(' · ')"
+      aria-haspopup="dialog"
+      @click="openChanges"
+    >
+      <span class="file-change-label" :data-tooltip="singlePath">{{ title }}</span>
+      <span class="file-change-summary-totals">
+        <span data-tone="add">+{{ totals.added }}</span>
+        <span data-tone="remove">-{{ totals.removed }}</span>
+      </span>
+      <span class="file-change-summary-hint" aria-hidden="true">{{ t('View changes') }} <IconCodexArrowTopRight /></span>
+    </button>
+    <span v-if="undone" role="status" class="file-change-undone">{{ t('Undone') }}</span>
+    <button
+      v-else-if="canUndo"
+      type="button"
+      class="file-change-undo"
+      :disabled="undoPending || turnRunning"
+      :data-tooltip="undoPending ? t('Undoing…') : turnRunning ? t('Wait for the current turn to finish before undoing it.') : t('Undo')"
+      @click="undoChanges"
+    >
+      <span>{{ undoPending ? t('Undoing…') : t('Undo') }}</span>
+      <IconCodexUndo aria-hidden="true" />
+    </button>
     <p v-if="undoError" class="file-change-undo-error" role="alert">{{ undoError }}</p>
-    <div v-if="summary.changes.length > 1" class="file-change-summary-list">
-      <button
-        v-for="row in visibleRows"
-        :key="fileChangeKey(row.change)"
-        type="button"
-        class="file-change-summary-file"
-        :data-tooltip="row.path"
-        aria-haspopup="dialog"
-        @click="emit('open-diff', summary, row.change)"
-      >
-        <span class="file-change-summary-path">
-          <span v-if="row.directory" class="file-change-summary-directory">{{ row.directory }}</span><span class="file-change-summary-name">{{ row.name }}</span>
-        </span>
-        <span class="file-change-summary-totals">
-          <span data-tone="add">+{{ row.change.addedLineCount }}</span>
-          <span data-tone="remove">-{{ row.change.removedLineCount }}</span>
-        </span>
-      </button>
-      <button
-        v-if="remaining > 0"
-        type="button"
-        class="file-change-summary-more"
-        :aria-expanded="expanded"
-        @click="expanded = !expanded"
-      >
-        {{ expanded ? t('Show fewer files') : remaining === 1 ? t('Show 1 more file') : t('Show {count} more files', { count: remaining }) }}
-        <IconCodexChevronRight aria-hidden="true" />
-      </button>
-    </div>
-  </article>
+  </div>
 </template>
 
 <script setup lang="ts">
@@ -128,7 +92,7 @@ import { autoUpdate, flip, offset, shift, useFloating } from '@floating-ui/vue'
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import type { UiFileChange } from '../../types/codex'
 import { useUiLanguage } from '../../composables/useUiLanguage'
-import { IconCodexArrowTopRight, IconCodexChevronRight, IconCodexUndo } from '../icons/codex'
+import { IconCodexArrowTopRight, IconCodexUndo } from '../icons/codex'
 import RollingNumber from './RollingNumber.vue'
 import { getBasename } from './threadFileLinks'
 import {
@@ -157,7 +121,6 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useUiLanguage()
-const expanded = ref(false)
 const liveTrigger = ref<HTMLButtonElement | null>(null)
 const liveMenu = ref<HTMLElement | null>(null)
 const liveMenuOpen = ref(false)
@@ -170,31 +133,23 @@ const { floatingStyles: liveMenuStyle } = useFloating(liveTrigger, liveMenu, {
   whileElementsMounted: autoUpdate,
   middleware: [offset(4), flip({ padding: 8 }), shift({ padding: 8 })],
 })
-const previewCount = 3
 const liveLabel = computed(() => fileChangeSummaryLabel(props.summary, t))
 const liveCounts = computed(() => fileChangeSummaryStatusParts(props.summary))
 const totals = computed(() => fileChangeSummaryTotals(props.summary))
 const changes = computed(() => props.summary?.changes ?? [])
-const remaining = computed(() => changes.value.length - previewCount)
 const canUndo = computed(() => props.summary?.source === 'metadata' && props.summary.turnId && !props.readOnly)
-const title = computed(() => {
-  const [first] = changes.value
-  if (changes.value.length === 1) return t('Edited {name}', { name: getBasename(first.movedToPath || first.path) })
-  return t('Edited {count} files', { count: changes.value.length })
-})
-const visibleRows = computed(() => {
-  const files = expanded.value ? changes.value : changes.value.slice(0, previewCount)
-  return files.map(change => {
-    const path = displayFileChangePath(change.movedToPath || change.path, props.cwd ?? '')
-    const name = getBasename(path)
-    return { change, path, name, directory: path.slice(0, -name.length) }
-  })
-})
+const singlePath = computed(() => changes.value.length === 1 ? changePath(changes.value[0]) : undefined)
+const title = computed(() => singlePath.value
+  ? t('Edited {name}', { name: getBasename(singlePath.value) })
+  : t('Edited {count} files', { count: changes.value.length }))
 const liveRows = computed(() => changes.value.map(change => {
-  const path = displayFileChangePath(change.movedToPath || change.path, props.cwd ?? '')
-  const name = getBasename(path)
-  return { change, path, name, directory: path.slice(0, -name.length) }
+  const path = changePath(change)
+  return { change, path, name: getBasename(path) }
 }))
+
+function changePath(change: UiFileChange): string {
+  return displayFileChangePath(change.movedToPath || change.path, props.cwd ?? '')
+}
 
 function cancelLiveMenuClose(): void {
   if (liveMenuCloseTimer.value !== null) {
@@ -302,87 +257,42 @@ onBeforeUnmount(() => {
 <style scoped>
 @reference "tailwindcss";
 
-.file-change-summary-card {
-  @apply w-full min-w-0 overflow-hidden border;
-  container-type: inline-size;
-  border-radius: var(--codex-radius-lg);
-  border-color: var(--codex-file-summary-border);
-  color: var(--codex-text);
-  background: color-mix(in srgb, var(--codex-surface) 40%, var(--codex-subtle-surface));
-  font-size: var(--codex-chat-font-size);
-  line-height: 1.5;
+.file-change-summary-footer {
+  @apply grid min-w-0 max-w-full items-center gap-x-2 gap-y-1;
+  grid-template-columns: minmax(0, max-content) auto;
 }
-
-.file-change-summary-header { @apply flex min-w-0 items-center gap-2 p-3; }
-.file-change-summary-main { @apply flex min-w-0 flex-1 items-center gap-2.5 text-left; }
-.file-change-summary-icon {
-  @apply flex size-10 shrink-0 items-center justify-center;
-  border-radius: var(--codex-radius-lg);
-  background-color: var(--codex-surface-under);
-  color: var(--codex-muted-text);
-}
-.file-change-summary-icon svg { @apply size-5; }
-.file-change-summary-heading { @apply flex min-w-0 flex-col gap-1; }
-.file-change-summary-heading strong { @apply truncate font-medium; }
-.file-change-summary-heading .file-change-summary-totals,
-.file-change-summary-hint {
-  @apply h-4;
-  font-size: calc(var(--codex-chat-font-size) - 1px);
-}
-.file-change-summary-hint { @apply hidden items-center gap-1 whitespace-nowrap; color: var(--codex-muted-text); }
+.file-change-summary-hint { @apply hidden items-center gap-1 whitespace-nowrap; font-size: calc(var(--codex-chat-font-size) - 1px); color: var(--codex-muted-text); }
 .file-change-summary-hint svg { @apply size-4; }
-.file-change-summary-header:focus-within .file-change-summary-totals { display: none; }
-.file-change-summary-header:focus-within .file-change-summary-hint { display: inline-flex; }
 .file-change-summary-totals { @apply inline-flex shrink-0 items-center gap-1 leading-none tracking-tight tabular-nums; }
 [data-tone='add'] { color: var(--codex-change-added); }
 [data-tone='remove'] { color: var(--codex-change-removed); }
 
-.file-change-summary-card button { @apply cursor-pointer disabled:cursor-default disabled:opacity-50; }
 .file-change-undo,
-.file-change-view,
 .file-change-undone {
   @apply flex min-h-7 shrink-0 items-center justify-center gap-1 whitespace-nowrap px-2;
   border-radius: var(--codex-radius-lg);
   font-size: calc(var(--codex-ui-font-size) - 1px);
 }
 .file-change-undo svg { @apply size-3.5; }
+.file-change-undo { @apply cursor-pointer disabled:cursor-default disabled:opacity-50; }
 .file-change-undone { color: var(--codex-muted-text); }
-.file-change-view {
-  @apply border;
-  border-color: var(--codex-file-summary-border);
-  background: var(--codex-muted-surface);
-}
-.file-change-summary-list { @apply flex min-w-0 flex-col border-t; border-color: var(--codex-file-row-border); }
-.file-change-summary-file,
-.file-change-summary-more {
-  @apply flex min-h-9 w-full min-w-0 items-center gap-2 px-3 text-left;
-}
-.file-change-summary-file {
-  @apply justify-between;
-  background: color-mix(in srgb, var(--codex-surface) 60%, transparent);
-}
-.file-change-summary-path { @apply flex min-w-0; }
-.file-change-summary-directory { @apply truncate; color: var(--codex-muted-text); }
-.file-change-summary-name { @apply max-w-full shrink-0 truncate; }
-.file-change-summary-more svg { @apply size-3.5; }
-.file-change-summary-more[aria-expanded='true'] svg { transform: rotate(180deg); }
 .file-change-undo-error {
-  @apply m-0 border-t px-3 py-2;
+  @apply col-span-full m-0 min-w-0 text-xs;
   overflow-wrap: anywhere;
-  border-color: var(--codex-file-row-border);
   color: var(--codex-change-removed);
 }
 .file-change-summary-row {
-  @apply inline-flex min-w-0 max-w-full shrink-0 cursor-pointer items-center gap-1 self-start border-0 bg-transparent p-0 text-left;
+  @apply min-h-7 min-w-0 max-w-full cursor-pointer items-center gap-1 self-start border-0 bg-transparent p-0 text-left;
   color: var(--codex-muted-text);
   font-size: var(--codex-chat-font-size);
   line-height: calc(var(--codex-chat-font-size) + 8px);
 }
 .file-change-summary-row.is-live {
+  @apply inline-flex;
   border-radius: var(--codex-radius-sm);
-  min-height: 28px;
   padding-inline: 4px;
 }
+.file-change-summary-name,
 .file-change-label { @apply min-w-0 truncate; }
 .file-change-count {
   @apply inline-flex shrink-0 items-baseline gap-1 leading-none tracking-tight tabular-nums;
@@ -410,27 +320,21 @@ onBeforeUnmount(() => {
 }
 .file-change-live-file > button:hover,
 .file-change-live-file > button:focus-visible { background: var(--codex-control-hover); outline: none; }
-.file-change-summary-card button:focus-visible,
+.file-change-undo:focus-visible,
 .file-change-summary-row:focus-visible { outline: 2px solid var(--codex-focus-ring); outline-offset: -2px; }
 
+.file-change-summary-row--completed {
+  @apply grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+}
+.file-change-summary-row--completed .file-change-label { @apply font-medium; }
+
 @media (hover: hover) {
-  .file-change-summary-header:hover .file-change-summary-totals { display: none; }
-  .file-change-summary-header:hover .file-change-summary-hint { display: inline-flex; }
-  .file-change-summary-header:hover { background: color-mix(in srgb, var(--codex-control-hover) 30%, transparent); }
-  .file-change-summary-file:hover,
-  .file-change-summary-more:hover,
-  .file-change-view:hover,
+  .file-change-summary-row--completed .file-change-summary-totals,
+  .file-change-summary-hint { grid-area: 1 / 2; }
+  .file-change-summary-hint { @apply invisible inline-flex; }
+  .file-change-summary-row--completed:is(:hover, :focus-visible) .file-change-summary-totals { visibility: hidden; }
+  .file-change-summary-row--completed:is(:hover, :focus-visible) .file-change-summary-hint { visibility: visible; }
   .file-change-undo:hover:not(:disabled) { background: var(--codex-control-hover); }
-}
-@container (max-width: 360px) {
-  .file-change-summary-header { @apply gap-1 p-2; }
-  .file-change-summary-icon { @apply hidden; }
-  .file-change-view,
-  .file-change-undo,
-  .file-change-undone { @apply px-1.5; }
-}
-@container (max-width: 245px) {
-  .file-change-summary-header { @apply flex-wrap; }
-  .file-change-summary-main { @apply basis-full; }
 }
 </style>

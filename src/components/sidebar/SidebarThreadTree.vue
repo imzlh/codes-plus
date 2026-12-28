@@ -60,7 +60,7 @@
             :thread="thread"
             :active="thread.id === selectedThreadId"
             :pinned="isPinned(thread.id)"
-            :menu-open="isThreadMenuOpen(thread.id)"
+            :menu-target="threadMenu?.threadId === thread.id ? threadMenu.anchor.target : undefined"
             :project-name="projectDisplayNameById[thread.projectName]"
             :get-thread-reply="getThreadReply"
             :read-preview="readPreview"
@@ -91,7 +91,7 @@
           :thread="thread"
           :active="thread.id === selectedThreadId"
           :pinned="isPinned(thread.id)"
-          :menu-open="isThreadMenuOpen(thread.id)"
+          :menu-target="threadMenu?.threadId === thread.id ? threadMenu.anchor.target : undefined"
           :project-name="projectDisplayNameById[thread.projectName]"
           :get-thread-reply="getThreadReply"
           :read-preview="readPreview"
@@ -144,7 +144,8 @@
             <div
               class="project-row"
               :data-menu-open="isProjectMenuOpen(group.projectName)"
-              @contextmenu.prevent="openProjectContextMenu($event, group.projectName)"
+              @contextmenu="openProjectContextMenu($event, group.projectName)"
+              @keydown="openProjectContextMenu($event, group.projectName)"
             >
               <button
                 type="button"
@@ -195,7 +196,7 @@
                 :thread="thread"
                 :active="thread.id === selectedThreadId"
                 :pinned="isPinned(thread.id)"
-                :menu-open="isThreadMenuOpen(thread.id)"
+                :menu-target="threadMenu?.threadId === thread.id ? threadMenu.anchor.target : undefined"
                 project
                 :project-name="projectDisplayNameById[thread.projectName]"
                 :get-thread-reply="getThreadReply"
@@ -312,7 +313,7 @@
           :thread="thread"
           :active="thread.id === selectedThreadId"
           :pinned="isPinned(thread.id)"
-          :menu-open="isThreadMenuOpen(thread.id)"
+          :menu-target="threadMenu?.threadId === thread.id ? threadMenu.anchor.target : undefined"
           :project-name="projectDisplayNameById[thread.projectName]"
           :get-thread-reply="getThreadReply"
           :read-preview="readPreview"
@@ -345,17 +346,15 @@
       </button>
     </div>
 
-    <OverlayTransition kind="menu">
-      <SidebarProjectMenu
-        v-if="projectMenu"
-        :key="projectMenu.projectName"
-        :trigger="projectMenu.trigger"
-        :point="projectMenu.point"
-        :pinned="projectPinRanks.has(projectMenu.projectName)"
-        @select="onProjectMenuSelect"
-        @close="closeProjectMenu"
-      />
-    </OverlayTransition>
+    <SidebarProjectMenu
+      v-if="projectMenu"
+      :key="projectMenu.projectName"
+      :anchor="projectMenu.anchor"
+      :pinned="projectPinRanks.has(projectMenu.projectName)"
+      :archive-disabled="isThreadListFullyLoaded && !projectHasChats"
+      @select="onProjectMenuSelect"
+      @close="closeProjectMenu"
+    />
     <SidebarProjectActions
       ref="projectActions"
       :groups="sidebarGroups.actionGroups"
@@ -375,44 +374,15 @@
       @delete-project="emit('delete-project', $event)"
     />
 
-    <OverlayTransition kind="menu">
-      <div
-        v-if="openThreadMenuThread"
-        ref="openThreadMenuPanelRef"
-        class="thread-menu-panel thread-menu-panel-fixed"
-        :style="openThreadMenuStyle"
-        @keydown.esc.stop.prevent="dismissThreadMenu"
-        @click.stop
-      >
-        <button class="thread-menu-item" type="button" @click="onCopyThreadPath(openThreadMenuThread.id)">
-          {{ t('Copy thread path') }}
-        </button>
-        <button class="thread-menu-item" type="button" @click="onCopyThreadId(openThreadMenuThread.id)">
-          {{ t('Copy ID') }}
-        </button>
-        <button class="thread-menu-item" type="button" @click="onExportThread(openThreadMenuThread.id)">
-          {{ t('Export chat') }}
-        </button>
-        <button class="thread-menu-item" type="button" @click="onForkThread(openThreadMenuThread.id)">
-          {{ t('Create chat fork') }}
-        </button>
-        <button class="thread-menu-item" type="button" @click="onTogglePinFromMenu(openThreadMenuThread.id)">
-          {{ isPinned(openThreadMenuThread.id) ? t('Unpin thread') : t('Pin thread') }}
-        </button>
-        <button class="thread-menu-item" type="button" @click="openThreadActionDialog('rename', openThreadMenuThread.id, openThreadMenuThread.title)">
-          {{ t('Rename thread') }}
-        </button>
-        <button class="thread-menu-item" type="button" @click="onManageThreadAutomations(openThreadMenuThread.id)">
-          {{ t('Manage automations') }}
-        </button>
-        <button class="thread-menu-item" type="button" @click="openArchiveThreadDialog(openThreadMenuThread.id, openThreadMenuThread.title)">
-          {{ t('Archive thread') }}
-        </button>
-        <button class="thread-menu-item thread-menu-item-danger" type="button" @click="openThreadActionDialog('delete', openThreadMenuThread.id, openThreadMenuThread.title)">
-          {{ t('Delete thread') }}
-        </button>
-      </div>
-    </OverlayTransition>
+    <ContextActionMenu
+      v-if="threadMenu && menuThread"
+      :key="threadMenu.threadId"
+      :anchor="threadMenu.anchor"
+      :items="threadMenuItems"
+      :aria-label="t('Thread actions')"
+      @select="onThreadMenuSelect"
+      @close="closeThreadMenu"
+    />
 
     <OverlayTransition kind="dialog">
       <dialog
@@ -433,7 +403,13 @@
             <button class="rename-thread-button" type="button" :disabled="threadDialog.busy" @click="closeThreadDialog">{{ t('Close') }}</button>
           </div>
           <ul v-if="threadDialog.threads.length" class="archived-thread-list">
-            <li v-for="(thread, index) in threadDialog.threads" :key="thread.id" class="archived-thread-row">
+            <li
+              v-for="(thread, index) in threadDialog.threads"
+              :key="thread.id"
+              class="archived-thread-row"
+              @contextmenu="openArchivedThreadMenu($event, thread)"
+              @keydown="openArchivedThreadMenu($event, thread)"
+            >
               <span class="archived-thread-name" :data-tooltip="thread.title">{{ thread.title }}</span>
               <button
                 class="rename-thread-button rename-thread-button-primary"
@@ -494,15 +470,26 @@ import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue
 import type { ComponentPublicInstance } from 'vue'
 import { autoUpdate, flip, offset, shift, size, useFloating } from '@floating-ui/vue'
 import { loadBoolPref, saveBoolPref } from '../../app/preferences'
-import { IconFolder, IconFolderOpen, IconPinFilled } from '@tabler/icons-vue'
+import { IconFolder, IconFolderOpen, IconPin, IconPinFilled } from '@tabler/icons-vue'
+import ContextActionMenu from '../common/ContextActionMenu.vue'
+import type { ContextMenuAnchor, ContextMenuItem } from '../common/contextActionMenu'
 import SidebarNavIcon from './SidebarNavIcon.vue'
 import { getArchivedThreadGroupsPage, unarchiveThread } from '../../api/codexGateway'
 import type { UiProjectGroup, UiThread } from '../../types/codex'
 import { createThreadPreviewReader } from '../../api/threadPreview'
 import {
+  IconCodexArchive,
+  IconCodexBranch,
   IconCodexCheckMd,
+  IconCodexClock,
+  IconCodexCopy,
+  IconCodexDownload,
+  IconCodexFolder,
+  IconCodexPencil,
   IconCodexPlus,
   IconCodexThreeDots,
+  IconCodexTrash,
+  IconCodexUndo,
 } from '../icons/codex'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import OverlayTransition from '../ui/OverlayTransition.vue'
@@ -511,6 +498,7 @@ import { isImeComposingKeydown, shouldHandleEnterKeydown } from '../../utils/key
 import SidebarMenuRow from './SidebarMenuRow.vue'
 import SidebarProjectActions from './SidebarProjectActions.vue'
 import SidebarProjectMenu, { type ProjectMenuAction } from './SidebarProjectMenu.vue'
+import { sidebarMenuAnchor } from './sidebarContextMenu'
 import SidebarThreadRow from './SidebarThreadRow.vue'
 import type { usePinnedThreads } from './pinnedThreadUtils'
 import { activitySections } from './sidebarActivity'
@@ -594,11 +582,6 @@ type DragPointerSample = {
   clientY: number
 }
 
-type ContextMenuPoint = {
-  x: number
-  y: number
-}
-
 const DRAG_START_THRESHOLD_PX = 4
 const PROJECT_GROUP_EXPANDED_GAP_PX = 6
 const SECTION_EXPANSION_STORAGE_KEY = 'codex-web-local.sidebar-section-expansion.v1'
@@ -618,11 +601,9 @@ const showProjectsInRecents = ref(loadBooleanStorage(INCLUDE_PROJECTS_STORAGE_KE
 const pinnedThreadIds = computed(() => props.pinnedThreads.ids.value)
 const pinnedProjects = ref(loadPinnedProjects())
 const projectPinRanks = computed(() => new Map(pinnedProjects.value.map((name, index) => [name, index])))
-const projectMenu = shallowRef<{ projectName: string; trigger: HTMLElement; point?: ContextMenuPoint } | null>(null)
+const projectMenu = shallowRef<{ projectName: string; anchor: ContextMenuAnchor } | null>(null)
 const projectActions = ref<InstanceType<typeof SidebarProjectActions> | null>(null)
-const openThreadMenuId = ref('')
-const openThreadMenuStyle = ref<Record<string, string>>({})
-const openThreadMenuPoint = ref<ContextMenuPoint | null>(null)
+const threadMenu = shallowRef<{ threadId: string; anchor: ContextMenuAnchor; archived: boolean } | null>(null)
 const threadActionLabels = {
   rename: { heading: 'Rename thread', description: 'Make it short and recognizable.', confirm: 'Save' },
   archive: {
@@ -671,8 +652,6 @@ const { floatingStyles: organizeMenuStyle } = useFloating(organizeTriggerRef, or
 })
 const sortOptions = [{ value: 'updated', label: 'Updated' }, { value: 'created', label: 'Created date' }] as const
 const viewOptions = [{ value: 'project', label: 'By project' }, { value: 'chronological', label: 'Chronological list' }] as const
-const openThreadMenuPanelRef = ref<HTMLElement | null>(null)
-let threadMenuTrigger: HTMLElement | null = null
 const isOrganizeMenuOpen = ref(false)
 const THREAD_VIEW_MODE_STORAGE_KEY = 'codex-web-local.thread-view-mode.v1'
 const threadViewMode = ref<'project' | 'chronological'>(loadThreadViewMode())
@@ -871,19 +850,44 @@ watch([pinnedThreadIds, () => props.isLoading], ([ids, loading]) => {
   }
 }, { immediate: true })
 
-const threadProjectNameById = computed(() => {
-  const map = new Map<string, string>()
-  for (const group of props.groups) {
-    for (const thread of group.threads) {
-      map.set(thread.id, group.projectName)
-    }
-  }
-  return map
+const projectHasChats = computed(() => sidebarGroups.value.actionGroups
+  .find(group => group.projectName === projectMenu.value?.projectName)?.threads.some(thread => !thread.parentThreadId))
+
+const menuThread = computed(() => {
+  const menu = threadMenu.value
+  if (!menu) return null
+  if (!menu.archived) return threadById.value.get(menu.threadId)
+  const dialog = threadDialog.value
+  return dialog?.action === 'archived' ? dialog.threads.find(thread => thread.id === menu.threadId) : null
 })
 
-const openThreadMenuThread = computed(() => {
-  const threadId = openThreadMenuId.value
-  return threadId ? threadById.value.get(threadId) ?? null : null
+watch(menuThread, thread => {
+  if (!thread) closeThreadMenu()
+})
+
+const threadMenuItems = computed<ContextMenuItem[]>(() => {
+  const thread = menuThread.value
+  if (!thread) return []
+  const copy = [
+    { id: 'copy-path', label: t('Copy thread path'), icon: IconCodexFolder, disabled: !thread.path?.trim(), dividerBefore: true },
+    { id: 'copy-id', label: t('Copy ID'), icon: IconCodexCopy },
+  ]
+  if (threadMenu.value?.archived) {
+    const dialog = threadDialog.value
+    const disabled = dialog?.action !== 'archived' || dialog.busy || dialog.loading
+    return [{ id: 'restore', label: t('Restore'), icon: IconCodexUndo, disabled }, ...copy]
+  }
+  const pinned = isPinned(thread.id)
+  return [
+    { id: 'rename', label: t('Rename thread'), icon: IconCodexPencil, shortcut: 'R' },
+    { id: 'pin', label: t(pinned ? 'Unpin thread' : 'Pin thread'), icon: pinned ? IconPinFilled : IconPin, shortcut: 'P' },
+    { id: 'automations', label: t('Manage automations'), icon: IconCodexClock, dividerBefore: true },
+    ...thread.parentThreadId ? [] : [{ id: 'fork', label: t('Create chat fork'), icon: IconCodexBranch }],
+    { id: 'export', label: t('Export chat'), icon: IconCodexDownload },
+    ...copy,
+    { id: 'archive', label: t('Archive thread'), icon: IconCodexArchive, shortcut: 'A', dividerBefore: true },
+    { id: 'delete', label: t('Delete thread'), icon: IconCodexTrash, danger: true },
+  ]
 })
 
 const visiblePinnedThreads = computed(() =>
@@ -1009,22 +1013,6 @@ function onTogglePinFromMenu(threadId: string): void {
   closeThreadMenu()
 }
 
-function onExportThread(threadId: string): void {
-  emit('export-thread', threadId)
-  closeThreadMenu()
-}
-
-function onForkThread(threadId: string): void {
-  emit('fork-thread', threadId)
-  closeThreadMenu()
-}
-
-function onManageThreadAutomations(threadId: string): void {
-  const thread = threadById.value.get(threadId)
-  emit('manage-thread-automations', { threadId, cwd: thread?.cwd?.trim() ?? '' })
-  closeThreadMenu()
-}
-
 function getNewThreadButtonAriaLabel(projectName: string): string {
   return `${t('Start new thread')} ${getProjectDisplayName(projectName)}`
 }
@@ -1046,47 +1034,53 @@ async function copyTextToClipboard(text: string): Promise<void> {
   }
 }
 
-async function onCopyThreadPath(threadId: string): Promise<void> {
-  const path = threadById.value.get(threadId)?.path?.trim() ?? ''
-  closeThreadMenu()
-  await copyTextToClipboard(path)
-}
-
-async function onCopyThreadId(threadId: string): Promise<void> {
-  closeThreadMenu()
-  await copyTextToClipboard(threadId)
-}
-
-function isThreadMenuOpen(threadId: string): boolean {
-  return openThreadMenuId.value === threadId
-}
-
 function closeThreadMenu(): void {
-  threadMenuTrigger = null
-  openThreadMenuId.value = ''
-  openThreadMenuStyle.value = {}
-  openThreadMenuPoint.value = null
+  threadMenu.value = null
 }
 
-function dismissThreadMenu(): void {
-  threadMenuTrigger?.focus({ preventScroll: true })
-  closeThreadMenu()
-}
-
-function onThreadRowContextMenu(event: MouseEvent, threadId: string): void {
-  event.preventDefault()
+function onThreadRowContextMenu(anchor: ContextMenuAnchor | null, threadId: string): void {
+  if (!anchor) return closeThreadMenu()
   closeProjectMenu()
   isOrganizeMenuOpen.value = false
-  openThreadMenuId.value = threadId
-  threadMenuTrigger = event.target instanceof Element ? event.target.closest('button') : null
-  const anchor = threadMenuTrigger?.getBoundingClientRect()
-  openThreadMenuPoint.value = anchor && event.clientX === 0 && event.clientY === 0
-    ? { x: anchor.left, y: anchor.bottom }
-    : { x: event.clientX, y: event.clientY }
-  nextTick(() => {
-    updateOpenThreadMenuPlacement()
-    openThreadMenuPanelRef.value?.querySelector('button')?.focus({ preventScroll: true })
-  })
+  threadMenu.value = { threadId, anchor, archived: false }
+}
+
+function openArchivedThreadMenu(event: MouseEvent | KeyboardEvent, thread: UiThread): void {
+  const anchor = sidebarMenuAnchor(event)
+  if (anchor) threadMenu.value = { threadId: thread.id, anchor, archived: true }
+}
+
+function onThreadMenuSelect(action: string): void {
+  const thread = menuThread.value
+  if (!thread) return
+  if (action === 'copy-id') return void copyTextToClipboard(thread.id)
+  if (action === 'copy-path') return void copyTextToClipboard(thread.path)
+  if (threadMenu.value?.archived) {
+    const dialog = threadDialog.value
+    if (action === 'restore' && dialog?.action === 'archived') {
+      void restoreArchivedThread(thread, dialog.threads.indexOf(thread))
+    }
+    return
+  }
+  switch (action) {
+    case 'rename':
+    case 'archive':
+    case 'delete':
+      openThreadActionDialog(action, thread.id, thread.title)
+      break
+    case 'pin':
+      onTogglePinFromMenu(thread.id)
+      break
+    case 'automations':
+      emit('manage-thread-automations', { threadId: thread.id, cwd: thread.cwd?.trim() ?? '' })
+      break
+    case 'fork':
+      if (!thread.parentThreadId) emit('fork-thread', thread.id)
+      break
+    case 'export':
+      emit('export-thread', thread.id)
+      break
+  }
 }
 
 defineExpose({ openThreadActionDialog, openArchivedThreadsDialog })
@@ -1094,7 +1088,8 @@ defineExpose({ openThreadActionDialog, openArchivedThreadsDialog })
 function showThreadDialog(dialog: ThreadDialog): void {
   const active = document.activeElement
   const navTrigger = active?.closest('.sidebar-primary-nav')?.querySelector<HTMLElement>('[aria-expanded="true"]')
-  dialogTrigger = threadMenuTrigger ?? (isOrganizeMenuOpen.value ? organizeTriggerRef.value : navTrigger)
+  dialogTrigger = threadMenu.value?.anchor.target.closest<HTMLElement>('.thread-row')?.querySelector<HTMLElement>('.thread-main-button')
+    ?? (isOrganizeMenuOpen.value ? organizeTriggerRef.value : navTrigger)
     ?? (active instanceof HTMLElement ? active : null)
   closeProjectMenu()
   closeThreadMenu()
@@ -1117,6 +1112,7 @@ function openArchiveThreadDialog(threadId: string, title: string): void {
 
 function closeThreadDialog(): void {
   if (threadDialog.value?.busy) return
+  closeThreadMenu()
   const trigger = dialogTrigger
   dialogTrigger = null
   dialogRef.value?.close()
@@ -1287,20 +1283,16 @@ function setChatSortMode(mode: ThreadSortMode): void {
   emit('set-thread-sort-mode', mode)
 }
 
-function openProjectContextMenu(event: MouseEvent, projectName: string): void {
+function openProjectContextMenu(event: MouseEvent | KeyboardEvent, projectName: string): void {
+  const anchor = sidebarMenuAnchor(event)
+  if (!anchor) return
   if (event.type === 'click' && isProjectMenuOpen(projectName)) {
     closeProjectMenu()
     return
   }
-  const trigger = (event.target instanceof Element && event.target.closest('button'))
-    || (event.currentTarget instanceof HTMLElement && event.currentTarget.querySelector('button'))
-  if (!trigger) return
   closeThreadMenu()
   isOrganizeMenuOpen.value = false
-  const point = event.type === 'contextmenu' && (event.clientX || event.clientY)
-    ? { x: event.clientX, y: event.clientY }
-    : undefined
-  projectMenu.value = { projectName, trigger, point }
+  projectMenu.value = { projectName, anchor }
 }
 
 function onProjectMenuSelect(action: ProjectMenuAction): void {
@@ -1310,7 +1302,7 @@ function onProjectMenuSelect(action: ProjectMenuAction): void {
   // The three-dot control is hover-only on pointer devices and is hidden as
   // soon as the menu closes. Restore focus to the always-visible project row
   // instead, so closing a dialog never leaves focus on document.body.
-  const trigger = menu.trigger.closest('.project-row')?.querySelector<HTMLElement>('.project-main-button') ?? menu.trigger
+  const trigger = menu.anchor.target.closest('.project-row')?.querySelector<HTMLElement>('.project-main-button') ?? menu.anchor.target
   closeProjectMenu()
   switch (action) {
     case 'pin':
@@ -1386,105 +1378,8 @@ function clamp(value: number, minValue: number, maxValue: number): number {
   return Math.min(Math.max(value, minValue), maxValue)
 }
 
-function buildMenuPointStyle(
-  point: ContextMenuPoint | null,
-  panelElement: HTMLElement | null,
-  fallbackSize: { width: number; height: number },
-): Record<string, string> {
-  if (!point) return {}
-  const panelRect = panelElement?.getBoundingClientRect()
-  const panelHeight = panelRect?.height || panelElement?.offsetHeight || fallbackSize.height
-  const panelWidth = panelRect?.width || panelElement?.offsetWidth || fallbackSize.width
-  const viewportGap = 8
-  const maxLeft = Math.max(viewportGap, window.innerWidth - panelWidth - viewportGap)
-  const maxTop = Math.max(viewportGap, window.innerHeight - panelHeight - viewportGap)
-  const left = clamp(point.x, viewportGap, maxLeft)
-  const top = clamp(point.y, viewportGap, maxTop)
-
-  return {
-    left: `${Math.round(left)}px`,
-    top: `${Math.round(top)}px`,
-  }
-}
-
-function updateOpenThreadMenuPlacement(): void {
-  openThreadMenuStyle.value = buildMenuPointStyle(openThreadMenuPoint.value, openThreadMenuPanelRef.value, {
-    width: 160,
-    height: 224,
-  })
-}
-
-function onThreadMenuViewportChange(): void {
-  if (openThreadMenuId.value) updateOpenThreadMenuPlacement()
-}
-
-function bindThreadMenuPositionListeners(): void {
-  window.addEventListener('resize', onThreadMenuViewportChange)
-  document.addEventListener('scroll', onThreadMenuViewportChange, true)
-}
-
-function unbindThreadMenuPositionListeners(): void {
-  window.removeEventListener('resize', onThreadMenuViewportChange)
-  document.removeEventListener('scroll', onThreadMenuViewportChange, true)
-}
-
-function isEventInsideOpenThreadMenu(event: Event): boolean {
-  if (!openThreadMenuId.value) return false
-  const panelElement = openThreadMenuPanelRef.value
-  if (!panelElement) return false
-  const eventPath = typeof event.composedPath === 'function' ? event.composedPath() : []
-  if (eventPath.includes(panelElement)) return true
-
-  const target = event.target
-  return target instanceof Node ? panelElement.contains(target) : false
-}
-
-function onProjectMenuPointerDown(event: PointerEvent): void {
-  if (isOrganizeMenuOpen.value) {
-    const organizeElement = organizeMenuWrapRef.value
-    const eventPath = typeof event.composedPath === 'function' ? event.composedPath() : []
-    const isInsideOrganizeMenu =
-      !!organizeElement &&
-      (eventPath.includes(organizeElement) || (event.target instanceof Node && organizeElement.contains(event.target)))
-
-    if (!isInsideOrganizeMenu) {
-      isOrganizeMenuOpen.value = false
-    }
-  }
-
-  if (openThreadMenuId.value && !isEventInsideOpenThreadMenu(event)) {
-    closeThreadMenu()
-  }
-}
-
-function onProjectMenuFocusIn(event: FocusEvent): void {
-  if (isOrganizeMenuOpen.value && event.target instanceof Node && !organizeMenuWrapRef.value?.contains(event.target)) {
-    isOrganizeMenuOpen.value = false
-  }
-  if (openThreadMenuId.value && !isEventInsideOpenThreadMenu(event)) {
-    closeThreadMenu()
-  }
-}
-
-function onWindowBlurForProjectMenu(): void {
-  if (isOrganizeMenuOpen.value) {
-    isOrganizeMenuOpen.value = false
-  }
-  if (openThreadMenuId.value) {
-    closeThreadMenu()
-  }
-}
-
-function bindProjectMenuDismissListeners(): void {
-  window.addEventListener('pointerdown', onProjectMenuPointerDown, { capture: true })
-  window.addEventListener('focusin', onProjectMenuFocusIn, { capture: true })
-  window.addEventListener('blur', onWindowBlurForProjectMenu)
-}
-
-function unbindProjectMenuDismissListeners(): void {
-  window.removeEventListener('pointerdown', onProjectMenuPointerDown, { capture: true })
-  window.removeEventListener('focusin', onProjectMenuFocusIn, { capture: true })
-  window.removeEventListener('blur', onWindowBlurForProjectMenu)
+function dismissOutsideOrganizeMenu(event: Event): void {
+  if (!(event.target instanceof Node) || !organizeMenuWrapRef.value?.contains(event.target)) isOrganizeMenuOpen.value = false
 }
 
 function updateMeasuredProjectHeight(projectName: string, element: HTMLElement): void {
@@ -1722,11 +1617,6 @@ function isDraggingProject(projectName: string): boolean {
 function projectGroupStyle(projectName: string): Record<string, string> | undefined {
   const drag = activeProjectDrag.value
   const targetTop = layoutTopByProject.value[projectName] ?? 0
-  const openThreadMenuProjectName = openThreadMenuId.value
-    ? (threadProjectNameById.value.get(openThreadMenuId.value) ?? '')
-    : ''
-  const shouldElevateForMenu =
-    isProjectMenuOpen(projectName) || openThreadMenuProjectName === projectName
 
   if (!drag || drag.projectName !== projectName) {
     return {
@@ -1734,7 +1624,7 @@ function projectGroupStyle(projectName: string): Record<string, string> | undefi
       top: '0',
       left: '0',
       right: '0',
-      zIndex: shouldElevateForMenu ? '40' : '1',
+      zIndex: '1',
       transform: `translate3d(0, ${targetTop}px, 0)`,
     }
   }
@@ -1793,25 +1683,14 @@ watch(
   },
 )
 
-const hasOpenDismissableMenu = computed(() => isOrganizeMenuOpen.value || openThreadMenuId.value !== '')
-const hasOpenPositionedMenu = computed(() => openThreadMenuId.value !== '')
-
-watch(hasOpenDismissableMenu, (isOpen) => {
-  if (isOpen) {
-    bindProjectMenuDismissListeners()
-    return
-  }
-
-  unbindProjectMenuDismissListeners()
-})
-
-watch(hasOpenPositionedMenu, (isOpen) => {
-  if (!isOpen) {
-    unbindThreadMenuPositionListeners()
-    return
-  }
-
-  bindThreadMenuPositionListeners()
+watch(isOrganizeMenuOpen, (isOpen, _, onCleanup) => {
+  if (!isOpen) return
+  const listeners = new AbortController()
+  const options = { capture: true, signal: listeners.signal }
+  window.addEventListener('pointerdown', dismissOutsideOrganizeMenu, options)
+  window.addEventListener('focusin', dismissOutsideOrganizeMenu, options)
+  window.addEventListener('blur', dismissOutsideOrganizeMenu, { signal: listeners.signal })
+  onCleanup(() => listeners.abort())
 })
 
 onBeforeUnmount(() => {
@@ -1819,8 +1698,6 @@ onBeforeUnmount(() => {
     projectGroupResizeObserver?.unobserve(element)
   }
   projectGroupElementByName.clear()
-  unbindThreadMenuPositionListeners()
-  unbindProjectMenuDismissListeners()
   resetProjectDragState()
 })
 </script>
@@ -2104,22 +1981,6 @@ onBeforeUnmount(() => {
 
 .thread-list {
   @apply list-none m-0 p-0 flex flex-col;
-}
-
-.thread-menu-panel {
-  @apply absolute right-0 top-full mt-1 z-20 min-w-36 rounded-md border border-zinc-200 bg-white p-1 shadow-md flex flex-col gap-0.5;
-}
-
-.thread-menu-panel-fixed {
-  @apply fixed top-0 right-auto bottom-auto left-0 mt-0 z-50;
-}
-
-.thread-menu-item {
-  @apply rounded px-2 py-1 text-left text-sm text-zinc-700 hover:bg-zinc-100;
-}
-
-.thread-menu-item-danger {
-  @apply text-zinc-700 hover:bg-rose-50;
 }
 
 .thread-icon {

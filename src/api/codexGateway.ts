@@ -1772,7 +1772,7 @@ function fileNameFromPath(pathValue: string): string {
 async function resolveCollaborationModeSettings(
   mode: CollaborationModeKind,
   model?: string,
-  effort?: ReasoningEffort,
+  effort?: ReasoningEffort | '',
 ): Promise<ResolvedCollaborationModeSettings> {
   const explicitModel = model?.trim() ?? ''
   if (explicitModel) {
@@ -1817,7 +1817,7 @@ async function resolveCollaborationModeSettings(
 
 async function threadRunSettings(
   model?: string,
-  effort?: ReasoningEffort,
+  effort?: ReasoningEffort | '',
   collaborationMode?: CollaborationModeKind,
   overrides?: ThreadPermissionOverrides & { serviceTier?: ComposerServiceTier },
 ): Promise<Record<string, unknown>> {
@@ -1826,7 +1826,8 @@ async function threadRunSettings(
   const normalizedModel = model?.trim() ?? ''
   if (normalizedModel) params.model = normalizedModel
   const normalizedEffort = normalizeReasoningEffort(effort)
-  if (normalizedEffort) params.effort = normalizedEffort
+  if (effort === '') params.effort = null
+  else if (normalizedEffort) params.effort = normalizedEffort
   if (collaborationMode) {
     const settings = await resolveCollaborationModeSettings(collaborationMode, normalizedModel, effort)
     params.collaborationMode = {
@@ -1839,6 +1840,59 @@ async function threadRunSettings(
     }
   }
   return params
+}
+
+export type ThreadRunSettings = {
+  modelId: string
+  reasoningEffort?: ReasoningEffort | ''
+  serviceTier?: ComposerServiceTier
+  collaborationMode?: CollaborationModeKind
+}
+
+export type TurnRunSettings = {
+  modelId: string
+  reasoningEffort?: ReasoningEffort | ''
+  serviceTier?: ComposerServiceTier
+}
+
+async function buildRunSettingsParams(settings: ThreadRunSettings | TurnRunSettings): Promise<Record<string, unknown>> {
+  const serviceTier = settings.serviceTier
+  const overrides = serviceTier === undefined ? undefined : { serviceTier }
+  const collaborationMode = 'collaborationMode' in settings ? settings.collaborationMode : undefined
+  return threadRunSettings(settings.modelId, settings.reasoningEffort, collaborationMode, overrides)
+}
+
+export async function updateThreadRunSettings(threadId: string, settings: ThreadRunSettings): Promise<void> {
+  const normalizedThreadId = threadId.trim()
+  if (!normalizedThreadId || !settings.modelId.trim()) throw new Error('thread/settings/update requires threadId and modelId')
+  const params = await buildRunSettingsParams(settings)
+  await callRpc('thread/settings/update', { threadId: normalizedThreadId, ...params })
+}
+
+export async function updateTurnRunSettings(threadId: string, turnId: string, settings: TurnRunSettings): Promise<void> {
+  const normalizedThreadId = threadId.trim()
+  const normalizedTurnId = turnId.trim()
+  if (!normalizedThreadId || !normalizedTurnId || !settings.modelId.trim()) {
+    throw new Error('turn/settings/update requires threadId, turnId and modelId')
+  }
+  const params = await buildRunSettingsParams(settings)
+  const response = await callRpc<{ status?: unknown }>('turn/settings/update', {
+    threadId: normalizedThreadId,
+    turnId: normalizedTurnId,
+    ...params,
+  })
+  if (response?.status === 'targetUnavailable') {
+    throw new CodexApiError('turn/settings/update targetUnavailable', {
+      code: 'invalid_response',
+      method: 'turn/settings/update',
+    })
+  }
+  if (response?.status !== 'applied') {
+    throw new CodexApiError('Invalid turn/settings/update response', {
+      code: 'invalid_response',
+      method: 'turn/settings/update',
+    })
+  }
 }
 
 export async function updateThreadGoalSettings(

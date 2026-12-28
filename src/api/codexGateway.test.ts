@@ -6,7 +6,7 @@ import { normalizeThreadItemV2 } from './normalizers/v2'
 import type { UserInput } from './appServerDtos'
 import { deleteProjectSessions, deleteThreadSession, forkThread, getEffectiveModelCatalog, getThreadDetail, pickCodexRateLimitSnapshot, restartCodexCli, resumeThread, revertThread, runProjectAutomation, saveModelCatalogConfig, startThread, startThreadTurn } from './codexGateway'
 import { addQueuedThreadMessage, getThreadQueueState, getWebSearchMode, listLoadedThreads, removeQueuedThreadMessage, reorderQueuedThreadMessage, setCodexSpeedMode, setWebSearchMode, steerThreadTurn } from './codexGateway'
-import { fetchThreadGeneratedImage, invalidateThreadGeneratedImage, fetchThreadUserImage, invalidateThreadUserImage, getArchivedThreadGroupsPage, getOlderThreadMessages, getThreadGroupsPage, getThreadItem, getThreadMessages, getThreadReviewResult, getThreadSummary, getThreadTurnChanges, updateThreadGoalSettings } from './codexGateway'
+import { fetchThreadGeneratedImage, invalidateThreadGeneratedImage, fetchThreadUserImage, invalidateThreadUserImage, getArchivedThreadGroupsPage, getOlderThreadMessages, getThreadGroupsPage, getThreadItem, getThreadMessages, getThreadReviewResult, getThreadSummary, getThreadTurnChanges, updateThreadGoalSettings, updateThreadRunSettings, updateTurnRunSettings } from './codexGateway'
 
 vi.mock('./codexRpcClient')
 
@@ -694,6 +694,70 @@ describe('loaded thread checks for goal continuation', () => {
     ])
     rpc.mockResolvedValue({})
     await expect(listLoadedThreads()).rejects.toThrow('Invalid thread/loaded/list response')
+  })
+})
+
+describe('run settings updates', () => {
+  it('updates future thread settings with only selected run fields', async () => {
+    rpc.mockResolvedValue({})
+
+    await updateThreadRunSettings(' thread ', {
+      modelId: ' gpt-5.4 ',
+      reasoningEffort: 'high',
+      serviceTier: null,
+      collaborationMode: 'plan',
+    })
+
+    expect(rpcRequests()).toEqual([{
+      method: 'thread/settings/update',
+      params: {
+        threadId: 'thread',
+        model: 'gpt-5.4',
+        effort: 'high',
+        serviceTier: null,
+        collaborationMode: {
+          mode: 'plan',
+          settings: { model: 'gpt-5.4', reasoning_effort: 'high', developer_instructions: null },
+        },
+      },
+    }])
+  })
+
+  it('omits absent optional fields without clearing other thread settings', async () => {
+    rpc.mockResolvedValue({})
+
+    await updateThreadRunSettings('thread', { modelId: 'gpt-5.4' })
+
+    expect(rpcRequests()).toEqual([{
+      method: 'thread/settings/update',
+      params: { threadId: 'thread', model: 'gpt-5.4' },
+    }])
+  })
+
+  it('updates a running turn and preserves an explicit standard service tier', async () => {
+    rpc.mockResolvedValue({ status: 'applied' })
+
+    await updateTurnRunSettings(' thread ', ' turn ', {
+      modelId: 'gpt-5.4',
+      reasoningEffort: 'medium',
+      serviceTier: null,
+    })
+
+    expect(rpcRequests()).toEqual([{
+      method: 'turn/settings/update',
+      params: { threadId: 'thread', turnId: 'turn', model: 'gpt-5.4', effort: 'medium', serviceTier: null },
+    }])
+  })
+
+  it('rejects a targetUnavailable turn update so callers cannot continue with stale settings', async () => {
+    rpc.mockResolvedValue({ status: 'targetUnavailable' })
+
+    await expect(updateTurnRunSettings('thread', 'turn', { modelId: 'gpt-5.4' }))
+      .rejects.toMatchObject({ code: 'invalid_response', method: 'turn/settings/update' })
+    expect(rpcRequests()).toEqual([{
+      method: 'turn/settings/update',
+      params: { threadId: 'thread', turnId: 'turn', model: 'gpt-5.4' },
+    }])
   })
 })
 

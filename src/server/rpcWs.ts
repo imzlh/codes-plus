@@ -27,7 +27,7 @@ const SAFE_TRAFFIC_METHODS = new Set([
   'thread/goal/get', 'thread/goal/set', 'thread/goal/clear', 'thread/queue/add', 'thread/queue/list',
   'thread/queue/update', 'thread/queue/delete', 'thread/queue/reorder', 'thread/queue/start',
   'thread/attachment/add', 'thread/attachment/list', 'thread/attachment/remove', 'thread/section/move',
-  'thread/settings/update', 'thread/revert', 'thread/compact/start', 'turn/start', 'turn/steer', 'turn/interrupt',
+  'thread/settings/update', 'thread/revert', 'thread/compact/start', 'turn/start', 'turn/settings/update', 'turn/steer', 'turn/interrupt',
   'thread/turn-page', 'thread/undo-turn-files',
   'project/list', 'project/read', 'project/create', 'project/import', 'project/update', 'project/move', 'project/delete',
   'threadSection/list', 'threadSection/create', 'threadSection/update', 'threadSection/delete',

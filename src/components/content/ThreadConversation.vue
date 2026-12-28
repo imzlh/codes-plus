@@ -1,5 +1,10 @@
 <template>
-  <section class="conversation-root" @click.capture="onConversationClick" @contextmenu.capture="onConversationContextMenu">
+  <section
+    class="conversation-root"
+    @click.capture="onConversationClick"
+    @contextmenu="onConversationContextMenu"
+    @keydown="onConversationContextMenu"
+  >
     <p v-if="isLoading" class="conversation-loading">{{ t('Loading messages...') }}</p>
 
     <p
@@ -160,6 +165,7 @@
                         v-if="message.role === 'user' && (message.images?.length || message.fileAttachments?.length)"
                         :images="message.images ?? []"
                         :files="message.fileAttachments ?? []"
+                        :cwd="props.cwd"
                         :owner="imageOwner(message)"
                         @open="openAttachment(message, $event)"
                       />
@@ -431,30 +437,13 @@
       />
     </OverlayTransition>
 
-    <Teleport v-if="fileLinkContext" :to="fileLinkContext.contextElement.closest('dialog') ?? 'body'">
-      <div
-        ref="fileLinkContextMenuRef"
-        class="file-link-context-menu"
-        :style="fileLinkContextMenuStyle"
-        role="menu"
-        :aria-label="t('Link actions')"
-        @pointerdown.self.prevent
-        @contextmenu.prevent
-        @keydown.esc.prevent.stop="closeFileLinkMenu"
-        @keydown.tab.stop="closeFileLinkMenu"
-        @keydown.up.down.home.end.prevent.stop="navigateFileLinkMenu"
-      >
-        <button type="button" class="file-link-context-menu-item" role="menuitem" tabindex="-1" @click="selectFileLinkAction('open')">
-          {{ t('Open link') }}
-        </button>
-        <button type="button" class="file-link-context-menu-item" role="menuitem" tabindex="-1" @click="selectFileLinkAction('copy')">
-          {{ t('Copy link') }}
-        </button>
-        <button v-if="fileLinkContext.editUrl" type="button" class="file-link-context-menu-item" role="menuitem" tabindex="-1" @click="selectFileLinkAction('edit')">
-          {{ t('Edit file') }}
-        </button>
-      </div>
-    </Teleport>
+    <ContextActionMenu
+      v-if="conversationMenu"
+      :anchor="conversationMenu.anchor"
+      :items="conversationMenu.items"
+      @select="selectConversationAction"
+      @close="conversationMenu = null"
+    />
 
     <OverlayTransition kind="detail">
       <ThreadDiffViewer
@@ -472,7 +461,8 @@
 
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { autoUpdate, flip, shift, useFloating } from '@floating-ui/vue'
+import ContextActionMenu from '../common/ContextActionMenu.vue'
+import type { ContextMenuAnchor, ContextMenuItem } from '../common/contextActionMenu'
 import type { UiFileAttachment, UiFileChange, UiLiveOverlay, UiMessage, UiMessageImage, UiPlanStep, UiServerRequest } from '../../types/codex'
 import { withGoalMessage, type ThreadGoalDisplay } from '../../api/threadGoal'
 import type { ThreadImageOwner } from './useThreadImageSource'
@@ -509,12 +499,8 @@ import {
   readPlanSteps,
   showPlanCardInThread,
 } from './threadPlanUtils'
-import {
-  normalizePathSeparators,
-  resolveRelativePath,
-  toBrowseUrl as buildBrowseUrl,
-  toEditUrlFromBrowseHref as buildEditUrlFromBrowseHref,
-} from './threadFileLinks'
+import { toBrowseUrl as buildBrowseUrl } from './threadFileLinks'
+import { conversationLink, conversationMenuAnchor, copyText, selectedConversationText } from './threadConversationContext'
 import { parseInlineSegments } from './threadInlineSegments'
 import type { InlineSegment } from './threadInlineSegments'
 import {
@@ -546,6 +532,8 @@ import {
   IconCodexCheckCircle,
   IconCodexCopy,
   IconCodexEdit,
+  IconCodexLink,
+  IconCodexLinkExternal,
   IconCodexWorktree,
 } from '../icons/codex'
 import IconCodexGoal from '../icons/codex/IconCodexGoal.vue'
@@ -564,19 +552,8 @@ const diffRequest = ref<{
 } | null>(null)
 let nextDiffRequestGeneration = 0
 const diffViewerKey = computed(() => interactionStateKey(String(diffRequest.value?.generation ?? 0), 'diff'))
-const fileLinkContextMenuRef = ref<HTMLElement | null>(null)
-const fileLinkContext = shallowRef<{
-  contextElement: HTMLAnchorElement
-  getBoundingClientRect: () => DOMRect
-  browseUrl: string
-  editUrl: string
-} | null>(null)
-const { floatingStyles: fileLinkContextMenuStyle } = useFloating(fileLinkContext, fileLinkContextMenuRef, {
-  strategy: 'fixed',
-  placement: 'bottom-start',
-  whileElementsMounted: autoUpdate,
-  middleware: [flip({ padding: 8 }), shift({ padding: 8, crossAxis: true })],
-})
+type ConversationAction = ContextMenuItem & { run: () => void }
+const conversationMenu = shallowRef<{ anchor: ContextMenuAnchor; items: ConversationAction[] } | null>(null)
 const { t, uiLanguage } = useUiLanguage()
 
 /**
@@ -1036,30 +1013,6 @@ const diffScopeLabel = computed(() => {
   return index === undefined ? '' : t('Turn {number}', { number: index + 1 })
 })
 
-function copyTextWithSelectionFallback(text: string): boolean {
-  if (typeof document === 'undefined') return false
-
-  const textarea = document.createElement('textarea')
-  textarea.value = text
-  textarea.setAttribute('readonly', 'true')
-  textarea.style.position = 'fixed'
-  textarea.style.left = '-9999px'
-  textarea.style.opacity = '0'
-  textarea.style.pointerEvents = 'none'
-  document.body.appendChild(textarea)
-  textarea.focus()
-  textarea.select()
-  textarea.setSelectionRange(0, text.length)
-
-  try {
-    return document.execCommand('copy')
-  } catch {
-    return false
-  } finally {
-    document.body.removeChild(textarea)
-  }
-}
-
 function setCodeCopyButton(button: HTMLButtonElement, copied: boolean): void {
   const label = t(copied ? 'Code copied' : 'Copy code')
   button.dataset.copied = String(copied)
@@ -1095,24 +1048,7 @@ function markCodeCopyButtonCopied(button: HTMLButtonElement): void {
 async function copyCodeBlock(button: HTMLButtonElement): Promise<void> {
   const block = button.closest('.message-code-block')
   const code = block?.querySelector<HTMLElement>('.message-code-pre code')
-  const text = code?.textContent ?? ''
-  if (!text) return
-
-  let copied = false
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text)
-      copied = true
-    } catch {
-      copied = false
-    }
-  }
-
-  if (!copied) {
-    copied = copyTextWithSelectionFallback(text)
-  }
-
-  if (copied) markCodeCopyButtonCopied(button)
+  if (await copyText(code?.textContent ?? '')) markCodeCopyButtonCopied(button)
 }
 
 function onConversationClick(event: MouseEvent): void {
@@ -1131,23 +1067,7 @@ async function copyResponse(message: UiMessage): Promise<void> {
   const actionKey = transcriptItemKey(message)
   const stateKey = messageStateKey(message)
   const content = copyableMessageContentByAnchorId.value[actionKey] ?? ''
-  if (!content) return
-
-  let copied = false
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(content)
-      copied = true
-    } catch {
-      copied = false
-    }
-  }
-
-  if (!copied) {
-    copied = copyTextWithSelectionFallback(content)
-  }
-
-  if (!copied) return
+  if (!await copyText(content)) return
 
   copiedResponseAnchorId.value = stateKey
   if (copiedMessageResetTimer) {
@@ -1162,6 +1082,7 @@ async function copyResponse(message: UiMessage): Promise<void> {
 }
 
 function forkResponse(message: UiMessage): void {
+  if (!showForkResponseButton(message)) return
   const turnIndex = forkableTurnIndexByAnchorId.value[transcriptItemKey(message)]
   if (typeof turnIndex !== 'number') return
   if (!props.activeThreadId) return
@@ -1203,67 +1124,78 @@ function toBrowseUrl(pathValue: string): string {
   return buildBrowseUrl(pathValue, props.cwd)
 }
 
-function onConversationContextMenu(event: MouseEvent): void {
-  const anchor = event.target instanceof Element ? event.target.closest('a.message-file-link') : null
-  if (!(anchor instanceof HTMLAnchorElement)) return
-  const browseUrl = anchor.getAttribute('href')?.trim()
-  if (!browseUrl || browseUrl === '#') return
+function conversationActions(anchor: ContextMenuAnchor, selection: string): ConversationAction[] {
+  const { target } = anchor
+  const items: ConversationAction[] = []
+  const selectionAction: ConversationAction | null = selection
+    ? { id: 'copy-selection', label: t('Copy selection'), icon: IconCodexCopy, run: () => copyText(selection) }
+    : null
 
+  const link = target.closest<HTMLAnchorElement>('a[href]')
+  if (link) {
+    const address = conversationLink(link.getAttribute('href') ?? '', window.location.href)
+    if (!address) return items
+    items.push({ id: 'open-link', label: t('Open link'), icon: IconCodexLinkExternal, run: () => window.open(address.href, '_blank', 'noopener,noreferrer') })
+    if (selectionAction) items.push({ ...selectionAction, dividerBefore: true })
+    items.push({ id: 'copy-link', label: t('Copy link'), icon: IconCodexLink, run: () => copyText(address.href) })
+    if (address.path) {
+      items.push({ id: 'copy-path', label: t('Copy file path'), icon: IconCodexCopy, run: () => copyText(address.path) })
+    }
+    if (address.editUrl && !props.readOnly) {
+      items.push({
+        id: 'edit-file', label: t('Edit file'), icon: IconCodexEdit,
+        run: () => window.open(address.editUrl, '_blank', 'noopener,noreferrer'),
+      })
+    }
+    return items
+  }
+
+  if (selectionAction) items.push(selectionAction)
+
+  const code = target.closest('.message-inline-code, .message-code-block')
+  if (code) {
+    const button = code.querySelector<HTMLButtonElement>('button[data-code-copy="true"]')
+    items.push({
+      id: 'copy-code', label: t('Copy code'), icon: IconCodexCopy,
+      run: () => button ? copyCodeBlock(button) : copyText(code.textContent ?? ''),
+    })
+    return items
+  }
+
+  if (selection || !target.closest('.message-body')) return items
+  const key = target.closest<HTMLElement>('.message-stack')?.dataset.transcriptKey
+  const message = displayMessages.value.find(candidate => messageStateKey(candidate) === key)
+  if (!message || !showMessageToolbar(message)) return items
+  if (showCopyResponseButton(message)) {
+    items.push({
+      id: 'copy-message', label: message.role === 'assistant' ? t('Copy response') : t('Copy message'),
+      icon: IconCodexCopy, run: () => copyResponse(message),
+    })
+  }
+  if (showEditMessageButton(message)) {
+    items.push({ id: 'edit-message', label: t('Edit this message'), icon: IconCodexEdit, run: () => editMessage(message) })
+  } else if (showForkResponseButton(message)) {
+    items.push({ id: 'fork', label: t('Fork from here'), icon: IconCodexWorktree, run: () => forkResponse(message) })
+  }
+  return items
+}
+
+function onConversationContextMenu(event: MouseEvent | KeyboardEvent): void {
+  const anchor = conversationMenuAnchor(event)
+  if (!anchor) return
+  const items = conversationActions(anchor, selectedConversationText(anchor, event instanceof KeyboardEvent))
+  if (!items.length) return
   event.preventDefault()
   event.stopPropagation()
-  const { clientX, clientY } = event
-  fileLinkContext.value = {
-    contextElement: anchor,
-    getBoundingClientRect: () => new DOMRect(clientX, clientY, 0, 0),
-    browseUrl,
-    editUrl: buildEditUrlFromBrowseHref(browseUrl, window.location.href),
-  }
+  conversationMenu.value = { anchor, items }
 }
 
-function closeFileLinkMenu(): void {
-  const anchor = fileLinkContext.value?.contextElement
-  fileLinkContext.value = null
-  anchor?.focus({ preventScroll: true })
+function selectConversationAction(id: string): void {
+  const menu = conversationMenu.value
+  if (menu?.anchor.target.isConnected) menu.items.find(item => item.id === id)?.run()
 }
 
-function navigateFileLinkMenu(event: KeyboardEvent): void {
-  const buttons = Array.from(fileLinkContextMenuRef.value?.querySelectorAll('button') ?? [])
-  const current = buttons.findIndex(button => button === document.activeElement)
-  const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
-    : (current + (event.key === 'ArrowUp' ? -1 : 1) + buttons.length) % buttons.length
-  buttons[next]?.focus()
-}
-
-async function selectFileLinkAction(action: 'open' | 'copy' | 'edit'): Promise<void> {
-  const context = fileLinkContext.value
-  if (!context) return
-  const href = action === 'edit' ? context.editUrl : context.browseUrl
-  closeFileLinkMenu()
-  if (!href) return
-  if (action !== 'copy') {
-    window.open(href, '_blank', 'noopener,noreferrer')
-    return
-  }
-  try {
-    await navigator.clipboard.writeText(href)
-  } catch {
-    copyTextWithSelectionFallback(href)
-  }
-}
-
-watch(fileLinkContext, (context, _, onCleanup) => {
-  if (!context) return
-  fileLinkContextMenuRef.value?.querySelector('button')?.focus({ preventScroll: true })
-  const outside = (event: Event) => {
-    if (event.target instanceof Node && !fileLinkContextMenuRef.value?.contains(event.target)) fileLinkContext.value = null
-  }
-  const listeners = new AbortController()
-  const { signal } = listeners
-  window.addEventListener('pointerdown', outside, { capture: true, signal })
-  window.addEventListener('focusin', outside, { capture: true, signal })
-  window.addEventListener('blur', () => { fileLinkContext.value = null }, { signal })
-  onCleanup(() => listeners.abort())
-}, { flush: 'post' })
+watch([uiLanguage, () => props.readOnly], () => { conversationMenu.value = null })
 
 function getMessageBlocks(message: UiMessage): MessageBlock[] {
   const key = messageStateKey(message)
@@ -1831,7 +1763,7 @@ watch(
 
 watch(() => props.activeThreadId, () => {
   copiedResponseAnchorId.value = ''
-  fileLinkContext.value = null
+  conversationMenu.value = null
   imagePreview.value = null
   attachmentPreview.value = null
   closeDiffViewer()
@@ -2302,27 +2234,6 @@ onBeforeUnmount(() => {
    故对纯文本用户消息允许在行尾任意字符处断行以填满行宽 */
 .message-text-plain {
   word-break: break-all;
-}
-
-.file-link-context-menu {
-  @apply z-[70] overflow-y-auto overscroll-contain rounded-2xl border p-1.5 shadow-lg;
-  width: min(9rem, calc(100vw - 16px));
-  max-height: calc(100dvh - 16px);
-  background: var(--codex-popover-surface);
-  border-color: var(--codex-border);
-  color: var(--codex-text);
-}
-
-.file-link-context-menu-item {
-  @apply block w-full rounded-[10px] border-0 bg-transparent px-2.5 py-1.5 text-start text-[13px] leading-[18px] outline-none;
-  color: inherit;
-  overflow-wrap: anywhere;
-}
-
-.file-link-context-menu-item:is(:hover, :focus-visible) { background: var(--codex-control-hover); }
-
-@media (pointer: coarse) {
-  .file-link-context-menu-item { @apply min-h-10 text-sm; }
 }
 
 .message-stack[data-role='user'] {

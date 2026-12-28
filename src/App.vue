@@ -1751,7 +1751,7 @@ function hasOpenModalAboveSidebar(): boolean {
 }
 
 function onWindowKeyDown(event: KeyboardEvent): void {
-  if (event.defaultPrevented || document.querySelector('dialog[open]')) return
+  if (event.defaultPrevented || document.querySelector('dialog[open], .context-action-menu')) return
   if (event.key === 'Escape' && (event.repeat || isImeComposingKeydown(event))) return
   if (event.key === 'Escape' && isSettingsOpen.value) {
     event.preventDefault()
@@ -1838,7 +1838,7 @@ function shouldInterruptSelectedTurnFromEscape(event: KeyboardEvent): boolean {
       '[role="dialog"], [role="menu"], [role="listbox"], [role="tooltip"], '
       + '[data-codex-approval-surface], details[open], '
       + '.composer-dropdown-menu-wrap, .composer-permission-menu, '
-      + '.thread-pending-request-allow-menu-items, .file-link-context-menu',
+      + '.thread-pending-request-allow-menu-items, .context-action-menu',
     )) return false
   }
 
@@ -1850,7 +1850,7 @@ function shouldInterruptSelectedTurnFromEscape(event: KeyboardEvent): boolean {
       '[role="dialog"], [role="menu"], [role="listbox"], '
       + '[data-codex-approval-surface], details[open], '
       + '.composer-dropdown-menu-wrap, .composer-permission-menu, '
-      + '.thread-pending-request-allow-menu-items, .file-link-context-menu',
+      + '.thread-pending-request-allow-menu-items, .context-action-menu',
     )
     if (openSurface && openSurface.getClientRects().length > 0) return false
   }

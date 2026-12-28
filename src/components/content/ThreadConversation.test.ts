@@ -68,17 +68,17 @@ describe('ThreadConversation turn changes', () => {
     expect(html.match(/data-message-type="stream-error"/g) ?? []).toHaveLength(overlay === reconnecting ? 1 : 0)
     if (overlay.error) expect(html).toMatch(/turn-error-details-toggle[^>]*aria-expanded="false"/)
     expect(html).not.toContain(error.additionalDetails)
-    expect(html).not.toContain('file-change-summary-card')
-    expect(html.match(/file-change-summary-row/g)).toHaveLength(1)
-    expect(html).toMatch(/<\/ul>.*data-in-progress-fixed-content.*file-change-summary-row/s)
+    expect(html).not.toContain('data-message-type="turnDiff"')
+    expect(html.match(/file-change-summary-row is-live/g)).toHaveLength(1)
+    expect(html).toMatch(/<\/ul>.*data-in-progress-fixed-content.*file-change-summary-row is-live/s)
     expect(html).toContain('+5 · -2')
   })
 
   it('anchors a retry after a partial answer without finalizing its changes', async () => {
     const html = await render(reconnecting, [...messages, { ...answer, messageType: 'agentMessage.live' }])
     expect(html).toMatch(/message-card-final-answer.*data-message-type="stream-error".*data-will-retry="true"/s)
-    expect(html).not.toContain('file-change-summary-card')
-    expect(html.match(/file-change-summary-row/g)).toHaveLength(1)
+    expect(html).not.toContain('data-message-type="turnDiff"')
+    expect(html.match(/file-change-summary-row is-live/g)).toHaveLength(1)
   })
 
   it('shows the current provider failure only once without hiding earlier matching attempts', async () => {
@@ -100,23 +100,36 @@ describe('ThreadConversation turn changes', () => {
     }])
     expect(html).toContain('data-will-retry="true"')
     expect(html).not.toContain('file-change-summary-row')
-    expect(html).not.toContain('file-change-summary-card')
+    expect(html).not.toContain('data-message-type="turnDiff"')
   })
 
-  it('keeps applied edits in a read-only card when interrupted before answering', async () => {
+  it('keeps interrupted edits reviewable without offering undo', async () => {
     const html = await render(null)
-    expect(html).toMatch(/activity-group-toggle.*data-message-type="turnDiff".*file-change-summary-card/s)
-    expect(html).not.toContain('file-change-summary-row')
+    expect(html).toMatch(/activity-group-toggle.*data-message-type="turnDiff".*file-change-summary-row--completed[^>]*aria-haspopup="dialog"/s)
+    expect(html).toContain('+5 · -2')
     expect(html).not.toContain('file-change-undo')
   })
 
-  it('places one full card after the completed answer', async () => {
+  it('places one compact review action and undo after the completed answer', async () => {
     const html = await render(null, [...messages, answer])
-    expect(html).not.toContain('file-change-summary-row')
+    expect(html).not.toContain('data-in-progress-fixed-content')
     expect(html).not.toContain('stream-error')
-    expect(html.match(/file-change-summary-card/g)).toHaveLength(1)
-    expect(html).toMatch(/message-card-final-answer.*<\/li>.*data-message-type="turnDiff".*file-change-summary-card/s)
-    expect(html).toContain('README.md')
-    expect(html).toContain('threads-git.md')
+    expect(html.match(/data-message-type="turnDiff"/g)).toHaveLength(1)
+    expect(html).toMatch(/message-card-final-answer.*<\/li>.*data-message-type="turnDiff".*file-change-summary-row--completed[^>]*aria-haspopup="dialog"/s)
+    expect(html).toContain('aria-label="View changes · Edited 2 files · +5 · -2"')
+    expect(html).not.toMatch(/file-change-summary-list|threads-git\.md/)
+    expect(html).toContain('class="file-change-undo"')
+    expect(html).not.toMatch(/file-change-undo[^>]*disabled/)
+  })
+
+  it('names a moved file and blocks undo while the next turn runs', async () => {
+    const diff: UiMessage = {
+      id: 'move', turnId, role: 'system', text: '', messageType: 'turnDiff',
+      fileChanges: [{ path: 'old.md', movedToPath: 'docs/new.md', operation: 'update', diff: '+new', addedLineCount: 1, removedLineCount: 0 }],
+    }
+    const html = await render({ ...active, turnId: 'next' }, [diff, answer])
+    expect(html).toContain('aria-label="View changes · Edited new.md · +1 · -0"')
+    expect(html).toContain('data-tooltip="docs/new.md"')
+    expect(html).toMatch(/file-change-undo[^>]*disabled[^>]*data-tooltip="Wait for the current turn to finish before undoing it\."/)
   })
 })

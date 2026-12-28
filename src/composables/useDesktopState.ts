@@ -44,6 +44,8 @@ import {
   subscribeCodexNotifications,
   startThreadTurn,
   steerThreadTurn,
+  updateThreadRunSettings,
+  updateTurnRunSettings,
   updateThreadGoalSettings,
   type RpcNotification,
   type ModelCatalogResult,
@@ -2055,6 +2057,12 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     collaborationMode: CollaborationModeKind
     permissionOverrides?: ThreadPermissionOverrides
   }
+  type KnownThreadRunSettings = {
+    modelId: string
+    reasoningEffort: ReasoningEffort | ''
+    serviceTier?: ComposerServiceTier
+    collaborationMode?: CollaborationModeKind
+  }
   type SendMessageToThreadOptions = Partial<TurnRunConfig> & {
     mode?: 'steer' | 'queue'
     queueInsertIndex?: number
@@ -2137,6 +2145,15 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
   const hasMoreOlderMessagesByThreadId = ref<Record<string, boolean>>({})
   const loadingOlderMessagesByThreadId = ref<Record<string, boolean>>({})
   const resumedThreadById = ref<Record<string, boolean>>({})
+  // Thread snapshots and settings notifications are the local view of the
+  // app-server's future-turn settings. Remember the last observed or applied
+  // values so an action issued after a picker change updates them once and
+  // later actions can reuse that acknowledgement.
+  const knownThreadRunSettingsById = ref<Record<string, KnownThreadRunSettings>>({})
+  const threadRunSettingsUpdateById = new Map<string, Promise<void>>()
+  const knownTurnRunSettingsByThreadId = new Map<string, { turnId: string; settings: Omit<KnownThreadRunSettings, 'collaborationMode'> }>()
+  const turnRunSettingsUpdateById = new Map<string, Promise<void>>()
+  const steeringByThreadId = new Map<string, Promise<boolean>>()
   const turnIndexByTurnIdByThreadId = ref<Record<string, Record<string, number>>>({})
   const turnSummaryByThreadId = ref<Record<string, TurnSummariesByTurnIdState>>({})
   const turnActivityByThreadId = ref<Record<string, TurnActivityState>>({})
@@ -3078,6 +3095,12 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     }
     pending.turnId = turnId
     pending.awaitingReceipt = false
+    recordKnownTurnRunSettings(threadId, turnId, {
+      modelId: pending.modelId,
+      reasoningEffort: pending.effort,
+      serviceTier: pending.serviceTier,
+      collaborationMode: pending.collaborationMode,
+    })
     const interruption = manualInterruptByThreadId.value[threadId]
     if (interruption?.interrupted) setManualStop(threadId)
     if (optimistic) {
@@ -3112,6 +3135,21 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     if (resumedThread.speedMode) observeThreadSpeed(threadId, resumedThread.speedMode)
     setThreadModelId(threadId, submitted?.modelId || resumedThread.model, { preserveLocalSelection: true })
     setThreadReasoningEffort(threadId, submitted?.reasoningEffort ?? resumedThread.reasoningEffort, { preserveLocalSelection: true })
+    if (typeof resumedThread.model === 'string' && resumedThread.model.trim()) {
+      recordKnownThreadRunSettings(threadId, {
+        modelId: resumedThread.model,
+        reasoningEffort: resumedThread.reasoningEffort,
+        ...(resumedThread.speedMode ? { serviceTier: resumedThread.speedMode === 'fast' ? 'fast' : null } : {}),
+      })
+      if (resumedThread.activeTurnId && resumedThread.inProgress) {
+        recordKnownTurnRunSettings(threadId, resumedThread.activeTurnId, {
+          modelId: resumedThread.model,
+          reasoningEffort: resumedThread.activeTurnReasoningEffort || resumedThread.reasoningEffort,
+          ...(resumedThread.speedMode ? { serviceTier: resumedThread.speedMode === 'fast' ? 'fast' : null } : {}),
+          collaborationMode: readSelectedCollaborationMode(selectedCollaborationModeByContext.value, threadId),
+        })
+      }
+    }
     if (resumedThread.historyExcluded || (!resumedThread.messages?.length && !Object.keys(resumedThread.turnIndexByTurnId ?? {}).length)) {
       // Goal wake can report activity on thread/resume before any SSE event.
       // An empty history must not replace the transcript or an existing turn.
@@ -3622,6 +3660,10 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       saveReadStateMap(nextReadState)
     }
     threadContextById.value = pruneThreadStateMap(threadContextById.value, activeThreadIds)
+    knownThreadRunSettingsById.value = pruneThreadStateMap(knownThreadRunSettingsById.value, activeThreadIds)
+    for (const id of knownTurnRunSettingsByThreadId.keys()) {
+      if (!activeThreadIds.has(id)) knownTurnRunSettingsByThreadId.delete(id)
+    }
     loadedMessagesByThreadId.value = pruneThreadStateMap(loadedMessagesByThreadId.value, activeThreadIds)
     hasMoreOlderMessagesByThreadId.value = pruneThreadStateMap(hasMoreOlderMessagesByThreadId.value, activeThreadIds)
     loadedVersionByThreadId.value = pruneThreadStateMap(loadedVersionByThreadId.value, activeThreadIds)
@@ -6490,7 +6532,17 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       receiveThreadPermissionSettings(notification.params)
       const params = asRecord(notification.params)
       const threadId = readString(params?.threadId)
-      const tier = asRecord(params?.threadSettings)?.serviceTier
+      const threadSettings = asRecord(params?.threadSettings)
+      const tier = threadSettings?.serviceTier
+      const modelId = readString(threadSettings?.model).trim()
+      if (threadId && modelId) {
+        recordKnownThreadRunSettings(threadId, {
+          modelId,
+          reasoningEffort: normalizeReasoningEffort(threadSettings?.effort),
+          ...(tier === 'fast' || tier === null ? { serviceTier: tier } : {}),
+          collaborationMode: normalizeCollaborationMode(asRecord(threadSettings?.collaborationMode)?.mode),
+        })
+      }
       if (threadId && tier !== undefined) observeThreadSpeed(threadId, tier === 'fast' ? 'fast' : 'standard')
       return
     }
@@ -8051,6 +8103,21 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       }
       if (detail.context) threadContextById.value[threadId] = detail.context
       if (detail.speedMode) observeThreadSpeed(threadId, detail.speedMode)
+      if (typeof detail.context?.model === 'string' && detail.context.model.trim()) {
+        recordKnownThreadRunSettings(threadId, {
+          modelId: detail.context.model,
+          reasoningEffort: normalizeReasoningEffort(detail.context.effort),
+          ...(detail.speedMode ? { serviceTier: detail.speedMode === 'fast' ? 'fast' : null } : {}),
+        })
+        if (detail.activeTurnId && detail.inProgress) {
+          recordKnownTurnRunSettings(threadId, detail.activeTurnId, {
+            modelId: detail.context.model,
+            reasoningEffort: detail.activeTurnReasoningEffort || normalizeReasoningEffort(detail.context.effort),
+            ...(detail.speedMode ? { serviceTier: detail.speedMode === 'fast' ? 'fast' : null } : {}),
+            collaborationMode: readSelectedCollaborationMode(selectedCollaborationModeByContext.value, threadId),
+          })
+        }
+      }
       // A first page can refresh a previous browser session's cache, but the
       // rollout may still lag behind a live usage event in this session.
       if (detail.tokenUsage !== undefined && !liveTokenUsageThreadIds.has(threadId)) {
@@ -8363,6 +8430,8 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
   async function compactSelectedThread(): Promise<void> {
     const threadId = selectedThreadId.value.trim()
     if (!threadId || writerLocks.value[threadId] || selectedThreadInProgress.value || continuingThreads.value.has(threadId)) return
+    const epoch = runtimeStateEpoch
+    const runConfig = resolveTurnRunConfig(threadId)
     compactions.value[threadId] = { manual: true, turnId: '', itemId: '', startedAtMs: Date.now() }
     const request = compactions.value[threadId]
     error.value = ''
@@ -8372,8 +8441,18 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       // Resume without turns, then recheck ownership before starting work.
       if (!resumedThreadById.value[threadId]) {
         const resumed = await resumeThread(threadId)
-        if (compactions.value[threadId] !== request) return
+        if (epoch !== runtimeStateEpoch || selectedThreadId.value !== threadId || compactions.value[threadId] !== request) {
+          if (compactions.value[threadId] === request) delete compactions.value[threadId]
+          return
+        }
         resumedThreadById.value[threadId] = true
+        if (typeof resumed.model === 'string' && resumed.model.trim()) {
+          recordKnownThreadRunSettings(threadId, {
+            modelId: resumed.model,
+            reasoningEffort: resumed.reasoningEffort,
+            ...(resumed.speedMode ? { serviceTier: resumed.speedMode === 'fast' ? 'fast' : null } : {}),
+          })
+        }
         if (resumed.inProgress || isThreadRunning(threadRuntimeById.value[threadId])) {
           delete compactions.value[threadId]
           if (resumed.inProgress && !isThreadRunning(threadRuntimeById.value[threadId])) {
@@ -8383,13 +8462,30 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
           return
         }
       }
+      assertThreadWritable(threadId)
+      if (epoch !== runtimeStateEpoch || selectedThreadId.value !== threadId || compactions.value[threadId] !== request) {
+        if (compactions.value[threadId] === request) delete compactions.value[threadId]
+        return
+      }
+      const compactSettingsRequest = ensureThreadRunSettings(threadId, runConfig, epoch)
+      if (compactSettingsRequest) await compactSettingsRequest
+      if (!sameTurnRunConfig(runConfig, resolveTurnRunConfig(threadId))) {
+        if (compactions.value[threadId] === request) delete compactions.value[threadId]
+        return
+      }
+      if (epoch !== runtimeStateEpoch || selectedThreadId.value !== threadId || compactions.value[threadId] !== request
+        || writerLocks.value[threadId] || isThreadRunning(threadRuntimeById.value[threadId])) {
+        if (compactions.value[threadId] === request) delete compactions.value[threadId]
+        return
+      }
       await compactThread(threadId)
       if (compactions.value[threadId] === request) request.acknowledged = true
     } catch (cause) {
       // A delayed transport error must not undo a turn that already started
       // over SSE, or change a newer request after a bridge restart.
-      if (compactions.value[threadId] !== request || request.turnId) return
+      if (epoch !== runtimeStateEpoch || compactions.value[threadId] !== request || request.turnId) return
       delete compactions.value[threadId]
+      if (selectedThreadId.value !== threadId) return
       if (!lockThreadForActiveWriter(threadId, cause)) {
         error.value = cause instanceof Error ? cause.message : t('Failed to compact thread')
         setTurnErrorForThread(threadId, error.value)
@@ -8804,6 +8900,147 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     }
   }
 
+  function recordKnownThreadRunSettings(threadId: string, settings: KnownThreadRunSettings): void {
+    const normalizedThreadId = threadId.trim()
+    if (!normalizedThreadId) return
+    const previous = knownThreadRunSettingsById.value[normalizedThreadId]
+    knownThreadRunSettingsById.value = {
+      ...knownThreadRunSettingsById.value,
+      [normalizedThreadId]: {
+        modelId: settings.modelId.trim(),
+        reasoningEffort: settings.reasoningEffort,
+        ...(settings.serviceTier !== undefined || previous?.serviceTier !== undefined
+          ? { serviceTier: settings.serviceTier !== undefined ? settings.serviceTier : previous?.serviceTier } : {}),
+        ...(settings.collaborationMode ? { collaborationMode: settings.collaborationMode }
+          : previous?.collaborationMode ? { collaborationMode: previous.collaborationMode } : {}),
+      },
+    }
+  }
+
+  function recordKnownTurnRunSettings(threadId: string, turnId: string, settings: TurnRunConfig): void {
+    const normalizedTurnId = turnId.trim()
+    const normalizedThreadId = threadId.trim()
+    if (!normalizedThreadId || !normalizedTurnId || normalizedTurnId.endsWith(':unknown')) return
+    const previous = knownTurnRunSettingsByThreadId.get(normalizedThreadId)
+    knownTurnRunSettingsByThreadId.set(normalizedThreadId, {
+      turnId: normalizedTurnId,
+      settings: {
+        modelId: settings.modelId.trim(),
+        reasoningEffort: settings.reasoningEffort,
+        ...(settings.serviceTier !== undefined || previous?.turnId === normalizedTurnId && previous.settings.serviceTier !== undefined
+          ? { serviceTier: settings.serviceTier !== undefined ? settings.serviceTier
+            : previous?.turnId === normalizedTurnId ? previous.settings.serviceTier : undefined } : {}),
+      },
+    })
+  }
+
+  function threadRunSettingsMatch(current: KnownThreadRunSettings, desired: TurnRunConfig): boolean {
+    return current.modelId === desired.modelId.trim()
+      && current.reasoningEffort === desired.reasoningEffort
+      && (!desired.collaborationMode || current.collaborationMode === desired.collaborationMode)
+      && (desired.serviceTier === undefined || current.serviceTier === desired.serviceTier)
+  }
+
+  function sameTurnRunConfig(first: TurnRunConfig, second: TurnRunConfig): boolean {
+    return first.modelId.trim() === second.modelId.trim()
+      && first.reasoningEffort === second.reasoningEffort
+      && first.collaborationMode === second.collaborationMode
+      && first.serviceTier === second.serviceTier
+  }
+
+  function hasExplicitThreadRunSelection(threadId: string): boolean {
+    const contextId = toThreadContextId(threadId)
+    return Boolean(normalizeStoredModelId(selectedModelIdByContext.value[contextId]))
+      || contextId in selectedReasoningEffortByContext.value
+      || speedByContext.value[contextId]?.explicit !== undefined
+  }
+
+  function ensureThreadRunSettings(
+    threadId: string,
+    desired: TurnRunConfig,
+    epoch: number,
+  ): Promise<void> | undefined {
+    const normalizedThreadId = threadId.trim()
+    if (!normalizedThreadId) throw new Error('A conversation is required to update run settings')
+    if (!desired.modelId.trim()) return
+    if (findModelOption(desired.modelId)?.isSelectable === false) throw new Error(MODEL_SELECTION_REQUIRED_MESSAGE)
+    const previous = threadRunSettingsUpdateById.get(normalizedThreadId)
+    const apply = async () => {
+      if (epoch !== runtimeStateEpoch) throw new Error(t('The connection changed before the request could start. Try again.'))
+      assertThreadWritable(normalizedThreadId)
+      if (normalizedThreadId === agentThreadId.value || parentOfThread(normalizedThreadId)) {
+        throw new Error('Cannot update settings for a read-only sub-agent')
+      }
+      const current = knownThreadRunSettingsById.value[normalizedThreadId]
+      if (!current && !hasExplicitThreadRunSelection(normalizedThreadId)) return
+      if (current && threadRunSettingsMatch(current, desired)) return
+
+      await updateThreadRunSettings(normalizedThreadId, {
+        modelId: desired.modelId,
+        reasoningEffort: desired.reasoningEffort,
+        ...(desired.serviceTier !== undefined ? { serviceTier: desired.serviceTier } : {}),
+        ...(desired.collaborationMode ? { collaborationMode: desired.collaborationMode } : {}),
+      })
+      if (epoch === runtimeStateEpoch) recordKnownThreadRunSettings(normalizedThreadId, desired)
+    }
+    const current = knownThreadRunSettingsById.value[normalizedThreadId]
+    if (!current && !hasExplicitThreadRunSelection(normalizedThreadId)) return
+    if (current && threadRunSettingsMatch(current, desired) && !previous) return
+    const request = previous ? previous.catch(() => undefined).then(apply) : apply()
+    const tracked = request.finally(() => {
+      if (threadRunSettingsUpdateById.get(normalizedThreadId) === tracked) threadRunSettingsUpdateById.delete(normalizedThreadId)
+    })
+    threadRunSettingsUpdateById.set(normalizedThreadId, tracked)
+    return tracked
+  }
+
+  function ensureActiveTurnRunSettings(
+    threadId: string,
+    turnId: string,
+    desired: TurnRunConfig,
+    epoch: number,
+  ): Promise<void> | undefined {
+    if (!desired.modelId.trim()) return
+    const previous = turnRunSettingsUpdateById.get(threadId)
+    const apply = async () => {
+      const current = knownTurnRunSettingsByThreadId.get(threadId)
+      if (!current && !knownThreadRunSettingsById.value[threadId] && !hasExplicitThreadRunSelection(threadId)) return
+      if (current?.turnId === turnId && current.settings.modelId === desired.modelId.trim()
+        && current.settings.reasoningEffort === desired.reasoningEffort
+        && (desired.serviceTier === undefined || current.settings.serviceTier === desired.serviceTier)) return
+      const knownThread = knownThreadRunSettingsById.value[threadId]
+      if (!current && knownThread && threadRunSettingsMatch(knownThread, desired)) return
+      if (epoch !== runtimeStateEpoch || activeTurnIdByThreadId.value[threadId] !== turnId
+        || !isThreadRunning(threadRuntimeById.value[threadId])) {
+        throw new Error('The active turn changed before its settings could be updated')
+      }
+      assertThreadWritable(threadId)
+      if (threadId === agentThreadId.value || parentOfThread(threadId)) {
+        throw new Error('Cannot update settings for a read-only sub-agent')
+      }
+      await updateTurnRunSettings(threadId, turnId, {
+        modelId: desired.modelId,
+        reasoningEffort: desired.reasoningEffort,
+        ...(desired.serviceTier !== undefined ? { serviceTier: desired.serviceTier } : {}),
+      })
+      if (epoch !== runtimeStateEpoch || activeTurnIdByThreadId.value[threadId] !== turnId
+        || !isThreadRunning(threadRuntimeById.value[threadId])) {
+        throw new Error('The active turn changed before the message could be sent')
+      }
+      recordKnownTurnRunSettings(threadId, turnId, desired)
+    }
+    const current = knownTurnRunSettingsByThreadId.get(threadId)
+    if (current?.turnId === turnId && current.settings.modelId === desired.modelId.trim()
+      && current.settings.reasoningEffort === desired.reasoningEffort
+      && (desired.serviceTier === undefined || current.settings.serviceTier === desired.serviceTier) && !previous) return
+    const request = previous ? previous.catch(() => undefined).then(apply) : apply()
+    const tracked = request.finally(() => {
+      if (turnRunSettingsUpdateById.get(threadId) === tracked) turnRunSettingsUpdateById.delete(threadId)
+    })
+    turnRunSettingsUpdateById.set(threadId, tracked)
+    return tracked
+  }
+
   function handleTurnStartFailure(threadId: string, cause: unknown, previous: UiThreadRuntimeStatus): void {
     shouldAutoScrollOnNextAgentEvent = false
     // A rejected submit never created a running turn. Restore the original
@@ -8823,6 +9060,32 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     threadId: string,
     input: Pick<QueuedMessage, 'text' | 'imageUrls' | 'skills' | 'fileAttachments'> & { imageFiles?: HistoryImageFile[] },
     queueId?: string,
+    options: Partial<TurnRunConfig> = {},
+  ): Promise<boolean> {
+    const previous = steeringByThreadId.get(threadId)
+    if (previous) {
+      const request = previous.catch(() => false).then(() => submitSteerCore(threadId, input, queueId, options))
+      steeringByThreadId.set(threadId, request)
+      try {
+        return await request
+      } finally {
+        if (steeringByThreadId.get(threadId) === request) steeringByThreadId.delete(threadId)
+      }
+    }
+    const request = submitSteerCore(threadId, input, queueId, options)
+    steeringByThreadId.set(threadId, request)
+    try {
+      return await request
+    } finally {
+      if (steeringByThreadId.get(threadId) === request) steeringByThreadId.delete(threadId)
+    }
+  }
+
+  async function submitSteerCore(
+    threadId: string,
+    input: Pick<QueuedMessage, 'text' | 'imageUrls' | 'skills' | 'fileAttachments'> & { imageFiles?: HistoryImageFile[] },
+    queueId?: string,
+    options: Partial<TurnRunConfig> = {},
   ): Promise<boolean> {
     if (!isThreadRunning(threadRuntimeById.value[threadId]) || writerLocks.value[threadId]
       || continuingThreads.value.has(threadId) || isUpdatingSpeedMode.value) return false
@@ -8834,6 +9097,11 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
 
     const epoch = runtimeStateEpoch
     const isActiveComposerContext = () => selectedThreadId.value === threadId || agentThreadId.value === threadId
+    const runConfig = resolveTurnRunConfig(threadId, options)
+    if (findModelOption(runConfig.modelId)?.isSelectable === false) {
+      setTurnErrorForThread(threadId, MODEL_SELECTION_REQUIRED_MESSAGE, { transient: true })
+      return false
+    }
     error.value = ''
     clearTransientTurnErrorForThread(threadId)
     const optimistic = appendOptimisticUserMessage(threadId, input.text, input.imageUrls, input.skills, input.fileAttachments, input.imageFiles, turnId)
@@ -8856,6 +9124,24 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
 
     let requestTurnId = turnId
     try {
+      const threadSettingsRequest = ensureThreadRunSettings(threadId, runConfig, epoch)
+      if (threadSettingsRequest) await threadSettingsRequest
+      const turnSettingsRequest = ensureActiveTurnRunSettings(threadId, requestTurnId, runConfig, epoch)
+      if (turnSettingsRequest) await turnSettingsRequest
+      const currentRunConfig = queueId === undefined ? resolveTurnRunConfig(threadId) : resolveTurnRunConfig(threadId, options)
+      if (!sameTurnRunConfig(runConfig, currentRunConfig)) {
+        removeOptimisticUserMessage(threadId, optimistic.id)
+        return false
+      }
+      if (epoch !== runtimeStateEpoch || !isActiveComposerContext()) {
+        removeOptimisticUserMessage(threadId, optimistic.id)
+        return false
+      }
+      if (epoch !== runtimeStateEpoch || !isActiveComposerContext()
+        || activeTurnIdByThreadId.value[threadId] !== requestTurnId || !isThreadRunning(threadRuntimeById.value[threadId])) {
+        removeOptimisticUserMessage(threadId, optimistic.id)
+        return false
+      }
       await steerThreadTurn(threadId, requestTurnId, request, queueId)
       return epoch === runtimeStateEpoch
     } catch (cause) {
@@ -8884,6 +9170,19 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
           activeTurnStartedAtMsByThreadId.value[threadId] ?? null,
         )
         try {
+          const retryThreadSettingsRequest = ensureThreadRunSettings(threadId, runConfig, epoch)
+          if (retryThreadSettingsRequest) await retryThreadSettingsRequest
+          const retryTurnSettingsRequest = ensureActiveTurnRunSettings(threadId, requestTurnId, runConfig, epoch)
+          if (retryTurnSettingsRequest) await retryTurnSettingsRequest
+          const currentRetryRunConfig = queueId === undefined ? resolveTurnRunConfig(threadId) : resolveTurnRunConfig(threadId, options)
+          if (!sameTurnRunConfig(runConfig, currentRetryRunConfig)) {
+            removeOptimisticUserMessage(threadId, optimistic.id)
+            return false
+          }
+          if (!isActiveComposerContext() || activeTurnIdByThreadId.value[threadId] !== requestTurnId) {
+            removeOptimisticUserMessage(threadId, optimistic.id)
+            return false
+          }
           await steerThreadTurn(threadId, requestTurnId, request, queueId)
           return epoch === runtimeStateEpoch
         } catch (retryCause) {
@@ -8929,7 +9228,12 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
 
     const isInProgress = isThreadRunning(threadRuntimeById.value[targetThreadId]) || Boolean(compactions.value[targetThreadId])
     if (isInProgress && mode === 'steer') {
-      return submitSteer(targetThreadId, { text: nextText, imageUrls, skills, fileAttachments, ...(imageFiles ? { imageFiles } : {}) })
+      return submitSteer(
+        targetThreadId,
+        { text: nextText, imageUrls, skills, fileAttachments, ...(imageFiles ? { imageFiles } : {}) },
+        undefined,
+        runConfig,
+      )
     }
     if (isInProgress) {
       const epoch = runtimeStateEpoch
@@ -9760,6 +10064,11 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     isLoadingThreads.value = false
     isLoadingMessages.value = false
     threadContextById.value = {}
+    knownThreadRunSettingsById.value = {}
+    knownTurnRunSettingsByThreadId.clear()
+    threadRunSettingsUpdateById.clear()
+    turnRunSettingsUpdateById.clear()
+    steeringByThreadId.clear()
     agentReadFailed.value = false
     pendingThreadsRefresh = false
     subagentProgress.value.clear()
@@ -9933,7 +10242,13 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     queueErrors.value.delete(threadId)
     try {
       const { text, imageUrls, skills, fileAttachments } = msg
-      if (!await submitSteer(threadId, { text, imageUrls, skills, fileAttachments }, messageId)) return
+      if (!await submitSteer(threadId, { text, imageUrls, skills, fileAttachments }, messageId, {
+        modelId: msg.modelId,
+        reasoningEffort: msg.reasoningEffort,
+        serviceTier: msg.serviceTier,
+        collaborationMode: msg.collaborationMode,
+        permissionOverrides: msg.permissionOverrides,
+      })) return
       dropConfirmedQueueItem(threadId, messageId)
     } catch (cause) {
       if (epoch === runtimeStateEpoch && asRecord(cause)?.status === 409) void refreshQueueState()

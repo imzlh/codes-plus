@@ -5,6 +5,7 @@
     :aria-label="t('Attachment preview')"
     @close="emit('close')"
     @keydown.stop="onKeydown"
+    @contextmenu="onContextMenu"
     @focusout="restoreFocus"
   >
     <header ref="header" class="attachment-header" tabindex="-1" autofocus>
@@ -43,6 +44,7 @@
         class="attachment-stage"
         :class="{ zoomed: zoomWidth }"
         :tabindex="zoomWidth ? 0 : undefined"
+        @contextmenu="onContextMenu"
         @touchstart.passive="onTouchStart"
         @touchend.passive="onTouchEnd"
         @touchcancel.passive="cancelSwipe"
@@ -63,7 +65,7 @@
             :class="{ invisible: status === 'loading' }"
             referrerpolicy="no-referrer"
             draggable="false"
-            @load="settle"
+            @load="onImageLoad"
             @error="settle"
             @click="toggleZoom"
           />
@@ -86,6 +88,13 @@
         </a>
       </footer>
     </template>
+    <ContextActionMenu
+      v-if="contextMenu"
+      :anchor="contextMenu.anchor"
+      :items="contextMenu.items"
+      @select="selectContextAction"
+      @close="contextMenu = null"
+    />
   </FloatingDetailDialog>
 </template>
 
@@ -96,9 +105,14 @@ import { useUiLanguage } from '../../composables/useUiLanguage'
 import { getPathLeafName } from '../../pathUtils'
 import type { UiFileAttachment, UiMessageImage } from '../../types/codex'
 import { normalizeFileUrlToPath } from '../../utils/imageUrls'
-import { IconCodexArrowRotateCcw, IconCodexChevronRight, IconCodexDownload, IconCodexX } from '../icons/codex'
+import ContextActionMenu from '../common/ContextActionMenu.vue'
+import type { ContextMenuAnchor, ContextMenuItem } from '../common/contextActionMenu'
+import { IconCodexArrowRotateCcw, IconCodexChevronRight, IconCodexCopy, IconCodexDownload, IconCodexX } from '../icons/codex'
 import FloatingDetailDialog from './FloatingDetailDialog.vue'
 import ThreadAttachmentFile from './ThreadAttachmentFile.vue'
+import { attachmentContextAnchor, clipboardImageBlob, copyImage, hasTextSelectionWithin, imageSourceName, isDownloadableImageSource, triggerDownload } from './attachmentContext'
+import { attachmentFileUrl } from './attachmentFileUrl'
+import { copyText } from './threadConversationContext'
 import { attachmentFileName } from './threadFileLinks'
 import { useThreadImageSource, type ThreadImageOwner } from './useThreadImageSource'
 
@@ -119,8 +133,11 @@ const count = computed(() => props.images.length + props.files.length)
 const file = computed(() => props.files[index.value - props.images.length])
 const { source, status, retry, settle } = useThreadImageSource(() => props.images[index.value], () => props.owner)
 const zoomWidth = ref(0)
+const contextMenu = ref<{ anchor: ContextMenuAnchor; items: ContextMenuItem[] } | null>(null)
+let clipboardImageSource = ''
+let clipboardImagePromise: Promise<Blob> | undefined
 const zoomLabel = computed(() => t(zoomWidth.value ? 'Zoom out' : 'Zoom in'))
-const downloadable = computed(() => /^(?:\/codex-local-image\?|data:image\/|blob:)/u.test(source.value))
+const downloadable = computed(() => isDownloadableImageSource(source.value))
 const name = computed(() => {
   if (file.value) return attachmentFileName(file.value)
   if (source.value.startsWith('/codex-local-image?')) {
@@ -130,6 +147,38 @@ const name = computed(() => {
   }
   return t('Image {index}', { index: index.value + 1 })
 })
+const contextItems = computed<ContextMenuItem[]>(() => file.value
+  ? [
+      { id: 'copy-name', label: t('Copy file name'), icon: IconCodexCopy },
+      { id: 'download-file', label: t('Download file'), icon: IconCodexDownload, disabled: !attachmentFileUrl(file.value.path, props.cwd) },
+    ]
+  : [
+      { id: 'copy-image', label: t('Copy image'), icon: IconCodexCopy, disabled: status.value !== 'ready' },
+      { id: 'download-image', label: t('Download image'), icon: IconCodexDownload, disabled: status.value !== 'ready' || !downloadable.value },
+    ])
+
+function onContextMenu(event: MouseEvent): void {
+  const target = event.target
+  if (!(target instanceof Node) || hasTextSelectionWithin(event.currentTarget as Node)) return
+  if (target instanceof Element && target.closest('audio, video, input, textarea, select')) return
+  const anchor = attachmentContextAnchor(event)
+  if (!anchor) return
+  event.preventDefault()
+  event.stopPropagation()
+  contextMenu.value = { anchor, items: contextItems.value }
+}
+
+async function selectContextAction(id: string): Promise<void> {
+  if (id === 'copy-name' && file.value) await copyText(name.value)
+  if (id === 'download-file' && file.value) triggerDownload(attachmentFileUrl(file.value.path, props.cwd), name.value)
+  if (id === 'copy-image' && !file.value) {
+    const prepared = clipboardImageSource === source.value ? clipboardImagePromise : undefined
+    await copyImage(source.value, prepared)
+  }
+  if (id === 'download-image' && !file.value && downloadable.value) {
+    triggerDownload(source.value, imageSourceName(source.value, name.value))
+  }
+}
 
 function move(delta: number): void {
   const next = index.value + delta
@@ -145,6 +194,16 @@ async function restoreFocus(event: FocusEvent): Promise<void> {
 }
 
 function onKeydown(event: KeyboardEvent): void {
+  if ((event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))
+    && !event.repeat && !event.ctrlKey && !event.altKey && !event.metaKey && !event.isComposing
+    && !(event.target instanceof Element && event.target.closest('audio, video, input, textarea, select, iframe'))) {
+    const anchor = attachmentContextAnchor(event)
+    if (anchor) {
+      event.preventDefault()
+      contextMenu.value = { anchor, items: contextItems.value }
+    }
+    return
+  }
   if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing) return
   if (event.target instanceof HTMLMediaElement || (zoomWidth.value && event.target === stage.value)) return
   if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
@@ -186,6 +245,13 @@ async function toggleZoom(event?: MouseEvent): Promise<void> {
   await nextTick()
   container.scrollLeft = target.width * horizontal - container.clientWidth / 2
   container.scrollTop = target.height * vertical - container.clientHeight / 2
+}
+
+function onImageLoad(event: Event): void {
+  settle(event)
+  if (event.type !== 'load' || !source.value) return
+  clipboardImageSource = source.value
+  clipboardImagePromise = clipboardImageBlob(source.value)
 }
 </script>
 

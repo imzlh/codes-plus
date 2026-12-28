@@ -118,18 +118,6 @@
   background-color: color-mix(in srgb, var(--codex-popover-surface) 92%, var(--codex-text) 5%);
 }
 
-:root.dark .thread-menu-panel {
-  @apply border-zinc-600 bg-zinc-800;
-}
-
-:root.dark .thread-menu-item {
-  @apply text-zinc-300 hover:bg-zinc-700;
-}
-
-:root.dark .thread-menu-item-danger {
-  @apply text-zinc-300 hover:bg-rose-900/40;
-}
-
 :root.dark .rename-thread-panel {
   @apply bg-zinc-800;
 }

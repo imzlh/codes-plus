@@ -6,7 +6,8 @@
     :data-pinned="pinned"
     :data-menu-open="menuOpen"
     :data-project="project"
-    @contextmenu.prevent="openMenu"
+    @contextmenu="openMenu"
+    @keydown="openMenu"
     @pointerdown="closePreview"
   >
     <button
@@ -54,6 +55,7 @@
     <button
       class="thread-row-menu-button"
       type="button"
+      aria-haspopup="menu"
       :aria-label="t('Thread actions')"
       :data-tooltip="menuOpen ? undefined : t('Thread actions')"
       :aria-expanded="menuOpen"
@@ -80,7 +82,9 @@ import { IconPin, IconPinFilled } from '@tabler/icons-vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import type { UiThread } from '../../types/codex'
 import { threadTimestamp } from '../../utils/threadOrder'
+import type { ContextMenuAnchor } from '../common/contextActionMenu'
 import { IconCodexArchive, IconCodexThreeDots, IconCodexWorktree } from '../icons/codex'
+import { sidebarMenuAnchor } from './sidebarContextMenu'
 import SidebarThreadPreview from './SidebarThreadPreview.vue'
 import ThreadStatusIcon from './ThreadStatusIcon.vue'
 
@@ -88,7 +92,7 @@ const props = defineProps<{
   thread: UiThread
   active: boolean
   pinned: boolean
-  menuOpen: boolean
+  menuTarget?: HTMLElement
   project?: boolean
   projectName?: string
   getThreadReply: (threadId: string) => string
@@ -99,7 +103,7 @@ const emit = defineEmits<{
   select: [threadId: string]
   pin: [threadId: string]
   archive: [threadId: string, title: string]
-  menu: [event: MouseEvent, threadId: string]
+  menu: [anchor: ContextMenuAnchor | null, threadId: string]
 }>()
 
 const { t } = useUiLanguage()
@@ -112,6 +116,7 @@ const relativeTime = computed(() => {
   return Math.floor(minutes / 1440) + 'd'
 })
 const row = ref<HTMLElement | null>(null)
+const menuOpen = computed(() => Boolean(props.menuTarget && row.value?.contains(props.menuTarget)))
 const previewId = useId()
 const previewVisible = ref(false)
 let previewTimer: number | undefined
@@ -122,7 +127,7 @@ function closePreview(): void {
 }
 
 function schedulePreview(): void {
-  if (props.menuOpen) return
+  if (menuOpen.value) return
   window.clearTimeout(previewTimer)
   previewTimer = window.setTimeout(() => {
     previewVisible.value = true
@@ -137,9 +142,11 @@ function onFocus(event: FocusEvent): void {
   if (event.target instanceof HTMLElement && event.target.matches(':focus-visible')) schedulePreview()
 }
 
-function openMenu(event: MouseEvent): void {
+function openMenu(event: MouseEvent | KeyboardEvent): void {
+  const anchor = sidebarMenuAnchor(event)
+  if (!anchor) return
   closePreview()
-  emit('menu', event, props.thread.id)
+  emit('menu', event.type === 'click' && menuOpen.value ? null : anchor, props.thread.id)
 }
 
 onBeforeUnmount(closePreview)

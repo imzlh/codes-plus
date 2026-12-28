@@ -10,6 +10,8 @@
     :disabled="placeholder"
     :aria-haspopup="placeholder || status === 'failed' ? undefined : 'dialog'"
     @click="status === 'failed' ? retry() : emit('open')"
+    @contextmenu="onContextMenu"
+    @keydown="onContextKeydown"
   >
     <IconCodexImageSquare v-if="placeholder" class="message-image-loader" aria-hidden="true" />
     <span v-else-if="status === 'failed'" class="message-image-failed">
@@ -32,14 +34,24 @@
       />
     </template>
   </button>
+  <ContextActionMenu
+    v-if="contextMenu"
+    :anchor="contextMenu.anchor"
+    :items="contextMenu.items"
+    @select="selectContextAction"
+    @close="contextMenu = null"
+  />
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 import { IconLoader2 } from '@tabler/icons-vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import type { UiMessageImage } from '../../types/codex'
-import { IconCodexArrowRotateCcw, IconCodexImageSquare } from '../icons/codex'
+import ContextActionMenu from '../common/ContextActionMenu.vue'
+import type { ContextMenuAnchor, ContextMenuItem } from '../common/contextActionMenu'
+import { IconCodexArrowRotateCcw, IconCodexCopy, IconCodexDownload, IconCodexDocumentSearch, IconCodexImageSquare } from '../icons/codex'
+import { attachmentContextAnchor, copyImage, hasTextSelectionWithin, imageSourceName, isDownloadableImageSource, triggerDownload } from './attachmentContext'
 import { useThreadImageSource, type ThreadImageOwner } from './useThreadImageSource'
 
 const props = defineProps<{
@@ -53,6 +65,38 @@ const { t } = useUiLanguage()
 const button = ref<HTMLButtonElement | null>(null)
 const placeholder = computed(() => !props.owner && typeof props.src !== 'string')
 const { source, status, retry, settle } = useThreadImageSource(() => props.src, () => props.owner, button)
+const contextMenu = shallowRef<{ anchor: ContextMenuAnchor; items: ContextMenuItem[] } | null>(null)
+const imageName = computed(() => imageSourceName(source.value, props.alt || t('Image preview')))
+const contextItems = computed<ContextMenuItem[]>(() => [
+  { id: 'open', label: t('Open image preview'), icon: IconCodexDocumentSearch, disabled: status.value !== 'ready' },
+  { id: 'copy', label: t('Copy image'), icon: IconCodexCopy, disabled: status.value !== 'ready' },
+  { id: 'download', label: t('Download image'), icon: IconCodexDownload, disabled: !isDownloadableImageSource(source.value) },
+])
+
+function onContextMenu(event: MouseEvent): void {
+  const target = event.currentTarget
+  if (!(target instanceof HTMLElement) || hasTextSelectionWithin(target)) return
+  const anchor = attachmentContextAnchor(event)
+  if (!anchor) return
+  event.preventDefault()
+  event.stopPropagation()
+  contextMenu.value = { anchor, items: contextItems.value }
+}
+
+function onContextKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return
+  const anchor = attachmentContextAnchor(event)
+  if (!anchor) return
+  event.preventDefault()
+  event.stopPropagation()
+  contextMenu.value = { anchor, items: contextItems.value }
+}
+
+async function selectContextAction(id: string): Promise<void> {
+  if (id === 'open' && status.value === 'ready') emit('open')
+  if (id === 'copy' && status.value === 'ready') await copyImage(source.value)
+  if (id === 'download' && isDownloadableImageSource(source.value)) triggerDownload(source.value, imageName.value)
+}
 </script>
 
 <style scoped>
