@@ -198,7 +198,7 @@ import ThreadToolCallAvatar from './ThreadToolCallAvatar.vue'
 import ThreadDisclosure from './ThreadDisclosure.vue'
 import ThreadToolOutput from './ThreadToolOutput.vue'
 import { joinSubagentSummaries } from './subagentStatus'
-import { readSubagentActivitySummary, type SubagentActivitySummary } from '../../api/subagentActivitySummary'
+import { readSubagentActivitySummary, subagentActivitySummaryParts, type SubagentActivitySummary } from '../../api/subagentActivitySummary'
 import type { UiMessage, UiSubAgentActivity, UiSubAgentGroup, UiToolCallData } from '../../types/codex'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import {
@@ -553,15 +553,9 @@ function collabRowSuffixFor(toolCall: UiToolCallData, agent: CollabDisplayRow): 
 
 function collabRowActivitySummary(agent: CollabDisplayRow): string {
   const summary = childActivitySummaries.value[activitySummaryOwnerKey.value + '\u0000' + agent.threadId]
-  if (!summary) return ''
-  const parts: string[] = []
-  if (summary.editedFileCount > 0) {
-    parts.push(t(summary.editedFileCount === 1 ? 'Edited a file' : 'Edited {count} files', { count: summary.editedFileCount }))
-  }
-  if (summary.commandCount > 0) {
-    parts.push(t(summary.commandCount === 1 ? 'Ran a command' : 'Ran {count} commands', { count: summary.commandCount }))
-  }
-  return parts.join(' · ')
+  return subagentActivitySummaryParts(summary)
+    .map((part) => t(part.key, 'count' in part ? { count: part.count } : undefined))
+    .join(' · ')
 }
 
 function collabPromptMetaFor(toolCall: UiToolCallData): string {

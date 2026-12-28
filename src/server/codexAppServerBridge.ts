@@ -40,6 +40,7 @@ import { handleReviewRoutes } from './reviewGit.js'
 import { handleSkillsRoutes } from './skillsRoutes.js'
 import { TelegramThreadBridge } from './telegramThreadBridge.js'
 import { searchThreadSummaries } from './threadSearch.js'
+import { projectSubagentActivitySummary } from './subagentActivitySummary.js'
 import { getSpawnInvocation } from '../utils/commandInvocation.js'
 import { consumeReplyReplay } from '../utils/replyReplay.js'
 import {
@@ -6571,6 +6572,20 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         const sanitized = await sanitizeThreadTurnsInlinePayloads('thread/read', projectThreadToolItems(page), true)
         const projected = projectDiffPage(sanitized, deferredDiffs) as typeof page
         return { threadId, turnId, items: projected.thread.turns[0].items, lastItemId }
+      }
+      case 'codes/thread/subagentActivitySummary': {
+        const body = asRecord(params)
+        const threadId = readNonEmptyString(body?.threadId)
+        if (!threadId || threadId.trim() !== threadId) throw new InvalidRpcParams('Expected threadId')
+
+        const response = await appServer.rpc('thread/turns/list', {
+          threadId,
+          limit: 1,
+          sortDirection: 'desc',
+          itemsView: 'summary',
+          deferImages: true,
+        })
+        return projectSubagentActivitySummary(response)
       }
       case 'thread/images/read': {
         const result = await appServer.rpc(method, params ?? null)

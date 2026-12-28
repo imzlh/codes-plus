@@ -7,6 +7,7 @@ import ThreadToolCallCard from './ThreadToolCallCard.vue'
 
 vi.mock('../../api/subagentActivitySummary', () => ({
   readSubagentActivitySummary: vi.fn(),
+  subagentActivitySummaryParts: () => [],
 }))
 const readSummary = vi.mocked(readSubagentActivitySummary)
 

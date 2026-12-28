@@ -476,6 +476,7 @@ const zhCN: Record<string, string> = {
   'Searched files {count} times': '搜索了 {count} 次文件',
   'Listed files once': '列出了 1 次文件',
   'Listed files {count} times': '列出了 {count} 次文件',
+  'Explored files': '探索文件',
   'Edited {count} files': '已编辑 {count} 个文件',
   'Ran {count} commands': '运行了 {count} 个命令',
   'Called {count} tools': '调用了 {count} 个工具',

@@ -1142,6 +1142,63 @@ describe('external turn changes', () => {
   })
 })
 
+describe('subagent activity summary projection', () => {
+  it('returns only latest-turn TUI counters and never forwards command output to the browser', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    const child = children[0]
+    const calls: Array<{ method: string; params?: unknown }> = []
+    child.stdin.on('data', (chunk) => {
+      const request = JSON.parse(chunk.toString()) as { id: number; method: string; params?: unknown }
+      calls.push({ method: request.method, params: request.params })
+      if (request.method !== 'thread/turns/list') return
+      child.send({
+        id: request.id,
+        result: { data: [{
+          id: 'latest-child-turn',
+          items: [
+            { type: 'commandExecution', id: 'read', source: 'agent', status: 'completed', exitCode: 0,
+              commandActions: [{ type: 'read', name: 'secrets.ts', path: '/private/secrets.ts' }],
+              command: 'cat /private/secrets.ts', aggregatedOutput: 'SECRET_OUTPUT_MUST_NOT_ESCAPE' },
+            { type: 'commandExecution', id: 'test', source: 'agent', status: 'completed', exitCode: 0,
+              commandActions: [{ type: 'unknown', command: 'bun test' }],
+              command: 'bun test', aggregatedOutput: 'RAW_TEST_OUTPUT_MUST_NOT_ESCAPE' },
+            { type: 'commandExecution', id: 'failed', source: 'agent', status: 'failed', exitCode: 1,
+              commandActions: [{ type: 'unknown', command: 'bun run' }] },
+            { type: 'commandExecution', id: 'shell', source: 'userShell', status: 'completed', exitCode: 0,
+              commandActions: [{ type: 'read', name: 'manual', path: '/manual' }] },
+            { type: 'agentMessage', id: 'answer', text: 'PRIVATE_CHILD_ANSWER_MUST_NOT_ESCAPE' },
+          ],
+        }] },
+      })
+    })
+
+    const reply = await bridge.dispatchRpc({
+      method: 'codes/thread/subagentActivitySummary',
+      params: { threadId: 'child-thread' },
+    })
+    expect(calls).toEqual([{
+      method: 'thread/turns/list',
+      params: {
+        threadId: 'child-thread', limit: 1, sortDirection: 'desc', itemsView: 'summary', deferImages: true,
+      },
+    }])
+    expect(reply).toEqual({ status: 200, body: { result: {
+      turnId: 'latest-child-turn', callCount: 3, exploredCallCount: 1, ranCommandCount: 1,
+    } } })
+    expect(JSON.stringify(reply)).not.toMatch(/SECRET_OUTPUT|RAW_TEST_OUTPUT|PRIVATE_CHILD_ANSWER|secrets\.ts|bun test/u)
+  })
+
+  it('rejects invalid thread IDs before starting Codex', async () => {
+    const bridge = createBridge()
+    for (const params of [undefined, {}, { threadId: '' }, { threadId: ' child' }, { threadId: 4 }]) {
+      expect(await bridge.dispatchRpc({ method: 'codes/thread/subagentActivitySummary', params }))
+        .toMatchObject({ status: 400, code: -32602 })
+    }
+    expect(children).toHaveLength(0)
+  })
+})
+
 describe('live tools in paged history', () => {
   async function openTurn(source: 'notification' | 'keeper' = 'notification') {
     keeperMode.enabled = source === 'keeper'

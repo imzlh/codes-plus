@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { rpcCall } from './codexRpcClient'
-import { clearSubagentActivitySummaryCache, readSubagentActivitySummary } from './subagentActivitySummary'
+import { clearSubagentActivitySummaryCache, readSubagentActivitySummary, subagentActivitySummaryParts } from './subagentActivitySummary'
 
 vi.mock('./codexRpcClient')
 const rpc = vi.mocked(rpcCall)
@@ -11,48 +11,63 @@ describe('subagent activity summary', () => {
     vi.resetAllMocks()
   })
 
-  it('loads only the latest turn header then bounded compact metadata, and caches per parent action', async () => {
-    rpc.mockResolvedValueOnce({ data: [{ id: 'child-turn', items: [] }] })
-      .mockResolvedValueOnce({ data: [
-        { turnId: 'child-turn', record: { type: 'command' } },
-        { turnId: 'child-turn', record: { type: 'command' } },
-        { turnId: 'child-turn', record: { type: 'fileEdits', files: [
-          { path: 'src/a.ts', added: 2, removed: 1 },
-          { path: 'src/a.ts', added: 1, removed: 0 },
-          { path: 'src/b.ts', added: 0, removed: 4 },
-        ] } },
-        { turnId: 'child-turn', record: { type: 'commentary', text: 'not copied' } },
-      ] })
-
+  it('requests only the tiny server projection and caches it per parent action', async () => {
+    rpc.mockResolvedValueOnce({ turnId: 'child-turn', callCount: 3, exploredCallCount: 1, ranCommandCount: 2, rawItem: { aggregatedOutput: 'must not be returned by the bridge' } })
     const first = readSubagentActivitySummary('parent-action', 'child-thread')
     const replay = readSubagentActivitySummary('parent-action', 'child-thread')
-    await expect(first).resolves.toEqual({ commandCount: 2, editedFileCount: 2 })
-    await expect(replay).resolves.toEqual({ commandCount: 2, editedFileCount: 2 })
-    expect(rpc).toHaveBeenCalledTimes(2)
-    expect(rpc).toHaveBeenNthCalledWith(1, 'thread/turns/list', {
-      threadId: 'child-thread', limit: 1, sortDirection: 'desc', itemsView: 'notLoaded',
-    })
-    expect(rpc).toHaveBeenNthCalledWith(2, 'thread/metadata/list', {
-      threadId: 'child-thread', turnId: 'child-turn', limit: 128,
-    })
+
+    await expect(first).resolves.toEqual({ callCount: 3, exploredCallCount: 1, ranCommandCount: 2 })
+    await expect(replay).resolves.toEqual({ callCount: 3, exploredCallCount: 1, ranCommandCount: 2 })
+    expect(rpc).toHaveBeenCalledExactlyOnceWith('codes/thread/subagentActivitySummary', { threadId: 'child-thread' })
   })
 
   it('caches a failed lookup for the same parent action and separates later parent actions', async () => {
     rpc.mockRejectedValueOnce(new Error('temporary failure'))
-      .mockResolvedValueOnce({ data: [{ id: 'turn-2' }] })
-      .mockResolvedValueOnce({ data: [{ record: { type: 'command' } }] })
+      .mockResolvedValueOnce({ callCount: 1, exploredCallCount: 0, ranCommandCount: 1 })
 
     await expect(readSubagentActivitySummary('action-a', 'child')).resolves.toBeNull()
     await expect(readSubagentActivitySummary('action-a', 'child')).resolves.toBeNull()
-    await expect(readSubagentActivitySummary('action-b', 'child')).resolves.toEqual({ commandCount: 1, editedFileCount: 0 })
-    expect(rpc).toHaveBeenCalledTimes(3)
+    await expect(readSubagentActivitySummary('action-b', 'child')).resolves.toEqual({ callCount: 1, exploredCallCount: 0, ranCommandCount: 1 })
+    expect(rpc).toHaveBeenCalledTimes(2)
   })
 
-  it('returns null when there is no child turn', async () => {
-    rpc.mockResolvedValueOnce({ data: [] })
-    await expect(readSubagentActivitySummary('action', 'empty-child')).resolves.toBeNull()
-    expect(rpc).toHaveBeenCalledExactlyOnceWith('thread/turns/list', {
-      threadId: 'empty-child', limit: 1, sortDirection: 'desc', itemsView: 'notLoaded',
-    })
+  it.each([
+    { callCount: 0, exploredCallCount: 0, ranCommandCount: 0 },
+    { callCount: 2, exploredCallCount: 1, ranCommandCount: 0 },
+    { callCount: 2, exploredCallCount: 0, ranCommandCount: 2 },
+    { callCount: 3, exploredCallCount: 1, ranCommandCount: 2 },
+  ])('accepts the bounded TUI projection %#', async summary => {
+    rpc.mockResolvedValueOnce(summary)
+    await expect(readSubagentActivitySummary('action', 'child')).resolves.toEqual(summary)
+  })
+
+  it.each([
+    { callCount: 1, exploredCallCount: 1, ranCommandCount: 1 },
+    { callCount: -1, exploredCallCount: 0, ranCommandCount: 0 },
+    { callCount: 1, exploredCallCount: 0, ranCommandCount: 2 },
+    { callCount: 1, exploredCallCount: '1', ranCommandCount: 0 },
+    { callCount: Number.MAX_SAFE_INTEGER + 1, exploredCallCount: 0, ranCommandCount: 0 },
+  ])('rejects malformed or inconsistent summary %#', async summary => {
+    rpc.mockResolvedValueOnce(summary)
+    await expect(readSubagentActivitySummary('action', 'child')).resolves.toBeNull()
+  })
+
+  it.each([
+    [{ callCount: 3, exploredCallCount: 1, ranCommandCount: 2 }, [
+      { key: 'Explored files' }, { key: 'Ran {count} commands', count: 2 },
+    ]],
+    [{ callCount: 2, exploredCallCount: 0, ranCommandCount: 2 }, [
+      { key: 'Ran {count} commands', count: 2 },
+    ]],
+    [{ callCount: 2, exploredCallCount: 2, ranCommandCount: 0 }, [
+      { key: 'Explored files' },
+    ]],
+    // Any unsuccessful or unfinished non-shell command leaves a gap and
+    // suppresses the TUI summary rather than presenting a partial count.
+    [{ callCount: 3, exploredCallCount: 1, ranCommandCount: 1 }, []],
+    [{ callCount: 1, exploredCallCount: 0, ranCommandCount: 1 }, []],
+    [null, []],
+  ] as const)('formats the TUI group label only for a complete multi-call summary %#', (summary, expected) => {
+    expect(subagentActivitySummaryParts(summary)).toEqual(expected)
   })
 })

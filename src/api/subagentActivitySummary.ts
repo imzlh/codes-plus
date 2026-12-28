@@ -1,15 +1,25 @@
 import { rpcCall } from './codexRpcClient'
 
-type LatestTurn = { id?: unknown }
-type LatestTurnsResponse = { data?: unknown }
-type MetadataResponse = { data?: unknown }
-
 export type SubagentActivitySummary = {
-  commandCount: number
-  editedFileCount: number
+  callCount: number
+  exploredCallCount: number
+  ranCommandCount: number
 }
 
-const SUMMARY_LIMIT = 128
+export type SubagentActivitySummaryPart =
+  | { key: 'Explored files' }
+  | { key: 'Ran {count} commands'; count: number }
+
+/** Match Codex's compact multi-command activity row without fabricating partial summaries. */
+export function subagentActivitySummaryParts(summary: SubagentActivitySummary | null): SubagentActivitySummaryPart[] {
+  if (!summary || summary.callCount <= 1
+    || summary.exploredCallCount + summary.ranCommandCount !== summary.callCount) return []
+  return [
+    ...(summary.exploredCallCount > 0 ? [{ key: 'Explored files' as const }] : []),
+    ...(summary.ranCommandCount > 0 ? [{ key: 'Ran {count} commands' as const, count: summary.ranCommandCount }] : []),
+  ]
+}
+
 const CACHE_LIMIT = 256
 const FAILED_CACHE_TTL_MS = 60_000
 const summaryCache = new Map<string, { promise: Promise<SubagentActivitySummary | null>; expiresAt: number }>()
@@ -20,56 +30,23 @@ function record(value: unknown): Record<string, unknown> | null {
     : null
 }
 
-function readTurnId(value: unknown): string {
-  const data = record(value)?.data
-  if (!Array.isArray(data)) return ''
-  for (const candidate of data.slice(0, 1)) {
-    const id = record(candidate)?.id
-    if (typeof id === 'string' && id.trim()) return id.trim()
-  }
-  return ''
-}
-
 function projectSummary(value: unknown): SubagentActivitySummary | null {
-  const data = record(value)?.data
-  if (!Array.isArray(data)) return null
-  let commandCount = 0
-  const editedFiles = new Set<string>()
-  for (const entryValue of data.slice(0, SUMMARY_LIMIT)) {
-    const entry = record(entryValue)
-    const metadata = record(entry?.record)
-    if (!metadata) continue
-    if (metadata.type === 'command') {
-      commandCount += 1
-      continue
-    }
-    if (metadata.type !== 'fileEdits' || !Array.isArray(metadata.files)) continue
-    for (const fileValue of metadata.files.slice(0, SUMMARY_LIMIT)) {
-      const path = record(fileValue)?.path
-      if (typeof path === 'string' && path.trim()) editedFiles.add(path.trim().slice(0, 512))
-    }
-  }
-  return { commandCount, editedFileCount: editedFiles.size }
+  const raw = record(value)
+  if (!raw || !Number.isSafeInteger(raw.callCount) || !Number.isSafeInteger(raw.exploredCallCount)
+    || !Number.isSafeInteger(raw.ranCommandCount)) return null
+  const callCount = raw.callCount as number
+  const exploredCallCount = raw.exploredCallCount as number
+  const ranCommandCount = raw.ranCommandCount as number
+  if (callCount < 0 || exploredCallCount < 0 || ranCommandCount < 0
+    || exploredCallCount + ranCommandCount > callCount) return null
+  return { callCount, exploredCallCount, ranCommandCount }
 }
 
 async function readSummary(threadId: string): Promise<SubagentActivitySummary | null> {
-  const turns = await rpcCall<LatestTurnsResponse>('thread/turns/list', {
-    threadId,
-    limit: 1,
-    sortDirection: 'desc',
-    itemsView: 'notLoaded',
-  })
-  const turnId = readTurnId(turns)
-  if (!turnId) return null
-
-  // The metadata API returns compact typed markers, never command output, diffs,
-  // prompts, or assistant text. Keep it scoped to one completed turn and bounded.
-  const metadata = await rpcCall<MetadataResponse>('thread/metadata/list', {
-    threadId,
-    turnId,
-    limit: SUMMARY_LIMIT,
-  })
-  return projectSummary(metadata)
+  // The bridge projects the latest turn's command metadata before returning.
+  // Raw command text and output stay on the local app-server connection.
+  const result = await rpcCall<unknown>('codes/thread/subagentActivitySummary', { threadId })
+  return projectSummary(result)
 }
 
 /**
