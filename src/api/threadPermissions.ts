@@ -131,19 +131,27 @@ export function permissionOptions(
   }
   const workspaceApproval = isProjectlessChatPath(cwd) ? projectlessApproval : 'on-request'
   const workspaceAllowed = allowed('workspace-write', workspaceApproval, 'user')
-  const readOnly = allowed('read-only', 'on-request', 'user') && (
+  const readOnlyAllowed = allowed('read-only', 'on-request', 'user')
+  const readOnlyVisible = readOnlyAllowed && (
     !workspaceAllowed || permissionModeForSettings(settings) === 'read-only' || requirements?.defaultPermissions === ':read-only'
   )
   const automaticReviewer = reviewers?.includes('auto_review') && !reviewers.includes('guardian_subagent') ? 'auto_review' : 'guardian_subagent'
   const guardianDisabled = !required && (config['features.guardian_approval'] ?? config.features?.guardian_approval) === false
   const options: ComposerPermissionOption[] = [
     {
-      value: readOnly ? 'read-only' : 'workspace-write',
+      value: 'workspace-write',
       label: 'Ask for approval',
       description: 'Always ask to edit external files and use the internet',
-      allowed: readOnly || workspaceAllowed,
-      overrides: { permissions: readOnly ? ':read-only' : ':workspace', approvalPolicy: readOnly ? 'on-request' : workspaceApproval, approvalsReviewer: 'user' },
+      allowed: workspaceAllowed,
+      overrides: { permissions: ':workspace', approvalPolicy: workspaceApproval, approvalsReviewer: 'user' },
     },
+    ...(readOnlyVisible ? [{
+      value: 'read-only',
+      label: 'Read only',
+      description: 'Can inspect files but cannot edit them',
+      allowed: readOnlyAllowed,
+      overrides: { permissions: ':read-only', approvalPolicy: 'on-request', approvalsReviewer: 'user' },
+    } satisfies ComposerPermissionOption] : []),
     {
       value: 'guardian-approvals',
       label: 'Approve for me',

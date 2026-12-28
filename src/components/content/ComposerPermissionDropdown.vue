@@ -152,7 +152,7 @@ const triggerLabel = computed(() => {
   if (loadFailed.value) return t('Failed to load permissions')
   if (managed.value) return t('Managed')
   switch (mode.value) {
-    case 'read-only':
+    case 'read-only': return t('Read only')
     case 'workspace-write': return t('Ask for approval')
     case 'guardian-approvals': return t('Approve for me')
     case 'full-access': return uiLanguage.value === 'zh-CN' ? '完全访问' : t('Full access')

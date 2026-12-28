@@ -76,6 +76,7 @@ const zhCN: Record<string, string> = {
   'Screen wake lock is unavailable in this browser.': '当前浏览器不支持保持屏幕唤醒。',
   'The browser could not keep the screen awake.': '浏览器暂时无法保持屏幕唤醒。',
   'Execution': '权限',
+  'Can inspect files but cannot edit them': '可以查看文件，但不能修改文件',
   'Loading…': '加载中…',
   'Restricted': '受限',
   'Unless trusted': '不受信任时询问',

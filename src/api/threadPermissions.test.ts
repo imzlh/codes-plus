@@ -56,6 +56,27 @@ describe('composer thread permissions', () => {
     expect(disabled.find((item) => item.value === 'guardian-approvals')?.allowed).toBe(false)
   })
 
+  it('keeps read-only and approval-backed workspace write as separate selectable composer permissions', () => {
+    const readOnlySettings: ThreadPermissionSettings = {
+      approvalPolicy: 'on-request', approvalsReviewer: 'user',
+      sandboxPolicy: { type: 'readOnly', networkAccess: false },
+      activePermissionProfile: { id: ':read-only', extends: null },
+    }
+    const options = permissionOptions(null, [], { cwd: '/tmp/project', settings: readOnlySettings })
+    expect(options.filter((item) => item.value === 'workspace-write' || item.value === 'read-only')).toMatchObject([
+      {
+        value: 'workspace-write', label: 'Ask for approval', allowed: true,
+        overrides: { permissions: ':workspace', approvalPolicy: 'on-request' },
+      },
+      {
+        value: 'read-only', label: 'Read only', allowed: true,
+        overrides: { permissions: ':read-only', approvalPolicy: 'on-request' },
+      },
+    ])
+    expect(permissionModeForSettings(readOnlySettings)).toBe('read-only')
+    expect(permissionOptions(null, [], { cwd: '/tmp/project' }).some((item) => item.value === 'read-only')).toBe(false)
+  })
+
   it('keeps custom network, workspace and reviewer configuration intact', () => {
     const options = permissionOptions(null, [], {
       config: { sandbox_mode: 'workspace-write', sandbox_workspace_write: { writable_roots: ['/tmp/extra'], network_access: true }, approval_policy: 'untrusted', approvals_reviewer: 'auto_review' },
