@@ -104,8 +104,12 @@ export async function getThreadGoal(threadId: string): Promise<ThreadGoal | null
   return response.goal
 }
 
-/** Explicit composer actions only. Background refreshes must never mutate a goal. */
-export async function setThreadGoal(threadId: string, patch: ThreadGoalPatch): Promise<ThreadGoal> {
+/** Background refreshes never mutate a goal. Automatic origin is reserved for a same-goal retry. */
+export async function setThreadGoal(
+  threadId: string,
+  patch: ThreadGoalPatch,
+  origin: 'user' | 'automatic' = 'user',
+): Promise<ThreadGoal> {
   const { objective, status, tokenBudget } = patch
   validateGoalObjective(objective)
   if (tokenBudget !== undefined && tokenBudget !== null
@@ -113,7 +117,7 @@ export async function setThreadGoal(threadId: string, patch: ThreadGoalPatch): P
     throw new Error(INVALID_GOAL_BUDGET_ERROR)
   }
   const response = await rpcCall<{ goal: unknown }>('thread/goal/set', {
-    threadId, origin: 'user', objective: objective?.trim(), status, tokenBudget,
+    threadId, origin, objective: objective?.trim(), status, tokenBudget,
   })
   if (!isThreadGoal(response?.goal, threadId)) throw invalidResponse('thread/goal/set')
   return response.goal

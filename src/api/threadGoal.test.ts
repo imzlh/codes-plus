@@ -78,6 +78,14 @@ describe('thread goal transport', () => {
     ])
   })
 
+  it('uses automatic origin without resending an objective or budget', async () => {
+    rpc.mockResolvedValueOnce({ goal })
+    await setThreadGoal('thread-a', { status: 'active' }, 'automatic')
+    expect(rpc).toHaveBeenCalledExactlyOnceWith('thread/goal/set', {
+      threadId: 'thread-a', origin: 'automatic', status: 'active',
+    })
+  })
+
   it('sends only a deliberate budget adjustment when resuming an exhausted goal', async () => {
     const active = { ...goal, status: 'active' as const, tokenBudget: 2_200_000 }
     rpc.mockResolvedValueOnce({ goal: active }).mockResolvedValueOnce({ goal: { ...active, tokenBudget: null } })

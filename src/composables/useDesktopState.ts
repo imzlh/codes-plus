@@ -2055,6 +2055,10 @@ export function useDesktopState(options: {
   const goalContinuationResumeInFlight = new Set<string>()
   const goalResumeByThreadId = new Map<string, Promise<void>>()
   const goalAutoRetryByThreadId = shallowReactive(new Map<string, GoalAutoRetryState>())
+  // A native Goal is eligible only after this tab explicitly activated it or
+  // submitted its first Goal turn. Receiving an active Goal over SSE alone is
+  // not ownership and must never start work in the background.
+  const localGoalRuns = new Map<string, { goal: ThreadGoal; blockedTurnId?: string; handled?: boolean }>()
   const goalAutoRetryStartOutcomeByThreadId = new Map<string, GoalAutoRetryStartOutcome>()
   let nextThreadGoalRevision = 0
   type FileAttachment = { label: string; path: string; fsPath: string }
@@ -2105,7 +2109,7 @@ export function useDesktopState(options: {
   type GoalAutoRetryState = {
     requestId: string
     failedTurnId: string
-    pending: PendingTurnRequest
+    pending?: PendingTurnRequest
     goal?: ThreadGoal
     failure: UiTurnError
     retryAtMs: number
@@ -3116,6 +3120,38 @@ export function useDesktopState(options: {
       && !turnId.endsWith(':unknown') && !hasGoalAutoRetryFinalAnswer(threadId, turnId)
   }
 
+  function observeGoalRun(threadId: string, goal: ThreadGoal | null, turnId: string | null): void {
+    const run = localGoalRuns.get(threadId)
+    const retry = goalAutoRetryByThreadId.get(threadId)
+    const previous = threadGoalById.value[threadId]
+    const pending = pendingTurnRequestByThreadId.value[threadId]
+    if (goal?.status === 'active') {
+      if (run && sameGoal({ ...run.goal, status: 'active' }, goal)) {
+        if (run.blockedTurnId) {
+          if (retry && !retry.pending && retry.timer === null) retry.accepted = true
+          else cancelGoalAutoRetry(threadId)
+          localGoalRuns.set(threadId, { goal })
+        }
+      } else if (previous && !sameGoal(previous, goal)) {
+        localGoalRuns.delete(threadId)
+        cancelGoalAutoRetry(threadId)
+      }
+      if (threadGoalMutationRevisionById.has(threadId)) localGoalRuns.set(threadId, { goal })
+      return
+    }
+    if (goal?.status === 'blocked' && turnId && run?.blockedTurnId === turnId && sameGoal(run.goal, goal)) return
+    const matchingRequest = pending && !pending.continuation && (pending.turnId === turnId
+      || (pending.awaitingReceipt && activeTurnIdByThreadId.value[threadId] === turnId))
+    if (goal?.status === 'blocked' && turnId && previous?.status === 'active'
+      && sameGoal(previous, { ...goal, status: 'active' }) && localGoalStatus(previous) !== 'stopped'
+      && (threadGoalMutationRevisionById.has(threadId) || pending?.goalRun === true || sameGoal(run?.goal, previous))) {
+      localGoalRuns.set(threadId, { goal, blockedTurnId: turnId })
+      return
+    }
+    localGoalRuns.delete(threadId)
+    cancelGoalAutoRetry(threadId)
+  }
+
   function scheduleGoalAutoRetry(
     threadId: string,
     turnId: string,
@@ -3125,9 +3161,13 @@ export function useDesktopState(options: {
     const goal = threadGoalById.value[threadId]
     const pending = pendingTurnRequestByThreadId.value[threadId]
     const current = goalAutoRetryByThreadId.get(threadId)
-    if (!pending || pending.continuation || (!turnId && !startFailure)
+    const run = localGoalRuns.get(threadId)
+    const native = !!turnId && goal?.status === 'blocked' && run?.blockedTurnId === turnId && sameGoal(run.goal, goal)
+    if (native && run.handled && !startFailure) return current?.failedTurnId === turnId
+    if (native) run.handled = true
+    if (!native && (!pending || pending.continuation || (!turnId && !startFailure)
       || (pending.turnId && pending.turnId !== turnId && !pending.awaitingReceipt)
-      || (goal ? goal.status !== 'active' : !pending.goalRun)) return false
+      || (goal ? goal.status !== 'active' : !pending.goalRun))) return false
     if (current?.cancelAfterStart || (goal && localGoalStatus(goal) === 'stopped')) return false
     const config = readGoalAutoRetryConfig()
     const retries = current?.retries ?? 0
@@ -3147,7 +3187,7 @@ export function useDesktopState(options: {
     const state = shallowReactive<GoalAutoRetryState>({
       requestId, failedTurnId: turnId, retries: retries + 1, epoch: runtimeStateEpoch,
       goal: goal ?? undefined, failure, accepted: false,
-      pending: { ...pending, awaitingReceipt: false, retryOfTurnId: turnId || undefined },
+      pending: native || !pending ? undefined : { ...pending, awaitingReceipt: false, retryOfTurnId: turnId || undefined },
       retryAtMs, timer: null,
       startInFlight: false, cancelAfterStart: false,
     })
@@ -3189,10 +3229,42 @@ export function useDesktopState(options: {
     const ownsRetry = () => goalAutoRetryByThreadId.get(threadId) === state && runtimeStateEpoch === state.epoch
       && (pendingTurnRequestByThreadId.value[threadId]?.requestId ?? state.requestId) === state.requestId
     if (!config.enabled || state.retries > config.maxAttempts || !canRetryGoal(threadId, state.failedTurnId)
-      || (goal ? !sameGoal(goal, state.goal) : !state.pending.goalRun)
+      || (goal ? !sameGoal(goal, state.goal) : !state.pending?.goalRun)
       || (goal && localGoalStatus(goal) === 'stopped') || !ownsRetry() || activeTurnIdByThreadId.value[threadId]) {
       cancelGoalAutoRetry(threadId)
       return
+    }
+    if (!state.pending) {
+      if (goal?.status !== 'blocked') {
+        cancelGoalAutoRetry(threadId)
+        return
+      }
+      try {
+        const latest = await getThreadGoal(threadId)
+        if (!ownsRetry() || !latest || !sameGoal(latest, goal)
+          || !sameGoal(threadGoalById.value[threadId], goal)
+          || localGoalRuns.get(threadId)?.blockedTurnId !== state.failedTurnId
+          || activeTurnIdByThreadId.value[threadId]) {
+          cancelGoalAutoRetry(threadId)
+          return
+        }
+        const resumed = await setThreadGoal(threadId, { status: 'active' }, 'automatic')
+        if (!ownsRetry() || !sameGoal(resumed, { ...goal, status: 'active' })) {
+          cancelGoalAutoRetry(threadId)
+          return
+        }
+        state.accepted = true
+        localGoalRuns.set(threadId, { goal: resumed })
+        threadGoalById.value = { ...threadGoalById.value, [threadId]: resumed }
+        rememberLocalGoal(threadId, resumed)
+        return
+      } catch (cause) {
+        if (ownsRetry()) {
+          cancelGoalAutoRetry(threadId)
+          handleTurnStartFailure(threadId, cause, 'error')
+        }
+        return
+      }
     }
     try {
       if (!pendingTurnRequestByThreadId.value[threadId]) setPendingTurnRequest(threadId, state.pending)
@@ -4588,6 +4660,7 @@ export function useDesktopState(options: {
         }
         const confirmed = confirmedBudgetChange()
         rememberLocalGoal(normalized, confirmed)
+        if (confirmed.status === 'active') localGoalRuns.set(normalized, { goal: confirmed })
         if (!canWakeAfterBudgetChange || confirmed.status !== 'active') return confirmed
         await resumeAfterBudgetChange(confirmed, revision, selection)
         return confirmedBudgetChange()
@@ -4601,7 +4674,10 @@ export function useDesktopState(options: {
           knownGoalTurnId: current.status === 'complete' && notified?.goalCreatedAt === goal.createdAt ? notified.knownGoalTurnId : null,
         })
       }
-      if (current && sameGoal(current, goal)) rememberLocalGoal(normalized, current)
+      if (current && sameGoal(current, goal)) {
+        rememberLocalGoal(normalized, current)
+        if (current.status === 'active') localGoalRuns.set(normalized, { goal: current })
+      }
       return goal
     } catch (cause) {
       lockThreadForActiveWriter(normalized, cause)
@@ -4622,6 +4698,7 @@ export function useDesktopState(options: {
     if (ids.length === 0) return
     for (const threadId of ids) {
       cancelGoalAutoRetry(threadId)
+      localGoalRuns.delete(threadId)
       // Invalidate a read that may finish after archive/delete.
       bumpThreadGoalRevision(threadId)
       rememberLocalGoal(threadId, null)
@@ -4647,6 +4724,7 @@ export function useDesktopState(options: {
       const cleared = await clearThreadGoal(normalized)
       if (cleared && threadGoalRevisionById.get(normalized) === revision) {
         threadGoalById.value = { ...threadGoalById.value, [normalized]: null }
+        localGoalRuns.delete(normalized)
         rememberLocalGoal(normalized, null)
         setThreadGoalBinding(normalized, null)
       }
@@ -6740,10 +6818,7 @@ export function useDesktopState(options: {
 
     const goalNotification = parseThreadGoalNotification(notification)
     if (goalNotification) {
-      const retry = goalAutoRetryByThreadId.get(goalNotification.threadId)
-      if (retry?.goal && !sameGoal(retry.goal, goalNotification.goal)) {
-        cancelGoalAutoRetry(goalNotification.threadId)
-      }
+      observeGoalRun(goalNotification.threadId, goalNotification.goal, goalNotification.turnId)
       if (goalNotification.goal?.status !== 'active') rememberLocalGoal(goalNotification.threadId, null)
       if (!goalNotification.goal) setThreadGoalBinding(goalNotification.threadId, null)
       bumpThreadGoalRevision(goalNotification.threadId)
@@ -6914,7 +6989,7 @@ export function useDesktopState(options: {
     const ownsActivity = !!startedTurn || !eventTurnId
       || (!settled && eventTurnId !== closingTurn && (!activeId || activeId.endsWith(':unknown') || eventTurnId === activeId))
     const trackTranscript = lifecycleThreadId === selectedThreadId.value || lifecycleThreadId === agentThreadId.value
-      || goalAutoRetryByThreadId.has(lifecycleThreadId)
+      || localGoalRuns.has(lifecycleThreadId) || goalAutoRetryByThreadId.has(lifecycleThreadId)
       || !!(threadGoalById.value[lifecycleThreadId] && pendingTurnRequestByThreadId.value[lifecycleThreadId])
       || ((ownsActivity && !!activeId || !!closingTurn && closingTurn === eventTurnId)
         && (loadedMessagesByThreadId.value[lifecycleThreadId] || loadMessagePromiseByThreadId.has(lifecycleThreadId)))
@@ -10277,6 +10352,7 @@ export function useDesktopState(options: {
   function clearBridgeRuntimeState(options: { clearQueuedMessages?: boolean; preserveWriterLocks?: boolean } = {}): void {
     realtimeBatch.flush()
     for (const threadId of goalAutoRetryByThreadId.keys()) cancelGoalAutoRetry(threadId)
+    localGoalRuns.clear()
     if (!options.clearQueuedMessages) clearAllTransientTurnErrors()
     runtimeStateEpoch += 1
     pendingRequestsRevision += 1
