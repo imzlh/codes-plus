@@ -1021,6 +1021,33 @@ describe('external turn changes', () => {
     }
   })
 
+  it('keeps consecutive external turn item reads queued when one append crosses turns', async () => {
+    const { stream, append } = await watchRollout()
+    const calls: Array<{ id: number; method: string; params: Record<string, unknown> }> = []
+    children[0].stdin.on('data', chunk => calls.push(JSON.parse(chunk.toString())) )
+    await append({ type: 'task_started', turn_id: 'turn-1' })
+    await append(
+      { type: 'item_completed', turn_id: 'turn-1', item: { type: 'CommandExecution', id: 'first', status: 'completed' } },
+      { type: 'task_complete', turn_id: 'turn-1' },
+      { type: 'task_started', turn_id: 'turn-2' },
+      { type: 'item_completed', turn_id: 'turn-2', item: { type: 'CommandExecution', id: 'second', status: 'completed' } },
+    )
+    await vi.waitFor(() => expect(calls).toHaveLength(2))
+    expect(calls.map(call => call.params.itemIds)).toEqual([['first'], ['second']])
+    for (const call of calls) {
+      const turnId = call.params.turnId
+      const itemId = (call.params.itemIds as string[])[0]
+      children[0].send({ id: call.id, result: {
+        data: [{ threadId: ids.threadId, turnId, item: { id: itemId, type: 'commandExecution', status: 'completed' } }],
+      } })
+    }
+    await vi.advanceTimersByTimeAsync(100)
+    const items = eventNotifications(stream.chunks).filter(event => event.method === 'item/completed')
+    expect(items.map(event => [event.params.turnId, event.params.item.id])).toEqual([
+      ['turn-1', 'first'], ['turn-2', 'second'],
+    ])
+  })
+
   it('does not replay streamed text when its next external snapshot arrives', async () => {
     const { stream, append } = await watchRollout()
     const snapshot = { type: 'agent_message', item_id: 'answer' }

@@ -228,6 +228,29 @@ it('streams identified public deltas in rollout order without scheduling reads f
   )
 })
 
+it('keeps transcript changes for consecutive turns in one append', async () => {
+  mkdirSync(directory, { recursive: true })
+  stop = watchExternalThreadEvents(home, emit, undefined, changed)
+  writeFileSync(rollout, lifecycle('task_started', 'turn-1'))
+  await expectCount(1)
+
+  appendFileSync(rollout,
+    row('response_item', { type: 'function_call_output', turn_id: 'turn-1', call_id: 'first', output: 'one' })
+    + lifecycle('task_complete', 'turn-1')
+    + lifecycle('task_started', 'turn-2')
+    + row('response_item', { type: 'function_call_output', turn_id: 'turn-2', call_id: 'second', output: 'two' }),
+  )
+
+  await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(2))
+  expect(changed.mock.calls).toEqual([
+    [threadId, 'turn-1', ['first']],
+    [threadId, 'turn-2', ['second']],
+  ])
+  expect(emit).toHaveBeenLastCalledWith(event, {
+    threadId, turnId: 'turn-2', status: { type: 'active' }, activeTurnStartedAtMs: 1798027200000,
+  })
+})
+
 it('recognizes paginated command completions without exec events and coalesces a matching output', async () => {
   mkdirSync(directory, { recursive: true })
   const turnId = 'turn-1'

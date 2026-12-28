@@ -19,6 +19,7 @@ export type TranscriptDelta = {
 }
 export type TranscriptEntry = string | TranscriptDelta
 type TranscriptChange = { turn: TranscriptTurn; entries: Set<TranscriptEntry> }
+type TranscriptChanges = TranscriptChange[]
 
 type Rollout = {
   offset: number
@@ -88,7 +89,15 @@ function publicDelta(payload: Record<string, unknown>, threadId: string, turnId:
   }
 }
 
-function applyLines(raw: string, threadId: string, state: Rollout, historyBefore: number, atEnd: boolean, changed?: TranscriptChange): TranscriptChange | undefined {
+function applyLines(
+  raw: string,
+  threadId: string,
+  state: Rollout,
+  historyBefore: number,
+  atEnd: boolean,
+  changed?: TranscriptChanges,
+): TranscriptChanges | undefined {
+  const changes = changed ?? []
   const lines = raw.split('\n')
   for (const [index, line] of lines.entries()) {
     if (!/"(?:event_msg|turn_context|session_meta|response_item)"/u.test(line)) continue
@@ -145,12 +154,15 @@ function applyLines(raw: string, threadId: string, state: Rollout, historyBefore
         const delta = progress && id ? publicDelta(payload, threadId, turnId, id) : undefined
         if (progress && !delta) continue
         if (!current.turnId) current.turnId = turnId
-        // A single append can span several read blocks, even multiple turns.
-        // Preserve earlier blocks of the same turn, never another turn's IDs.
-        if (changed?.turn !== current) changed = { turn: current, entries: new Set() }
+        // A single append can span several read blocks and multiple turns.
+        // Keep each contiguous turn block so an earlier turn's IDs or deltas
+        // cannot be overwritten by a later task_started row. The same array is
+        // passed across read blocks, preserving a turn that straddles chunks.
+        const lastChange = changes.at(-1)
+        if (lastChange?.turn !== current) changes.push({ turn: current, entries: new Set() })
         // Keep the first position for repeated IDs. A delta is already public
         // and ordered; it does not require a separate history read.
-        if (delta || id) changed.entries.add(delta ?? id!)
+        if (delta || id) changes.at(-1)!.entries.add(delta ?? id!)
       }
       continue
     }
@@ -192,7 +204,7 @@ function applyLines(raw: string, threadId: string, state: Rollout, historyBefore
       }
     }
   }
-  return changed
+  return changes.length ? changes : undefined
 }
 
 function hasSkippedToolImage(blocks: unknown, mcp: boolean): boolean {
@@ -220,7 +232,7 @@ function oversizedImagePrefix(buffer: Buffer, previous = ''): string | undefined
   return prefix
 }
 
-async function readChange(path: string, threadId: string, state: Rollout, subscribedAt: number): Promise<TranscriptChange | undefined> {
+async function readChange(path: string, threadId: string, state: Rollout, subscribedAt: number): Promise<TranscriptChanges | undefined> {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const info = await file.stat()
@@ -240,7 +252,7 @@ async function readChange(path: string, threadId: string, state: Rollout, subscr
       state.tailTurn = { turnId: '' }
     }
     const buffer = Buffer.allocUnsafe(Math.min(info.size - state.offset, initialTailLimit))
-    let changed: TranscriptChange | undefined
+    let changed: TranscriptChanges | undefined
     let buffered = 0
     while (!state.stopped && state.offset + buffered < info.size) {
       const length = Math.min(readLimit, buffer.length - buffered, info.size - state.offset - buffered)
@@ -303,18 +315,38 @@ export function watchExternalThreadEvents(
       const { turnId } = current
       const key = activity && JSON.stringify(activity)
       const activityChanged = activity && key !== state.lastSent
-      const transcriptChanged = onTranscriptChanged && changed?.turn === current
+      // A completion row replaces the activity object for the same turn. Keep
+      // the old behavior of letting the final history read own that turn's
+      // transcript, while still forwarding non-empty groups from earlier
+      // turns in a single append before the current turn starts.
+      const transcriptCallback = onTranscriptChanged
+      const transcriptChanges = transcriptCallback
+        ? changed?.filter((change) => change.turn === current || (change.turn.turnId !== current.turnId && change.entries.size > 0)) ?? []
+        : []
+      const transcriptChanged = transcriptChanges.length > 0
       if (!activityChanged && !transcriptChanged) return
       state.lastSent = key
       // Child agents update the open agent pane, but have no independent sidebar row.
       const newThread = state.created && !state.childAgent
       state.created = false
-      if ((turnId && turnId === state.localTurnId) || isLocalTurn?.(threadId, turnId)) {
-        state.localTurnId = turnId
-        return
+      const currentIsLocal = Boolean(turnId && turnId === state.localTurnId)
+        || Boolean(turnId && isLocalTurn?.(threadId, turnId))
+      if (currentIsLocal) state.localTurnId = turnId
+      else if (activityChanged) {
+        emit('codes/thread/activity', { ...activity, ...(newThread ? { newThread: true } : {}) })
       }
-      if (activityChanged) emit('codes/thread/activity', { ...activity, ...(newThread ? { newThread: true } : {}) })
-      if (transcriptChanged && !disposed) onTranscriptChanged(threadId, turnId, [...changed.entries])
+      if (transcriptChanged && !disposed) {
+        for (const change of transcriptChanges) {
+          const changedTurnId = change.turn.turnId
+          const changedTurnIsLocal = Boolean(changedTurnId && changedTurnId === state.localTurnId)
+            || Boolean(changedTurnId && isLocalTurn?.(threadId, changedTurnId))
+          if (changedTurnIsLocal) {
+            state.localTurnId = changedTurnId
+            continue
+          }
+          if (transcriptCallback) transcriptCallback(threadId, changedTurnId, [...change.entries])
+        }
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') rollouts.delete(path)
     } finally {

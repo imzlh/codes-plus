@@ -53,7 +53,12 @@ describe('composer thread permissions', () => {
     const onlyRead = permissionOptions({ allowedSandboxModes: ['read-only'] })
     expect(onlyRead.filter((item) => item.allowed)).toMatchObject([{ value: 'read-only', overrides: { permissions: ':read-only' } }])
     const disabled = permissionOptions(null, [], { config: { features: { guardian_approval: false } } })
-    expect(disabled.find((item) => item.value === 'guardian-approvals')?.allowed).toBe(false)
+    expect(disabled.find((item) => item.value === 'guardian-approvals')).toMatchObject({
+      allowed: false, disabledReason: 'Disabled in config.toml', description: 'Disabled in config.toml',
+    })
+    expect(permissionOptions({ allowedSandboxModes: ['read-only'] }).find((item) => item.value === 'workspace-write')).toMatchObject({
+      allowed: false, disabledReason: 'Disabled by requirements.toml', description: 'Disabled by requirements.toml',
+    })
   })
 
   it('keeps read-only and approval-backed workspace write as separate selectable composer permissions', () => {

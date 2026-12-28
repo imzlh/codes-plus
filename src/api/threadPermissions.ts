@@ -11,12 +11,15 @@ export type ThreadPermissionSettings = {
   activePermissionProfile: { id: string; extends: string | null } | null
 }
 export type PermissionProfileOption = { id: string; description: string | null; allowed: boolean }
+export type ComposerPermissionDisableReason = 'Disabled in config.toml' | 'Disabled by requirements.toml'
 export type ComposerPermissionOption = {
   value: ComposerPermissionMode
   label: string
   description: string
   allowed: boolean
   overrides: ThreadPermissionOverrides
+  /** Keep the policy reason separate so the composer can expose it as a tooltip. */
+  disabledReason?: ComposerPermissionDisableReason
 }
 type PermissionRequirements = {
   allowedApprovalPolicies?: ThreadApprovalPolicy[] | null
@@ -158,6 +161,7 @@ export function permissionOptions(
       description: guardianDisabled ? 'Disabled in config.toml' : 'Only ask for actions detected as potentially unsafe',
       allowed: !guardianDisabled && allowed('workspace-write', 'on-request', automaticReviewer),
       overrides: { permissions: ':workspace', approvalPolicy: 'on-request', approvalsReviewer: automaticReviewer },
+      ...(guardianDisabled ? { disabledReason: 'Disabled in config.toml' as const } : {}),
     },
     {
       value: 'full-access',
@@ -168,7 +172,10 @@ export function permissionOptions(
     },
   ]
   for (const item of options) {
-    if (!item.allowed && item.description !== 'Disabled in config.toml') item.description = 'Disabled by requirements.toml'
+    if (!item.allowed && !item.disabledReason) {
+      item.description = 'Disabled by requirements.toml'
+      item.disabledReason = 'Disabled by requirements.toml'
+    }
   }
   for (const profile of profiles) {
     if (!profile.allowed || !profile.id || profile.id.startsWith(':') || !profileAllowed(profile.id)) continue

@@ -89,7 +89,9 @@ function groupActivities(messages: readonly UiMessage[]): WorkedActivityGroup[] 
       previous.messages.push(message)
     } else {
       groups.push({
-        id: kind + ':' + message.id,
+        // Unknown/newer records may not carry an item id. Keep their Vue
+        // keys unique so one row cannot reuse another row's disclosure state.
+        id: kind + ':' + (message.id.trim() || 'index:' + sourceIndex),
         kind,
         messages: [message],
         sourceIndex,
@@ -130,21 +132,43 @@ function appendWorkedSegments(entries: ConversationEntry[], groups: WorkedActivi
 export function buildConversationEntries(messages: readonly UiMessage[], live?: UiLiveOverlay | null): ConversationEntry[] {
   const entries: ConversationEntry[] = []
   // A replayed completion updates the original call in place. Moving it to
-  // the end would group it with calls after a later message or steer.
-  const ordered = new Map<string, UiMessage>()
-  for (const message of messages) ordered.set(transcriptItemKey(message), message)
-  const source = [...ordered.values()].filter(showMessageInThread)
+  // the end would group it with calls after a later message or steer. Items
+  // without an app-server id cannot be safely de-duplicated: the empty id is
+  // used by unsupported/newer records, and collapsing those rows would hide
+  // later tool or error messages in the same turn.
+  const ordered: UiMessage[] = []
+  const indexByKey = new Map<string, number>()
+  for (const message of messages) {
+    if (!message.id.trim()) {
+      ordered.push(message)
+      continue
+    }
+    const key = transcriptItemKey(message)
+    const previous = indexByKey.get(key)
+    if (previous === undefined) {
+      indexByKey.set(key, ordered.length)
+      ordered.push(message)
+    } else {
+      ordered[previous] = message
+    }
+  }
+  const source = ordered.filter(showMessageInThread)
   const liveTurnId = liveTranscriptTurnId(live)
   const retry = live?.error
   if (retry?.willRetry && liveTurnId) {
+    // A replay can append a different retry diagnostic after the one currently
+    // represented by the live overlay. Search for the matching diagnostic
+    // instead of stopping at the newest row; otherwise the same failure is
+    // rendered once from history and once as the stream error.
     for (let index = source.length - 1; index >= 0; index--) {
-      const attempt = source[index].turnError
-      if (!attempt || attempt.turnId !== liveTurnId) continue
+      const row = source[index]
+      const attempt = row.turnError
+      if (!attempt || (attempt.turnId?.trim() || row.turnId?.trim()) !== liveTurnId) continue
       if (attempt.willRetry && attempt.message === retry.message && attempt.additionalDetails === retry.additionalDetails
         && attempt.itemId === retry.itemId && JSON.stringify(attempt.codexErrorInfo) === JSON.stringify(retry.codexErrorInfo)) {
         source.splice(index, 1)
+        break
       }
-      break
     }
   }
   for (let start = 0; start < source.length;) {

@@ -11,8 +11,7 @@
       :aria-busy="!permissionContextReady || isLoading || isSaving"
       :aria-expanded="isOpen"
       aria-haspopup="menu"
-      :aria-label="triggerTitle"
-      :aria-describedby="labelId"
+      :aria-label="triggerLabel"
       :data-tooltip="isOpen ? undefined : triggerTitle"
       @click="toggle"
       @keydown.down.prevent="openMenu(false)"
@@ -44,9 +43,11 @@
           type="button"
           role="menuitemradio"
           :aria-checked="option.value === mode"
+          :aria-disabled="!option.allowed ? 'true' : undefined"
           :aria-haspopup="requiresFullAccessConfirmation(option.overrides) ? 'dialog' : undefined"
           :data-mode="option.value"
-          :disabled="!option.allowed || isSaving"
+          :data-tooltip="option.disabledReason ? t(option.disabledReason) : undefined"
+          :disabled="isSaving || (!option.allowed && !option.disabledReason)"
           @click="select(option)"
         >
           <span class="composer-permission-option-copy">
@@ -98,7 +99,7 @@ const localSelection = ref<ComposerPermissionMode>()
 const isOpen = ref(false)
 const trigger = ref<HTMLButtonElement | null>(null)
 const menu = ref<HTMLElement | null>(null)
-const { floatingStyles } = useComposerPopover(trigger, menu, 'top-start', false)
+const { floatingStyles } = useComposerPopover(trigger, menu, 'top-start', false, '360px')
 const pendingAccess = ref<ComposerPermissionMode>()
 const pendingPermissions = inject(pendingComposerPermissionsKey)!
 const isSaving = computed(() => !!pendingPermissions.saving(props.activeThreadId, props.cwd))
@@ -351,7 +352,9 @@ onBeforeUnmount(() => {
 }
 .composer-permission-option[data-mode^='profile:'] { contain: inline-size; }
 .composer-permission-option:is(:hover,:focus-visible):enabled { background: var(--codex-control-hover); }
-.composer-permission-option:disabled { @apply cursor-default opacity-50; }
+.composer-permission-option:disabled,
+.composer-permission-option[aria-disabled='true'] { @apply cursor-not-allowed opacity-50; }
+.composer-permission-option[aria-disabled='true']:is(:hover,:focus-visible) { background: transparent; }
 .composer-permission-option-copy { @apply flex min-w-0 flex-1 flex-col; overflow-wrap: anywhere; }
 .composer-permission-option-label { @apply truncate; }
 .composer-permission-option-description { @apply text-xs leading-4; color: var(--codex-muted-text); }

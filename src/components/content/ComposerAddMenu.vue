@@ -93,7 +93,9 @@ const emit = defineEmits<{
 }>()
 const { t } = useUiLanguage()
 const menuRef = ref<HTMLElement | null>(null)
-const { floatingStyles } = useComposerPopover(toRef(props, 'anchor'), menuRef)
+// The add menu is a compact action popover. It must not inherit the
+// composer-width matching used by the slash/file search surface.
+const { floatingStyles } = useComposerPopover(toRef(props, 'anchor'), menuRef, 'top-start', false)
 const shortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘U' : 'Ctrl+U'
 const search = computed(() => props.query.trim().toLowerCase())
 const files = ref<ComposerFileSuggestion[]>([])

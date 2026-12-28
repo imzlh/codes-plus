@@ -451,6 +451,20 @@ describe('buildConversationEntries', () => {
     expect(ids(buildConversationEntries([attempt, partial, failure]))).toEqual(['message:attempt', 'message:partial', 'message:failed'])
   })
 
+  it('removes the matching live retry diagnostic even when a later same-turn attempt differs', () => {
+    const matching: UiMessage = {
+      id: 'matching', turnId: 'turn-1', role: 'system', messageType: 'turnError', text: 'HTTP 503',
+      turnError: { turnId: 'turn-1', message: 'HTTP 503', additionalDetails: 'upstream', willRetry: true },
+    }
+    const later: UiMessage = {
+      id: 'later', turnId: 'turn-1', role: 'system', messageType: 'turnError', text: 'HTTP 502',
+      turnError: { turnId: 'turn-1', message: 'HTTP 502', additionalDetails: 'different attempt', willRetry: true },
+    }
+    const liveError = { turnId: 'turn-1', message: 'HTTP 503', additionalDetails: 'upstream', willRetry: true }
+    const entries = buildConversationEntries([matching, later], overlay({ errorText: liveError.message, error: liveError }))
+    expect(entries.flatMap(entry => entry.groups.flatMap(group => group.messages)).map(message => message.id)).toEqual(['later'])
+  })
+
   it('keeps the steered work disclosures in place while a streaming answer reconnects', () => {
     const items = [
       userMessage('ask', 'turn-1', 'Review the change'),
@@ -586,6 +600,21 @@ describe('buildConversationEntries', () => {
     ])
 
     expect(ids(entries)).toEqual(['message:wait-1', 'message:wait-2'])
+  })
+
+  it('keeps multiple unkeyed transcript rows instead of collapsing them by the empty id', () => {
+    const first: UiMessage = {
+      id: '', turnId: 'turn-1', turnIndex: 0, role: 'system', text: 'first newer item',
+      messageType: 'futureTool', isUnhandled: true,
+    }
+    const second: UiMessage = {
+      id: '', turnId: 'turn-1', turnIndex: 0, role: 'system', text: 'second newer item',
+      messageType: 'futureTool', isUnhandled: true,
+    }
+    const entries = buildConversationEntries([first, second])
+    expect(entries.flatMap(entry => entry.groups.flatMap(group => group.messages.map(message => message.text))))
+      .toEqual(['first newer item', 'second newer item'])
+    expect(new Set(entries.map(entry => entry.id)).size).toBe(entries.length)
   })
 
   it('keeps a late MCP failure between commentaries and apart from the next tool group, live and in Worked', () => {

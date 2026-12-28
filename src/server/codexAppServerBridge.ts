@@ -6443,8 +6443,12 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
   let eventStreamsClosed = false
   const titleGeneration = new AbortController()
   let stopExternalThreadEvents: (() => void) | null = null
-  type ExternalItemsRead = { turnId: string; entries: Set<TranscriptEntry> }
-  const externalItemsReads = new Map<string, ExternalItemsRead>()
+  type ExternalItemsRead = { turnId: string; entries: Set<TranscriptEntry>; running: boolean }
+  // Keep a short per-thread queue instead of one slot. A single rollout read
+  // can commit the tail of turn N and the head of turn N+1 together; replacing
+  // N with N+1 would silently drop the earlier tool/text entries while its RPC
+  // read is still in flight.
+  const externalItemsReads = new Map<string, ExternalItemsRead[]>()
   type ExternalSnapshot = { raw: string; agentText?: string; phase?: unknown; completed: boolean }
   const externalItemSnapshots = new Map<string, ExternalSnapshot>()
   let externalSnapshotChars = 0
@@ -6497,7 +6501,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
       // An item read can finish after this thread stops or advances. Dropping
       // its identity prevents that old result from superseding the next turn.
       const pending = externalItemsReads.get(activity.threadId)
-      if (pending && (activity.turnId !== pending.turnId || activity.status.type !== 'active')) {
+      if (pending && (activity.status.type !== 'active' || pending.some(item => item.turnId !== activity.turnId))) {
         externalItemsReads.delete(activity.threadId)
       }
       emitBridgeNotification(method, activity)
@@ -6534,18 +6538,27 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
     if (projected) emitBridgeNotification(projected.method, projected.params)
   }
 
-  function enqueueExternalTurnItems(threadId: string, turnId: string, entries: TranscriptEntry[]): void {
+  function enqueueExternalTurnItems(threadId: string, turnId: string, entries: TranscriptEntry[], internal = false): void {
     const key = threadId + '\u0000' + turnId
-    const pending = externalItemsReads.get(threadId)
-    const state = pending?.turnId === turnId ? pending : { turnId, entries: new Set<TranscriptEntry>() }
-    if (!entries.length || (!pending && externalItemsReads.size >= 256)) {
+    const queue = externalItemsReads.get(threadId)
+    let state = queue?.find(item => item.turnId === turnId)
+    if ((!entries.length && !internal) || (!queue && externalItemsReads.size >= 256)) {
       emitBridgeNotification('codes/thread/itemsChanged', { threadId, turnId, unresolved: true })
       return
     }
+    if (!state) {
+      if (queue && queue.length >= 8) {
+        emitBridgeNotification('codes/thread/itemsChanged', { threadId, turnId, unresolved: true })
+        return
+      }
+      state = { turnId, entries: new Set<TranscriptEntry>(), running: false }
+      if (queue) queue.push(state)
+      else externalItemsReads.set(threadId, [state])
+    }
     for (const entry of entries) state.entries.add(entry)
-    if (state === pending) return
-    externalItemsReads.set(threadId, state)
-    const current = () => !disposed && externalItemsReads.get(threadId) === state
+    if (state.running) return
+    state.running = true
+    const current = () => !disposed && externalItemsReads.get(threadId)?.includes(state!) === true
     void (async () => {
       try {
         while (current() && state.entries.size) {
@@ -6608,7 +6621,28 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
       } catch {
         if (current()) emitBridgeNotification('codes/thread/itemsChanged', { threadId, turnId, unresolved: true })
       } finally {
-        if (current()) externalItemsReads.delete(threadId)
+        state.running = false
+        const pending = externalItemsReads.get(threadId)
+        if (!pending || !pending.includes(state)) return
+        if (state.entries.size) {
+          // A notification arrived between the loop's final check and this
+          // cleanup. Keep this state at the head and drain it again.
+          enqueueExternalTurnItems(threadId, turnId, [], true)
+          return
+        }
+        const index = pending.indexOf(state)
+        if (index >= 0) pending.splice(index, 1)
+        if (!pending.length) {
+          externalItemsReads.delete(threadId)
+          return
+        }
+        const next = pending[0]
+        if (!next.running) {
+          // Re-enter through the same drain path without fabricating an
+          // unresolved notification for the already queued entries.
+          next.running = true
+          enqueueExternalTurnItems(threadId, next.turnId, [], true)
+        }
       }
     })()
   }
