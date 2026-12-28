@@ -428,6 +428,31 @@ describe('normalizeThreadMessagesV2', () => {
     expect(message.fileAttachments).toBeUndefined()
   })
 
+  it('preserves literal separators and line ranges in uploaded filenames', () => {
+    const text = [
+      '# Files mentioned by the user:',
+      '## notes: weekly.txt: /tmp/codes-uploads/f-1/notes: weekly.txt',
+      '## drafts/readme (lines 1-2): /tmp/codes-uploads/f-2/readme (lines 1-2)',
+      '## shot: 1.png: /tmp/codes-uploads/f-3/shot: 1.png',
+      '## sample: draft.ts: src/sample: draft.ts (line 3)',
+      '## My request for Codex:',
+      'Compare.',
+    ].join('\n')
+    const item = { type: 'userMessage' as const, id: 'uploads', content: [{ type: 'text' as const, text, text_elements: [] }] }
+    const payload = threadReadResponseWithContent([item])
+    payload.thread.preview = text
+    expect(normalizeThreadSummaryV2(payload).preview).toBe('Compare.')
+    for (const [message] of [normalizeThreadItemV2(item), normalizeThreadMessagesV2(payload)]) {
+      expect(message.text).toBe('Compare.')
+      expect(message.images).toEqual(['/codex-local-image?path=%2Ftmp%2Fcodes-uploads%2Ff-3%2Fshot%3A%201.png'])
+      expect(message.fileAttachments).toEqual([
+        { label: 'notes: weekly.txt', path: '/tmp/codes-uploads/f-1/notes: weekly.txt' },
+        { label: 'drafts/readme (lines 1-2)', path: '/tmp/codes-uploads/f-2/readme (lines 1-2)' },
+        { label: 'sample: draft.ts', path: 'src/sample: draft.ts' },
+      ])
+    }
+  })
+
   it('retains relative project references as files and only recovers CodeS upload paths as images', () => {
     const [message] = normalizeThreadItemV2({
       type: 'userMessage', id: 'paths', content: [{ type: 'text', text_elements: [], text: [

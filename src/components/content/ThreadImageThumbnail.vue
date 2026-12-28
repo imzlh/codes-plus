@@ -79,7 +79,12 @@ const { source, status, retry, settle } = useThreadImageSource(() => props.src, 
 .message-image-failed svg { @apply size-4; }
 .message-image-preview { @apply block h-auto max-h-20 w-auto max-w-[min(10rem,100%)] object-contain; }
 .attachment-image { @apply size-20; border-radius: var(--codex-radius-lg); }
-.attachment-image img { @apply size-full object-cover object-center; border-radius: var(--codex-radius-md); }
+.attachment-image.single-attachment { @apply h-36 w-54; }
+.attachment-image.single-attachment[data-state='ready'] { @apply size-auto; }
+.attachment-image:focus-visible { outline-offset: -2px; }
+.attachment-image .message-image-failed { @apply size-full; }
+.attachment-image img { @apply size-full max-h-full max-w-full object-cover; border-radius: var(--codex-radius-md); }
+.attachment-image.single-attachment img { @apply h-auto max-h-36 w-auto object-contain; }
 .viewed-image img { max-width: min(20rem, 100%); }
 .generated-image { max-width: min(560px, 100%); }
 .message-generated-image-preview { @apply max-h-[min(460px,62vh)] max-w-full; }

@@ -55,8 +55,20 @@ function hasDeferredOutput(item: Record<string, unknown>): boolean {
 }
 
 const FILES_MENTIONED_MARKER = '# Files mentioned by the user:'
-const FILE_ATTACHMENT_LINE = /^## (.+?): (.+)$/u
+const FILE_LINE_RANGE = /\s+\(lines?\s+\d+(?:-\d+)?\)$/u
 const ASSISTANT_FILE_CHANGE_HEADING = /^(?:#{1,6}\s*)?(?:本次修改文件(?:和操作)?(?:如下)?|修改文件和操作)\s*[:：]?\s*$/u
+
+function parseAttachmentLine(line: string): UiFileAttachment | null {
+  if (!line.startsWith('## ')) return null
+  for (let split = line.indexOf(': ', 3); split >= 0; split = line.indexOf(': ', split + 2)) {
+    const label = line.slice(3, split).trim()
+    const source = line.slice(split + 2).trim()
+    if (!label || !source) return null
+    const path = getPathLeafName(label) === getPathLeafName(source) ? source : source.replace(FILE_LINE_RANGE, '')
+    if (isAbsoluteLikePath(path) || label === path || label === getPathLeafName(path)) return { label, path }
+  }
+  return null
+}
 
 // Both turn/start and turn/steer prepend this envelope to a single text input.
 // Never scan the request body: a quoted example could become an attachment on redo.
@@ -72,15 +84,9 @@ function parseAttachmentEnvelope(value: string): { request: string; attachments:
       if (!attachments.length) return null
       return { attachments, request: lines.slice(index + 1).join('\n').trim() }
     }
-    const match = line.match(FILE_ATTACHMENT_LINE)
-    if (!match) return null
-    const label = match[1]?.trim()
-    const path = match[2]?.trim().replace(/\s+\((?:lines?\s+\d+(?:-\d+)?)\)\s*$/, '')
-    if (!label || !path) return null
-    // Relative file mentions use their filename; an arbitrary heading such
-    // as "## Design: notes" does not identify a file to attach.
-    if (!isAbsoluteLikePath(path) && label !== path && label !== getPathLeafName(path)) return null
-    attachments.push({ label, path })
+    const attachment = parseAttachmentLine(line)
+    if (!attachment) return null
+    attachments.push(attachment)
   }
   return null
 }

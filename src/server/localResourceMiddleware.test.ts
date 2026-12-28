@@ -139,6 +139,69 @@ describe('createLocalResourceMiddleware', () => {
     }
   })
 
+  it.each(['文档 #1 "a" (新).pdf', 'test%23.pdf'])('preserves %s and serves PDF metadata on HEAD', async (name) => {
+    const path = join(tempDir, name)
+    const content = '%PDF-1.7'
+    await writeFile(path, content)
+    const { baseUrl, close } = await createHarness()
+    try {
+      const url = `${baseUrl}/codex-local-file?path=${encodeURIComponent(path)}`
+      const head = await fetch(url, { method: 'HEAD' })
+      expect(head.status).toBe(200)
+      expect(head.headers.get('content-type')).toBe('application/pdf')
+      expect(head.headers.get('content-length')).toBe(String(content.length))
+      expect(head.headers.get('accept-ranges')).toBe('bytes')
+      expect(head.body).toBeNull()
+      const response = await fetch(url)
+      const disposition = response.headers.get('content-disposition') ?? ''
+      expect(disposition).toMatch(/^inline; filename="[^"\r\n]+"; filename\*=UTF-8''/u)
+      expect(decodeURIComponent(disposition.split("UTF-8''")[1]!)).toBe(name)
+      await expect(response.text()).resolves.toBe(content)
+    } finally {
+      await close()
+    }
+  })
+
+  it.each([
+    ['browse', 'clip.mp4', 'video/mp4', 'bytes=3-5', '345', '3-5'],
+    ['file', 'song.mp3', 'audio/mpeg', 'bytes=7-', '789', '7-9'],
+    ['browse', 'clip.mp4', 'video/mp4', 'bytes=-2', '89', '8-9'],
+    ['browse', 'note.txt', 'text/plain; charset=utf-8', 'bytes=0-65536', '0123456789', '0-9'],
+  ])('streams %s %s as %s for %s', async (route, name, type, range, expected, bounds) => {
+    const path = join(tempDir, name)
+    await writeFile(path, '0123456789')
+    const { baseUrl, close } = await createHarness()
+    try {
+      const url = route === 'browse'
+        ? `${baseUrl}/codex-local-browse${encodeBrowsePath(path)}`
+        : `${baseUrl}/codex-local-file?path=${encodeURIComponent(path)}`
+      const response = await fetch(url, { headers: { Range: range } })
+      expect(response.status).toBe(206)
+      expect(response.headers.get('content-type')).toBe(type)
+      expect(response.headers.get('content-range')).toBe(`bytes ${bounds}/10`)
+      expect(response.headers.get('content-length')).toBe(String(expected.length))
+      await expect(response.text()).resolves.toBe(expected)
+    } finally {
+      await close()
+    }
+  })
+
+  it.each([['', 'bytes=0-65536'], ['0123', 'bytes=4-'], ['0123', 'bytes=-0']])(
+    'reports the actual length for unsatisfiable ranges on %j with %s', async (content, range) => {
+      const path = join(tempDir, 'notes.txt')
+      await writeFile(path, content)
+      const { baseUrl, close } = await createHarness()
+      try {
+        const response = await fetch(`${baseUrl}/codex-local-browse${encodeBrowsePath(path)}`, { headers: { Range: range } })
+        expect(response.status).toBe(416)
+        expect(response.headers.get('content-range')).toBe(`bytes */${content.length}`)
+        await expect(response.text()).resolves.toBe('')
+      } finally {
+        await close()
+      }
+    },
+  )
+
   it('returns directory listings and honors hidden directory filtering', async () => {
     await mkdir(join(tempDir, 'visible'))
     await mkdir(join(tempDir, '.hidden'))

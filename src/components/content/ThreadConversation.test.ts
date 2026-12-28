@@ -31,6 +31,33 @@ function render(liveOverlay: UiLiveOverlay | null, items = messages, pendingRequ
   }))
 }
 
+describe('ThreadConversation user attachments', () => {
+  it('shows mixed uploads before the prompt without a browse link or temporary path', async () => {
+    const html = await render(null, [{
+      id: 'prompt', turnId, role: 'user', messageType: 'userMessage', text: 'Compare these files',
+      images: [{ index: 1, sourceKey: 'deferred-header' }, '/work/photo.png'],
+      fileAttachments: [
+        { label: 'notes/README.md', path: '/tmp/codes-uploads/f-secret/README.md' },
+        { label: '设计', path: '/work/设计.pdf' },
+      ],
+    }])
+    expect(html.match(/aria-haspopup="dialog"/g)).toHaveLength(4)
+    expect(html).toMatch(/attachment-image.*data-tooltip="README.md".*data-tooltip="设计.pdf".*Compare these files/s)
+    expect(html).not.toMatch(/codes-uploads|deferred-header|notes\/README|codex-local-browse|target="_blank"/)
+  })
+
+  it('keeps an optimistic placeholder inert beside an openable file with no empty bubble', async () => {
+    const html = await render(null, [{
+      id: 'pending', role: 'user', text: '', images: [{ index: 1, fileId: 'pending-remote-image' }],
+      fileAttachments: [{ label: '.gitignore', path: '/work/.gitignore' }],
+    }])
+    expect(html).toMatch(/<button[^>]*attachment-image[^>]*disabled/)
+    expect(html.match(/aria-haspopup="dialog"/g)).toHaveLength(1)
+    expect(html).toContain('data-tooltip=".gitignore"')
+    expect(html).not.toMatch(/pending-remote-image|class="message-card"/)
+  })
+})
+
 describe('ThreadConversation turn changes', () => {
   it.each([
     ['while working', active],

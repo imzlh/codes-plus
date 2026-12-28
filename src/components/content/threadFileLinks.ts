@@ -1,3 +1,5 @@
+import { getPathLeafName } from '../../pathUtils'
+import type { UiFileAttachment } from '../../types/codex'
 import { normalizeFileUrlToPath } from '../../utils/imageUrls'
 
 export { normalizeFileUrlToPath, toRenderableImageUrl } from '../../utils/imageUrls'
@@ -38,6 +40,12 @@ export function getBasename(pathValue: string): string {
   const normalized = pathValue.replace(/\\/gu, '/')
   const name = normalized.split('/').filter(Boolean).pop()
   return name || pathValue
+}
+
+export function attachmentFileName(file: UiFileAttachment): string {
+  const label = getPathLeafName(file.label)
+  const pathName = getPathLeafName(file.path)
+  return !label || pathName.startsWith(label + '.') ? pathName : label
 }
 
 export function normalizePathSeparators(pathValue: string): string {

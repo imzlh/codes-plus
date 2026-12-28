@@ -156,37 +156,28 @@
                         @open-image="(url, owner) => openImageModal([url], 0, owner)"
                       >
                       </ThreadImageGeneration>
+                      <ThreadMessageAttachments
+                        v-if="message.role === 'user' && (message.images?.length || message.fileAttachments?.length)"
+                        :images="message.images ?? []"
+                        :files="message.fileAttachments ?? []"
+                        :owner="imageOwner(message)"
+                        @open="openAttachment(message, $event)"
+                      />
                       <ul
-                        v-if="message.images && message.images.length > 0"
+                        v-else-if="message.images && message.images.length > 0"
                         class="message-image-list"
                         :class="{ 'message-generated-image-list': message.generatedImage }"
-                        :data-role="message.role"
                       >
                         <li v-for="(image, index) in message.images" :key="index" class="message-image-item">
                           <ThreadImageThumbnail
                             :src="image"
                             :owner="imageOwner(message)"
                             :alt="message.generatedImage ? t('Generated image') : t('User attachment')"
-                            :variant="message.generatedImage ? 'generated' : message.role === 'user' ? 'attachment' : undefined"
+                            :variant="message.generatedImage ? 'generated' : undefined"
                             @open="openImageModal(message.images!, index, imageOwner(message))"
                           />
                         </li>
                       </ul>
-
-                      <div v-if="message.fileAttachments && message.fileAttachments.length > 0" class="message-file-attachments">
-                        <span v-for="att in message.fileAttachments" :key="`${messageStateKey(message)}:${att.path}`" class="message-file-chip">
-                          <span class="message-file-chip-icon">📄</span>
-                          <a
-                            class="message-file-link message-file-chip-name"
-                            :href="toBrowseUrl(att.path)"
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            :data-tooltip="att.path"
-                          >
-                            {{ att.label }}
-                          </a>
-                        </span>
-                      </div>
 
                       <div v-if="message.skills && message.skills.length > 0" class="message-skill-attachments">
                         <a
@@ -417,6 +408,19 @@
       </span>
     </button>
 
+    <OverlayTransition kind="detail">
+      <ThreadAttachmentPreview
+        v-if="attachmentPreview"
+        :key="attachmentPreview.key"
+        :images="attachmentPreview.images"
+        :files="attachmentPreview.files"
+        :owner="attachmentPreview.owner"
+        :initial-index="attachmentPreview.index"
+        :cwd="props.cwd"
+        @close="attachmentPreview = null"
+      />
+    </OverlayTransition>
+
     <OverlayTransition kind="preview">
       <ThreadImagePreview
         v-if="imagePreview"
@@ -467,9 +471,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { autoUpdate, flip, shift, useFloating } from '@floating-ui/vue'
-import type { UiFileChange, UiLiveOverlay, UiMessage, UiMessageImage, UiPlanStep, UiServerRequest } from '../../types/codex'
+import type { UiFileAttachment, UiFileChange, UiLiveOverlay, UiMessage, UiMessageImage, UiPlanStep, UiServerRequest } from '../../types/codex'
 import { withGoalMessage, type ThreadGoalDisplay } from '../../api/threadGoal'
 import type { ThreadImageOwner } from './useThreadImageSource'
 import { useUiLanguage } from '../../composables/useUiLanguage'
@@ -480,6 +484,7 @@ import ThinkingShimmer from './ThinkingShimmer.vue'
 import ThreadCommandExecution from './ThreadCommandExecution.vue'
 import ThreadDiffViewer from './ThreadDiffViewer.vue'
 import ThreadFileChangeSummary from './ThreadFileChangeSummary.vue'
+import ThreadMessageAttachments from './ThreadMessageAttachments.vue'
 import ThreadMessageMarkdown from './ThreadMessageMarkdown.vue'
 import ThreadImageGeneration from './ThreadImageGeneration.vue'
 import ThreadImagePreview from './ThreadImagePreview.vue'
@@ -548,6 +553,7 @@ import { formatTurnDuration } from '../../utils/turnDuration'
 
 type HighlightJsModule = (typeof import('highlight.js/lib/common'))['default']
 
+const ThreadAttachmentPreview = defineAsyncComponent(() => import('./ThreadAttachmentPreview.vue'))
 const collapsedPlanIds = ref<Set<string>>(new Set())
 const diffRequest = ref<{
   generation: number
@@ -706,6 +712,13 @@ const isTextAnimationEnabled = computed(() => props.textAnimationsEnabled !== fa
 
 const conversationListRef = ref<HTMLElement | null>(null)
 const imagePreview = shallowRef<{ images: UiMessageImage[]; index: number; owner?: ThreadImageOwner } | null>(null)
+const attachmentPreview = shallowRef<{
+  key: symbol
+  images: UiMessageImage[]
+  files: UiFileAttachment[]
+  owner?: ThreadImageOwner
+  index: number
+} | null>(null)
 const copiedResponseAnchorId = ref('')
 const toolQuestionAnswers = ref<Record<string, string>>({})
 const toolQuestionOtherAnswers = ref<Record<string, string>>({})
@@ -1820,6 +1833,7 @@ watch(() => props.activeThreadId, () => {
   copiedResponseAnchorId.value = ''
   fileLinkContext.value = null
   imagePreview.value = null
+  attachmentPreview.value = null
   closeDiffViewer()
 })
 
@@ -1837,13 +1851,21 @@ function imageOwner(message: UiMessage): ThreadImageOwner | undefined {
   }
 }
 
-function openImageModal(images: UiMessageImage[], index: number, owner?: ThreadImageOwner): void {
+function openAttachment(message: UiMessage, index: number): void {
+  const owner = imageOwner(message)
+  const files = message.fileAttachments ?? []
+  let images = message.images ?? []
+  if (index < 0 || index >= images.length + files.length) return
   // File-only placeholders in optimistic prompts cannot be opened yet.
-  if (!owner && images.some(image => typeof image !== 'string')) {
-    if (typeof images[index] !== 'string') return
-    index = images.slice(0, index).filter(image => typeof image === 'string').length
+  if (!owner) {
+    if (index < images.length && typeof images[index] !== 'string') return
+    index -= images.slice(0, index).filter(image => typeof image !== 'string').length
     images = images.filter(image => typeof image === 'string')
   }
+  attachmentPreview.value = { key: Symbol(), images, files, index, owner }
+}
+
+function openImageModal(images: UiMessageImage[], index: number, owner?: ThreadImageOwner): void {
   imagePreview.value = { images, index, owner }
 }
 
@@ -2225,14 +2247,6 @@ onBeforeUnmount(() => {
   @apply m-0 mb-2 flex max-w-full list-none flex-wrap items-end gap-2 p-0;
 }
 
-.message-image-list[data-role='user'] {
-  @apply ml-auto justify-end;
-}
-
-.message-image-list[data-role='user'] .message-image-item {
-  @apply flex-none;
-}
-
 .message-generated-image-list {
   @apply my-2 gap-3;
 }
@@ -2241,16 +2255,12 @@ onBeforeUnmount(() => {
   @apply m-0 min-w-0 max-w-full;
 }
 
-.message-file-attachments {
-  @apply mb-2 flex flex-wrap gap-1.5;
+.message-attachments + :is(.message-card, .message-skill-attachments) {
+  @apply mt-2;
 }
 
 .message-skill-attachments {
   @apply mb-2 flex flex-wrap justify-end gap-1.5;
-}
-
-.message-file-chip {
-  @apply inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-zinc-50 px-2 py-0.5 text-xs text-zinc-700;
 }
 
 .message-skill-chip {
@@ -2275,14 +2285,6 @@ onBeforeUnmount(() => {
   @apply min-w-0 max-w-48 truncate font-mono;
 }
 
-.message-file-chip-icon {
-  @apply text-[10px] leading-none;
-}
-
-.message-file-chip-name {
-  @apply truncate max-w-48 font-mono;
-}
-
 .message-card {
   @apply max-w-[min(48rem,100%)] px-0 py-0 bg-transparent border-none rounded-none;
 }
@@ -2300,15 +2302,6 @@ onBeforeUnmount(() => {
    故对纯文本用户消息允许在行尾任意字符处断行以填满行宽 */
 .message-text-plain {
   word-break: break-all;
-}
-
-.message-file-link {
-  @apply text-sm leading-relaxed no-underline hover:underline underline-offset-2;
-  color: var(--codex-link);
-}
-
-.message-file-link:hover {
-  color: var(--codex-link-hover);
 }
 
 .file-link-context-menu {
@@ -2369,10 +2362,6 @@ onBeforeUnmount(() => {
 .message-unhandled-item pre {
   @apply mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-words;
   font-family: var(--codex-code-font-family);
-}
-
-:global(.dark) .message-file-chip {
-  @apply border-zinc-700 bg-zinc-900 text-zinc-200;
 }
 
 :global(.dark) .message-skill-chip {

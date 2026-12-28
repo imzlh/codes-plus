@@ -40,22 +40,30 @@ const IMAGE_CONTENT_TYPES: Record<string, string> = {
 }
 
 const LOCAL_FILE_CONTENT_TYPES: Record<string, string> = {
+  ...IMAGE_CONTENT_TYPES,
+  '.aac': 'audio/aac',
   '.css': 'text/css; charset=utf-8',
   '.csv': 'text/csv; charset=utf-8',
-  '.gif': 'image/gif',
+  '.flac': 'audio/flac',
   '.htm': 'text/html; charset=utf-8',
   '.html': 'text/html; charset=utf-8',
-  '.jpeg': 'image/jpeg',
-  '.jpg': 'image/jpeg',
   '.js': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.log': 'text/plain; charset=utf-8',
+  '.m4a': 'audio/mp4',
+  '.m4v': 'video/mp4',
   '.md': 'text/markdown; charset=utf-8',
-  '.png': 'image/png',
-  '.svg': 'image/svg+xml',
+  '.mov': 'video/quicktime',
+  '.mp3': 'audio/mpeg',
+  '.mp4': 'video/mp4',
+  '.ogg': 'audio/ogg',
+  '.ogv': 'video/ogg',
+  '.opus': 'audio/ogg',
+  '.pdf': 'application/pdf',
   '.text': 'text/plain; charset=utf-8',
   '.txt': 'text/plain; charset=utf-8',
-  '.webp': 'image/webp',
+  '.wav': 'audio/wav',
+  '.webm': 'video/webm',
   '.xml': 'application/xml; charset=utf-8',
 }
 
@@ -160,25 +168,41 @@ function isTruthyQueryFlag(value: string | null): boolean {
   return ['1', 'true', 'yes', 'on'].includes((value ?? '').toLowerCase())
 }
 
+function inlineFilename(localPath: string): string {
+  const name = basename(localPath)
+  const fallback = name.replace(/[^ -~]|["%\\]/gu, '_')
+  const disposition = `inline; filename="${fallback}"`
+  if (fallback === name) return disposition
+  const encoded = encodeURIComponent(name).replace(/['()*]/gu, char => '%' + char.charCodeAt(0).toString(16).toUpperCase())
+  return `${disposition}; filename*=UTF-8''${encoded}`
+}
+
+type ByteRange = { start: number; end: number }
+
+function parseByteRange(header: string, size: number): ByteRange | null {
+  const match = /^bytes=(\d*)-(\d*)$/iu.exec(header.trim())
+  if (!match || (!match[1] && !match[2])) return null
+  const start = match[1] ? Number(match[1]) : Math.max(0, size - Number(match[2]))
+  const end = match[1] && match[2] ? Math.min(Number(match[2]), size - 1) : size - 1
+  return start <= end ? { start, end } : null
+}
+
 function streamLocalFile(
   res: ServerResponse,
   localPath: string,
-  options: {
-    contentType?: string
-    cacheControl?: string
-    contentDisposition?: string
-    notFoundMessage: string
-  },
+  notFoundMessage: string,
+  range?: ByteRange,
 ): void {
-  res.statusCode = 200
-  if (options.contentType) res.setHeader('Content-Type', options.contentType)
-  if (options.cacheControl) res.setHeader('Cache-Control', options.cacheControl)
-  if (options.contentDisposition) res.setHeader('Content-Disposition', options.contentDisposition)
-
-  const stream = createReadStream(localPath)
-  stream.on('error', () => {
-    if (res.headersSent) return
-    setJson(res, 404, { error: options.notFoundMessage })
+  const stream = createReadStream(localPath, range)
+  res.once('close', () => stream.destroy())
+  stream.on('error', (error) => {
+    if (res.headersSent) {
+      res.destroy(error)
+      return
+    }
+    res.removeHeader('Content-Length')
+    res.removeHeader('Content-Range')
+    setJson(res, 404, { error: notFoundMessage })
   })
   stream.pipe(res)
 }
@@ -201,26 +225,9 @@ async function handleLocalImage(
   }
 
   trackResponse?.(res, contentType)
-  streamLocalFile(res, localPath, {
-    contentType,
-    cacheControl: 'private, max-age=300',
-    notFoundMessage: 'Image file not found.',
-  })
-}
-
-async function handleLocalFile(url: URL, res: ServerResponse): Promise<void> {
-  const localPath = normalizeLocalPath(url.searchParams.get('path') ?? '')
-  if (!localPath || !isAbsolute(localPath)) {
-    setJson(res, 400, { error: 'Expected absolute local file path.' })
-    return
-  }
-
-  streamLocalFile(res, localPath, {
-    contentType: getLocalFileContentType(localPath),
-    cacheControl: 'private, no-store',
-    contentDisposition: `inline; filename="${basename(localPath)}"`,
-    notFoundMessage: 'File not found.',
-  })
+  res.setHeader('Content-Type', contentType)
+  res.setHeader('Cache-Control', 'private, max-age=300')
+  streamLocalFile(res, localPath, 'Image file not found.')
 }
 
 async function handleLocalDirectories(url: URL, res: ServerResponse): Promise<void> {
@@ -246,9 +253,11 @@ async function handleLocalDirectories(url: URL, res: ServerResponse): Promise<vo
   }
 }
 
-async function handleLocalBrowse(url: URL, res: ServerResponse): Promise<void> {
-  const localPath = decodeBrowsePath(url.pathname.slice('/codex-local-browse'.length))
-  const newProjectName = url.searchParams.get('newProjectName') ?? ''
+async function handleLocalFile(req: IncomingMessage, url: URL, res: ServerResponse): Promise<void> {
+  const browse = url.pathname.startsWith('/codex-local-browse/')
+  const localPath = browse
+    ? decodeBrowsePath(url.pathname.slice('/codex-local-browse'.length))
+    : normalizeLocalPath(url.searchParams.get('path') ?? '')
   if (!localPath || !isAbsolute(localPath)) {
     setJson(res, 400, { error: 'Expected absolute local file path.' })
     return
@@ -257,15 +266,38 @@ async function handleLocalBrowse(url: URL, res: ServerResponse): Promise<void> {
   try {
     const fileStat = await stat(localPath)
     res.setHeader('Cache-Control', 'private, no-store')
-    if (fileStat.isDirectory()) {
+    if (browse && fileStat.isDirectory()) {
+      const newProjectName = url.searchParams.get('newProjectName') ?? ''
       setHtml(res, 200, await createDirectoryListingHtml(localPath, { newProjectName }))
       return
     }
+    if (!fileStat.isFile()) {
+      setJson(res, 404, { error: 'File not found.' })
+      return
+    }
+    const { size } = fileStat
+    const header = req.method === 'GET' && !req.headers['if-range'] ? req.headers.range : undefined
+    const range = header ? parseByteRange(header, size) : undefined
+    res.setHeader('Accept-Ranges', 'bytes')
+    if (range === null) {
+      res.statusCode = 416
+      res.setHeader('Content-Range', `bytes */${size}`)
+      res.end()
+      return
+    }
 
-    streamLocalFile(res, localPath, {
-      contentType: getLocalFileContentType(localPath),
-      notFoundMessage: 'File not found.',
-    })
+    res.setHeader('Content-Type', getLocalFileContentType(localPath) ?? 'application/octet-stream')
+    res.setHeader('Content-Disposition', inlineFilename(localPath))
+    res.setHeader('Content-Length', range ? range.end - range.start + 1 : size)
+    if (range) {
+      res.statusCode = 206
+      res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${size}`)
+    }
+    if (req.method === 'HEAD' || size === 0) {
+      res.end()
+      return
+    }
+    streamLocalFile(res, localPath, 'File not found.', range)
   } catch {
     setJson(res, 404, { error: 'File not found.' })
   }
@@ -340,16 +372,12 @@ export function createLocalResourceMiddleware(options: LocalResourceTrafficOptio
           : undefined)
         return true
       }
-      if ((method === 'GET' || method === 'HEAD') && url.pathname === '/codex-local-file') {
-        await handleLocalFile(url, res)
+      if ((method === 'GET' || method === 'HEAD') && (url.pathname === '/codex-local-file' || url.pathname.startsWith('/codex-local-browse/'))) {
+        await handleLocalFile(req, url, res)
         return true
       }
       if ((method === 'GET' || method === 'HEAD') && url.pathname === '/codex-local-directories') {
         await handleLocalDirectories(url, res)
-        return true
-      }
-      if ((method === 'GET' || method === 'HEAD') && url.pathname.startsWith('/codex-local-browse/')) {
-        await handleLocalBrowse(url, res)
         return true
       }
       if ((method === 'GET' || method === 'HEAD') && url.pathname.startsWith('/codex-local-edit/')) {
