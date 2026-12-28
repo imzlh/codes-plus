@@ -135,6 +135,18 @@ export function buildConversationEntries(messages: readonly UiMessage[], live?: 
   for (const message of messages) ordered.set(transcriptItemKey(message), message)
   const source = [...ordered.values()].filter(showMessageInThread)
   const liveTurnId = liveTranscriptTurnId(live)
+  const retry = live?.error
+  if (retry?.willRetry && liveTurnId) {
+    for (let index = source.length - 1; index >= 0; index--) {
+      const attempt = source[index].turnError
+      if (!attempt || attempt.turnId !== liveTurnId) continue
+      if (attempt.willRetry && attempt.message === retry.message && attempt.additionalDetails === retry.additionalDetails
+        && attempt.itemId === retry.itemId && JSON.stringify(attempt.codexErrorInfo) === JSON.stringify(retry.codexErrorInfo)) {
+        source.splice(index, 1)
+      }
+      break
+    }
+  }
   for (let start = 0; start < source.length;) {
     const key = activityTurnKey(source[start])
     let end = start + 1

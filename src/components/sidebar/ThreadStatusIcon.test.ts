@@ -25,6 +25,7 @@ function render(options: Partial<UiThread>): Promise<string> {
 describe('ThreadStatusIcon', () => {
   it.each([
     ['terminal runtime error', { runtimeStatus: 'error' as const }],
+    ['terminal error with an outdated progress flag', { runtimeStatus: 'error' as const, inProgress: true }],
     // A separately recorded thread-level system error remains visible when a
     // later stale runtime snapshot no longer reports it.
     ['preserved system error', { systemError: true, runtimeStatus: 'ready' as const }],
@@ -46,6 +47,19 @@ describe('ThreadStatusIcon', () => {
     expect(html).toContain('class="thread-status-indicator"')
     expect(html).not.toContain('thread-spinner')
     expect(html).not.toMatch(/>Ready</u)
+  })
+
+  it.each([
+    ['live status', { runtimeStatus: 'working' as const, inProgress: true }],
+    ['progress flag only', { inProgress: true }],
+  ])('shows active execution instead of a stale system error from the previous turn (%s)', async (_name, active) => {
+    const html = await render({ systemError: true, ...active })
+    expect(html).toContain('data-state="working"')
+    expect(html).toContain('class="thread-spinner"')
+    expect(html).toContain('data-tooltip="Working"')
+    expect(html).toContain('aria-label="Working"')
+    expect(html).not.toContain('data-state="error"')
+    expect(html).not.toMatch(/>Working</u)
   })
 
   it('keeps the actionable approval marker ahead of an overlapping thread error', async () => {

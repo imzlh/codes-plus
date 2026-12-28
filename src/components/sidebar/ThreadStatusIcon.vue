@@ -48,9 +48,10 @@ const state = computed(() => {
   const { pendingRequestState, runtimeStatus, inProgress, unread } = props.thread
   if (pendingRequestState === 'response' || runtimeStatus === 'awaiting-response') return 'awaiting-response'
   if (pendingRequestState === 'approval' || runtimeStatus === 'awaiting-approval') return 'awaiting-approval'
+  // The list can still report the previous turn's systemError after a new turn starts.
+  if (runtimeStatus === 'working' || (!runtimeStatus && inProgress)) return 'working'
   if (props.thread.systemError || runtimeStatus === 'error') return 'error'
   if (runtimeStatus === 'ready') return runtimeStatus
-  if (inProgress) return 'working'
   return unread ? 'unread' : null
 })
 const label = computed(() => {

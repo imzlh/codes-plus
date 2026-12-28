@@ -1429,16 +1429,19 @@ function upsertMessage(previous: UiMessage[], nextMessage: UiMessage, insertAt =
   return next
 }
 
-// An acknowledgement can arrive after a later turn has already started.
-// Keep it in the owning turn, ahead of that turn's answer and its disclosure.
+// Both late prompt receipts and recovered retry events belong ahead of
+// the owning turn's answer and its disclosure, even after a later turn.
+function finalAnswerBoundary(rows: UiMessage[], turnId: string): number {
+  const answer = findFinalAnswerIndex(rows, turnId)
+  const marker = rows[answer - 1]
+  return marker?.turnId === turnId && marker.messageType === WORKED_MESSAGE_TYPE ? answer - 1 : answer
+}
+
 function latePromptPosition(rows: UiMessage[], turnId: string, turnIndex?: number): number {
   const start = rows.findIndex(row => row.turnId === turnId)
   if (start >= 0 && !rows.some(row => row.turnId === turnId && row.role === 'user')) return start
-  const answer = findFinalAnswerIndex(rows, turnId)
-  if (answer >= 0) {
-    const marker = rows[answer - 1]
-    return marker?.turnId === turnId && marker.messageType === WORKED_MESSAGE_TYPE ? answer - 1 : answer
-  }
+  const answer = finalAnswerBoundary(rows, turnId)
+  if (answer >= 0) return answer
   for (let index = rows.length - 1; index >= 0; index--) {
     const row = rows[index]
     if (row.turnId === turnId) return row.messageType === 'turnError' ? index : index + 1
@@ -1480,7 +1483,7 @@ type TurnActivityState = {
   replaceDetails?: boolean
 }
 
-type TurnErrorState = UiTurnError & { transient: boolean }
+type TurnErrorState = UiTurnError & { transient: boolean; retryAtIso?: string; retryOrder?: number }
 
 type TurnStartedInfo = {
   threadId: string
@@ -2013,6 +2016,9 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
   const liveMessageOrderByThreadId = ref<Record<string, Record<string, number>>>({})
   let nextLiveMessageOrder = 0
   const threadRuntimeById = ref<Record<string, UiThreadRuntimeStatus>>({})
+  // A list failure can outlive its turn, including in paginated cache rows.
+  // Keep its server version so a refresh can't reapply it after a retry.
+  const listedFailures = new Map<string, { updatedAtIso: string; kind: 'systemError' | 'failed' | 'superseded' }>()
   // The start RPC acknowledges a request, not a completed compaction. A
   // manual request has no turn/item id until the corresponding SSE events.
   type Compaction = { turnId: string; itemId: string; manual: boolean; startedAtMs: number; acknowledged?: boolean }
@@ -2486,7 +2492,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     return threadTokenUsageByThreadId.value[threadId] ?? null
   })
 
-  function rememberLiveMessageOrder(threadId: string, key: string, localId?: string): void {
+  function rememberLiveMessageOrder(threadId: string, key: string, localId?: string, reservedOrder?: number): void {
     if (!threadId || !key) return
     const earlyKey = threadId + '\u0000' + key
     const early = earlyCommands.get(earlyKey)
@@ -2494,7 +2500,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     const previous = liveMessageOrderByThreadId.value[threadId] ?? {}
     const submittedOrder = localId ? previous[localId] : undefined
     if (typeof previous[key] === 'number' && submittedOrder === undefined) return
-    const next = { ...previous, [key]: submittedOrder ?? early?.order ?? nextLiveMessageOrder++ }
+    const next = { ...previous, [key]: submittedOrder ?? early?.order ?? reservedOrder ?? nextLiveMessageOrder++ }
     if (localId) delete next[localId]
     liveMessageOrderByThreadId.value = { ...liveMessageOrderByThreadId.value, [threadId]: next }
   }
@@ -2560,10 +2566,11 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       if (!startByTurn.has(row.turnId)) startByTurn.set(row.turnId, index)
       endByTurn.set(row.turnId, index + 1)
       const boundary = boundaryByTurn.get(row.turnId)
+      const isTerminal = row.turnError?.willRetry === false || (row.phase === 'final_answer' && isFinalAnswer(row))
       if (row.role === 'user') {
         if (boundary !== undefined) boundaryBeforeUser.set(index, boundary)
         boundaryByTurn.delete(row.turnId)
-      } else if (row.messageType === WORKED_MESSAGE_TYPE || (row.phase === 'final_answer' && isFinalAnswer(row)
+      } else if (row.messageType === WORKED_MESSAGE_TYPE || (isTerminal
         && (boundary === undefined || rows[boundary].messageType !== WORKED_MESSAGE_TYPE))) {
         boundaryByTurn.set(row.turnId, index)
       }
@@ -3081,6 +3088,9 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     }
     // turn/started may have beaten the RPC response with the resolved settings.
     if (turnId !== activeTurnId) updateActiveTurnMetadata(threadId, turnId, request.effort, Date.now())
+    // The RPC can also be the first confirmation of an optimistic start.
+    const status = threadRuntimeById.value[threadId]
+    if (status && isThreadRunning(status)) setThreadRuntimeStatus(threadId, status)
     maybeUnblockInterruptForActiveTurn(threadId, turnId)
   }
 
@@ -3100,8 +3110,14 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     if (resumedThread.speedMode) observeThreadSpeed(threadId, resumedThread.speedMode)
     setThreadModelId(threadId, submitted?.modelId || resumedThread.model, { preserveLocalSelection: true })
     setThreadReasoningEffort(threadId, submitted?.reasoningEffort ?? resumedThread.reasoningEffort, { preserveLocalSelection: true })
-    if (resumedThread.historyExcluded || (!resumedThread.messages?.length && !Object.keys(resumedThread.turnIndexByTurnId ?? {}).length)) return
-    applyLatestThreadPage(threadId, resumedThread)
+    if (resumedThread.historyExcluded || (!resumedThread.messages?.length && !Object.keys(resumedThread.turnIndexByTurnId ?? {}).length)) {
+      // Goal wake can report activity on thread/resume before any SSE event.
+      // An empty history must not replace the transcript or an existing turn.
+      if (!resumedThread.inProgress || isThreadRunning(threadRuntimeById.value[threadId])
+        || isSettledTurn(threadId, resumedThread.activeTurnId, true)) return
+    } else {
+      applyLatestThreadPage(threadId, resumedThread)
+    }
     setThreadRuntimeStatus(threadId, resumedThread.runtimeStatus ?? (resumedThread.inProgress ? 'working' : 'idle'))
     setSnapshotReasoningSummary(threadId, resumedThread.activeTurnId, resumedThread.activeTurnReasoningSummary)
     updateActiveTurnMetadata(
@@ -3203,7 +3219,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
         return
       }
       setTurnActivityForThread(threadId, { label: 'Thinking', details: [], replaceDetails: true })
-      setThreadInProgress(threadId, true)
+      setThreadInProgress(threadId, true, { optimistic: true })
       if (removedFailedUserTurn) {
         retryOptimisticUserMessage = appendOptimisticUserMessage(
           threadId,
@@ -3498,6 +3514,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
           ...thread,
           title,
           runtimeStatus,
+          systemError: listedFailures.get(thread.id)?.kind === 'systemError' || undefined,
           inProgress,
           unread,
           pendingRequestState,
@@ -3563,6 +3580,9 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     }
     for (const id of unconfirmedImages.keys()) {
       if (!activeThreadIds.has(id)) unconfirmedImages.delete(id)
+    }
+    for (const id of listedFailures.keys()) {
+      if (!activeThreadIds.has(id)) listedFailures.delete(id)
     }
     const nextSelectedModelMap = pruneThreadContextStateMap(selectedModelIdByContext.value, activeThreadIds)
     if (nextSelectedModelMap !== selectedModelIdByContext.value) {
@@ -3730,20 +3750,35 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
   function setThreadInProgress(
     threadId: string,
     nextInProgress: boolean,
-    options: { preserveLive?: boolean } = {},
+    options: { preserveLive?: boolean; optimistic?: boolean } = {},
   ): void {
     if (nextInProgress === isThreadRunning(threadRuntimeById.value[threadId])) return
     setThreadRuntimeStatus(threadId, nextInProgress ? 'working' : 'idle', options)
   }
 
+  function supersedeListedFailure(threadId: string): boolean {
+    const failure = listedFailures.get(threadId)
+    if (!failure || failure.kind === 'superseded') return false
+    failure.kind = 'superseded'
+    return true
+  }
+
+  function confirmThreadActivity(threadId: string): boolean {
+    if (!isThreadRunning(threadRuntimeById.value[threadId]) && !turnErrorByThreadId.value[threadId]?.transient) {
+      setTurnErrorForThread(threadId, null)
+    }
+    return supersedeListedFailure(threadId)
+  }
+
   function setThreadRuntimeStatus(
     threadId: string,
     status: UiThreadRuntimeStatus,
-    options: { preserveLive?: boolean } = {},
+    options: { preserveLive?: boolean; optimistic?: boolean } = {},
   ): void {
     if (!threadId) return
     const previous = threadRuntimeById.value[threadId]
-    if (previous === status) return
+    const recovered = !options.optimistic && isThreadRunning(status) && confirmThreadActivity(threadId)
+    if (previous === status && !recovered) return
     if (isThreadRunning(status)) finishPendingIdle(threadId)
     // A status notification invalidates this thread's older reads. Other
     // threads can continue loading while a sibling agent starts or finishes.
@@ -4331,22 +4366,31 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
 
     const previous = turnErrorByThreadId.value[threadId]
     const normalizedMessage = message ? turnErrorBrief(message) : ''
-    if (!normalizedMessage) {
-      if (previous) {
-        turnErrorByThreadId.value = omitKey(turnErrorByThreadId.value, threadId)
-      }
-      return
-    }
-
     const willRetry = options.willRetry === true
     const transient = willRetry || options.transient === true
     const turnId = options.turnId?.trim()
     const itemId = options.itemId?.trim()
     const additionalDetails = options.additionalDetails?.trim()
+    if (previous?.retryAtIso && options.retryAtIso && previous.turnId === turnId && previous.retryAtIso > options.retryAtIso) return
     if (previous?.message === normalizedMessage && previous.transient === transient && previous.willRetry === willRetry
       && previous.turnId === turnId && previous.itemId === itemId
+      && previous.retryAtIso === options.retryAtIso
       && previous.additionalDetails === additionalDetails
-      && previous.codexErrorInfo === options.codexErrorInfo) return
+      && JSON.stringify(previous.codexErrorInfo) === JSON.stringify(options.codexErrorInfo)) return
+
+    if (previous?.willRetry && previous.additionalDetails && isRetryStatusMessage(previous.message)) {
+      const [cause, ...details] = previous.additionalDetails.split('\n').filter(line => !isRetryStatusMessage(line))
+      if (cause) {
+        appendTurnErrorMessage(threadId, {
+          turnId: previous.turnId, itemId: previous.itemId, codexErrorInfo: previous.codexErrorInfo,
+          willRetry: true, message: cause, additionalDetails: details.join('\n').trim() || undefined,
+        }, previous.retryAtIso, previous.retryOrder)
+      }
+    }
+    if (!normalizedMessage) {
+      if (previous) turnErrorByThreadId.value = omitKey(turnErrorByThreadId.value, threadId)
+      return
+    }
 
     turnErrorByThreadId.value = {
       ...turnErrorByThreadId.value,
@@ -4354,6 +4398,10 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
         message: normalizedMessage,
         transient,
         willRetry,
+        ...(options.retryAtIso ? { retryAtIso: options.retryAtIso } : {}),
+        // The diagnostic stays in the overlay until real output resumes, but
+        // its position predates any empty reply start or intervening steer.
+        ...(willRetry && additionalDetails && isRetryStatusMessage(normalizedMessage) ? { retryOrder: nextLiveMessageOrder++ } : {}),
         ...(turnId ? { turnId } : {}),
         ...(itemId ? { itemId } : {}),
         ...(options.codexErrorInfo ? { codexErrorInfo: options.codexErrorInfo } : {}),
@@ -4390,7 +4438,18 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     return message.messageType === 'turnError' && message.id.startsWith('turn-error:attempt:')
   }
 
-  function appendTurnErrorMessage(threadId: string, errorState: UiTurnError, atIso = ''): void {
+  function reconcileTerminalError(previous: UiMessage[], incoming: UiMessage): UiMessage {
+    if (incoming.messageType !== 'turnError' || !incoming.turnError || incoming.turnError.willRetry) return incoming
+    for (let index = previous.length - 1; index >= 0; index--) {
+      const attempt = previous[index]
+      if (attempt.turnId !== incoming.turnId) continue
+      if (!isRetryAttemptMessage(attempt) || !sameTurnErrorDiagnostic(attempt, incoming)) break
+      return { ...incoming, id: attempt.id, sentAtIso: attempt.sentAtIso }
+    }
+    return incoming
+  }
+
+  function appendTurnErrorMessage(threadId: string, errorState: UiTurnError, atIso = '', retryOrder?: number): void {
     if (!threadId || errorState.willRetry && !isRetryAttemptError(errorState)) return
     const turnId = errorState.turnId?.trim() || activeTurnIdByThreadId.value[threadId] || ''
     if (!turnId && !errorState.itemId?.trim()) return
@@ -4399,12 +4458,8 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     const stableError = { ...errorState, ...(turnId ? { turnId } : {}) }
     const nextMessage = errorState.willRetry
       ? turnErrorAttemptMessage(stableError, atIso, turnIndex)
-      : turnErrorMessage(stableError, turnIndex)
-
-    // `turn/completed` and the next `thread/read` repeat a failed turn's final
-    // error. If a matching retry notification already supplied that exact
-    // diagnostic, keep its event ID and avoid rendering the same attempt twice.
-    if (!errorState.willRetry && previous.some(message => isRetryAttemptMessage(message) && sameTurnErrorDiagnostic(message, nextMessage))) return
+      : reconcileTerminalError(previous, turnErrorMessage(stableError, turnIndex))
+    if (errorState.willRetry && previous.some(message => sameTranscriptItem(message, nextMessage))) return
 
     let insertAt = previous.length
     if (typeof turnIndex === 'number') {
@@ -4419,10 +4474,20 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
         }
       }
     }
+    if (errorState.willRetry && turnId) {
+      const order = liveMessageOrderByThreadId.value[threadId]
+      const following = previous.findIndex(message => message.turnId === turnId && (message.turnError?.willRetry === false
+        || retryOrder !== undefined && order?.[messageOrderKey(message)] > retryOrder))
+      if (following >= 0) insertAt = following
+      else if (isSettledTurn(threadId, turnId) || isSupersededOutcome(threadId, turnId)) {
+        const boundary = finalAnswerBoundary(previous, turnId)
+        if (boundary >= 0) insertAt = boundary
+      }
+    }
     const next = upsertMessage(previous, nextMessage, insertAt)
     if (next === previous) return
     setPersistedMessagesForThread(threadId, next)
-    rememberLiveMessageOrder(threadId, messageOrderKey(nextMessage))
+    rememberLiveMessageOrder(threadId, messageOrderKey(nextMessage), undefined, retryOrder)
   }
 
   function clearAllTransientTurnErrors(preserveActiveReconnect = false): void {
@@ -6176,6 +6241,18 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     return typeof turnIndex === 'number' && typeof activeIndex === 'number' && turnIndex < activeIndex
   }
 
+  function isSupersededOutcome(threadId: string, turnId: string): boolean {
+    if (!turnId || turnId.endsWith(':unknown')) return false
+    const indices = turnIndexByTurnIdByThreadId.value[threadId] ?? {}
+    const current = activeTurnIdByThreadId.value[threadId] || pendingIdleTurns.value.get(threadId)?.turnId
+      || lastSettledTurnByThreadId.get(threadId) || latestTurnId(indices)
+    if (!current || current === turnId) return false
+    if (indices[turnId] !== undefined && indices[current] !== undefined) return indices[turnId] < indices[current]
+    // External turns can finish without a local index. Only a previously
+    // observed completion identifies a replay; an unseen failure may be new.
+    return !!turnSummaryByThreadId.value[threadId]?.[turnId]
+  }
+
   function pauseTurnChanges(threadId: string): void {
     const changes = turnChanges.get(threadId)
     if (!changes) return
@@ -6466,7 +6543,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
         pendingThreadsRefresh = true
         scheduleNotificationSync()
       }
-      if (external && !inProgress && activeId && turnId !== activeId) return
+      if (external && !inProgress && ((activeId && turnId !== activeId) || isSupersededOutcome(threadId, turnId))) return
       if (external && turnId && (pendingIdleTurns.value.get(threadId)?.turnId === turnId
         || (inProgress ? isSettledTurn(threadId, turnId, true) : lastSettledTurnByThreadId.get(threadId) === turnId))) return
       observeWriterProgress(threadId, inProgress)
@@ -6732,6 +6809,10 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
 
     const notificationThreadId = extractThreadIdFromNotification(notification)
     const notificationErrorState = readNotificationErrorState(notification)
+    if (notificationErrorState?.turnId && isSupersededOutcome(notificationThreadId, notificationErrorState.turnId)) {
+      appendTurnErrorMessage(notificationThreadId, notificationErrorState, notification.atIso)
+      return
+    }
     if (notificationErrorState && lockThreadForActiveWriter(notificationThreadId, notificationErrorState.message)) return
     const activeErrorTurnId = activeTurnIdByThreadId.value[notificationThreadId] ?? ''
     const closingErrorTurnId = pendingIdleTurns.value.get(notificationThreadId)?.turnId
@@ -6843,6 +6924,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     const shouldRetryWithFallback = completedTurn && canRetryPendingTurn(completedThreadId, completedTurn.turnId, turnError)
     if (completedTurn) {
       const activeId = activeTurnIdByThreadId.value[completedTurn.threadId]
+      const superseded = isSupersededOutcome(completedThreadId, completedTurn.turnId)
       const closesIdle = closingTurn === completedTurn.turnId
       if (closesIdle) {
         clearPendingIdle(completedTurn.threadId)
@@ -6883,6 +6965,10 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       })
       // A delayed completion still contributes its duration to history, but
       // must never finish a newer turn or release its writer lock.
+      if (superseded) {
+        if (turnError) appendTurnErrorMessage(completedThreadId, turnError, notification.atIso)
+        return
+      }
       if (!activeId && isThreadRunning(threadRuntimeById.value[completedTurn.threadId])
         && lastSettledTurnByThreadId.get(completedTurn.threadId) === completedTurn.turnId) return
       if (activeId && activeId !== completedTurn.turnId && !completedTurn.turnId.endsWith(':unknown')) return
@@ -6892,6 +6978,10 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       observeWriterProgress(completedTurn.threadId, false)
       updateActiveTurnMetadata(completedTurn.threadId, '', '', null)
       const outcome = completedTurn.failed ? 'error' : completedTurn.cancelled ? 'interrupted' : 'ready'
+      // A short retry can finish before its start receipt or any active event.
+      if (outcome === 'ready' && pendingTurnRequestByThreadId.value[completedThreadId]?.awaitingReceipt) {
+        supersedeListedFailure(completedThreadId)
+      }
       const childOutcome = subagentTurnOutcome(readString(asRecord(eventParams?.turn)?.status) || readString(eventParams?.status))
       if (childOutcome) observeSubagentProgress(completedTurn.threadId, completedTurn.turnId, childOutcome, completedTurn.completedAtMs, notification.atIso ?? '')
       setThreadRuntimeStatus(completedTurn.threadId, outcome, { preserveLive: true })
@@ -6943,7 +7033,9 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
           setTurnActivityForThread(errorThreadId, null)
           updateActiveTurnMetadata(errorThreadId, '', '', null)
         }
-        setTurnErrorForThread(errorThreadId, notificationErrorState.message, notificationErrorState)
+        setTurnErrorForThread(errorThreadId, notificationErrorState.message, {
+          ...notificationErrorState, retryAtIso: notificationErrorState.willRetry ? notification.atIso : undefined,
+        })
         if (isRetryAttemptError(notificationErrorState) || !notificationErrorState.willRetry) {
           appendTurnErrorMessage(errorThreadId, notificationErrorState, notification.atIso)
         }
@@ -7376,6 +7468,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     sourceGroups.value = withoutRemovedThreads(sourceGroups.value, removedIds)
     clearThreadGoalState(removedIds)
     for (const id of removedIds) subagentProgress.value.delete(id)
+    for (const id of removedIds) listedFailures.delete(id)
     threadRuntimeById.value = omitKeys(threadRuntimeById.value, removedIds)
     if (!archived) {
       for (const id of removedIds) liveThreadTitles.delete(id)
@@ -7495,7 +7588,11 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       if (threadProgressRevisionById.get(thread.id) !== revisions.get(thread.id)) continue
       const current = next[thread.id]
       const status = thread.runtimeStatus ?? (thread.inProgress ? 'working' : 'idle')
-      if (status === current) continue
+      if (isThreadRunning(status)) confirmThreadActivity(thread.id)
+      if (status === current && status !== 'error') continue
+      const failure = listedFailures.get(thread.id)
+      if (status === 'error' && failure && thread.updatedAtIso <= failure.updatedAtIso
+        && (failure.kind === 'superseded' || isThreadRunning(current))) continue
       // A turn-less list cannot tell a failed or interrupted turn from a
       // successful one. Retain the known outcome until a new turn or detail.
       if ((current === 'error' || current === 'interrupted') && !thread.inProgress && status !== 'error') continue
@@ -7508,6 +7605,9 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
         if (pendingTurnRequestByThreadId.value[thread.id]) continue
         if ((thread.id === selectedThreadId.value || thread.id === agentThreadId.value)
           && (loadedMessagesByThreadId.value[thread.id] === true || status === 'notLoaded')) continue
+      }
+      if (status === 'error') {
+        listedFailures.set(thread.id, { updatedAtIso: thread.updatedAtIso, kind: thread.systemError ? 'systemError' : 'failed' })
       }
       next[thread.id] = status === 'idle' && isThreadRunning(current) ? 'ready' : status
     }
@@ -7629,25 +7729,41 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
         || (first.sentAtIso ?? '').localeCompare(second.sentAtIso ?? '') || first.id.localeCompare(second.id))
     if (!attempts.length) return snapshot
 
-    let next = snapshot.filter(message => message.messageType !== 'turnError' || message.turnError?.willRetry
-      || !attempts.some(attempt => sameTurnErrorDiagnostic(attempt, message)))
+    // Server history omits retry events and often lacks item timestamps.
+    // Keep a retry before the next shared row, especially a later steer.
+    const originalIndex = new Map(previous.map((row, index) => [transcriptItemKey(row), index]))
+    let next = snapshot
     for (const attempt of attempts) {
       if (next.some(message => sameTranscriptItem(message, attempt))) continue
       const sameTurnIndices = next.flatMap((message, index) => message.turnId === attempt.turnId ? [index] : [])
+      const position = originalIndex.get(transcriptItemKey(attempt))!
+      const anchor = sameTurnIndices.find(index => (originalIndex.get(transcriptItemKey(next[index])) ?? -1) > position)
       const laterTimedRow = sameTurnIndices.find(index => {
         const timestamp = next[index]?.sentAtIso
         return !!attempt.sentAtIso && !!timestamp && timestamp > attempt.sentAtIso
       })
-      const finalAnswerIndex = sameTurnIndices.find(index => next[index]?.phase === 'final_answer')
+      const terminalIndex = sameTurnIndices.find(index => next[index]?.messageType === WORKED_MESSAGE_TYPE || next[index]?.phase === 'final_answer'
+        || next[index]?.turnError?.willRetry === false)
       const afterTurn = sameTurnIndices.length ? sameTurnIndices.at(-1)! + 1 : next.findIndex(message =>
         typeof message.turnIndex === 'number' && message.turnIndex > (attempt.turnIndex ?? -1))
-      const insertAt = laterTimedRow ?? finalAnswerIndex ?? (afterTurn >= 0 ? afterTurn : next.length)
+      const insertAt = anchor ?? laterTimedRow ?? terminalIndex ?? (afterTurn >= 0 ? afterTurn : next.length)
       next = [...next.slice(0, insertAt), attempt, ...next.slice(insertAt)]
     }
     return next
   }
 
   function applyLatestThreadPage(threadId: string, page: ThreadTurnPage, replace = false, keepActive = false): void {
+    // A page may be the first evidence of completion after a missed turn/completed.
+    // Flush a pending retry's diagnostic before matching it to the terminal row.
+    const retry = turnErrorByThreadId.value[threadId]
+    if (!keepActive && retry?.willRetry && retry.turnId && retry.turnId !== page.activeTurnId) {
+      const timing = page.turnTimingById?.[retry.turnId]
+      const settled = timing?.status === 'completed' || timing?.status === 'failed'
+        || (timing?.status === 'interrupted' && timing.completedAt != null)
+      if (settled || page.messages.some(message => message.turnId === retry.turnId && message.turnError?.willRetry === false)) {
+        clearTransientTurnErrorForThread(threadId, true)
+      }
+    }
     const persisted = persistedMessagesByThreadId.value[threadId] ?? []
     const previousIndices = turnIndexByTurnIdByThreadId.value[threadId] ?? {}
     const start = page.startTurnIndex ?? page.messages[0]?.turnIndex ?? 0
@@ -7719,11 +7835,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       }
       return preserveToolResult(live, message)
     }) : page.messages
-    const incoming = replace ? projectedIncoming : projectedIncoming.filter(message => {
-      if (message.messageType !== 'turnError' || message.turnError?.willRetry) return true
-      return !previous.some(previousMessage => isRetryAttemptMessage(previousMessage)
-        && sameTurnErrorDiagnostic(previousMessage, message))
-    })
+    const incoming = projectedIncoming.map(message => reconcileTerminalError(previous, message))
     // Consecutive partial pages may alternately omit a steer, its commentary
     // and its commands. Reinsert missing live rows together by first event.
     // For work preceding a history-only prompt, preserve its original anchor:
@@ -7750,7 +7862,20 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     const snapshot = mergeMessages(history, incoming, { preserveMissing: !replace })
     const withRetainedAttempts = replace ? mergeRetainedRetryAttempts(snapshot, previous, nextIndices) : snapshot
     const merged = missingLive.length ? mergeLiveMessagesIntoTranscript(threadId, withRetainedAttempts, [], missingLive) : withRetainedAttempts
-    setPersistedMessagesForThread(threadId, merged)
+    // History normalization cannot see local retries. They may be the only
+    // work before a reply when the completion event was missed.
+    const recovered = new Map<string, TurnSummaryState>()
+    if (previous.length && page.turnTimingById) {
+      for (const { turnId, turnError } of merged) {
+        if (!turnError?.willRetry || !turnId || turnId === activeId || turnId === page.activeTurnId || recovered.has(turnId)) continue
+        const timing = page.turnTimingById[turnId]
+        if (timing?.status !== 'completed') continue
+        const { startedAt, completedAt } = timing
+        const durationMs = startedAt != null && completedAt != null && completedAt > startedAt ? (completedAt - startedAt) * 1000 : null
+        recovered.set(turnId, { turnId, durationMs })
+      }
+    }
+    setPersistedMessagesForThread(threadId, recovered.size ? insertTurnSummaryMessages(merged, [...recovered.values()]) : merged)
     const replies = liveAgentMessagesByThreadId.value[threadId]
     if (replies?.length) {
       const byId = new Map(incoming.filter(message => message.messageType === 'agentMessage')
@@ -7897,7 +8022,19 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
         || current === 'awaiting-approval' || current === 'awaiting-response')
       const completedPage = detail.runtimeStatus === 'notLoaded' && !detail.inProgress && !activeTurnId
         && latestPageTiming?.status === 'completed' && nextMessages.some(message => message.turnId === latestPageTurnId)
-      const keepActive = newerStatus || externalInterrupted || unloaded && wasRunning && !detail.inProgress && (
+      // On reconnect the previous failed turn can still be the history tail,
+      // even after its retry finished. A new failure ID must still win.
+      const failedPage = !replace && !detail.inProgress && latestPageTiming?.status === 'failed'
+      const timings = turnTimingByTurnIdByThreadId.value[threadId]
+      const listedFailure = listedFailures.get(threadId)
+      const previousFailure = failedPage && (timings?.[latestPageTurnId]?.status === 'failed'
+        || !timings && listedFailure?.kind === 'superseded' && latestPageTiming.completedAt !== null
+          && latestPageTiming.completedAt * 1000 < Date.parse(listedFailure.updatedAtIso))
+      const settledId = lastSettledTurnByThreadId.get(threadId)
+      if (previousFailure && current === 'ready'
+        && (listedFailure?.kind === 'superseded' || (settledId && !(settledId in turnIndexByTurnId)))) return
+      const staleFailure = wasRunning && failedPage && (liveTurnId ? !(liveTurnId in turnIndexByTurnId) : previousFailure)
+      const keepActive = newerStatus || externalInterrupted || staleFailure || unloaded && wasRunning && !detail.inProgress && (
         pending || !activeTurnIdAtRequest || !(activeTurnIdAtRequest in turnIndexByTurnId)
         || (detail.runtimeStatus === 'notLoaded' && !completedPage))
       const inProgress = detail.inProgress || keepActive
@@ -8770,7 +8907,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     if (!isThreadRunning(previousStatus)) {
       setTurnActivityForThread(targetThreadId, { label: 'Thinking', details: [], replaceDetails: true })
       setTurnErrorForThread(targetThreadId, null)
-      setThreadInProgress(targetThreadId, true)
+      setThreadInProgress(targetThreadId, true, { optimistic: true })
     }
 
     try {
@@ -8870,7 +9007,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       setTurnSummaryForThread(threadId, null)
       setTurnActivityForThread(threadId, { label: 'Thinking', details: [], replaceDetails: true })
       setTurnErrorForThread(threadId, null)
-      setThreadInProgress(threadId, true)
+      setThreadInProgress(threadId, true, { optimistic: true })
       const objective = options.goalObjective?.trim()
       const startTurnPromise = startTurnForThread(threadId, nextText, imageUrls, skills, fileAttachments, runConfig)
         .then(() => {
@@ -8973,7 +9110,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
           ...resumedThreadById.value,
           [threadId]: true,
         }
-        setThreadInProgress(threadId, true)
+        setThreadInProgress(threadId, true, { optimistic: true })
         setTurnActivityForThread(threadId, { label: 'Thinking', details: [], replaceDetails: true })
       }
       let startedTurnId = ''
@@ -9571,6 +9708,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     liveMessageOrderByThreadId.value = {}
     nextLiveMessageOrder = 0
     threadProgressRevisionById.clear()
+    listedFailures.clear()
     if (!options.preserveWriterLocks) writerLocks.value = {}
     speedByContext.value = createStringKeyedRecord()
     resumedThreadById.value = {}

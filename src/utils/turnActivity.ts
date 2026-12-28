@@ -87,6 +87,7 @@ export function findFinalAnswerIndex(messages: readonly UiMessage[], turnId?: st
  * be that answer, so it cannot unconditionally count as activity. */
 export function isProcessTranscript(message: UiMessage): boolean {
   if (message.messageType === 'sleep' || message.toolCall?.subAgentActivity || isImageGeneration(message)) return false
+  if (message.messageType === 'turnError') return message.turnError?.willRetry === true
   return isTurnActivity(message) || (!message.phase && isFinalAnswer(message))
 }
 

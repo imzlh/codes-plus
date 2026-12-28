@@ -17,6 +17,7 @@ import { normalizeThreadGroupsV2, readThreadRuntimeStatus } from '../api/normali
 import { projectTitle, sidebarProjects } from '../utils/threadOrder'
 import { transcriptItemKey } from '../utils/turnActivity'
 import { buildConversationEntries } from '../components/content/threadWorkedGrouping'
+import { retryablePrompt, threadErrorAction } from '../components/content/threadErrorPresentation'
 import { subagentPanelRows } from '../components/content/subagentStatus'
 
 const gatewayMocks = vi.hoisted(() => ({
@@ -1330,6 +1331,146 @@ describe('thread lifecycle notifications', () => {
     state.stopRealtimeSync()
   })
 
+  it.each(['manual send', 'Goal SSE', 'Goal resume snapshot'])('retires a listed system error on a new turn via %s', async source => {
+    const { emit } = installRealtimeWindow()
+    const threadId = 'failed-thread'
+    const groups = normalizeThreadGroupsV2({ data: [{
+      id: threadId, cwd: '/tmp/project', preview: 'Earlier', path: null, createdAt: 1, updatedAt: 2,
+      cliVersion: 'test', source: 'cli', gitInfo: null, modelProvider: 'openai', turns: [],
+      status: { type: 'systemError' },
+    }], nextCursor: null })
+    setupRefreshMocks(groups)
+    const state = useDesktopState()
+    state.primeSelectedThread(threadId)
+    const refresh = (duringRead?: () => void) => {
+      gatewayMocks.getThreadGroupsPage.mockImplementationOnce(async () => {
+        duringRead?.()
+        return { groups: structuredClone(groups), nextCursor: null }
+      })
+      return state.refreshAll({ includeSelectedThreadMessages: false, awaitAncillaryRefreshes: true })
+    }
+    await refresh()
+    state.startRealtimeSync()
+    const row = () => state.projectGroups.value[0]?.threads[0]
+    expect(row()).toMatchObject({ runtimeStatus: 'error', systemError: true })
+
+    const resumedActive = source === 'Goal resume snapshot'
+    gatewayMocks.resumeThread.mockResolvedValueOnce({
+      model: 'gpt-5.4', historyExcluded: true, messages: [], inProgress: resumedActive,
+      runtimeStatus: resumedActive ? 'working' : 'idle', activeTurnId: resumedActive ? 'retry' : '',
+    })
+    if (source === 'manual send') {
+      gatewayMocks.startThreadTurn.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce('retry')
+      await expect(state.sendMessageToThread(threadId, 'Continue')).rejects.toThrow('offline')
+      expect(row()).toMatchObject({ runtimeStatus: 'error', inProgress: false, systemError: true })
+      await expect(state.sendMessageToThread(threadId, 'Continue')).resolves.toBe(true)
+    } else {
+      const goal = goalSnapshot(threadId, 'Finish the task')
+      const paused = { ...goal, status: 'paused' as const }
+      emit('thread/goal/updated', { threadId, goal: paused })
+      gatewayMocks.listLoadedThreads.mockResolvedValueOnce([])
+      goalMocks.getThreadGoal.mockResolvedValueOnce(paused)
+      goalMocks.setThreadGoal.mockResolvedValueOnce(goal)
+      await state.updateThreadGoal(threadId, { status: 'active' })
+      if (!resumedActive) {
+        expect(row()).toMatchObject({ runtimeStatus: 'error', systemError: true })
+        // The Goal starts work while a list response for the old failure is in flight.
+        await refresh(() => emit('turn/started', { threadId, turn: { id: 'retry' } }))
+      }
+    }
+    expect(state.selectedLiveOverlay.value?.turnId).toBe('retry')
+    expect(row()).toMatchObject({ runtimeStatus: 'working', inProgress: true })
+    expect(row()?.systemError).not.toBe(true)
+    // A newly issued list can still serve the same old version.
+    await refresh()
+    expect(row()).toMatchObject({ runtimeStatus: 'working', inProgress: true })
+    expect(row()?.systemError).not.toBe(true)
+    emit('turn/completed', { threadId, turn: { id: 'retry', status: 'completed' } })
+    await refresh()
+    expect(row()).toMatchObject({ runtimeStatus: 'ready', inProgress: false })
+    expect(row()?.systemError).not.toBe(true)
+    const newer = { ...groups[0].threads[0], updatedAtIso: new Date(Date.now() + 1000).toISOString() }
+    state.insertThreadSummaries([newer])
+    expect(row()).toMatchObject({ runtimeStatus: 'error', systemError: true })
+    if (source === 'manual send') {
+      // The next retry may finish before the RPC responds, without turn/started.
+      gatewayMocks.startThreadTurn.mockImplementationOnce(async () => {
+        emit('turn/completed', { threadId, turn: { id: 'quick', status: 'completed' } })
+        return 'quick'
+      })
+      await state.sendMessageToThread(threadId, 'Retry')
+      expect(row()?.runtimeStatus).toBe('ready')
+      expect(row()?.systemError).not.toBe(true)
+    }
+    state.stopRealtimeSync()
+  })
+
+  it.each(['notification', 'list', 'first page'])('ignores a previous failed page after recovery without a turn ID via %s', async source => {
+    const { emit } = installRealtimeWindow()
+    const threadId = 'status-only-recovery'
+    const failed = {
+      ...thread(threadId, '/tmp/project'), runtimeStatus: 'error' as const, systemError: true,
+      updatedAtIso: new Date(3000).toISOString(),
+    }
+    setupRefreshMocks([{ projectName: 'project', threads: [failed] }])
+    const oldPage = {
+      runtimeStatus: 'error', inProgress: false, activeTurnId: '', hasMoreOlder: false,
+      messages: [uiMessage({ id: 'old-result', role: 'assistant', text: 'Previous failure', turnId: 'old', turnIndex: 0 })],
+      turnIndexByTurnId: { old: 0 }, turnTimingById: { old: { startedAt: 1, completedAt: 2, status: 'failed' } },
+    }
+    if (source !== 'first page') gatewayMocks.getThreadDetail.mockResolvedValueOnce(oldPage)
+    const state = useDesktopState()
+    state.primeSelectedThread(threadId)
+    await state.refreshAll({ includeSelectedThreadMessages: source !== 'first page', awaitAncillaryRefreshes: true })
+    expect(state.selectedThread.value?.systemError).toBe(true)
+    state.startRealtimeSync()
+    emit('error', { threadId, error: { message: 'Previous failure' }, willRetry: false })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Previous failure')
+    if (source === 'list') {
+      state.insertThreadSummaries([{ ...failed, runtimeStatus: 'working', inProgress: true, systemError: undefined }])
+    } else {
+      emit('thread/status/changed', { threadId, status: { type: 'active' } })
+    }
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(oldPage)
+    await state.reloadThreadMessages(threadId)
+    expect(state.selectedThread.value?.runtimeStatus).toBe('working')
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    expect(state.selectedThread.value?.systemError).not.toBe(true)
+    emit('thread/status/changed', { threadId, status: { type: 'idle' } })
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(oldPage)
+    await state.reloadThreadMessages(threadId)
+    expect(state.selectedThread.value?.runtimeStatus).toBe('ready')
+    expect(state.selectedThread.value?.systemError).not.toBe(true)
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce({
+      ...oldPage, turnIndexByTurnId: { old: 0, retry: 1 },
+      turnTimingById: { ...oldPage.turnTimingById, retry: { startedAt: 3, completedAt: 4, status: 'failed' } },
+    })
+    await state.reloadThreadMessages(threadId)
+    expect(state.selectedThread.value?.runtimeStatus).toBe('error')
+    state.stopRealtimeSync()
+  })
+
+  it('rejects a previously failed page after a successful retry without a listed error', async () => {
+    const { emit } = installRealtimeWindow()
+    const threadId = 'retried'
+    setupRefreshMocks([{ projectName: 'project', threads: [thread(threadId, '/tmp/project')] }])
+    const failedPage = {
+      runtimeStatus: 'error', inProgress: false, activeTurnId: '', hasMoreOlder: false, messages: [],
+      turnIndexByTurnId: { old: 0 }, turnTimingById: { old: { startedAt: 1, completedAt: 2, status: 'failed' } },
+    }
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(failedPage).mockResolvedValueOnce(failedPage)
+    const state = useDesktopState()
+    state.primeSelectedThread(threadId)
+    await state.refreshAll({ includeSelectedThreadMessages: true, awaitAncillaryRefreshes: true })
+    expect(state.selectedThread.value?.runtimeStatus).toBe('error')
+    state.startRealtimeSync()
+    emit('turn/started', { threadId, turn: { id: 'retry' } })
+    emit('turn/completed', { threadId, turn: { id: 'retry', status: 'completed' } })
+    await state.reloadThreadMessages(threadId)
+    expect(state.selectedThread.value?.runtimeStatus).toBe('ready')
+    state.stopRealtimeSync()
+  })
+
   it.each(['notLoaded', 'ready'] as const)('keeps a completed external thread checked through a %s list, refresh and reconnect without claiming its goal', async initialStatus => {
     const { emit } = installRealtimeWindow()
     const id = 'cold-completed-unloaded'
@@ -1436,7 +1577,7 @@ describe('thread lifecycle notifications', () => {
     state.stopRealtimeSync()
   })
 
-  it('keeps an empty unloaded page unmarked and preserves a running turn through an old failed page', async () => {
+  it.each([true, false])('keeps an empty unloaded page unmarked and preserves a running turn through an old failed page (unloaded: %s)', async unloaded => {
     const { emit } = installRealtimeWindow()
     const id = 'unloaded-old-failure'
     setupRefreshMocks([{ projectName: 'project', threads: [thread(id, '/tmp/project')] }])
@@ -1454,7 +1595,7 @@ describe('thread lifecycle notifications', () => {
     const lockError = new Error('thread already has an active writer')
     state.lockThreadForActiveWriter(id, lockError)
     gatewayMocks.getThreadDetail.mockResolvedValueOnce({
-      unloaded: true, runtimeStatus: 'error', inProgress: false, activeTurnId: '', hasMoreOlder: false,
+      unloaded, runtimeStatus: 'error', inProgress: false, activeTurnId: '', hasMoreOlder: false,
       messages: [uiMessage({ id: 'old-error', role: 'assistant', text: 'Old failure', turnId: 'old', turnIndex: 0 })],
       turnIndexByTurnId: { old: 0 },
       turnTimingById: { old: { startedAt: 1, completedAt: 2, status: 'failed' } },
@@ -1666,10 +1807,97 @@ describe('thread lifecycle notifications', () => {
     state.stopRealtimeSync()
   })
 
-  it('keeps each retry failure for one turn through completion and a repeated history read', async () => {
+  describe('history-only retry reconciliation', () => {
+    const threadId = 'history-only-retry'
+    const turnId = 'failed-capacity'
+    const error = { message: 'Capacity reached', codexErrorInfo: 'policyCapacityUnavailable' }
+    const prompt = uiMessage({ id: 'prompt', role: 'user', text: 'run', turnId, turnIndex: 0 })
+    const page = { messages: [prompt], inProgress: false, activeTurnId: '', turnIndexByTurnId: { [turnId]: 0 } }
+
+    function startRetry(message: string) {
+      const { emit } = installRealtimeWindow()
+      const state = useDesktopState()
+      state.primeSelectedThread(threadId)
+      state.startRealtimeSync()
+      emit('turn/started', { threadId, turn: { id: turnId } })
+      const retry = message === error.message ? error : { ...error, message, additionalDetails: error.message }
+      emit('error', { threadId, turnId, error: retry, willRetry: true })
+      expect(state.selectedLiveOverlay.value?.errorText).toBe(message)
+      return state
+    }
+
+    describe.each([false, true])('replace=%s', replace => {
+      it.each(['Reconnecting 1/5', 'Retrying', error.message])('merges %s into the matching final failure', async message => {
+        const state = startRetry(message)
+        gatewayMocks.getThreadDetail.mockResolvedValueOnce({
+          ...page, runtimeStatus: 'error',
+          messages: [prompt, {
+            id: 'turn-error:turn:' + turnId, role: 'system', turnId, turnIndex: 0, text: error.message,
+            messageType: 'turnError', turnError: { ...error, turnId, willRetry: false },
+          }],
+          turnTimingById: { [turnId]: { status: 'failed', startedAt: 1, completedAt: 2 } },
+        })
+        await state.loadMessages(threadId, { force: true, replace })
+        expect(state.selectedThreadInProgress.value).toBe(false)
+        expect(state.messages.value.filter(row => row.turnError)).toMatchObject([{ turnError: { ...error, willRetry: false } }])
+        expect(retryablePrompt(state.messages.value)?.id).toBe(prompt.id)
+        expect(state.selectedLiveOverlay.value).toBeNull()
+        state.stopRealtimeSync()
+      })
+
+      it.each([
+        ['completed', 'ready'], ['interrupted', 'interrupted'], ['failed', 'error'],
+      ])('keeps the diagnostic when timing alone says %s', async (status, runtimeStatus) => {
+        const state = startRetry('Retrying')
+        const answer = uiMessage({ id: 'answer', role: 'assistant', phase: 'final_answer', text: 'Done', turnId, turnIndex: 0 })
+        gatewayMocks.getThreadDetail.mockResolvedValueOnce({
+          ...page, runtimeStatus, messages: [prompt, answer],
+          turnTimingById: { [turnId]: { status, startedAt: 1, completedAt: 2 } },
+        })
+        await state.loadMessages(threadId, { force: true, replace })
+        expect(state.selectedLiveOverlay.value).toBeNull()
+        expect(state.messages.value.filter(row => row.turnError)).toMatchObject([{ turnError: { ...error, willRetry: true } }])
+        const entries = buildConversationEntries(state.messages.value)
+        if (status === 'completed') {
+          expect(entries).toMatchObject([
+            { groups: [{ messages: [{ id: prompt.id }] }] },
+            {
+              worked: { turnId, text: 'Worked for 1s' },
+              groups: [{ collapsible: true, messages: [{ turnError: { willRetry: true } }] }],
+            },
+            { groups: [{ collapsible: false, messages: [{ id: answer.id }] }] },
+          ])
+          expect(state.messages.value.at(-1)?.id).toBe(answer.id)
+        } else {
+          expect(entries.some(entry => entry.worked)).toBe(false)
+        }
+        expect(retryablePrompt(state.messages.value)).toBeUndefined()
+        state.stopRealtimeSync()
+      })
+    })
+
+    it.each([
+      { runtimeStatus: 'working', activeTurnId: turnId, status: 'completed', completedAt: 2 },
+      { runtimeStatus: 'notLoaded', activeTurnId: '', status: 'failed', completedAt: 2 },
+      { runtimeStatus: 'interrupted', activeTurnId: '', status: 'interrupted', completedAt: null },
+    ])('keeps a pending retry on a $runtimeStatus page without a confirmed end', async ({ runtimeStatus, activeTurnId, status, completedAt }) => {
+      const state = startRetry('Retrying')
+      gatewayMocks.getThreadDetail.mockResolvedValueOnce({
+        ...page, runtimeStatus, activeTurnId, inProgress: !!activeTurnId,
+        turnTimingById: { [turnId]: { status, startedAt: 1, completedAt } },
+      })
+      await state.loadMessages(threadId, { force: true })
+      expect(state.selectedLiveOverlay.value?.errorText).toBe('Retrying')
+      expect(state.messages.value.some(row => row.turnError)).toBe(false)
+      state.stopRealtimeSync()
+    })
+  })
+
+  it.each(['turn/completed', 'history'])('keeps each retry failure and final action through %s and history refreshes', async source => {
     installTestWindow()
     const threadId = 'retry-error-history'
     const turnId = 'turn-retry-error-history'
+    const prompt: UiMessage = { id: 'prompt', role: 'user', text: 'run', messageType: 'userMessage', turnId, turnIndex: 0 }
     const upstream = {
       message: 'Selected model is at capacity. Please try a different model.',
       codexErrorInfo: 'policyCapacityUnavailable',
@@ -1685,7 +1913,7 @@ describe('thread lifecycle notifications', () => {
       turnError: { ...upstream, turnId, willRetry: false },
     }
     gatewayMocks.getThreadDetail.mockResolvedValue({
-      messages: [terminal], inProgress: false, activeTurnId: '', hasMoreOlder: false,
+      messages: [prompt, terminal], inProgress: false, activeTurnId: '', hasMoreOlder: false,
       turnIndexByTurnId: { [turnId]: 0 }, runtimeStatus: 'error',
     })
     let notify!: (event: { method: string; params: object; atIso: string }) => void
@@ -1698,6 +1926,10 @@ describe('thread lifecycle notifications', () => {
     state.primeSelectedThread(threadId)
     state.startRealtimeSync()
     notify({ method: 'turn/started', params: { threadId, turn: { id: turnId } }, atIso: '2026-12-28T03:00:00.000Z' })
+    notify({
+      method: 'item/started', atIso: '2026-12-28T03:00:00.000Z',
+      params: { threadId, turnId, item: { type: 'userMessage', id: prompt.id, content: [{ type: 'text', text: prompt.text }] } },
+    })
     notify({ method: 'error', params: { threadId, turnId, error: upstream, willRetry: true }, atIso: '2026-12-28T03:00:00.001Z' })
     notify({ method: 'error', params: { threadId, turnId, error: upstream, willRetry: true }, atIso: '2026-12-28T03:00:00.002Z' })
     // Re-delivery preserves the event key and updates that row in place.
@@ -1708,16 +1940,64 @@ describe('thread lifecycle notifications', () => {
     expect(new Set(retryRows().map(message => message.id)).size).toBe(2)
     expect(retryRows().every(message => message.turnError?.willRetry)).toBe(true)
     expect(retryRows()[0]?.turnError?.additionalDetails).toBe('provider: gateway\nretry-after: 2')
+    const attemptIds = retryRows().map(message => message.id)
+    const expectTerminalAction = () => {
+      expect(retryRows().map(message => message.id)).toEqual(attemptIds)
+      expect(retryRows().map(message => message.turnError?.willRetry)).toEqual([true, false])
+      expect(retryRows().map(message => threadErrorAction(message.turnError!, false))).toEqual([null, 'retry'])
+      expect(retryablePrompt(state.messages.value)?.id).toBe(prompt.id)
+    }
 
-    notify({
-      method: 'turn/completed',
-      params: { threadId, turn: { id: turnId, status: 'failed', error: upstream, items: [] } },
-      atIso: '2026-12-28T03:00:01.000Z',
-    })
+    if (source === 'history') {
+      await state.loadMessages(threadId, { silent: true, force: true, replace: true })
+      expect(state.selectedLiveOverlay.value).toBeNull()
+    } else {
+      notify({
+        method: 'turn/completed',
+        params: { threadId, turn: { id: turnId, status: 'failed', error: upstream, items: [] } },
+        atIso: '2026-12-28T03:00:01.000Z',
+      })
+    }
+    expectTerminalAction()
+    notify({ method: 'error', params: { threadId, turnId, error: upstream, willRetry: true }, atIso: '2026-12-28T03:00:00.002Z' })
+    expectTerminalAction()
+    await state.loadMessages(threadId, { silent: true, force: true })
+    expectTerminalAction()
     await state.loadMessages(threadId, { silent: true, force: true, replace: true })
-    expect(retryRows()).toHaveLength(2)
-    expect(retryRows().every(message => message.id.startsWith('turn-error:attempt:'))).toBe(true)
+    expectTerminalAction()
     expect(retryRows().map(message => message.text)).toEqual([upstream.message, upstream.message])
+    state.stopRealtimeSync()
+  })
+
+  it('keeps the final action after a delayed retry and distinct diagnostics across a history refresh', async () => {
+    const { emit } = installRealtimeWindow()
+    const state = useDesktopState()
+    const threadId = 'late-retry'
+    const turnId = 'model-error'
+    const failure = { message: 'Model removed', codexErrorInfo: 'modelNotFound' }
+    const attempt = { message: 'Connection lost' }
+    state.primeSelectedThread(threadId)
+    state.startRealtimeSync()
+    emit('turn/started', { threadId, turn: { id: turnId } })
+    emit('error', { threadId, turnId, error: failure, willRetry: true })
+    emit('error', { threadId, turnId, error: failure, willRetry: false })
+    emit('turn/completed', { threadId, turn: { id: turnId, status: 'failed', error: failure } })
+    emit('error', { threadId, turnId, error: attempt, willRetry: true })
+    const check = () => {
+      const rows = state.messages.value.filter(message => message.turnError)
+      expect(rows.map(message => message.text)).toEqual([attempt.message, failure.message])
+      expect(rows.map(message => threadErrorAction(message.turnError!, false))).toEqual([null, 'select-model'])
+    }
+    check()
+    gatewayMocks.getThreadDetail.mockResolvedValue({
+      messages: [{ id: 'turn-error:turn:' + turnId, turnId, role: 'system', text: failure.message,
+        messageType: 'turnError', turnIndex: 0, turnError: { ...failure, turnId, willRetry: false } }],
+      inProgress: false, activeTurnId: '', turnIndexByTurnId: { [turnId]: 0 }, runtimeStatus: 'error',
+    })
+    await state.loadMessages(threadId, { silent: true, force: true })
+    check()
+    await state.loadMessages(threadId, { silent: true, force: true, replace: true })
+    check()
     state.stopRealtimeSync()
   })
 
@@ -2409,6 +2689,43 @@ describe('thread lifecycle notifications', () => {
     expect(state.messages.value.map(item => item.messageType)).toEqual(['commandExecution', 'turnError'])
     expect(state.selectedThread.value?.runtimeStatus).toBe('error')
     expect(gatewayMocks.getThreadDetail).not.toHaveBeenCalled()
+    state.stopRealtimeSync()
+  })
+
+  it.each(['error', 'turn/completed', 'codes/thread/activity'])('keeps a successful recovery through a replayed %s failure', async method => {
+    const { emit } = installRealtimeWindow()
+    const threadId = 'recovered'
+    setupRefreshMocks([{ projectName: 'project', threads: [thread(threadId, '/fixture/project')] }])
+    const state = useDesktopState()
+    state.primeSelectedThread(threadId)
+    await state.refreshAll({ includeSelectedThreadMessages: false, awaitAncillaryRefreshes: true })
+    state.startRealtimeSync()
+    const error = { message: 'Capacity exhausted' }
+    const fail = (turnId: string) => {
+      if (method === 'error') emit(method, { threadId, turnId, error, willRetry: false })
+      else if (method === 'turn/completed') emit(method, { threadId, turn: { id: turnId, status: 'failed', error } })
+      else emit(method, { threadId, turnId, status: { type: 'systemError' } })
+    }
+    emit('turn/started', { threadId, turn: { id: 'z-old' } })
+    emit('turn/completed', { threadId, turn: { id: 'z-old', status: 'failed', error } })
+    expect(state.selectedThread.value?.runtimeStatus).toBe('error')
+    if (method === 'codes/thread/activity') {
+      emit(method, { threadId, turnId: 'a-retry', status: { type: 'active' } })
+      emit(method, { threadId, turnId: 'a-retry', status: { type: 'idle' } })
+    } else {
+      emit('turn/started', { threadId, turn: { id: 'a-retry' } })
+      emit('item/completed', { threadId, turnId: 'a-retry', item: { id: 'final', type: 'agentMessage', phase: 'final_answer', text: 'Done.' } })
+      emit('turn/completed', { threadId, turn: { id: 'a-retry', status: 'completed' } })
+    }
+    expect(state.selectedThread.value?.runtimeStatus).toBe('ready')
+    fail('z-old')
+    expect(state.selectedThread.value?.runtimeStatus).toBe('ready')
+    expect(state.selectedLiveOverlay.value).toBeNull()
+    expect(state.messages.value.filter(message => message.messageType === 'turnError')).toMatchObject([
+      { turnId: 'z-old', text: error.message },
+    ])
+    fail('unseen')
+    expect(state.selectedThread.value?.runtimeStatus).toBe('error')
     state.stopRealtimeSync()
   })
 
@@ -3712,6 +4029,85 @@ describe('live transcript continuity', () => {
     expect(state.selectedLiveOverlay.value).toBeNull()
     emit('error', { error: { message: 'Reconnecting 2/5' }, willRetry: true })
     expect(state.selectedLiveOverlay.value).toBeNull()
+    state.stopRealtimeSync()
+  })
+
+  it('keeps the provider cause after a reconnect without repeating it beside the live status', async () => {
+    const { state, notify, emit, snapshot } = startThreadStream()
+    const rows = () => state.messages.value.filter(message => message.messageType === 'turnError')
+    const retry = (attempt: number) => notify({
+      method: 'error', atIso: '2026-12-23T10:00:0' + attempt + '.000Z',
+      params: {
+        threadId: 'thread-stream', turnId: 'turn-stream', willRetry: true,
+        error: { message: 'Reconnecting... ' + attempt + '/5', additionalDetails: 'HTTP 503 unavailable\nrequest id: ' + attempt },
+      },
+    })
+    retry(1)
+    expect(rows()).toHaveLength(0)
+    retry(2)
+    retry(2)
+    retry(1)
+    expect(rows()).toHaveLength(1)
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting... 2/5')
+    emit('item/agentMessage/delta', { itemId: 'answer', delta: 'Recovered' })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    expect(rows().map(row => row.text)).toEqual(['HTTP 503 unavailable', 'HTTP 503 unavailable'])
+    expect(rows().map(row => row.turnError?.additionalDetails)).toEqual(['request id: 1', 'request id: 2'])
+    const ids = rows().map(row => row.id)
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot([
+      { id: 'answer', text: 'Recovered', role: 'assistant', phase: 'final_answer', turnId: 'turn-stream', turnIndex: 0 },
+    ], false))
+    await state.loadMessages('thread-stream', { force: true, replace: true })
+    expect(rows().map(row => row.id)).toEqual(ids)
+    state.stopRealtimeSync()
+  })
+
+  it.each([false, true])('keeps the recovered diagnostic ahead of the answer and any later steer (steer=%s)', async steer => {
+    const { state, emit, snapshot } = startThreadStream()
+    const prompt = userItem('prompt', 'Run')
+    const followup = userItem('steer', 'Keep going')
+    emit('item/started', prompt)
+    emit('error', { willRetry: true, error: { message: 'Reconnecting 1/5', additionalDetails: 'HTTP 503' } })
+    if (steer) emit('item/started', followup)
+    const reply = { type: 'agentMessage', id: 'answer', phase: 'final_answer', text: 'Recovered' }
+    emit('item/started', { item: { ...reply, text: '' } })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 1/5')
+    emit('item/agentMessage/delta', { itemId: reply.id, phase: reply.phase, delta: reply.text })
+    const check = () => expect(state.messages.value.filter(row => row.messageType !== 'worked').map(row => row.text))
+      .toEqual(['Run', 'HTTP 503', ...(steer ? ['Keep going'] : []), 'Recovered'])
+    check()
+    emit('item/completed', { item: reply })
+    emit('turn/completed', { turn: { id: 'turn-stream', status: 'completed' } })
+    check()
+    const history = state.messages.value.filter(row => !row.turnError && row.messageType !== 'worked')
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot(history, false))
+    await state.loadMessages('thread-stream', { force: true, replace: true })
+    check()
+    state.stopRealtimeSync()
+  })
+
+  it('retains only nonempty provider details when retry status ends without another delta', () => {
+    const { state, emit } = startThreadStream()
+    emit('error', { willRetry: true, error: { message: 'Reconnecting 1/3' } })
+    emit('error', { willRetry: true, error: { message: 'Retrying', additionalDetails: 'HTTP 504 timeout' } })
+    emit('turn/completed', { turn: { id: 'turn-stream', status: 'completed' } })
+    const rows = state.messages.value.filter(message => message.messageType === 'turnError')
+    expect(rows.map(row => row.text)).toEqual(['HTTP 504 timeout'])
+    expect(rows[0]?.turnError?.additionalDetails).toBeUndefined()
+    state.stopRealtimeSync()
+  })
+
+  it('keeps a late retry in the finished turn ahead of its answer without replacing the next turn', () => {
+    const { state, emit } = startThreadStream()
+    emit('item/completed', userItem('prompt', 'Run'))
+    emit('item/completed', { item: { type: 'agentMessage', id: 'reply', phase: 'final_answer', text: 'Recovered' } })
+    emit('turn/completed', { turn: { id: 'turn-stream', status: 'completed' } })
+    emit('turn/started', { turnId: 'next', turn: { id: 'next' } })
+    emit('item/completed', { turnId: 'next', ...userItem('followup', 'Keep going') })
+    emit('error', { willRetry: true, error: { message: 'HTTP 503' } })
+    expect(state.messages.value.filter(row => row.messageType !== 'worked').map(row => row.text))
+      .toEqual(['Run', 'HTTP 503', 'Recovered', 'Keep going'])
+    expect(state.selectedLiveOverlay.value?.turnId).toBe('next')
     state.stopRealtimeSync()
   })
 

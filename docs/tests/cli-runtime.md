@@ -77,7 +77,7 @@ bun src/cli/index.ts --help
 
 ### 步骤
 
-1. 启动 `bun src/cli/index.ts --no-open --no-login`，用浏览器连接 `/codex-api/events?projection=1&deferDiff=1&reuseText=1`。提交一次消息，记录 keeper 和 Codex PID、SSE `ready` 的 `runtimeId`、线程 ID 和回合 ID。
+1. 启动 `bun src/cli/index.ts --no-open --no-login`，用浏览器连接 `/codex-api/events?projection=1&deferDiff=1&reuseText=2`。提交一次消息，记录 keeper 和 Codex PID、SSE `ready` 的 `runtimeId`、线程 ID 和回合 ID。
 2. 收到首段回复后向 Web 进程发送 `SIGTERM`。保持原标签页打开，等 Web 退出后让模拟 Codex 发送一条文本增量和一项审批请求。
 3. 从原目录用相同的 `CODEX_HOME` 和端口重启 CodeS。先让 SSE 重连，再通过 `/codex-api/rpc` WebSocket 调用 `codes/serverRequests/pending`。另测 Web 先接入 keeper、SSE 晚 4 秒接入的两种情形：一轮在退出前留一条排队消息；另一轮队列为空，SSE 接入前只查询一次待审批列表。
 4. 恢复审批后，在同一 Web 进程再连一条 SSE，收到 `ready` 后关闭新连接。尝试在设置里重启 Codex CLI；移除测试队列项，先用错误的 `runtimeId` 回应审批，再在原页面批准，等待 `turn/completed` 后重复回应同一审批。

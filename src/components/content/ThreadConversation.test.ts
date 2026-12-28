@@ -54,6 +54,18 @@ describe('ThreadConversation turn changes', () => {
     expect(html.match(/file-change-summary-row/g)).toHaveLength(1)
   })
 
+  it('shows the current provider failure only once without hiding earlier matching attempts', async () => {
+    const failure = { turnId, willRetry: true, message: 'HTTP 503 provider temporarily unavailable' }
+    const attempts = ['attempt-1', 'attempt-2'].map((id): UiMessage => ({
+      id, turnId, role: 'system', text: failure.message, messageType: 'turnError', turnError: failure,
+    }))
+    const live = await render({ ...active, error: failure, errorText: failure.message }, attempts)
+    expect(live.match(/retry-attempt-error/g)).toHaveLength(1)
+    expect(live.match(/data-message-type="stream-error"/g)).toHaveLength(1)
+    const recovered = await render(active, attempts)
+    expect(recovered.match(/retry-attempt-error/g)).toHaveLength(2)
+  })
+
   it('hides the summary without moving it into the transcript while approval is pending', async () => {
     const html = await render(reconnecting, messages, [{
       id: 42, method: 'item/commandExecution/requestApproval', threadId: 'thread-1', turnId,

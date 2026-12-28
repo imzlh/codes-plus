@@ -7,7 +7,7 @@ import {
   liveTurnErrorEntryIndex,
   liveActivityState,
 } from './threadWorkedGrouping'
-import { publicReasoningSummary } from '../../utils/turnActivity'
+import { findWorkedAnswerIndex, publicReasoningSummary } from '../../utils/turnActivity'
 
 function assistantMessage(
   id: string,
@@ -420,6 +420,35 @@ describe('buildConversationEntries', () => {
     const interrupted = buildConversationEntries([command, liveFinal], overlay({ errorText: 'Interrupted by user' }))
     expect(ids(interrupted)).toEqual(['activity:command', 'message:streaming-final'])
     expect(interrupted.every((entry) => !entry.worked)).toBe(true)
+  })
+
+  it('folds a recovered retry as a standalone diagnostic before the answer even without tools', () => {
+    const attempt: UiMessage = {
+      id: 'attempt', turnId: 'turn-1', role: 'system', messageType: 'turnError', text: 'Reconnecting 1/5',
+      turnError: { message: 'Reconnecting 1/5', additionalDetails: 'HTTP 503', willRetry: true },
+    }
+    const final = assistantMessage('answer', 'Recovered.', { phase: 'final_answer' })
+    expect(findWorkedAnswerIndex([attempt, final])).toBe(1)
+    for (const entries of [
+      buildConversationEntries([attempt, final], overlay()),
+      buildConversationEntries([attempt, workedMessage(), final]),
+    ]) {
+      expect(ids(entries)).toEqual(['turn-summary:turn-1', 'message:answer'])
+      expect(entries[0].groups).toMatchObject([{ kind: 'message', collapsible: true, messages: [attempt] }])
+    }
+  })
+
+  it('leaves retry details visible while pending, interrupted or followed by a terminal failure', () => {
+    const attempt: UiMessage = {
+      id: 'attempt', turnId: 'turn-1', role: 'system', messageType: 'turnError', text: 'Reconnecting 1/5',
+      turnError: { message: 'Reconnecting 1/5', willRetry: true },
+    }
+    const failure: UiMessage = { ...attempt, id: 'failed', text: 'Failed', turnError: { message: 'Failed', willRetry: false } }
+    const partial = assistantMessage('partial', 'Started to reply.', { phase: 'final_answer' })
+    expect(findWorkedAnswerIndex([failure, partial])).toBe(-1)
+    expect(ids(buildConversationEntries([attempt], overlay()))).toEqual(['message:attempt'])
+    expect(ids(buildConversationEntries([attempt, partial]))).toEqual(['message:attempt', 'message:partial'])
+    expect(ids(buildConversationEntries([attempt, partial, failure]))).toEqual(['message:attempt', 'message:partial', 'message:failed'])
   })
 
   it('keeps the steered work disclosures in place while a streaming answer reconnects', () => {
