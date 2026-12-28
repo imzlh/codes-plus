@@ -8,8 +8,11 @@ export const MAX_SNAPSHOT_PARTS = 128
 const MAX_SNAPSHOTS = 32
 // Keep the separate stream accumulator bounded per item and per connection.
 // The completed item is held in snapshots too, so this is an additional budget.
-const MAX_AGENT_CHARS_PER_ITEM = MAX_SNAPSHOT_CHARS / MAX_SNAPSHOTS * 2
 const MAX_AGENT_CHARS = MAX_SNAPSHOT_CHARS / 2
+// Let one long answer use the full aggregate accumulator allowance. A much
+// smaller item cap caused a sharp bandwidth cliff at 512 KiB: the stream had
+// already delivered the text, then completion resent the entire answer.
+const MAX_AGENT_CHARS_PER_ITEM = MAX_AGENT_CHARS
 
 // Retain bounded blocks, not an array entry per token. Joining only the new
 // pieces avoids repeatedly copying the whole prefix of a long message.

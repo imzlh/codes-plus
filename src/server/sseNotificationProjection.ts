@@ -100,7 +100,7 @@ function snapshotParts(base: string, next: string): SnapshotPart[] | null {
   return copied + suffix > 96 + parts.length * 16 ? parts : null
 }
 
-type ProjectionOptions = { reuseText?: boolean }
+type ProjectionOptions = { reuseText?: boolean; reuseChangedText?: boolean }
 
 export function createSseNotificationProjection(options?: ProjectionOptions) {
   const encode = createSseSnapshotEncoder(options)
@@ -126,13 +126,41 @@ export function createSseSnapshotEncoder(options?: ProjectionOptions) {
         const data = row(event.params)
         const item = row(data?.item)
         const body = item?.text
-        if (item?.type === 'agentMessage' && typeof body === 'string' && body.length >= 128
-          && body.length === previous.agent.length && body === previous.agent.body()) {
-          const reuse = { base: previous.revision, length: body.length, checksum: textChecksum(body) }
-          return {
-            method: SNAPSHOT_METHOD,
-            params: { ...metadata, reuse, data: { ...data, item: { ...item, text: '' } } },
-            atIso: event.atIso,
+        if (item?.type === 'agentMessage' && typeof body === 'string' && body.length >= 128) {
+          const streamedBody = previous.agent.body()
+          if (body.length === previous.agent.length && body === streamedBody) {
+            const reuse = { base: previous.revision, length: body.length, checksum: textChecksum(body) }
+            return {
+              method: SNAPSHOT_METHOD,
+              params: { ...metadata, reuse, data: { ...data, item: { ...item, text: '' } } },
+              atIso: event.atIso,
+            }
+          }
+
+          // The final item can differ slightly from the text deltas already
+          // shown to the browser (for example, a corrected final token). Keep
+          // that correction relative to the streamed body instead of sending
+          // the entire completed answer a second time. This wire extension is
+          // separately negotiated so older clients retain the full snapshot.
+          if (options?.reuseChangedText) {
+            const parts = snapshotParts(streamedBody, body)
+            if (parts) {
+              const reuse = {
+                base: previous.revision,
+                sourceLength: streamedBody.length,
+                sourceChecksum: textChecksum(streamedBody),
+                length: body.length,
+                checksum: textChecksum(body),
+                parts,
+              }
+              const reused = {
+                method: SNAPSHOT_METHOD,
+                params: { ...metadata, reuse, data: { ...data, item: { ...item, text: '' } } },
+                atIso: event.atIso,
+              }
+              const full = { method: SNAPSHOT_METHOD, params: { ...metadata, data }, atIso: event.atIso }
+              if (Buffer.byteLength(JSON.stringify(reused)) < Buffer.byteLength(JSON.stringify(full))) return reused
+            }
           }
         }
       }

@@ -14,8 +14,8 @@ function turnDiff(diff: string, key = ids) {
   return notification('turn/diff/updated', { ...key, diff })
 }
 
-function connection(reuseText = false) {
-  const project = createSseNotificationProjection({ reuseText })
+function connection(reuseText = false, reuseChangedText = false) {
+  const project = createSseNotificationProjection({ reuseText, reuseChangedText })
   const decode = createSseNotificationDecoder()
   let bytes = 0
   function encode(event: ReturnType<typeof notification>) {
@@ -89,6 +89,54 @@ describe('streamed assistant text on completion', () => {
     expect(elapsedMs).toBeLessThan(3000)
   })
 
+  it('retains a 1 MiB streamed answer under the aggregate budget and reuses the completion text', () => {
+    const stream = connection(true)
+    const text = 'z'.repeat(1024 * 1024)
+    stream.roundTrip(start())
+    for (let offset = 0; offset < text.length; offset += 4096) {
+      stream.roundTrip(delta(text.slice(offset, offset + 4096)))
+    }
+    const beforeCompletion = stream.bytes
+    stream.roundTrip(complete(text))
+    expect(stream.bytes - beforeCompletion).toBeLessThan(1024)
+  })
+
+  it('encodes a changed final answer as a validated patch over streamed text', () => {
+    const stream = connection(true, true)
+    const text = 'x'.repeat(128 * 1024)
+    const corrected = text.slice(0, -1) + 'y'
+    stream.roundTrip(start())
+    stream.roundTrip(delta(text))
+    const beforeCompletion = stream.bytes
+    stream.roundTrip(complete(corrected))
+    expect(stream.bytes - beforeCompletion).toBeLessThan(1024)
+
+    // A peer whose accumulated text differs must reject the compact patch,
+    // rather than reconstructing a plausible but incorrect final answer.
+    const encode = createSseNotificationProjection({ reuseText: true, reuseChangedText: true })
+    const receiver = createSseNotificationDecoder()
+    const initial = encode(start())!
+    receiver(initial)
+    const transmittedDelta = delta(text)
+    receiver(encode(transmittedDelta)!)
+    const compactFinal = encode(complete(corrected))!
+
+    const staleReceiver = createSseNotificationDecoder()
+    staleReceiver(initial)
+    staleReceiver(delta('q'.repeat(text.length)))
+    expect(staleReceiver(compactFinal)).toBeNull()
+  })
+
+  it('keeps changed-final wire format self-contained for clients without patch reuse negotiation', () => {
+    const stream = connection(true)
+    const text = 'x'.repeat(128 * 1024)
+    stream.roundTrip(start())
+    stream.roundTrip(delta(text))
+    const beforeCompletion = stream.bytes
+    stream.roundTrip(complete(text.slice(0, -1) + 'y'))
+    expect(stream.bytes - beforeCompletion).toBeGreaterThan(text.length)
+  })
+
   it('isolates interleaved conversations and revisions even when item IDs match', () => {
     const stream = connection(true)
     const keys = [ids, { ...ids, threadId: 'other' }, { ...ids, turnId: 'other' }]
@@ -119,7 +167,7 @@ describe('streamed assistant text on completion', () => {
     stream.roundTrip(delta(large))
     for (let i = 0; i < 40; i++) stream.roundTrip(turnDiff('body', { ...ids, threadId: String(i) }))
     expect(stream.encode(complete(large))).toStrictEqual(complete(large))
-    for (const text of [large, large.repeat(5)]) {
+    for (const text of [large, 'z'.repeat(4 * 1024 * 1024 + 1)]) {
       stream.roundTrip(start())
       stream.roundTrip(delta(text))
       if (text === large) stream.roundTrip(notification('thread/reverted', { threadId: ids.threadId }))

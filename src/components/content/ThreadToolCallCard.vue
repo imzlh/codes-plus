@@ -59,6 +59,28 @@
 
         <ThreadDisclosure :id="detailsId" :expanded="expanded">
           <div class="tool-call-collab-events">
+            <div v-if="collabGroupAgents.length" class="tool-call-collab-overview" :aria-label="t('Agents')">
+              <div
+                v-for="agent in collabGroupAgents"
+                :key="'overview:' + agent.threadId"
+                class="tool-call-collab-overview-row"
+                :data-agent-status="agentStatusFor(agent)"
+              >
+                <span class="tool-call-collab-overview-status">{{ agentStatusLabel(agent) }}</span>
+                <button
+                  type="button"
+                  class="tool-call-agent-link tool-call-collab-overview-link"
+                  :aria-label="t('Open {agent} subagent', { agent: agentLinkName(agent) })"
+                  :data-tooltip="agent.agentPath || agent.displayName"
+                  @click="emit('selectThread', agent.threadId)"
+                >{{ agent.agentPath || agentLinkName(agent) }}</button>
+                <span
+                  v-if="isAgentCompleted(agent) && collabRowActivitySummary(agent)"
+                  class="tool-call-agent-activity-summary tool-call-collab-overview-summary"
+                  :data-agent-activity-summary="agent.threadId"
+                >{{ collabRowActivitySummary(agent) }}</span>
+              </div>
+            </div>
             <div v-for="event in collabVisibleEvents" :key="event.id" class="tool-call-collab-event">
               <button
                 v-if="event.toolCall.subAgentActivity"
@@ -635,6 +657,27 @@ function collabRowStatus(agent: CollabDisplayRow): string {
   return agent.status === 'unknown' ? '' : t(agent.status)
 }
 
+function agentStatusFor(agent: CollabDisplayRow): string {
+  return statusForThread(props.data.turnSubagentStatuses, agent.threadId) ?? agent.status
+}
+
+function agentStatusLabel(agent: CollabDisplayRow): string {
+  const status = agentStatusFor(agent)
+  if (status === 'done') return t('Completed')
+  if (status === 'working') return t('Running')
+  if (status === 'waiting') return t('Waiting')
+  if (status === 'failed') return t('Failed')
+  if (status === 'interrupted') return t('Interrupted')
+  if (status === 'stopped') return t('Stopped')
+  if (status === 'unavailable') return t('Unavailable')
+  return status === 'updated' || status === 'unknown' ? '' : t(status)
+}
+
+function isAgentCompleted(agent: CollabDisplayRow): boolean {
+  const status = agentStatusFor(agent)
+  return status === 'done' || status === 'completed'
+}
+
 function shortId(value: string): string {
   return value.length > 16 ? value.slice(0, 8) + '…' + value.slice(-5) : value
 }
@@ -723,6 +766,11 @@ function shortId(value: string): string {
   margin-inline-start: 8px;
   padding-inline-start: 16px;
 }
+.tool-call-collab-overview { display: grid; gap: 4px; min-width: 0; margin-bottom: 8px; }
+.tool-call-collab-overview-row { display: flex; min-width: 0; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; font-size: 12px; line-height: 16px; }
+.tool-call-collab-overview-status { flex: 0 0 auto; color: var(--codex-text); font-weight: 500; }
+.tool-call-collab-overview-link { max-width: min(100%, 32rem); color: var(--codex-link-text, var(--codex-text)); }
+.tool-call-collab-overview-summary { flex: 0 1 100%; margin-inline-start: 0; }
 .tool-call-collab-event { min-width: 0; }
 .tool-call-collab-event-toggle { width: fit-content; max-width: 100%; }
 .tool-call-collab-event-details { min-width: 0; }

@@ -15,17 +15,15 @@ function nonEmptyString(value: unknown): string {
   return typeof value === 'string' && value.trim() ? value : ''
 }
 
-type ActionClassification = 'explore' | 'run' | 'invalid'
+type ActionClassification = 'explore' | 'run'
 
 function classifyActions(value: unknown): ActionClassification {
-  if (!Array.isArray(value)) return 'invalid'
-  let explore = value.length > 0
+  if (!Array.isArray(value) || value.length === 0) return 'run'
   for (const entry of value) {
     const type = nonEmptyString(record(entry)?.type)
-    if (!type) return 'invalid'
-    if (type !== 'read' && type !== 'listFiles' && type !== 'search') explore = false
+    if (type !== 'read' && type !== 'listFiles' && type !== 'search') return 'run'
   }
-  return explore ? 'explore' : 'run'
+  return 'explore'
 }
 
 /**
@@ -54,7 +52,7 @@ export function projectSubagentActivitySummary(value: unknown): SubagentActivity
     if (source !== 'agent' && source !== 'unifiedExecStartup' && source !== 'unifiedExecInteraction') continue
     const action = classifyActions(item.commandActions)
     if (action === 'explore') exploredCallCount += 1
-    else if (action === 'run') ranCommandCount += 1
+    else ranCommandCount += 1
   }
 
   return { turnId, callCount, exploredCallCount, ranCommandCount }

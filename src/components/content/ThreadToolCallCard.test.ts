@@ -37,7 +37,7 @@ async function render(expanded: boolean): Promise<string> {
     data: eventCall,
     message,
     expanded,
-    expandedDetails: expanded ? new Set(['event:spawn-event']) : new Set<string>(),
+    expandedDetails: new Set<string>(),
   }))
 }
 
@@ -54,6 +54,12 @@ describe('ThreadToolCallCard child activity summaries', () => {
   it('does not make metadata RPCs during server rendering, even if the group is already open', async () => {
     const html = await render(true)
     expect(html).toContain('Patch reviewer')
+    expect(html).toContain('tool-call-collab-overview')
+    expect(html).toContain('/root/reviewer')
+    expect(html).toContain('Completed')
+    // The agent action itself remains collapsed; the first click on the
+    // parent group is enough to show its completion and eventual summary.
+    expect(html).toContain('aria-expanded="false"')
     expect(html).not.toContain('tool-call-agent-activity-summary')
     expect(readSummary).not.toHaveBeenCalled()
   })

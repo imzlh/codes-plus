@@ -11,18 +11,22 @@ describe('projectSubagentActivitySummary', () => {
         { type: 'commandExecution', id: 'run', source: 'agent', status: 'completed', exitCode: 0, commandActions: [{ type: 'unknown', command: 'test' }] },
         { type: 'commandExecution', id: 'failed', status: 'failed', exitCode: 1, commandActions: [{ type: 'read', name: 'bad', path: '/bad' }] },
         { type: 'commandExecution', id: 'incomplete', status: 'inProgress', exitCode: null, commandActions: [{ type: 'unknown', command: 'sleep' }] },
+        { type: 'commandExecution', id: 'unified-interaction', source: 'unifiedExecInteraction', status: 'inProgress', exitCode: null,
+          commandActions: [{ type: 'unknown', command: 'interaction' }] },
         { type: 'commandExecution', id: 'shell', source: 'userShell', status: 'completed', exitCode: 0, commandActions: [{ type: 'read', name: 'manual', path: '/manual' }] },
         { type: 'agentMessage', id: 'text', text: 'private assistant text' },
       ],
     }] })
 
     expect(result).toEqual({
-      turnId: 'child-turn', callCount: 5, exploredCallCount: 2, ranCommandCount: 1,
+      // The unified-exec interaction is a TUI tool call too; since it doesn't
+      // contribute to explored/ran, it leaves the summary intentionally partial.
+      turnId: 'child-turn', callCount: 6, exploredCallCount: 2, ranCommandCount: 1,
     })
     expect(JSON.stringify(result)).not.toMatch(/private|\.ts|manual/u)
   })
 
-  it('does not classify successful calls with malformed source/action metadata', () => {
+  it('keeps invalid source unknown but treats unparsed successful actions as ordinary commands', () => {
     const result = projectSubagentActivitySummary({ data: [{
       id: 'turn',
       items: [
@@ -32,7 +36,7 @@ describe('projectSubagentActivitySummary', () => {
       ],
     }] })
 
-    expect(result).toEqual({ turnId: 'turn', callCount: 3, exploredCallCount: 0, ranCommandCount: 0 })
+    expect(result).toEqual({ turnId: 'turn', callCount: 3, exploredCallCount: 0, ranCommandCount: 2 })
   })
 
   it('uses the latest single turn only and returns an empty bounded summary for invalid responses', () => {

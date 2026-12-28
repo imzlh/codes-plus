@@ -1970,6 +1970,43 @@ describe('app-server lifecycle', () => {
     expect(eventNotifications(browser.chunks)).toMatchObject([summary])
   })
 
+  it('negotiates changed-final text reuse without making the legacy snapshot incomplete', async () => {
+    const bridge = createBridge()
+    await request(bridge, 'rpc', 'thread/loaded/list')
+    const legacy = await request(bridge, 'events?projection=1&reuseText=1')
+    const current = await request(bridge, 'events?projection=1&reuseText=2')
+    const threadId = 'live'
+    const turnId = 'turn'
+    const itemId = 'answer'
+    const streamed = 'x'.repeat(128 * 1024)
+    const final = streamed.slice(0, -1) + 'y'
+    const started = {
+      method: 'item/started',
+      params: { threadId, turnId, item: { id: itemId, type: 'agentMessage', phase: 'final_answer', text: '' } },
+    }
+    const delta = { method: 'item/agentMessage/delta', params: { threadId, turnId, itemId, delta: streamed } }
+    const completed = {
+      method: 'item/completed',
+      params: { threadId, turnId, item: { id: itemId, type: 'agentMessage', phase: 'final_answer', text: final }, completedAtMs: 10 },
+    }
+    for (const event of [started, delta, completed]) children[0].send(event)
+    vi.advanceTimersByTime(32)
+
+    const legacyCompletion = eventNotifications(legacy.chunks).at(-1)!
+    const currentCompletion = eventNotifications(current.chunks).at(-1)!
+    expect(legacyCompletion.method).toBe('codes/snapshot')
+    expect(Buffer.byteLength(JSON.stringify(legacyCompletion))).toBeGreaterThan(final.length)
+    expect(currentCompletion.method).toBe('codes/snapshot')
+    expect(Buffer.byteLength(JSON.stringify(currentCompletion))).toBeLessThan(1024)
+
+    for (const chunks of [legacy.chunks, current.chunks]) {
+      const decoded = eventNotifications(chunks).map(createSseNotificationDecoder())
+      expect(decoded.at(-1)).toMatchObject({
+        method: 'item/completed', params: { item: { id: itemId, text: final } },
+      })
+    }
+  })
+
   it('shares a deferred diff between opted-in streams and RPC while preserving the original notification', async () => {
     const bridge = createBridge()
     await request(bridge, 'rpc', 'thread/loaded/list')
