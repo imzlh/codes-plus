@@ -12,6 +12,7 @@ import {
 } from './v2'
 import type { ThreadReadResponse } from '../appServerDtos'
 import type { UiMessage } from '../../types/codex'
+import { turnErrorAttemptMessage } from '../threadErrors'
 
 function threadReadResponseWithContent(
   content: ThreadReadResponse['thread']['turns'][number]['items'][number][],
@@ -153,6 +154,58 @@ describe('normalizeThreadMessagesV2', () => {
     })
     expect(messages.at(-1)?.turnError?.additionalDetails).toHaveLength(4096)
     expect(messages.at(-1)?.rawPayload).toBeUndefined()
+  })
+
+  describe('recent retry diagnostics on settled pages', () => {
+    const error = { message: 'Upstream unavailable', additionalDetails: 'request id A' }
+    const first = { atIso: '2026-12-28T01:00:00.001Z', error }
+    const second = { ...first, atIso: '2026-12-28T01:00:00.002Z' }
+    const final = { type: 'agentMessage' as const, id: 'answer', text: 'Fixed.', phase: 'final_answer' }
+
+    it('places retry causes before a steer and before the final answer using stable live IDs', () => {
+      const before = {
+        ...first, beforeItemId: 'steer', itemId: 'tool-1',
+        error: { message: 'Reconnecting 1/5', additionalDetails: 'Retrying\nUpstream unavailable\nrequest id A' },
+      }
+      const messages = normalizeThreadMessagesV2(threadReadResponseWithContent([
+        { type: 'agentMessage', id: 'checking', text: 'Checking.' },
+        { type: 'userMessage', id: 'steer', content: [{ type: 'text', text: 'Also run tests', text_elements: [] }] },
+        final,
+      ], { codesRetryAttempts: [before, first, second] }), 7)
+      const ids = [first, second].map(({ atIso }) => turnErrorAttemptMessage({ ...error, turnId: 'turn-1', willRetry: true }, atIso).id)
+      expect(messages.map(row => row.id)).toEqual(['checking', ids[0], 'steer', ids[1], 'turn-summary:turn-1', 'answer'])
+      expect(messages[1]).toMatchObject({ turnId: 'turn-1', turnIndex: 7, sentAtIso: first.atIso, turnError: { ...error, itemId: 'tool-1' } })
+    })
+
+    it('promotes only the final matching attempt, preserving independent and distinct causes', () => {
+      const terminal = { ...error, additionalDetails: 'request id B' }
+      const messages = normalizeThreadMessagesV2(threadReadResponseWithContent([], {
+        status: 'failed', error: terminal, codesRetryAttempts: [first, { ...second, error: terminal }],
+      }))
+      expect(messages.map(row => [row.sentAtIso, row.turnError?.willRetry, row.turnError?.additionalDetails])).toEqual([
+        [first.atIso, true, error.additionalDetails], [second.atIso, false, terminal.additionalDetails],
+      ])
+      expect(messages[1].id).toBe(turnErrorAttemptMessage({ ...terminal, turnId: 'turn-1', willRetry: true }, second.atIso).id)
+    })
+
+    it('keeps matching failures separate when work resumed between them', () => {
+      const messages = normalizeThreadMessagesV2(threadReadResponseWithContent([
+        { type: 'commandExecution', id: 'tool-1', command: 'bun test', cwd: '/tmp', status: 'completed', aggregatedOutput: 'PASS', exitCode: 0 },
+      ], { status: 'failed', error, codesRetryAttempts: [{ ...first, beforeItemId: 'tool-1' }] }))
+      expect(messages.map(row => row.turnError?.willRetry ?? row.id)).toEqual([true, 'tool-1', false])
+    })
+
+    it('rejects invalid or progress-only entries and never replays a stale active turn', () => {
+      const payload = threadReadResponseWithContent([], { status: 'interrupted', codesRetryAttempts: [
+        null, {}, { ...first, atIso: 'invalid' }, { ...first, error: 'bad' }, { ...first, error: { message: 'Retrying' } }, first,
+      ] })
+      expect(normalizeThreadMessagesV2(payload).map(row => row.text)).toEqual([error.message])
+      payload.thread.turns[0].status = 'inProgress'
+      expect(normalizeThreadMessagesV2(payload)).toEqual([])
+      payload.thread.turns[0].status = 'completed'
+      Object.assign(payload.thread, { status: { type: 'active' }, activeTurnId: 'turn-1' })
+      expect(normalizeThreadMessagesV2(payload)).toEqual([])
+    })
   })
 
   it('counts only changed lines in complete patches, including header-like hunk content', () => {

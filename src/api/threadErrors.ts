@@ -14,13 +14,16 @@ function readString(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
 }
 
-function cleanText(value: string, limit: number): string {
-  return value
+function cleanText(value: string): string {
+  const text = value
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/gu, ' ')
     .replace(/\s+/gu, ' ')
     .trim()
-    .slice(0, limit)
-    .trim()
+  // Provider errors often put the HTTP status and request ID at the very end.
+  if (text.length <= BRIEF_LIMIT) return text
+  const suffix = text.slice(-192).replace(/^[\uDC00-\uDFFF]/u, '')
+  const prefix = text.slice(0, BRIEF_LIMIT - 192 - 3).replace(/[\uD800-\uDBFF]$/u, '')
+  return prefix.trimEnd() + ' … ' + suffix.trimStart()
 }
 
 /** Keep line boundaries in upstream diagnostics; the error card renders them as supplied. */
@@ -35,14 +38,30 @@ function cleanDetails(value: string, limit: number): string {
     .trim()
 }
 
+function diagnosticId(value: unknown): string {
+  const id = readString(value)
+  return /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u.test(id) ? id : ''
+}
+
+/** An upstream JSON error may arrive as either the message or the reconnect cause. */
+function providerError(value: string) {
+  if (!value.startsWith('{') || !value.endsWith('}')) return
+  try {
+    const envelope = asRecord(JSON.parse(value))
+    const message = extractErrorMessage(envelope, '').trim()
+    if (!envelope || !message) return
+    const error = asRecord(envelope.error) ?? envelope
+    return {
+      message,
+      type: diagnosticId(error.type),
+      code: diagnosticId(error.code),
+      requestId: diagnosticId(error.request_id) || diagnosticId(envelope.request_id),
+    }
+  } catch {}
+}
+
 export function turnErrorBrief(value: string): string {
-  let message = value.trim()
-  if (message.startsWith('{') && message.endsWith('}')) {
-    try {
-      message = extractErrorMessage(JSON.parse(message), message).trim() || message
-    } catch {}
-  }
-  return cleanText(message, BRIEF_LIMIT)
+  return cleanText(providerError(value.trim())?.message ?? value)
 }
 
 /** Status-only retry notices describe the spinner, not another provider failure. */
@@ -59,15 +78,42 @@ export function isCapacityTurnError(error?: UiTurnError | null): boolean {
       && asRecord(info?.responseStreamDisconnected)?.httpStatusCode === 429)
 }
 
+/** Only supplement the rendered text: a progress notice must still parse as progress. */
+export function missingHttpStatus(error: UiTurnError): string {
+  const info = asRecord(error.codexErrorInfo)
+  if (!info) return ''
+  const variant = info.httpConnectionFailed ?? info.responseStreamConnectionFailed
+    ?? info.responseStreamDisconnected ?? info.responseTooManyFailedAttempts
+  const status = asRecord(variant)?.httpStatusCode
+  if (typeof status !== 'number' || !Number.isInteger(status) || status < 100 || status > 599) return ''
+  const shown = error.message + '\n' + (error.additionalDetails ?? '')
+  const statuses = /(?:^|\bhttp(?:\/\d+(?:\.\d+)?)?|\bstatus(?:\s*code)?|\()\s*[:=]?\s*(\d{3})\b/gimu
+  for (const match of shown.matchAll(statuses)) {
+    if (Number(match[1]) === status) return ''
+  }
+  return 'HTTP ' + status
+}
+
 function readCodexErrorInfo(value: unknown): UiTurnError['codexErrorInfo'] {
   if (typeof value === 'string') return value.trim().slice(0, 160) || undefined
   const record = asRecord(value)
   if (!record) return undefined
-  const entries = Object.entries(record)
-  if (entries.length !== 1) return undefined
-  const [key, details] = entries[0] ?? []
-  if (!key || !asRecord(details)) return undefined
-  return { [key]: details }
+  const keys = Object.keys(record)
+  if (keys.length !== 1) return undefined
+  const key = keys[0]
+  const details = asRecord(record[key])
+  if (!details) return undefined
+  // Live and cached attempts must fingerprint the same public diagnostic.
+  if (key === 'activeTurnNotSteerable') {
+    const { turnKind } = details
+    return turnKind === 'review' || turnKind === 'compact' ? { [key]: { turnKind } } : undefined
+  }
+  if (key !== 'httpConnectionFailed' && key !== 'responseStreamConnectionFailed'
+    && key !== 'responseStreamDisconnected' && key !== 'responseTooManyFailedAttempts') return undefined
+  const { httpStatusCode } = details
+  if (httpStatusCode !== null && (typeof httpStatusCode !== 'number' || !Number.isInteger(httpStatusCode)
+    || httpStatusCode < 100 || httpStatusCode > 599)) return undefined
+  return { [key]: { httpStatusCode } }
 }
 
 export type TurnErrorInput = {
@@ -81,12 +127,38 @@ export function normalizeTurnError(payload: unknown, options: TurnErrorInput = {
   const outer = asRecord(payload)
   const nested = asRecord(outer?.error)
   const source = nested ?? outer
-  const message = turnErrorBrief(readString(source?.message) || readString(outer?.error) || readString(payload))
-  if (!message) return null
+  const raw = readString(source?.message) || readString(outer?.error) || readString(payload)
+  const brief = providerError(raw)
+  let message = cleanText(brief?.message ?? raw)
 
   const turnId = readString(options.turnId) || readString(outer?.turnId)
   const itemId = readString(options.itemId)
-  const additionalDetails = cleanDetails(readString(source?.additionalDetails), DETAILS_LIMIT)
+  const rawDetails = readString(source?.additionalDetails)
+  const cause = providerError(rawDetails)
+  let additionalDetails = cleanDetails(cause?.message ?? rawDetails, DETAILS_LIMIT)
+  if (!message) {
+    const [firstLine, ...rest] = additionalDetails.split('\n')
+    message = cleanText(firstLine)
+    if (!message) return null
+    additionalDetails = rest.join('\n').trim()
+  }
+  // State promotes the first detail line to the retry cause once output resumes.
+  // Keep that line intact and don't turn progress-only messages into failures.
+  if ((brief || cause) && (!isRetryStatusMessage(message) || additionalDetails)) {
+    const shown = message + '\n' + additionalDetails
+    const metadata = new Set<string>()
+    for (const entry of [brief, cause]) {
+      if (!entry) continue
+      const { type, code, requestId } = entry
+      if (type && !shown.includes(type)) metadata.add(type)
+      if (code && !shown.includes(code)) metadata.add(code)
+      if (requestId && !shown.includes(requestId)) metadata.add('request id ' + requestId)
+    }
+    const line = [...metadata].join(', ')
+    if (line && additionalDetails.length + line.length + 1 <= DETAILS_LIMIT) {
+      additionalDetails = additionalDetails ? additionalDetails + '\n' + line : line
+    }
+  }
   const codexErrorInfo = readCodexErrorInfo(source?.codexErrorInfo)
   const willRetry = options.willRetry === true || outer?.willRetry === true
 

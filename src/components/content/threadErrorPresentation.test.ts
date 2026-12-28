@@ -9,10 +9,10 @@ const error = (overrides: Partial<UiTurnError> = {}): UiTurnError => ({
 })
 
 describe('thread error presentation', () => {
-  it('maps capacity errors to a retry row and friendly summary', () => {
+  it('keeps the upstream capacity message alongside the retry action', () => {
     const value = error({ codexErrorInfo: 'serverOverloaded' })
     expect(classifyThreadError(value)).toBe('server-overloaded')
-    expect(threadErrorSummary(value, false).key).toBe('Server is busy. Please try again.')
+    expect(threadErrorSummary(value, false).key).toBe(value.message)
     expect(threadErrorAction(value, false)).toBe('retry')
   })
 

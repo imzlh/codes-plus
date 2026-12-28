@@ -1,4 +1,4 @@
-import { isCapacityTurnError } from '../../api/threadErrors'
+import { isCapacityTurnError, isRetryStatusMessage, missingHttpStatus } from '../../api/threadErrors'
 import type { UiMessage, UiTurnError } from '../../types/codex'
 
 export type ThreadErrorKind = 'server-overloaded' | 'model-unavailable' | 'generic'
@@ -17,11 +17,9 @@ export function threadErrorSummary(error: UiTurnError, live: boolean): { key: st
     if (kind === 'server-overloaded') return { key: 'Server is busy, reconnecting', progress }
     return progress ? { key: 'Reconnecting', progress } : { key: error.message }
   }
-  // A completed retry attempt is diagnostic history. Keep the provider's
-  // exact wording in that row instead of replacing it with a generic summary.
-  if (!live && error.willRetry) return { key: error.message }
-  if (kind === 'server-overloaded') return { key: 'Server is busy. Please try again.' }
-  if (kind === 'model-unavailable') return { key: 'This model isn’t available' }
+  // Desktop displays the actual failure even for a capacity retry. The busy
+  // label belongs only to the active reconnect indicator.
+  if (!error.willRetry && kind === 'model-unavailable') return { key: 'This model isn’t available' }
   return { key: error.message }
 }
 
@@ -31,6 +29,20 @@ export function threadErrorAction(error: UiTurnError, live: boolean, allowRetry 
   if (kind === 'model-unavailable') return 'select-model'
   if (kind === 'server-overloaded' && allowRetry) return 'retry'
   return null
+}
+
+export function threadErrorDisplay(error: UiTurnError, live: boolean) {
+  const summary = threadErrorSummary(error, live)
+  const status = missingHttpStatus(error)
+  const reconnecting = live && error.willRetry
+  // Keep the provider's exact wording when the primary line is localized.
+  const cause = error.message !== summary.key && !isRetryStatusMessage(error.message) ? error.message : ''
+  const lines = [cause, error.additionalDetails?.trim(), reconnecting && status].filter(Boolean)
+  return {
+    ...summary,
+    suffix: status && !reconnecting ? ' (' + status + ')' : '',
+    details: [...new Set(lines)].join('\n'),
+  }
 }
 
 export function retryablePrompt(messages: readonly UiMessage[]): UiMessage | undefined {

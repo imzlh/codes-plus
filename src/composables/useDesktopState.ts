@@ -115,6 +115,7 @@ import { DEFAULT_MODEL_REASONING_EFFORTS, normalizeReasoningEffort, resolveDefau
 import { receiveThreadPermissionSettings, type ThreadPermissionOverrides } from '../api/threadPermissions'
 import { historyBeforeTurn } from '../app/turnHistoryActions'
 import { isCapacityTurnError, isRetryStatusMessage, normalizeTurnError, turnErrorAttemptMessage, turnErrorBrief, turnErrorMessage } from '../api/threadErrors'
+import { retryAttemptCause, sameTurnErrorDiagnostic } from '../api/retryAttempt'
 import { projectKey, sortThreads, threadTimestamp, visibleProjectRoots, type ProjectRootPaths, type ThreadSortMode } from '../utils/threadOrder'
 
 const TERMINAL_SUBAGENT_GROUP_STATUSES = new Set(['done', 'failed', 'interrupted', 'stopped', 'unavailable'])
@@ -4372,21 +4373,27 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     const turnId = options.turnId?.trim()
     const itemId = options.itemId?.trim()
     const additionalDetails = options.additionalDetails?.trim()
-    if (previous?.retryAtIso && options.retryAtIso && previous.turnId === turnId && previous.retryAtIso > options.retryAtIso) return
+    const detail = {
+      message: normalizedMessage, willRetry,
+      ...(turnId ? { turnId } : {}),
+      ...(itemId ? { itemId } : {}),
+      ...(options.codexErrorInfo ? { codexErrorInfo: options.codexErrorInfo } : {}),
+      ...(additionalDetails ? { additionalDetails } : {}),
+    }
+    if (previous?.retryAtIso && options.retryAtIso && previous.turnId === turnId && previous.retryAtIso > options.retryAtIso) {
+      if (willRetry && isRetryStatusMessage(normalizedMessage)) appendTurnErrorMessage(threadId, detail, options.retryAtIso)
+      return
+    }
     if (previous?.message === normalizedMessage && previous.transient === transient && previous.willRetry === willRetry
       && previous.turnId === turnId && previous.itemId === itemId
       && previous.retryAtIso === options.retryAtIso
       && previous.additionalDetails === additionalDetails
       && JSON.stringify(previous.codexErrorInfo) === JSON.stringify(options.codexErrorInfo)) return
 
-    if (previous?.willRetry && previous.additionalDetails && isRetryStatusMessage(previous.message)) {
-      const [cause, ...details] = previous.additionalDetails.split('\n').filter(line => !isRetryStatusMessage(line))
-      if (cause) {
-        appendTurnErrorMessage(threadId, {
-          turnId: previous.turnId, itemId: previous.itemId, codexErrorInfo: previous.codexErrorInfo,
-          willRetry: true, message: cause, additionalDetails: details.join('\n').trim() || undefined,
-        }, previous.retryAtIso, previous.retryOrder)
-      }
+    if (previous?.willRetry && isRetryStatusMessage(previous.message)) {
+      const { turnId, itemId, codexErrorInfo, message, additionalDetails, willRetry } = previous
+      appendTurnErrorMessage(threadId, { turnId, itemId, codexErrorInfo, message, additionalDetails, willRetry },
+        previous.retryAtIso, previous.retryOrder)
     }
     if (!normalizedMessage) {
       if (previous) turnErrorByThreadId.value = omitKey(turnErrorByThreadId.value, threadId)
@@ -4396,17 +4403,12 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     turnErrorByThreadId.value = {
       ...turnErrorByThreadId.value,
       [threadId]: {
-        message: normalizedMessage,
+        ...(previous && !previous.transient && !transient ? preserveTerminalDetails(previous, detail) : detail),
         transient,
-        willRetry,
         ...(options.retryAtIso ? { retryAtIso: options.retryAtIso } : {}),
         // The diagnostic stays in the overlay until real output resumes, but
         // its position predates any empty reply start or intervening steer.
         ...(willRetry && additionalDetails && isRetryStatusMessage(normalizedMessage) ? { retryOrder: nextLiveMessageOrder++ } : {}),
-        ...(turnId ? { turnId } : {}),
-        ...(itemId ? { itemId } : {}),
-        ...(options.codexErrorInfo ? { codexErrorInfo: options.codexErrorInfo } : {}),
-        ...(additionalDetails ? { additionalDetails } : {}),
       },
     }
   }
@@ -4426,32 +4428,56 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     setTurnErrorForThread(threadId, null)
   }
 
-  function sameTurnErrorDiagnostic(first: UiMessage, second: UiMessage): boolean {
-    return first.messageType === 'turnError' && second.messageType === 'turnError'
-      && first.turnId === second.turnId
-      && first.text === second.text
-      && first.turnError?.additionalDetails === second.turnError?.additionalDetails
-      && JSON.stringify(first.turnError?.codexErrorInfo) === JSON.stringify(second.turnError?.codexErrorInfo)
-      && (!first.turnError?.itemId || !second.turnError?.itemId || first.turnError.itemId === second.turnError.itemId)
+  // Completion and history may omit fields already supplied by the error event.
+  // Never copy metadata between attempts with conflicting request details.
+  function preserveTerminalDetails(previous: UiTurnError, incoming: UiTurnError): UiTurnError {
+    if (previous.message !== incoming.message || previous.turnId !== incoming.turnId) return incoming
+    if (!incoming.turnId && previous.itemId !== incoming.itemId) return incoming
+    if (previous.itemId && incoming.itemId && previous.itemId !== incoming.itemId) return incoming
+    if (previous.additionalDetails && incoming.additionalDetails && previous.additionalDetails !== incoming.additionalDetails) return incoming
+    if (previous.codexErrorInfo && incoming.codexErrorInfo
+      && JSON.stringify(previous.codexErrorInfo) !== JSON.stringify(incoming.codexErrorInfo)) return incoming
+    return {
+      ...incoming,
+      ...(!incoming.itemId && previous.itemId ? { itemId: previous.itemId } : {}),
+      ...(!incoming.additionalDetails && previous.additionalDetails ? { additionalDetails: previous.additionalDetails } : {}),
+      ...(!incoming.codexErrorInfo && previous.codexErrorInfo ? { codexErrorInfo: previous.codexErrorInfo } : {}),
+    }
   }
 
   function isRetryAttemptMessage(message: UiMessage): boolean {
     return message.messageType === 'turnError' && message.id.startsWith('turn-error:attempt:')
   }
 
-  function reconcileTerminalError(previous: UiMessage[], incoming: UiMessage): UiMessage {
+  function reconcileTerminalError(previous: UiMessage[], incoming: UiMessage, hasPageAttempts = false): UiMessage {
     if (incoming.messageType !== 'turnError' || !incoming.turnError || incoming.turnError.willRetry) return incoming
     for (let index = previous.length - 1; index >= 0; index--) {
       const attempt = previous[index]
       if (attempt.turnId !== incoming.turnId) continue
-      if (!isRetryAttemptMessage(attempt) || !sameTurnErrorDiagnostic(attempt, incoming)) break
-      return { ...incoming, id: attempt.id, sentAtIso: attempt.sentAtIso }
+      if (attempt.turnError?.willRetry === false) {
+        if (!incoming.turnId && attempt.id !== incoming.id) continue
+        if (isRetryAttemptMessage(incoming) && isRetryAttemptMessage(attempt) && attempt.id !== incoming.id) return incoming
+        return {
+          ...incoming,
+          ...(!hasPageAttempts && isRetryAttemptMessage(attempt) ? { id: attempt.id, sentAtIso: attempt.sentAtIso } : {}),
+          turnError: preserveTerminalDetails(attempt.turnError, incoming.turnError),
+        }
+      }
+      if (!hasPageAttempts && isRetryAttemptMessage(attempt) && sameTurnErrorDiagnostic(attempt, incoming)) {
+        return { ...incoming, id: attempt.id, sentAtIso: attempt.sentAtIso }
+      }
+      break
     }
     return incoming
   }
 
   function appendTurnErrorMessage(threadId: string, errorState: UiTurnError, atIso = '', retryOrder?: number): void {
-    if (!threadId || errorState.willRetry && !isRetryAttemptError(errorState)) return
+    if (!threadId) return
+    if (errorState.willRetry) {
+      const cause = retryAttemptCause(errorState)
+      if (!cause) return
+      errorState = cause
+    }
     const turnId = errorState.turnId?.trim() || activeTurnIdByThreadId.value[threadId] || ''
     if (!turnId && !errorState.itemId?.trim()) return
     const previous = persistedMessagesByThreadId.value[threadId] ?? []
@@ -4478,6 +4504,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
     if (errorState.willRetry && turnId) {
       const order = liveMessageOrderByThreadId.value[threadId]
       const following = previous.findIndex(message => message.turnId === turnId && (message.turnError?.willRetry === false
+        || message.turnError?.willRetry && atIso && message.sentAtIso && message.sentAtIso > atIso
         || retryOrder !== undefined && order?.[messageOrderKey(message)] > retryOrder))
       if (following >= 0) insertAt = following
       else if (isSettledTurn(threadId, turnId) || isSupersededOutcome(threadId, turnId)) {
@@ -4501,13 +4528,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
           || !!activeTurnId && !activeTurnId.endsWith(':unknown') && activeTurnId !== state.turnId
       })
       .map(([threadId]) => threadId)
-    if (transientThreadIds.length === 0) return
-
-    let nextState = turnErrorByThreadId.value
-    for (const threadId of transientThreadIds) {
-      nextState = omitKey(nextState, threadId)
-    }
-    turnErrorByThreadId.value = nextState
+    for (const threadId of transientThreadIds) setTurnErrorForThread(threadId, null)
   }
 
   function reconnectHasResumed(threadId: string, error: UiTurnError, notification: RpcNotification): boolean {
@@ -6822,11 +6843,8 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       || (!activeErrorTurnId && lastSettledTurnByThreadId.get(notificationThreadId) === notificationErrorState.turnId)
     ))
     if (notificationErrorState && staleErrorTurn) {
-      if (isRetryAttemptError(notificationErrorState)) {
-        appendTurnErrorMessage(notificationThreadId, notificationErrorState, notification.atIso)
-      }
+      appendTurnErrorMessage(notificationThreadId, notificationErrorState, notification.atIso)
       if (!notificationErrorState.willRetry) {
-        appendTurnErrorMessage(notificationThreadId, notificationErrorState, notification.atIso)
         const activeMatches = activeErrorTurnId === notificationErrorState.turnId
         const threadIsIdle = !isThreadRunning(threadRuntimeById.value[notificationThreadId])
         if (activeMatches || !activeErrorTurnId && threadIsIdle) {
@@ -7844,20 +7862,42 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       }
       return preserveToolResult(live, message)
     }) : page.messages
-    const incoming = projectedIncoming.map(message => reconcileTerminalError(previous, message))
+    // A settled page may know about retries missed by this SSE connection.
+    // Its promoted final attempt must not take the ID of an earlier local one.
+    const pageAttempts = new Set(projectedIncoming.filter(isRetryAttemptMessage).map(row => row.turnId))
+    const incoming: UiMessage[] = []
+    const pageTerminals = new Map<string, string>()
+    for (const message of projectedIncoming) {
+      if (message.turnError?.willRetry !== false || !message.turnId) {
+        incoming.push(message)
+        continue
+      }
+      const hasAttempts = pageAttempts.has(message.turnId)
+      let terminal = reconcileTerminalError(previous, message, hasAttempts)
+      // Only the live terminal may contain the details that prove a match.
+      const retry = incoming.at(-1)
+      if (!isRetryAttemptMessage(terminal) && retry?.turnError?.willRetry && sameTurnErrorDiagnostic(retry, terminal)) {
+        incoming.pop()
+        terminal = { ...terminal, id: retry.id, sentAtIso: retry.sentAtIso }
+      }
+      if (hasAttempts) pageTerminals.set(message.turnId, terminal.id)
+      incoming.push(terminal)
+    }
+    const retained = pageTerminals.size ? previous.filter(row => row.turnError?.willRetry !== false || !row.turnId
+      || !pageTerminals.has(row.turnId) || pageTerminals.get(row.turnId) === row.id) : previous
     // Consecutive partial pages may alternately omit a steer, its commentary
     // and its commands. Reinsert missing live rows together by first event.
     // For work preceding a history-only prompt, preserve its original anchor:
     // that prompt has no event sequence to place the missing rows against.
     const missingLive: UiMessage[] = []
     const order = liveMessageOrderByThreadId.value[threadId]
-    let history = previous
+    let history = retained
     if (!replace && order) {
       const incomingIds = messageKeys(incoming)
       const staticPrompts = new Set<string>()
       history = []
-      for (let index = previous.length - 1; index >= 0; index--) {
-        const message = previous[index]
+      for (let index = retained.length - 1; index >= 0; index--) {
+        const message = retained[index]
         const key = messageOrderKey(message)
         if (order[key] === undefined && message.role === 'user' && message.turnId) staticPrompts.add(message.turnId)
         if (order[key] !== undefined && !incomingIds.has(key) && !(message.turnId && staticPrompts.has(message.turnId))) {
@@ -7869,7 +7909,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
       history.reverse()
     }
     const snapshot = mergeMessages(history, incoming, { preserveMissing: !replace })
-    const withRetainedAttempts = replace ? mergeRetainedRetryAttempts(snapshot, previous, nextIndices) : snapshot
+    const withRetainedAttempts = replace ? mergeRetainedRetryAttempts(snapshot, retained, nextIndices) : snapshot
     const merged = missingLive.length ? mergeLiveMessagesIntoTranscript(threadId, withRetainedAttempts, [], missingLive) : withRetainedAttempts
     // History normalization cannot see local retries. They may be the only
     // work before a reply when the completion event was missed.
@@ -8074,9 +8114,14 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
           const failedAt = Date.parse(listedError.updatedAtIso)
           // On a cold read there is no prior outcome in memory. The page can
           // still prove that an earlier failed turn preceded this retry.
-          if (!outcomeId && latestPageTiming?.startedAt != null && latestPageTiming.startedAt * 1000 > failedAt) {
+          const startedAt = latestPageTiming?.startedAt != null ? latestPageTiming.startedAt * 1000 : null
+          // Second-resolution ties need a failed turn in that second and
+          // a distinct, later turn with a confirmed completion time.
+          const tied = startedAt === failedAt && latestPageTiming?.completedAt != null
+          if (!outcomeId && startedAt != null && (startedAt > failedAt || tied)) {
             laterTurn = Object.entries(detail.turnTimingById ?? {}).some(([id, timing]) =>
-              timing.status === 'failed' && timing.completedAt != null && timing.completedAt * 1000 <= failedAt
+              timing.status === 'failed' && timing.completedAt != null
+              && (tied ? timing.completedAt * 1000 === failedAt : timing.completedAt * 1000 <= failedAt)
               && turnIndexByTurnId[id] < turnIndexByTurnId[latestPageTurnId])
           }
           const completedAt = latestPageTiming?.completedAt ?? latestPageTiming?.startedAt
@@ -9701,6 +9746,7 @@ export function useDesktopState({ onThreadsRemoved }: { onThreadsRemoved?: (ids:
 
   function clearBridgeRuntimeState(options: { clearQueuedMessages?: boolean; preserveWriterLocks?: boolean } = {}): void {
     realtimeBatch.flush()
+    if (!options.clearQueuedMessages) clearAllTransientTurnErrors()
     runtimeStateEpoch += 1
     pendingRequestsRevision += 1
     pendingRequestSnapshotGeneration += 1

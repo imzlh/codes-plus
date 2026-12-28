@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
+import { normalizeTurnError } from '../../api/threadErrors'
 import type { UiTurnError } from '../../types/codex'
 import ThreadErrorRow from './ThreadErrorRow.vue'
+import { threadErrorDisplay } from './threadErrorPresentation'
 
 const upstream = [
   { name: 'provider HTTP 503', message: 'Service temporarily unavailable (HTTP 503, api_error, request id abc123)' },
@@ -17,21 +19,60 @@ async function render(error: UiTurnError, live: boolean): Promise<string> {
 }
 
 describe('ThreadErrorRow upstream diagnostics', () => {
-  it.each(upstream)('shows the complete $name diagnostic in the terminal transcript', async ({ message }) => {
-    const html = await render({ message, additionalDetails: 'request stage: response', willRetry: false }, false)
-    expect(html).toContain(message.slice(0, 24))
-    expect(html).toContain('request stage: response')
-    expect(html).toContain('aria-expanded="true"')
+  it.each(['httpConnectionFailed', 'responseStreamConnectionFailed', 'responseStreamDisconnected', 'responseTooManyFailedAttempts'])(
+    'renders an HTTP status supplied only in %s beside the failure', async key => {
+      const html = await render({ message: 'Stream closed', willRetry: false, codexErrorInfo: { [key]: { httpStatusCode: 503 } } }, false)
+      expect(html).toContain('Stream closed (HTTP 503)')
+    },
+  )
+
+  it('uses one collapsed reconnect heading and preserves the HTTP status in its details', async () => {
+    const error = { message: 'Reconnecting 2/5', willRetry: true, codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 429 } } }
+    const html = await render(error, true)
+    expect(html).toContain('Server is busy, reconnecting 2/5')
+    expect(html).not.toContain('HTTP 429')
+    expect(html).toContain('aria-expanded="false"')
+    expect(threadErrorDisplay(error, true).details).toBe('HTTP 429')
+    const details = JSON.stringify({ error: { message: 'Busy', type: 'api_error', request_id: 'req-123' }, trace: 'private trace' })
+    const normalized = normalizeTurnError({ ...error, additionalDetails: details })!
+    const live = await render(normalized, true)
+    expect(live).not.toContain('req-123')
+    expect(threadErrorDisplay(normalized, true).details).toBe('Busy\napi_error, request id req-123\nHTTP 429')
+    expect(live).not.toContain('private trace')
   })
 
-  it.each(upstream)('keeps the retry label and exposes the $name cause beside it', async ({ message }) => {
+  it.each([
+    ['HTTP 503, provider failed', '', 503],
+    ['no first token in 60s (504: retry your request)', '', 504],
+    ['Provider failed', 'status: 400', 400],
+  ] as const)('does not repeat the HTTP status for %s', async (message, additionalDetails, httpStatusCode) => {
+    const error = { message, additionalDetails, willRetry: true, codexErrorInfo: { httpConnectionFailed: { httpStatusCode } } }
+    const html = await render(error, false)
+    expect((html + threadErrorDisplay(error, false).details).split(String(httpStatusCode))).toHaveLength(2)
+  })
+
+  it.each([null, '503', 503.2, -1, 65535, 600, 99])('ignores invalid HTTP statuses (%s) and unrelated fields', async httpStatusCode => {
+    const codexErrorInfo = { responseStreamConnectionFailed: { httpStatusCode, internal: 'private-provider-trace' } }
+    const html = await render({ message: 'Request failed', willRetry: false, codexErrorInfo }, false)
+    expect(html).not.toContain('HTTP')
+    expect(html).not.toContain('private-provider-trace')
+  })
+
+  it.each(upstream)('shows the $name failure in a neutral alert with a details disclosure', async ({ message }) => {
+    const html = await render({ message, additionalDetails: 'request stage: response', willRetry: false }, false)
+    expect(html).toContain(message.slice(0, 24))
+    expect(html).toContain('system-error-icon')
+    expect(html).not.toContain('request stage: response')
+    expect(html).toContain('aria-expanded="false"')
+  })
+
+  it.each(upstream)('keeps the $name retry heading compact until opened', async ({ message }) => {
     const html = await render({
       message, additionalDetails: 'provider diagnostics\nretry-after: 2\nrequest id: safe-123', willRetry: true,
     }, true)
     expect(html).toContain(message.slice(0, 24))
-    expect(html).toContain('provider diagnostics')
-    // The first diagnostic line is visible; the remaining lines stay behind
-    // the official collapsed disclosure until the user opens it.
+    expect(html).toContain('stream-error-icon')
+    expect(html).not.toContain('provider diagnostics')
     expect(html).not.toContain('retry-after: 2')
     expect(html).not.toContain('request id: safe-123')
     expect(html).toContain('aria-expanded="false"')
@@ -40,18 +81,30 @@ describe('ThreadErrorRow upstream diagnostics', () => {
   it('does not repeat the generic retry copy as an upstream cause', async () => {
     const html = await render({ message: 'Reconnecting 2/5', additionalDetails: 'HTTP 503 upstream', willRetry: true }, true)
     expect((html.match(/Reconnecting/g) ?? [])).toHaveLength(2)
-    expect(html).toContain('HTTP 503 upstream')
+    expect(html).not.toContain('HTTP 503 upstream')
+    expect(html).toContain('aria-expanded="false"')
   })
 
-  it('renders a historical retry attempt as a red raw diagnostic with every detail line visible', async () => {
+  it('keeps historical retries in the activity style with expandable provider diagnostics', async () => {
     const message = 'stream disconnected before completion: Service temporarily unavailable (HTTP 503, api_error, request id abc123)'
     const details = 'provider: OmniAI\nretry-after: 2\nrequest id: abc123'
     const html = await render({ message, additionalDetails: details, willRetry: true }, false)
     expect(html).toContain('turn-error-retry-attempt')
     expect(html).toContain(message)
-    expect(html).toContain('provider: OmniAI')
-    expect(html).toContain('retry-after: 2')
-    expect(html).toContain('request id: abc123')
-    expect(html).toContain('aria-expanded="true"')
+    expect(html).not.toContain('system-error-icon')
+    expect(html).not.toContain('provider: OmniAI')
+    expect(html).toContain('aria-expanded="false"')
+    expect(threadErrorDisplay({ message, additionalDetails: details, willRetry: true }, false).details).toBe(details)
+  })
+
+  it('offers a distinct retry button alongside the original terminal capacity error', async () => {
+    const error = { message: 'Selected model is at capacity.', codexErrorInfo: 'serverOverloaded', willRetry: false }
+    const html = await renderToString(h(ThreadErrorRow, { error, allowRetry: true }))
+    expect(html).toContain(error.message)
+    expect(html).not.toContain('Server is busy')
+    expect(html).not.toContain('aria-expanded')
+    expect(html).toContain('data-error-action="retry"')
+    expect(await render(error, false)).not.toContain('data-error-action')
+    expect(await renderToString(h(ThreadErrorRow, { error, readOnly: true, allowRetry: true }))).not.toContain('data-error-action')
   })
 })

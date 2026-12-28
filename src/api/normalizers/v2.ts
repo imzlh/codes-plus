@@ -36,6 +36,7 @@ import { activityTurnKey, findWorkedAnswerIndex, isImageGeneration, normalizeCom
 import { parseTurnDiff, readDeferredDiff } from '../../composables/turnDiff'
 import { countFileChangeLines } from '../../utils/fileChangeCounts'
 import { normalizeTurnError, turnErrorMessage } from '../threadErrors'
+import { insertRetryAttempts } from '../retryAttempt'
 
 function toIso(seconds: number): string {
   return new Date(seconds * 1000).toISOString()
@@ -1663,7 +1664,7 @@ export function normalizeThreadMessagesV2(payload: ThreadReadResponse, baseTurnI
         turnMessages.push({ ...msg, ...(sentAtIso ? { sentAtIso } : {}), turnId, turnIndex })
       }
     }
-    const { diff: patch, fileChanges } = turn as Record<string, unknown>
+    const { diff: patch, fileChanges, codesRetryAttempts } = turn as Record<string, unknown>
     if (typeof patch === 'string') {
       turnMessages.push({
         id: (turnId ?? 'index:' + turnIndex) + ':diff',
@@ -1678,6 +1679,10 @@ export function normalizeThreadMessagesV2(payload: ThreadReadResponse, baseTurnI
     })
     if (turnError && turn.status === 'failed') {
       groupedMessages.push(turnErrorMessage(turnError, turnIndex))
+    }
+    if (turnId && turnId !== activeTurnId && Array.isArray(codesRetryAttempts)
+      && (turn.status === 'completed' || turn.status === 'failed' || turn.status === 'interrupted')) {
+      insertRetryAttempts(groupedMessages, codesRetryAttempts, turnId, turnIndex, turn.status === 'completed')
     }
     // An external writer can still own a turn marked completed on a stale
     // page. Only a live final_answer can disclose its work until it settles.

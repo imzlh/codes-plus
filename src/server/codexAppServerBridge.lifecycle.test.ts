@@ -1218,28 +1218,109 @@ describe('live tools in paged history', () => {
       const { id, method, params } = JSON.parse(chunk.toString())
       calls.push({ method, params })
       const result = method === 'thread/read'
-        ? { thread: { id: threadId, status: { type: 'active' }, historyMode: 'paginated', turns: [] } }
+        ? { thread: { id: params.threadId, status: { type: 'active' }, historyMode: 'paginated', turns: [] } }
         : method === 'thread/turns/list'
           ? { data: [current, older], nextCursor: null }
-          : { data: params.turnId === turnId ? rows.map(row => ({ turnId, ...row })) : [], nextCursor: null }
+          : method === 'thread/list'
+            ? { data: [{ id: threadId, turns: [] }], nextCursor: null }
+            : { data: params.turnId === turnId ? rows.map(row => ({ turnId, ...row })) : [], nextCursor: null }
       child.send({ id, result })
     })
     const emit = (method: string, item: Record<string, unknown>, source = turnId) =>
       child.send({ method, params: { threadId, turnId: source, item } })
     const turn = (method: string, id = turnId) => child.send({ method, params: { threadId, turn: { id } } })
     if (source === 'notification') turn('turn/started')
-    async function page(options = {}) {
+    async function pageTurn(options = {}) {
       const reply = await bridge.dispatchRpc({ method: 'thread/turn-page', params: { threadId, limit: 1, ...options } })
       if (reply.status !== 200) throw new Error(reply.body.error)
-      const result = reply.body.result as { thread: { turns: { items: Record<string, unknown>[] }[] } }
-      return result.thread.turns[0].items
+      const result = reply.body.result as { thread: { turns: {
+        items: Record<string, unknown>[]
+        codesRetryAttempts?: { atIso: string; error: { message: string } }[]
+      }[] } }
+      return result.thread.turns[0]
     }
-    return { bridge, calls, emit, page, rows, turn, current }
+    const page = async (options = {}) => (await pageTurn(options)).items
+    return { bridge, calls, emit, page, pageTurn, rows, turn, current }
   }
 
   const command = { type: 'commandExecution', id: 'call_0', command: 'sleep 1', status: 'inProgress', aggregatedOutput: null }
   const compaction = { type: 'contextCompaction', id: 'compact', startedAtMs: 100, completedAtMs: null }
   const generation = { type: 'imageGeneration', id: 'draw', status: 'inProgress', startedAtMs: 100 }
+
+  it('replays same-millisecond retries once each with their SSE timestamps only on the settled conversation page', async () => {
+    const { bridge, pageTurn, current, turn, calls, rows, emit } = await openTurn()
+    const { chunks } = await request(bridge, 'events?projection=1')
+    const times: string[] = []
+    bridge.subscribeNotifications(event => { if (event.method === 'error') times.push(event.atIso) })
+    const ids = { threadId: 'live', turnId: current.id }
+    const error = { message: 'Reconnecting 1/5', additionalDetails: 'HTTP 503, request id xyz' }
+    const retry = { method: 'error', params: { ...ids, willRetry: true, error } }
+    children[0].send(retry)
+    children[0].send(retry)
+    expect(new Set(times).size).toBe(2)
+    expect(eventNotifications(chunks).filter(event => event.method === 'error').map(event => event.atIso)).toEqual(times)
+    expect(await pageTurn()).not.toHaveProperty('codesRetryAttempts')
+    const steer = { type: 'userMessage', id: 'steer', content: [{ type: 'text', text: 'Continue' }] }
+    emit('item/started', { ...steer, id: 'private', hidden: true })
+    emit('item/started', steer)
+    rows.push({ item: steer })
+    current.status = 'completed'
+    turn('turn/completed')
+    calls.length = 0
+    const page = await pageTurn({ deferDiff: true })
+    expect(page.codesRetryAttempts).toEqual(times.map(atIso => ({ atIso, error, beforeItemId: steer.id })))
+    expect(calls).toMatchObject([{ method: 'thread/read' }, { method: 'thread/turns/list' }, { method: 'thread/items/list' }])
+    expect(await pageTurn()).toEqual(page)
+    expect(await pageTurn({ mode: 'review' })).not.toHaveProperty('codesRetryAttempts')
+    expect(await pageTurn({ beforeTurnId: current.id })).not.toHaveProperty('codesRetryAttempts')
+    expect(await pageTurn({ threadId: 'other' })).not.toHaveProperty('codesRetryAttempts')
+    const read = await bridge.dispatchRpc({ method: 'thread/read', params: { threadId: 'live', includeTurns: true } })
+    expect(read.status).toBe(200)
+    expect(JSON.stringify(read)).not.toContain('codesRetryAttempts')
+    expect(await bridge.dispatchRpc({ method: 'thread/list' })).toEqual({
+      status: 200, body: { result: { data: [{ id: 'live', turns: [] }], nextCursor: null } },
+    })
+  })
+
+  it('replays only public retry causes on an older page, dropping them on revert and deletion', async () => {
+    const { current, pageTurn } = await openTurn()
+    const older = () => pageTurn({ beforeTurnId: current.id })
+    const send = (error: object, extra = {}) => children[0].send({
+      method: 'error', params: { threadId: 'live', turnId: 'earlier', willRetry: true, error, ...extra },
+    })
+    send({ message: 'Reconnecting 1/5' })
+    send({ message: 'terminal' }, { willRetry: false })
+    send({ message: 'private' }, { hidden: true })
+    send({ message: 'private', hidden: true })
+    send({ message: 'unrelated', threadId: 'other' })
+    send({ message: 'no turn' }, { turnId: '' })
+    const info = { responseStreamDisconnected: { httpStatusCode: 503 } }
+    const retry = () => send({ message: 'disconnected', codexErrorInfo: info, rawResponse: 'private' })
+    retry()
+    expect((await older()).codesRetryAttempts).toEqual([{
+      atIso: expect.any(String), error: { message: 'disconnected', codexErrorInfo: info },
+    }])
+    children[0].send({ method: 'thread/reverted', params: { threadId: 'live' } })
+    expect(await older()).not.toHaveProperty('codesRetryAttempts')
+    retry()
+    expect((await older()).codesRetryAttempts).toHaveLength(1)
+    children[0].send({ method: 'thread/deleted', params: { threadId: 'live' } })
+    expect(await older()).not.toHaveProperty('codesRetryAttempts')
+  })
+
+  it('bounds retry history by UTF-8 bytes while keeping the latest failure diagnostics', async () => {
+    const { pageTurn, current, turn } = await openTurn()
+    const details = '界'.repeat(3000)
+    for (let i = 0; i < 40; i++) {
+      const error = { message: 'failure ' + i, additionalDetails: details }
+      children[0].send({ method: 'error', params: { threadId: 'live', turnId: current.id, willRetry: true, error } })
+    }
+    current.status = 'failed'
+    turn('turn/completed')
+    const { codesRetryAttempts } = await pageTurn()
+    expect(codesRetryAttempts?.at(-1)?.error.message).toBe('failure 39')
+    expect(Buffer.byteLength(JSON.stringify(codesRetryAttempts))).toBeLessThanOrEqual(32 * 1024)
+  })
 
   it('reuses evicted reply bytes for a public partial answer on the same insertion', async () => {
     const { current, emit, page, rows } = await openTurn()

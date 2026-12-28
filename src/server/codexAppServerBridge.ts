@@ -27,6 +27,7 @@ import { DeferredDiffStore } from './deferredDiffStore.js'
 import { projectDiffNotification, projectDiffPage } from './deferredDiffProjection.js'
 import { compactCommandActions, hasToolImages, projectHistoryToolItems, projectThreadToolItems, resolveToolImages, splitToolImages, ToolNotificationPreview } from './toolOutputProjection.js'
 import { ThreadHistoryReader } from './threadHistory.js'
+import { TurnRetryHistory } from './turnRetryHistory.js'
 import { hiddenTurnItem, withoutPrivateFields } from './publicItem.js'
 import { getWorkspaceRootRealPaths } from './workspaceRoots.js'
 import {
@@ -4574,6 +4575,8 @@ type StreamEventFrame = {
   atIso: string
 }
 
+type AppNotificationListener = (notification: { method: string; params: unknown }, atIso?: string) => void
+
 type HandoffDelta = {
   threadId: string; turnId: string; itemId: string; phase?: string; delta: string
 }
@@ -4769,7 +4772,7 @@ class AppServerProcess {
   private nextId = 1
   private readonly pending = new Map<number, { method: string; resolve: (value: unknown) => void; reject: (reason?: unknown) => void }>()
   private readonly keeperAcks = new Map<number, { resolve: () => void; reject: (error: Error) => void }>()
-  private readonly notificationListeners = new Map<(value: { method: string; params: unknown }) => void, boolean>()
+  private readonly notificationListeners = new Map<AppNotificationListener, boolean>()
   private readonly ephemeralTitleThreadIds = new Map<string, (status: string) => void>()
   private readonly releasedTitleThreadIds = new Map<string, true>()
   private readonly titleGenerationRevisions = new Map<string, ThreadTitleGenerationRevision>()
@@ -4780,6 +4783,7 @@ class AppServerProcess {
   private readonly lastThreadReadSnapshotByThreadId = new Map<string, unknown>()
   private readonly toolNotificationPreview = new ToolNotificationPreview()
   private readonly historyReader = new ThreadHistoryReader((method, params) => this.rpc(method, params))
+  private readonly retryHistory = new TurnRetryHistory()
   private readonly capturedItemsByThreadId = new Map<string, CapturedTurn>()
   private readonly interruptedReplies = new Map<string, { threadId: string; sequence: CapturedItem[] }>()
   private readonly liveStateCache = new Map<string, { data: unknown; turnCount: number; sessionSize: number }>()
@@ -5069,7 +5073,8 @@ class AppServerProcess {
         item.generatedImageUrls = generatedImageUrls
       })
     }
-    this.recordStreamEvent(notification, nThreadId)
+    const atIso = notification.method === 'error' ? this.retryHistory.record(nThreadId, params) : undefined
+    this.recordStreamEvent(notification, nThreadId, atIso)
     if (nThreadId) {
       this.keeperTextHandoff?.observe(nThreadId, notification.method, notification.params)
       this.captureItemFromNotification(notification, nThreadId)
@@ -5093,7 +5098,7 @@ class AppServerProcess {
       }
       this.invalidateLiveStateCache(nThreadId)
     }
-    for (const listener of this.notificationListeners.keys()) listener(notification)
+    for (const listener of this.notificationListeners.keys()) listener(notification, atIso)
   }
 
   private extractThreadIdFromParams(params: unknown): string {
@@ -5117,14 +5122,14 @@ class AppServerProcess {
     return ''
   }
 
-  private recordStreamEvent(notification: { method: string; params: unknown }, threadId: string): void {
+  private recordStreamEvent(notification: { method: string; params: unknown }, threadId: string, atIso?: string): void {
     if (!threadId) return
     const bytes = Buffer.byteLength(JSON.stringify(notification))
     if (bytes > STREAM_EVENT_BYTES_LIMIT) return
     const frame: StreamEventFrame = {
       method: notification.method,
       params: notification.params,
-      atIso: new Date().toISOString(),
+      atIso: atIso ?? new Date().toISOString(),
     }
     const buffer = this.streamEventsByThreadId.get(threadId) ?? { frames: [], bytes: 0 }
     buffer.frames.push({ frame, bytes })
@@ -5160,10 +5165,13 @@ class AppServerProcess {
       includeTokenUsage: !beforeTurnId && !mode,
     })
     const projected = projectHistoryToolItems(withSkills)
-    if (mode === 'review') return projected
-    const restored = generation === this.streamEventsByThreadId.get(threadId)
+    const restored = mode !== 'review' && generation === this.streamEventsByThreadId.get(threadId)
       ? this.restoreInterruptedReplies(threadId, projected) : projected
-    return beforeTurnId ? restored : this.withActiveToolItems(threadId, restored)
+    const merged = beforeTurnId || mode === 'review' ? restored : this.withActiveToolItems(threadId, restored)
+    const result = await sanitizeThreadTurnsInlinePayloads('thread/read', merged)
+    // Keep the fallback for thread/read independent of browser-only diagnostics.
+    this.storeThreadReadSnapshot(threadId, result)
+    return mode ? result : this.retryHistory.attach(threadId, result, this.activeTurns.get(threadId))
   }
 
   async readThreadItems(threadId: string, turnId: string, itemIds: string[], deferImages = true): Promise<unknown> {
@@ -5203,6 +5211,7 @@ class AppServerProcess {
 
   clearThreadHistoryCache(threadId: string, reverted = false): void {
     this.keeperTextHandoff?.forget(threadId)
+    this.retryHistory.clear(threadId)
     this.lastThreadReadSnapshotByThreadId.delete(threadId)
     this.historyReader.invalidate(threadId)
     this.toolNotificationPreview.clear(threadId)
@@ -5281,6 +5290,7 @@ class AppServerProcess {
     const threadItems = turn.items
     const existing = threadItems.get(itemId)
     if (existing && existing.completed && !isCompleted) return
+    if (!existing && !isCompleted && !params.hidden && rawItem) this.retryHistory.anchor(threadId, turnId, rawItem)
     const data: Record<string, unknown> = anchorOnly ? { type: itemType, id: itemId } : item
     if (!anchorOnly && Buffer.byteLength(JSON.stringify(data)) > CAPTURED_ITEM_BYTES_LIMIT) {
       if (isCompleted) threadItems.delete(itemId)
@@ -5720,7 +5730,7 @@ class AppServerProcess {
     return this.restarting
   }
 
-  onNotification(listener: (value: { method: string; params: unknown }) => void, options: { includeEphemeralTitles?: boolean } = {}): () => void {
+  onNotification(listener: AppNotificationListener, options: { includeEphemeralTitles?: boolean } = {}): () => void {
     this.notificationListeners.set(listener, options.includeEphemeralTitles === true)
     return () => {
       this.notificationListeners.delete(listener)
@@ -5772,6 +5782,7 @@ class AppServerProcess {
     this.ephemeralTitleThreadIds.clear()
     this.releasedTitleThreadIds.clear()
     this.streamEventsByThreadId.clear()
+    this.retryHistory.clear()
     this.lastThreadReadSnapshotByThreadId.clear()
     this.toolNotificationPreview.clear()
     this.capturedItemsByThreadId.clear()
@@ -5807,6 +5818,7 @@ class AppServerProcess {
   }
 
   dispose(): void {
+    this.retryHistory.clear()
     if (!this.process) return
 
     const proc = this.process
@@ -6427,8 +6439,8 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
   const unsubscribeThreadQueueChanges = subscribeThreadQueueChanges((threadId, queue) => {
     emitBridgeNotification('thread/queue/changed', { threadId, queue })
   })
-  const unsubscribeAppServer = appServer.onNotification((notification: { method: string; params: unknown }) => {
-    emitBridgeNotification(notification.method, notification.params)
+  const unsubscribeAppServer = appServer.onNotification((notification, atIso) => {
+    emitBridgeNotification(notification.method, notification.params, atIso)
     if (notification.method === 'codes/appServer/exited' || notification.method === 'codes/appServer/restarted') threadSettingsCache.clear()
     if (!notification.method.startsWith('thread/')) return
     const params = asRecord(notification.params)
@@ -6456,11 +6468,11 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
     return projected
   }
 
-  function emitBridgeNotification(method: string, params: unknown): void {
+  function emitBridgeNotification(method: string, params: unknown, atIso = new Date().toISOString()): void {
     const notification: BridgeNotification = {
       method,
       params,
-      atIso: new Date().toISOString(),
+      atIso,
     }
     for (const listener of bridgeNotificationListeners) {
       listener(notification)
@@ -6619,10 +6631,8 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
             readNonEmptyString(body?.beforeTurnId),
             body?.mode === 'review' ? 'review' : '',
           )
-        const sanitized = await sanitizeThreadTurnsInlinePayloads('thread/read', page)
-        appServer.storeThreadReadSnapshot(threadId, sanitized)
         return method === 'thread/turn-page' && body?.deferDiff === true
-          ? projectDiffPage(sanitized, deferredDiffs) : sanitized
+          ? projectDiffPage(page, deferredDiffs) : page
       }
     }
 
@@ -6633,10 +6643,10 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
     try {
       rpcResult = await callRpcWithArchiveRecovery(appServer, method, params ?? null)
       if (rename) appServer.noteThreadTitleMutation(readNonEmptyString(rename.threadId), readNonEmptyString(rename.name))
-      if (method === 'thread/delete') {
+      if (method === 'thread/delete' || method === 'thread/revert') {
         const threadId = readNonEmptyString(asRecord(params)?.threadId)
         if (threadId) {
-          appServer.clearThreadHistoryCache(threadId)
+          appServer.clearThreadHistoryCache(threadId, method === 'thread/revert')
           deferredDiffs.clear(threadId)
         }
       }
@@ -7025,9 +7035,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
             return
           }
 
-          const pagedResult = await appServer.readThreadTurnPage(threadId, limit, beforeTurnId, mode)
-          const result = await sanitizeThreadTurnsInlinePayloads('thread/read', pagedResult)
-          appServer.storeThreadReadSnapshot(threadId, result)
+          const result = await appServer.readThreadTurnPage(threadId, limit, beforeTurnId, mode)
 
           setJson(res, 200, {
             result,

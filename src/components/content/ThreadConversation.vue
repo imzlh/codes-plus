@@ -40,7 +40,20 @@
           </div>
         </div>
       </li>
-      <template v-for="entry in visibleEntries" :key="entryStateKey(entry)">
+      <template v-for="entry in renderEntries" :key="'streamError' in entry ? entry.key : entryStateKey(entry)">
+      <li
+        v-if="'streamError' in entry"
+        class="conversation-item"
+        data-role="system"
+        data-message-type="stream-error"
+        :data-turn-key="entry.turnKey"
+        :data-entry-key="entry.key"
+      >
+        <div class="message-row">
+          <ThreadErrorRow :error="entry.streamError" :text-animations-enabled="isTextAnimationEnabled" live />
+        </div>
+      </li>
+      <template v-else>
       <li
         class="conversation-item"
         :class="{
@@ -327,18 +340,7 @@
           <ThreadFileChangeSummary :summary="unansweredChanges(entry)" :cwd="cwd" read-only @open-diff="openDiffViewer" />
         </div>
       </li>
-      <li
-        v-if="isLiveErrorEntry(entry) && liveOverlay?.error"
-        class="conversation-item"
-        data-role="system"
-        data-message-type="stream-error"
-        :data-turn-key="activityTurnKey(entry.groups[0].messages[0])"
-        :data-entry-key="entryStateKey(entry) + ':stream-error'"
-      >
-        <div class="message-row">
-          <ThreadErrorRow :error="liveOverlay.error" :text-animations-enabled="isTextAnimationEnabled" live />
-        </div>
-      </li>
+      </template>
       </template>
       <li v-if="retryHistoryEdit" class="conversation-item" data-role="user">
         <div class="message-row" data-role="user">
@@ -346,7 +348,7 @@
         </div>
       </li>
       <li
-        v-if="liveOverlay && (liveState.label || (!liveOverlay.error && liveOverlay.errorText) || (liveOverlay.error && !liveErrorOwnerEntryKey))"
+        v-if="liveOverlay && (liveState.label || (!liveOverlay.error && liveOverlay.errorText) || (liveOverlay.error && !liveErrorEntry))"
         class="conversation-item conversation-item-overlay"
       >
         <div class="message-row">
@@ -769,16 +771,15 @@ const parentAgentActivityMessage = computed(() => {
 const transcript = computed(() => buildConversationEntries(
   displayMessages.value.filter((message) => !isParentAgentActivity(message)), props.liveOverlay,
 ))
-const liveErrorOwnerEntryKey = computed(() => {
-  const error = props.liveOverlay?.error
-  if (!error) return ''
-  const index = liveTurnErrorEntryIndex(transcript.value, error.turnId || props.liveOverlay?.turnId || '')
-  return index >= 0 ? entryStateKey(transcript.value[index]) : ''
+const liveErrorEntry = computed(() => {
+  const streamError = props.liveOverlay?.error
+  if (!streamError) return
+  const index = liveTurnErrorEntryIndex(transcript.value, streamError.turnId || props.liveOverlay?.turnId || '')
+  if (index < 0) return
+  const turnKey = activityTurnKey(transcript.value[index].groups[0].messages[0])
+  const key = 'stream-error:' + JSON.stringify([props.activeThreadId, turnKey])
+  return { index, streamError, turnKey, key }
 })
-function isLiveErrorEntry(entry: ConversationEntry): boolean {
-  return !!props.liveOverlay?.error && !!liveErrorOwnerEntryKey.value
-    && liveErrorOwnerEntryKey.value === entryStateKey(entry)
-}
 const {
   viewKey, autoFollowOutput, renderWindowStart, hasMoreAbove, isLoadingMore, historyFailed, loadMoreAbove,
   showJumpToLatestButton, jumpToLatest, jumpToEntry, prepareForSubmit, pauseForDisclosure,
@@ -787,6 +788,13 @@ const {
 } = useConversationScroll(props, conversationListRef, transcript, entryStateKey, preserveDisclosureFocus)
 const disclosures = computed(() => useThreadDisclosures(messageStateKey, pauseForDisclosure, viewKey.value))
 const visibleEntries = computed(() => transcript.value.slice(renderWindowStart.value))
+const renderEntries = computed(() => {
+  const live = liveErrorEntry.value
+  if (!live || live.index < renderWindowStart.value) return visibleEntries.value
+  const entries: (ConversationEntry | typeof live)[] = visibleEntries.value.slice()
+  entries.splice(live.index - renderWindowStart.value + 1, 0, live)
+  return entries
+})
 // Animate a live addition once, never a re-mounted history page, an earlier
 // entry revealed by rollback, or another delta for the current message.
 const arrivingEntryKey = ref('')
