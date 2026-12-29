@@ -4,6 +4,7 @@ import { getPathLeafName } from '../../pathUtils'
 import { normalizeFileUrlToPath } from '../../utils/imageUrls'
 import { IconCodexCopy, IconCodexDownload, IconCodexLink, IconCodexLinkExternal } from '../icons/codex'
 import type { ContextMenuAnchor, ContextMenuItem, ContextMenuShortcut } from './contextActionMenu'
+import { getEditableContextPasteHandler } from './editableContextPaste'
 
 export type GlobalEditableTarget = {
   element: HTMLInputElement | HTMLTextAreaElement | HTMLElement
@@ -54,6 +55,7 @@ export function buildGlobalContextMenuItems(
   details: GlobalContextMenuDetails,
   capabilities: GlobalContextMenuCapabilities,
   translate: (key: string) => string,
+  contextualItems: readonly ContextMenuItem[] = [],
 ): ContextMenuItem[] {
   const items: ContextMenuItem[] = []
   const editable = details.editable
@@ -86,6 +88,10 @@ export function buildGlobalContextMenuItems(
   if (details.image) {
     if (details.image.canCopy) items.push({ id: 'copy-image', label: translate('Copy image'), icon: IconCodexCopy, dividerBefore: items.length > 0 })
     if (details.image.canDownload) items.push({ id: 'download-image', label: translate('Download image'), icon: IconCodexDownload })
+  }
+  if (contextualItems.length) {
+    items.push(...contextualItems.map((item, index) => index === 0 && items.length
+      ? { ...item, dividerBefore: true } : item))
   }
   return items
 }
@@ -155,6 +161,11 @@ export async function runGlobalEditableContextAction(
   }
   if (action === 'paste') {
     const unchanged = unchangedEditableSelection(editable)
+    const handler = getEditableContextPasteHandler(editable.element)
+    if (handler) return handler({
+      isCurrent: unchanged,
+      insertText: text => unchanged() && replaceEditableText(editable, text, 'insertFromPaste'),
+    })
     try {
       const text = await navigator.clipboard.readText()
       if (!text) return true
@@ -281,6 +292,8 @@ export function isContextActionMenuTarget(target: EventTarget | null): boolean {
 }
 
 const localContextMenuOwnerSelector = [
+  '[data-context-menu-surface]',
+  '.thread-tree-root',
   '.conversation-root',
   '.thread-row',
   '.thread-section-row',
@@ -305,10 +318,25 @@ export function shouldHandleGlobalContextMenu(event: MouseEvent | KeyboardEvent)
   // Editors have browser menus by default but no component-owned menu. The
   // global menu keeps the same copy/cut/paste/select-all behavior there.
   if (readEditableTarget(source, event)) return true
+  // Native controls inside an explicitly owned dialog still need the global
+  // synchronous override when the local menu intentionally excludes them.
+  if (source.closest('audio, video, select, iframe')) return true
+  // Explicitly owned surfaces keep file/turn actions alongside a selection.
+  // Their handler also owns the selected-text copy action.
+  const explicitOwner = source.closest('[data-context-menu-surface]')
+  if (explicitOwner) {
+    const dialog = source.closest('dialog, [role="dialog"]')
+    // A sidebar tree contains its native dialogs. Their non-editor content is
+    // outside the tree's background handler, while a diff marked on its own
+    // dialog still owns the event.
+    if (dialog && dialog !== explicitOwner && explicitOwner.contains(dialog)) return true
+    if (explicitOwner.getAttribute('data-context-menu-surface') === 'sidebar-tree'
+      && selectionRangeWithin(explicitOwner, event).text) return true
+    return false
+  }
   const owner = source.closest(localContextMenuOwnerSelector)
   if (!owner) return true
   if (owner.matches('.conversation-root') && !source.closest('.conversation-list')) return true
-  if (source.closest('audio, video, select, iframe')) return true
   // Attachment menus intentionally yield when text is selected. Let the
   // global menu copy that selection instead of exposing the browser menu.
   if (!owner.matches('.conversation-root') && selectionRangeWithin(owner, event).text) return true

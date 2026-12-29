@@ -99,6 +99,7 @@
         @delete-project="onDeleteProject"
         @load-more-thread-history="loadMoreThreadHistory"
         @export-thread="onExportThread"
+        @copy-thread-markdown="onCopyThreadMarkdown"
         @toggle-send-with-enter="toggleSendWithEnter"
         @cycle-in-progress-send-mode="cycleInProgressSendMode"
         @set-dark-mode="setDarkMode"
@@ -415,6 +416,8 @@
                     @fork-thread="onForkThreadFromMessage"
                     @select-thread="openAgentPanel"
                     @edit-history-message="onEditHistoryMessage"
+                    @quote-text="onQuoteContextText"
+                    @conversation-action="onConversationContextAction"
                     @undo-error="lockThreadForActiveWriter"
                     @implement-plan="onImplementPlan"
                     @select-model="onSelectModelFromError"
@@ -626,11 +629,17 @@
       <button type="button" :aria-label="t('Close')" @click="clearContextActionError"><IconCodexX class="size-4" /></button>
     </div>
   </Teleport>
-  <div v-if="!contextActionError && forkError" class="conversation-action-toast" role="alert">
+  <Teleport v-if="threadClipboardStatus && !contextActionError" to="body">
+    <div class="conversation-action-toast" role="status" aria-live="polite">
+      <span>{{ t(threadClipboardStatus) }}</span>
+      <button type="button" :aria-label="t('Close')" @click="clearThreadClipboardStatus"><IconCodexX class="size-4" /></button>
+    </div>
+  </Teleport>
+  <div v-if="!contextActionError && !threadClipboardStatus && forkError" class="conversation-action-toast" role="alert">
     <span>{{ t(forkError) }}</span>
     <button type="button" :aria-label="t('Close')" @click="forkError = ''"><IconCodexX class="size-4" /></button>
   </div>
-  <div v-else-if="!contextActionError && archivedUndoThread" class="conversation-action-toast" role="status" aria-live="polite">
+  <div v-else-if="!contextActionError && !threadClipboardStatus && archivedUndoThread" class="conversation-action-toast" role="status" aria-live="polite">
     <span>{{ t('Thread archived') }}</span>
     <button type="button" @click="undoArchiveThread">{{ t('Undo') }}</button>
   </div>
@@ -766,6 +775,10 @@ import { onThreadPermissionSettings, type ThreadPermissionOverrides } from './ap
 import { createPendingComposerPermissions, pendingComposerPermissionsKey } from './components/content/pendingComposerPermissions'
 import { copyImage, triggerDownload } from './components/content/attachmentContext'
 import { copyText } from './components/content/threadConversationContext'
+import { getEditableContextPasteHandler } from './components/common/editableContextPaste'
+import { threadContextLink } from './components/sidebar/sidebarContextMenu'
+import { buildAppContextMenuItems, formatContextQuote, isAppContextMenuSurface } from './app/appContextMenu'
+import { readThreadClipboardMarkdown } from './app/threadClipboard'
 
 const ThreadConversation = defineAsyncComponent(() => import('./components/content/ThreadConversation.vue'))
 const AgentPanel = defineAsyncComponent(() => import('./components/content/AgentPanel.vue'))
@@ -992,10 +1005,14 @@ provide(pendingComposerPermissionsKey, pendingPermissions)
 type GlobalContextMenuState = {
   details: GlobalContextMenuDetails
   items: readonly ContextMenuItem[]
+  threadId: string
 }
 const globalContextMenu = shallowRef<GlobalContextMenuState | null>(null)
 const contextActionError = ref('')
 const contextActionErrorDialog = shallowRef<HTMLDialogElement | null>(null)
+const threadClipboardStatus = ref('')
+let threadClipboardRead: AbortController | undefined
+let threadClipboardStatusTimer: ReturnType<typeof setTimeout> | undefined
 let contextActionRevision = 0
 watch(contextActionErrorDialog, (dialog, _, onCleanup) => {
   if (!dialog) return
@@ -1296,6 +1313,8 @@ const {
 } = useTelegramConfig()
 const { homeDirectory, loadHomeDirectory } = useHomeDirectory()
 watch(() => route.fullPath, () => {
+  globalContextMenu.value = null
+  clearContextActionError()
   onCloseExistingFolderPanel()
   showInspectorPanel.value = false
   forkError.value = ''
@@ -1955,8 +1974,10 @@ function canUseClipboardWrite(): boolean {
   return typeof navigator !== 'undefined' && Boolean(navigator.clipboard?.writeText || navigator.clipboard?.write)
 }
 
-function canUseClipboardRead(): boolean {
-  return typeof navigator !== 'undefined' && Boolean(navigator.clipboard?.readText)
+function canUseClipboardRead(details: GlobalContextMenuDetails): boolean {
+  if (typeof navigator === 'undefined') return false
+  return typeof navigator.clipboard?.readText === 'function' || (typeof navigator.clipboard?.read === 'function'
+    && Boolean(details.editable && getEditableContextPasteHandler(details.editable.element)))
 }
 
 function openGlobalContextMenu(event: MouseEvent | KeyboardEvent): void {
@@ -1976,11 +1997,21 @@ function openGlobalContextMenu(event: MouseEvent | KeyboardEvent): void {
   const capabilities = {
     cutSupported: editableSupportsCommand('cut') || canUseClipboardWrite(),
     copySupported: canUseClipboardWrite() || editableSupportsCommand('copy'),
-    pasteAllowed: canUseClipboardRead(),
+    pasteAllowed: canUseClipboardRead(details),
     ...globalEditableHistoryCapabilities(details.editable),
   }
-  const items = buildGlobalContextMenuItems(details, capabilities, t)
-  globalContextMenu.value = hasEnabledContextMenuActions(items) ? { details, items } : null
+  const threadId = route.name === 'thread' && routeThreadId.value === selectedThreadId.value
+    ? selectedThreadId.value : ''
+  const sidebarSurface = Boolean(details.target.closest('.sidebar-root'))
+  const contextualItems = isAppContextMenuSurface(details.target) ? buildAppContextMenuItems({
+    surface: sidebarSurface ? 'sidebar' : 'content',
+    currentThreadId: threadId,
+    sidebarCollapsed: isSidebarCollapsed.value,
+    canExport: Boolean(threadId && filteredMessages.value.length),
+    canRename: Boolean(threadId),
+  }, t) : []
+  const items = buildGlobalContextMenuItems(details, capabilities, t, contextualItems)
+  globalContextMenu.value = hasEnabledContextMenuActions(items) ? { details, items, threadId } : null
 }
 
 function onGlobalContextMenu(event: MouseEvent): void {
@@ -1993,7 +2024,13 @@ function onGlobalContextMenuKeydown(event: KeyboardEvent): void {
 
 async function selectGlobalContextAction(id: string): Promise<void> {
   const state = globalContextMenu.value
-  if (!state) return
+  if (!state || !state.details.anchor.target.isConnected) return
+  if (id.startsWith('app-')) {
+    const action = state.items.find(item => item.id === id && !item.disabled)
+    if (!action) return
+    await runAppContextAction(id, state.threadId)
+    return
+  }
   const details = state.details
   const revision = ++contextActionRevision
   const originDialog = details.anchor.target.closest<HTMLDialogElement>('dialog[open]')
@@ -2024,6 +2061,112 @@ async function selectGlobalContextAction(id: string): Promise<void> {
         : 'This editing action is no longer available.'
   }
 }
+
+function onQuoteContextText(payload: { threadId: string; text: string }): void {
+  const threadId = payload.threadId.trim()
+  const composer = threadComposerRef.value
+  if (!threadId || !composer || route.name !== 'thread' || routeThreadId.value !== threadId
+    || selectedThreadId.value !== threadId || composerThreadContextId.value !== threadId
+    || selectedThreadWriterLocked.value || historyEdit.value || isHistoryActionInFlight.value
+    || isRollingBack.value || draftSubmissions.isPending(threadId)) return
+  const quote = formatContextQuote(payload.text)
+  if (quote) composer.appendTextToDraft(quote, { preserveTrailing: true })
+}
+
+function focusConversationSearch(): void {
+  if (isSidebarCollapsed.value) setSidebarCollapsed(false)
+  isSidebarSearchVisible.value = true
+  void nextTick(() => document.querySelector<HTMLInputElement>('.sidebar-search-input')?.focus())
+}
+
+async function runAppContextAction(action: string, threadId: string): Promise<void> {
+  if (action === 'app-new-chat') return onStartNewThreadFromToolbar()
+  if (action === 'app-add-project') return onOpenExistingFolder()
+  if (action === 'app-search') return focusConversationSearch()
+  if (action === 'app-toggle-activity-view') {
+    if (isSidebarCollapsed.value) setSidebarCollapsed(false)
+    await nextTick()
+    appSidebarRef.value?.toggleActivityView()
+    return
+  }
+  if (action === 'app-toggle-sidebar') return setSidebarCollapsed(!isSidebarCollapsed.value)
+  if (action === 'app-settings') return openSettingsSection('settings-general-section')
+  if (!threadId || route.name !== 'thread' || routeThreadId.value !== threadId
+    || selectedThreadId.value !== threadId) return
+  if (action === 'app-copy-conversation-link') {
+    const revision = ++contextActionRevision
+    const copied = await copyText(threadContextLink(threadId, window.location.href))
+    if (!copied && revision === contextActionRevision) {
+      contextActionError.value = 'Could not access the clipboard. Try the keyboard shortcut.'
+    }
+  } else if (action === 'app-rename-conversation') {
+    // The sidebar is the owning dialog host; mount it before opening when collapsed.
+    if (isSidebarCollapsed.value) setSidebarCollapsed(false)
+    await nextTick()
+    if (routeThreadId.value === threadId && selectedThreadId.value === threadId) {
+      appSidebarRef.value?.openThreadActionDialog('rename', threadId, selectedThread.value?.title || threadId)
+    }
+  } else if (action === 'app-export-conversation') await onExportChat()
+  else if (action === 'app-copy-conversation-markdown') await onCopyThreadMarkdown(threadId)
+}
+
+function onConversationContextAction(payload: { threadId: string; action: string }): void {
+  const threadId = payload.threadId.trim()
+  if (!threadId || route.name !== 'thread' || routeThreadId.value !== threadId || selectedThreadId.value !== threadId) return
+  const action = ({
+    'copy-link': 'app-copy-conversation-link',
+    'copy-conversation-link': 'app-copy-conversation-link',
+    'copy-markdown': 'app-copy-conversation-markdown',
+    'copy-conversation-markdown': 'app-copy-conversation-markdown',
+    export: 'app-export-conversation',
+    'export-chat': 'app-export-conversation',
+    rename: 'app-rename-conversation',
+    'new-chat': 'app-new-chat',
+  } as Record<string, string>)[payload.action]
+  if (action) void runAppContextAction(action, threadId)
+}
+
+function clearThreadClipboardStatus(): void {
+  threadClipboardRead?.abort()
+  threadClipboardRead = undefined
+  threadClipboardStatus.value = ''
+  clearTimeout(threadClipboardStatusTimer)
+  threadClipboardStatusTimer = undefined
+}
+
+async function onCopyThreadMarkdown(threadId: string): Promise<void> {
+  const id = threadId.trim()
+  if (!id) return
+  const selected = selectedThread.value?.id === id ? selectedThread.value : null
+  const thread = selected ?? sidebarGroups.value.flatMap(group => group.threads).find(candidate => candidate.id === id)
+  if (!thread) return
+  clearContextActionError()
+  clearThreadClipboardStatus()
+  const controller = new AbortController()
+  threadClipboardRead = controller
+  threadClipboardStatus.value = 'Copying conversation…'
+  try {
+    const markdown = await readThreadClipboardMarkdown(thread, {
+      signal: controller.signal,
+      ...(selected && routeThreadId.value === id && !isLoadingMessages.value && filteredMessages.value.length
+        ? { snapshot: { threadId: id, messages: filteredMessages.value, hasMoreOlder: hasMoreOlderMessages.value } } : {}),
+    })
+    if (controller.signal.aborted || threadClipboardRead !== controller) return
+    if (!await copyText(markdown)) throw new Error('Clipboard write failed')
+    if (controller.signal.aborted || threadClipboardRead !== controller) return
+    threadClipboardStatus.value = 'Conversation copied'
+    threadClipboardStatusTimer = setTimeout(() => {
+      if (threadClipboardRead === controller) clearThreadClipboardStatus()
+    }, 3000)
+  } catch {
+    if (!controller.signal.aborted && threadClipboardRead === controller) {
+      threadClipboardStatus.value = ''
+      contextActionError.value = 'Could not copy this conversation. Try again.'
+    }
+  }
+}
+
+onUnmounted(clearThreadClipboardStatus)
 
 function clearContextActionError(): void {
   contextActionRevision++

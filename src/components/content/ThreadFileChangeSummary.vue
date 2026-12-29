@@ -4,6 +4,7 @@
       ref="liveTrigger"
       type="button"
       class="file-change-summary-row is-live"
+      data-context-menu-surface
       :aria-label="[t('View changes'), liveLabel, ...liveCounts.map(part => t(part.label))].join(' · ')"
       :aria-controls="liveMenuId"
       :aria-expanded="liveMenuOpen"
@@ -15,6 +16,8 @@
       @focusout="onLiveTriggerFocusOut"
       @keydown.down.prevent="focusLiveMenu(false)"
       @keydown.up.prevent="focusLiveMenu(true)"
+      @contextmenu="openContextMenu"
+      @keydown="openContextMenu"
     >
       <span class="file-change-label">{{ liveLabel }}</span>
       <span v-for="part in liveCounts" :key="part.tone" :data-tone="part.tone" class="file-change-count">
@@ -28,6 +31,7 @@
         :id="liveMenuId"
         ref="liveMenu"
         class="file-change-live-menu"
+        data-context-menu-surface
         role="menu"
         tabindex="-1"
         :style="liveMenuStyle"
@@ -35,6 +39,7 @@
         @pointerenter="cancelLiveMenuClose"
         @pointerleave="scheduleLiveMenuClose"
         @focusout="onLiveMenuFocusOut"
+        @contextmenu="openContextMenu"
         @keydown="onLiveMenuKeydown"
       >
         <ul class="file-change-live-files">
@@ -43,6 +48,8 @@
               type="button"
               role="menuitem"
               :aria-label="[row.path, '+' + row.change.addedLineCount, '-' + row.change.removedLineCount].join(' · ')"
+              @contextmenu="openContextMenu($event, row.change)"
+              @keydown="openContextMenu($event, row.change)"
               @click="openLiveFile(row.change)"
             >
               <span class="file-change-summary-name" :data-tooltip="row.path">{{ row.name }}</span>
@@ -56,7 +63,13 @@
       </div>
     </Teleport>
   </template>
-  <div v-else-if="summary?.changes.length" class="file-change-summary-footer">
+  <div
+    v-else-if="summary?.changes.length"
+    class="file-change-summary-footer"
+    data-context-menu-surface
+    @contextmenu="openContextMenu"
+    @keydown="openContextMenu"
+  >
     <button
       type="button"
       class="file-change-summary-row file-change-summary-row--completed"
@@ -85,18 +98,34 @@
     </button>
     <p v-if="undoError" class="file-change-undo-error" role="alert">{{ undoError }}</p>
   </div>
+  <p v-if="contextStatus" class="file-change-context-status" :role="contextStatusFailed ? 'alert' : 'status'">
+    {{ contextStatus }}
+    <button type="button" :aria-label="t('Close')" @click="dismissContextStatus"><IconCodexX /></button>
+  </p>
+  <ContextActionMenu
+    v-if="contextMenu"
+    :anchor="contextMenu.anchor"
+    :items="contextItems"
+    @select="selectContextAction"
+    @close="contextMenu = null"
+  />
 </template>
 
 <script setup lang="ts">
 import { autoUpdate, flip, offset, shift, useFloating } from '@floating-ui/vue'
-import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, useId, watch } from 'vue'
 import type { UiFileChange } from '../../types/codex'
 import { useUiLanguage } from '../../composables/useUiLanguage'
-import { IconCodexArrowRotateCcw, IconCodexArrowTopRight, IconCodexUndo } from '../icons/codex'
+import { IconCodexArrowRotateCcw, IconCodexArrowTopRight, IconCodexCopy, IconCodexEdit, IconCodexUndo, IconCodexX } from '../icons/codex'
+import ContextActionMenu from '../common/ContextActionMenu.vue'
+import type { ContextMenuAnchor, ContextMenuItem } from '../common/contextActionMenu'
+import { copyText } from './threadConversationContext'
+import { diffContextAnchor, diffContextPaths, selectedDiffContextText } from './threadDiffContext'
 import RollingNumber from './RollingNumber.vue'
 import { getBasename } from './threadFileLinks'
 import {
   displayFileChangePath,
+  buildFileChangeCopyText,
   fileChangeKey,
   fileChangeSummaryLabel,
   fileChangeSummaryStatusParts,
@@ -122,7 +151,7 @@ const emit = defineEmits<{
   reapply: [summary: TurnFileChangeSummary]
 }>()
 
-const { t } = useUiLanguage()
+const { t, uiLanguage } = useUiLanguage()
 const liveTrigger = ref<HTMLButtonElement | null>(null)
 const liveMenu = ref<HTMLElement | null>(null)
 const liveMenuOpen = ref(false)
@@ -151,6 +180,101 @@ const liveRows = computed(() => changes.value.map(change => {
   const path = changePath(change)
   return { change, path, name: getBasename(path) }
 }))
+const contextMenu = shallowRef<{ anchor: ContextMenuAnchor; fileKey: string | null; selection: string } | null>(null)
+const contextStatus = ref('')
+const contextStatusFailed = ref(false)
+let contextRevision = 0
+const contextChange = computed(() => changes.value.find(change => fileChangeKey(change) === contextMenu.value?.fileKey))
+const contextItems = computed<ContextMenuItem[]>(() => {
+  const menu = contextMenu.value
+  if (!menu || !props.summary) return []
+  const change = contextChange.value
+  const items: ContextMenuItem[] = []
+  if (menu.selection) items.push({ id: 'copy-selection', label: t('Copy selection'), icon: IconCodexCopy })
+  items.push({ id: 'view-changes', label: t('View changes'), icon: IconCodexEdit, dividerBefore: items.length > 0 })
+  const target = change ?? (changes.value.length === 1 ? changes.value[0] : null)
+  if (target) {
+    const paths = diffContextPaths(target, props.cwd ?? '')
+    items.push(
+      { id: 'copy-absolute-path', label: t('Copy absolute path'), icon: IconCodexCopy, dividerBefore: true, disabled: !paths.browse },
+      { id: 'copy-relative-path', label: t('Copy relative path'), icon: IconCodexCopy, disabled: paths.relative === null },
+    )
+  } else items.push({ id: 'copy-paths', label: t('Copy file paths'), icon: IconCodexCopy, dividerBefore: true })
+  items.push({ id: 'copy-summary', label: t('Copy change summary'), icon: IconCodexCopy })
+  if (canUndo.value && !change) items.push({
+    id: props.undone ? 'reapply' : 'undo', label: actionPending.value ? actionPendingLabel.value : actionLabel.value,
+    icon: props.undone ? IconCodexArrowRotateCcw : IconCodexUndo, dividerBefore: true,
+    disabled: actionPending.value || props.turnRunning,
+  })
+  return items
+})
+
+function openContextMenu(event: MouseEvent | KeyboardEvent, change?: UiFileChange): void {
+  const anchor = diffContextAnchor(event)
+  if (!anchor || !props.summary?.changes.length) return
+  event.preventDefault()
+  event.stopPropagation()
+  contextRevision++
+  contextStatus.value = ''
+  cancelLiveMenuClose()
+  const scope = event.currentTarget instanceof HTMLElement ? event.currentTarget : anchor.target
+  contextMenu.value = {
+    anchor, fileKey: change ? fileChangeKey(change) : null,
+    selection: selectedDiffContextText(scope, anchor, event instanceof KeyboardEvent),
+  }
+}
+
+async function selectContextAction(id: string): Promise<void> {
+  const menu = contextMenu.value
+  const summary = props.summary
+  const item = contextItems.value.find(candidate => candidate.id === id)
+  if (!menu || !summary || !menu.anchor.target.isConnected || !item || item.disabled) return
+  const change = contextChange.value
+  const target = change ?? (changes.value.length === 1 ? changes.value[0] : null)
+  if (id === 'view-changes') {
+    cancelLiveMenuClose()
+    // Keep a clicked live-row target until the owned context menu dispatches.
+    liveMenuSuppressed.value = true
+    liveMenuOpen.value = false
+    emit('open-diff', summary, change ?? undefined)
+    return
+  }
+  if (id === 'undo' || id === 'reapply') return runAction()
+  const paths = target && diffContextPaths(target, props.cwd ?? '')
+  const text = id === 'copy-selection' ? menu.selection
+    : id === 'copy-absolute-path' ? paths?.absolute
+      : id === 'copy-relative-path' ? paths?.relative
+        : id === 'copy-paths' ? changes.value.map(file => diffContextPaths(file, props.cwd ?? '').absolute).join('\n')
+          : id === 'copy-summary' ? buildFileChangeCopyText(change ? { ...summary, changes: [change] } : summary, props.cwd ?? '') : ''
+  if (!text) return
+  const revision = ++contextRevision
+  try {
+    const copied = await copyText(text)
+    if (revision !== contextRevision) return
+    contextStatusFailed.value = !copied
+    contextStatus.value = t(copied ? 'Copied' : 'Could not copy. Try again or use the keyboard shortcut.')
+  } catch {
+    if (revision === contextRevision) {
+      contextStatusFailed.value = true
+      contextStatus.value = t('Could not copy. Try again or use the keyboard shortcut.')
+    }
+  }
+}
+
+function resetContext(): void {
+  contextMenu.value = null
+  dismissContextStatus()
+}
+
+function dismissContextStatus(): void {
+  contextRevision++
+  contextStatus.value = ''
+}
+
+watch([uiLanguage, () => props.cwd, () => props.readOnly, () => props.summary?.turnId], resetContext)
+watch([() => props.summary, contextChange], ([summary, change]) => {
+  if (!summary || (contextMenu.value?.fileKey && !change)) resetContext()
+})
 
 function changePath(change: UiFileChange): string {
   return displayFileChangePath(change.movedToPath || change.path, props.cwd ?? '')
@@ -175,6 +299,7 @@ function onLivePointerEnter(): void {
 }
 
 function scheduleLiveMenuClose(): void {
+  if (contextMenu.value) return
   cancelLiveMenuClose()
   liveMenuCloseTimer.value = window.setTimeout(() => {
     liveMenuCloseTimer.value = null
@@ -187,10 +312,12 @@ function isLiveMenuTarget(target: EventTarget | null): boolean {
 }
 
 function onLiveTriggerFocusOut(event: FocusEvent): void {
+  if (contextMenu.value) return
   if (!isLiveMenuTarget(event.relatedTarget)) scheduleLiveMenuClose()
 }
 
 function onLiveMenuFocusOut(event: FocusEvent): void {
+  if (contextMenu.value) return
   if (!isLiveMenuTarget(event.relatedTarget)) scheduleLiveMenuClose()
 }
 
@@ -208,6 +335,8 @@ function focusLiveMenu(last: boolean): void {
 }
 
 function onLiveMenuKeydown(event: KeyboardEvent): void {
+  openContextMenu(event)
+  if (event.defaultPrevented) return
   if (event.key === 'Escape') {
     event.preventDefault()
     event.stopPropagation()
@@ -258,6 +387,7 @@ watch(() => props.live, (live) => {
 
 onBeforeUnmount(() => {
   cancelLiveMenuClose()
+  resetContext()
 })
 </script>
 
@@ -288,6 +418,11 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
   color: var(--codex-change-removed);
 }
+.file-change-context-status { @apply m-0 flex items-center gap-2 py-1 text-xs; color: var(--codex-muted-text); }
+.file-change-context-status[role='alert'] { color: var(--codex-change-removed); }
+.file-change-context-status button { @apply flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm; }
+.file-change-context-status button:hover { background: var(--codex-control-hover); }
+.file-change-context-status button svg { @apply size-3; }
 .file-change-summary-row {
   @apply min-h-7 min-w-0 max-w-full cursor-pointer items-center gap-1 self-start border-0 bg-transparent p-0 text-left;
   color: var(--codex-muted-text);

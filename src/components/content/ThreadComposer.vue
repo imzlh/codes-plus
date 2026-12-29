@@ -160,7 +160,7 @@
           @selectionchange="onMentionSelectionChange"
           @blur="onEditorBlur"
           @input="onInputChange"
-          @compositionstart="onDraftEdit"
+          @compositionstart="onInputCompositionStart"
           @keydown="onInputKeydown"
           @paste="onInputPaste"
         />
@@ -520,6 +520,7 @@ import {
 } from './composerInputHistory'
 import SketchComposerModal from './SketchComposerModal.vue'
 import ComposerPermissionDropdown from './ComposerPermissionDropdown.vue'
+import { registerEditableContextPasteHandler, runContextClipboardPaste, type EditableContextPasteRequest } from '../common/editableContextPaste'
 
 type SkillSourceBadge = {
   badge: string
@@ -592,7 +593,7 @@ export type ThreadComposerExposed = {
   assignDraftToProject: (cwd: string) => void
   hydrateDraft: (payload: ComposerDraftPayload) => void
   clearDraft: (textOnly?: boolean) => void
-  appendTextToDraft: (text: string) => void
+  appendTextToDraft: (text: string, options?: { preserveTrailing?: boolean }) => void
   openPromptPicker: () => void
   openModelPicker: () => void
   getDraftPayload: () => ComposerDraftPayload
@@ -692,6 +693,8 @@ const photoLibraryInputRef = ref<HTMLInputElement | null>(null)
 const cameraCaptureInputRef = ref<HTMLInputElement | null>(null)
 const folderPickerInputRef = ref<HTMLInputElement | null>(null)
 const inputRef = ref<HTMLTextAreaElement | null>(null)
+let contextPasteRevision = 0
+let contextPasteAction = 0
 const skillDropdownRef = ref<InstanceType<typeof ComposerSearchDropdown> | null>(null)
 const { isMobile } = useMobile()
 const isSketchComposerOpen = ref(false)
@@ -1678,15 +1681,9 @@ function onInputPaste(event: ClipboardEvent): void {
       if (file && isImageFile(file)) imageFiles.push(file)
     }
   }
-  const input = inputRef.value
-  const isLongGoalPaste = isGoalMode.value || (plainText.length >= PASTED_TEXT_FILE_THRESHOLD && input
-    && parseGoalCommand(input.value.slice(0, input.selectionStart) + plainText + input.value.slice(input.selectionEnd)))
-  if (plainText.length >= PASTED_TEXT_FILE_THRESHOLD && !isLongGoalPaste) {
+  const textFile = pastedTextAttachment(plainText)
+  if (textFile) {
     event.preventDefault()
-    const textFile = new File([plainText], createPastedTextFileName(), {
-      type: 'text/plain',
-      lastModified: Date.now(),
-    })
     attachIncomingFiles([textFile, ...imageFiles])
     return
   }
@@ -1697,6 +1694,55 @@ function onInputPaste(event: ClipboardEvent): void {
   attachIncomingFiles(imageFiles)
 }
 
+function pastedTextAttachment(plainText: string): File | null {
+  if (plainText.length < PASTED_TEXT_FILE_THRESHOLD) return null
+  const input = inputRef.value
+  const isGoalPaste = isGoalMode.value || (input
+    && parseGoalCommand(input.value.slice(0, input.selectionStart) + plainText + input.value.slice(input.selectionEnd)))
+  return isGoalPaste ? null : new File([plainText], createPastedTextFileName(), {
+    type: 'text/plain',
+    lastModified: Date.now(),
+  })
+}
+
+function pasteFromContextMenu(request: EditableContextPasteRequest): Promise<boolean> {
+  const input = inputRef.value
+  const currentDraftId = draftId.value
+  const currentThreadId = props.activeThreadId
+  const generation = draftGeneration.value
+  const revision = contextPasteRevision
+  const action = ++contextPasteAction
+  const isCurrent = () => request.isCurrent() && !!input?.isConnected && inputRef.value === input
+    && !isInteractionDisabled.value && !input.disabled && !input.readOnly && !restoringThreadDraft
+    && draftId.value === currentDraftId && props.activeThreadId === currentThreadId && draftGeneration.value === generation
+    && contextPasteRevision === revision && contextPasteAction === action
+  return runContextClipboardPaste({ ...request, isCurrent }, navigator.clipboard, ({ text, images }) => {
+    const textFile = pastedTextAttachment(text)
+    if (textFile) {
+      attachIncomingFiles([textFile, ...images])
+      return true
+    }
+    // Apply the complete payload after one validation. Inserting text fires
+    // the draft watcher itself; it must not discard images from this paste.
+    if (text && !request.insertText(text)) return false
+    if (images.length) attachIncomingFiles(images)
+    return true
+  })
+}
+
+watch(inputRef, (input, _, onCleanup) => {
+  if (input) onCleanup(registerEditableContextPasteHandler(input, pasteFromContextMenu))
+}, { flush: 'post' })
+
+// Catch edits that return to the same text and switches away and back. Upload
+// progress alone does not change the draft recipient or cancel a pending paste.
+watch([draft, isGoalMode, draftId, () => props.activeThreadId, draftGeneration,
+  () => selectedImages.value.map(image => image.id).join(','),
+  () => fileUploadItems.value.map(file => file.id).join(','),
+  () => selectedSkills.value.map(skill => skill.path).join('\n'),
+  isInteractionDisabled,
+], () => { contextPasteRevision++ }, { flush: 'sync' })
+
 function resetComposerHistory(): void {
   historyPageRequest = null
   composerInputHistoryCursor.value = { ...EMPTY_COMPOSER_INPUT_HISTORY_CURSOR }
@@ -1706,6 +1752,13 @@ function resetComposerHistory(): void {
 function onDraftEdit(): void {
   historyPageRequest = null
   if (!restoringThreadDraft) emit('draft-edited', draftId.value)
+}
+
+function onInputCompositionStart(): void {
+  // v-model delays the draft update during IME composition, including an
+  // edit that is later cancelled back to the original text and selection.
+  contextPasteRevision++
+  onDraftEdit()
 }
 
 function onInputChange(event?: Event): void {
@@ -1927,9 +1980,9 @@ function hydrateDraft(payload: ComposerDraftPayload): void {
   void nextTick(() => inputRef.value?.focus())
 }
 
-function appendTextToDraft(text: string): void {
-  const nextText = text.trim()
-  if (!nextText) return
+function appendTextToDraft(text: string, options?: { preserveTrailing?: boolean }): void {
+  const nextText = options?.preserveTrailing ? text.trimStart() : text.trim()
+  if (!nextText.trim()) return
   resetComposerHistory()
   cancelDictation()
   if (draft.value.trim().length > 0) {
@@ -1937,7 +1990,12 @@ function appendTextToDraft(text: string): void {
   } else {
     draft.value = nextText
   }
-  nextTick(() => inputRef.value?.focus())
+  void nextTick(() => {
+    const input = inputRef.value
+    if (!input) return
+    input.focus()
+    input.setSelectionRange(input.value.length, input.value.length)
+  })
 }
 
 async function reloadPrompts(): Promise<void> {

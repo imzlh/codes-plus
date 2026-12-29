@@ -82,6 +82,7 @@
         @delete-project="$emit('delete-project', $event)"
         @load-more-thread-history="$emit('load-more-thread-history')"
         @export-thread="$emit('export-thread', $event)"
+        @copy-thread-markdown="$emit('copy-thread-markdown', $event)"
         @start-new-chat="$emit('start-new-thread-toolbar')"
         @refresh-thread-list="$emit('refresh-thread-list')"
       />
@@ -639,6 +640,7 @@ const emit = defineEmits<{
   'delete-project': [projectName: string]
   'load-more-thread-history': []
   'export-thread': [threadId: string]
+  'copy-thread-markdown': [threadId: string]
   'refresh-thread-list': []
   'update:isSettingsOpen': [value: boolean]
   'toggle-send-with-enter': []

@@ -12,6 +12,8 @@ import {
   type GlobalContextMenuDetails,
 } from '../src/components/common/globalContextMenu'
 import ThreadConversation from '../src/components/content/ThreadConversation.vue'
+import ThreadDiffViewer from '../src/components/content/ThreadDiffViewer.vue'
+import type { TurnFileChangeSummary } from '../src/components/content/threadFileChanges'
 import { copyText } from '../src/components/content/threadConversationContext'
 import { setUiLanguage, t, type UiLanguagePreference } from '../src/composables/useUiLanguage'
 import type { UiMessage } from '../src/types/codex'
@@ -20,6 +22,7 @@ type MenuState = { details: GlobalContextMenuDetails; items: ReturnType<typeof b
 type FixtureState = { handled: boolean; defaultPrevented: boolean; target: string; action: string; actionSucceeded: boolean }
 const controls = reactive({
   readOnly: false,
+  diffOpen: false,
   events: [] as Array<{ action: string; payload: unknown }>,
   submenuActions: [] as string[],
   section: 'work',
@@ -63,6 +66,16 @@ const messages: UiMessage[] = [
   { id: 'prompt-2', turnId: 'turn-2', turnIndex: 1, role: 'user', messageType: 'userMessage', text: 'Follow-up prompt' },
   { id: 'reply-2', turnId: 'turn-2', turnIndex: 1, role: 'assistant', messageType: 'agentMessage', phase: 'final_answer', text: 'Second response keeps the earlier actions attached to the correct turn.' },
 ]
+const diffSummary: TurnFileChangeSummary = {
+  source: 'metadata',
+  turnId: 'diff-fixture-turn',
+  sourceMessageIds: ['diff-fixture-item'],
+  changes: [
+    { path: '/work/src/theme.css', operation: 'update', diff: '@@ -1 +1 @@\n-const theme = "old"\n+const theme = "new"', addedLineCount: 1, removedLineCount: 1 },
+    { path: '/work/src/deleted.ts', operation: 'delete', diff: '@@ -1 +0,0 @@\n-export const obsolete = true', addedLineCount: 0, removedLineCount: 1 },
+    { path: '/work/src/renamed.ts', movedToPath: '/work/src/menu.ts', operation: 'update', diff: '@@ -1 +1 @@\n-export const oldName = true\n+export const menu = true', addedLineCount: 1, removedLineCount: 1 },
+  ],
+}
 
 declare global {
   interface Window {
@@ -153,6 +166,7 @@ const app = createApp({
         h('button', { id: 'outside', type: 'button' }, 'Outside control'),
         h('input', { id: 'readonly', readonly: true, value: 'Read-only text', 'aria-label': 'Read-only field' }),
         h('button', { id: 'submenu-target', type: 'button', 'data-submenu-fixture': true }, 'Thread actions fixture'),
+        h('button', { id: 'open-diff-fixture', type: 'button', onClick: () => { controls.diffOpen = true } }, 'Open changes fixture'),
       ]),
       h('div', { id: 'contenteditable', contenteditable: true, class: 'fixture-editor', role: 'textbox', 'aria-label': 'Rich text draft', style: 'min-height: 36px' }, 'Rich text draft'),
       h(ThreadConversation, {
@@ -167,7 +181,17 @@ const app = createApp({
         messages,
         onEditHistoryMessage: (payload: unknown) => controls.events.push({ action: 'edit', payload }),
         onForkThread: (payload: unknown) => controls.events.push({ action: 'fork', payload }),
+        onQuoteText: (payload: unknown) => controls.events.push({ action: 'quote', payload }),
+        onConversationAction: (payload: unknown) => controls.events.push({ action: 'conversation', payload }),
       }),
+      controls.diffOpen ? h(ThreadDiffViewer, {
+        summary: diffSummary,
+        scopeLabel: 'Fixture changes',
+        cwd: '/work',
+        readOnly: controls.readOnly,
+        onClose: () => { controls.diffOpen = false },
+        onRequestChanges: (payload: string) => controls.events.push({ action: 'request-changes', payload }),
+      }) : null,
       menu.value ? h(ContextActionMenu, {
         anchor: menu.value.details.anchor,
         items: menu.value.details.target.closest('[data-submenu-fixture]') ? submenuFixtureItems() : menu.value.items,

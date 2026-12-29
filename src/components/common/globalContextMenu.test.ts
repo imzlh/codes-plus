@@ -104,6 +104,11 @@ describe('global editing menu', () => {
     expect(available.filter(item => !item.disabled).map(item => item.id)).toEqual(['undo', 'cut', 'copy-editable', 'paste', 'select-all'])
   })
 
+  it('leaves application navigation out of editable menus', () => {
+    const items = buildGlobalContextMenuItems(editingDetails(), capabilities, translate, [{ id: 'app-new-chat', label: 'New chat' }])
+    expect(items.map(item => item.id)).toEqual(['undo', 'redo', 'cut', 'copy-editable', 'paste', 'select-all'])
+  })
+
   it('leaves read-only selection copyable while preventing text mutations', () => {
     const items = buildGlobalContextMenuItems(editingDetails({ readOnly: true, selectionText: 'selected' }), { ...capabilities, undoEnabled: true, redoEnabled: true }, translate)
     expect(items.filter(item => !item.disabled).map(item => item.id)).toEqual(['copy-editable', 'select-all'])
@@ -131,5 +136,22 @@ describe('global editing menu', () => {
     expect(globalEditShortcutKeys('redo', 'mac')).toEqual({ key: 'Z', meta: true, shift: true })
     const copy = buildGlobalContextMenuItems(editingDetails({ selectionText: 'copy me' }), capabilities, translate).find(item => item.id === 'copy-editable')
     expect(copy?.shortcutKeys).toEqual({ key: 'C', ctrl: true })
+  })
+})
+
+describe('contextual background actions', () => {
+  const capabilities = { cutSupported: true, copySupported: true, pasteAllowed: true }
+  const details = { ...editingDetails(), editable: null }
+  const contextualItems = [{ id: 'app-search', label: 'Search conversations' }]
+
+  it('shows actual surface actions on an otherwise empty background', () => {
+    expect(buildGlobalContextMenuItems(details, capabilities, key => key, contextualItems)).toEqual(contextualItems)
+  })
+
+  it('preserves the selected-text action and separates surface commands', () => {
+    const items = buildGlobalContextMenuItems({ ...details, selectionText: 'selected' }, capabilities, key => key, contextualItems)
+    expect(items.map(item => item.id)).toEqual(['copy-selection', 'app-search'])
+    expect(items[1].dividerBefore).toBe(true)
+    expect(contextualItems[0]).not.toHaveProperty('dividerBefore')
   })
 })

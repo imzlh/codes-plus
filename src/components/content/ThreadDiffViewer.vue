@@ -3,6 +3,9 @@
     class="diff-viewer-shell"
     style="--detail-width: clamp(560px, 51vw, 820px)"
     :aria-label="title"
+    data-context-menu-surface
+    @contextmenu="openContextMenu"
+    @keydown="openContextMenu"
     @close="emit('close')"
   >
     <header class="diff-header">
@@ -51,7 +54,7 @@
       </div>
     </header>
     <div ref="list" class="diff-files" :aria-label="t(preview ? 'Files' : 'Changed files')">
-      <section v-for="(file, index) in files" :key="file.key" class="diff-file">
+      <section v-for="(file, index) in files" :key="file.key" class="diff-file" :data-diff-file-key="file.key">
         <button
           type="button"
           class="diff-viewer-file-button"
@@ -72,14 +75,30 @@
         <ThreadDiffLines v-if="expanded(file)" :change="file.change" :wrap="wrap" @page-change="scrollToFile(index)" />
       </section>
     </div>
+    <p v-if="contextStatus" class="diff-context-status" :role="contextStatusFailed ? 'alert' : 'status'">
+      {{ contextStatus }}
+      <button type="button" :aria-label="t('Close')" @click="dismissContextStatus"><IconCodexX /></button>
+    </p>
+    <ContextActionMenu
+      v-if="contextMenu"
+      :anchor="contextMenu.anchor"
+      :items="contextItems"
+      @select="selectContextAction"
+      @close="contextMenu = null"
+    />
   </FloatingDetailDialog>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { IconArrowsVertical, IconFileCode, IconFileDiff, IconFold, IconMarkdown, IconTextWrap } from '@tabler/icons-vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
-import { IconCodexChevronRight, IconCodexX } from '../icons/codex'
+import { IconCodexChevronRight, IconCodexComment, IconCodexCopy, IconCodexEdit, IconCodexLinkExternal, IconCodexX } from '../icons/codex'
+import ContextActionMenu from '../common/ContextActionMenu.vue'
+import type { ContextMenuAnchor, ContextMenuItem } from '../common/contextActionMenu'
+import { loadFileChangeDiff } from '../../api/deferredDiff'
+import { copyText } from './threadConversationContext'
+import { diffContextAnchor, diffContextPaths, selectedDiffContextText } from './threadDiffContext'
 import FloatingDetailDialog from './FloatingDetailDialog.vue'
 import ThreadDiffLines from './ThreadDiffLines.vue'
 import { diffFiles } from './threadDiffView'
@@ -96,9 +115,10 @@ const props = defineProps<{
   initialFileKey?: string
   scopeLabel: string
   cwd: string
+  readOnly?: boolean
 }>()
-const emit = defineEmits<{ close: [] }>()
-const { t } = useUiLanguage()
+const emit = defineEmits<{ close: []; requestChanges: [text: string] }>()
+const { t, uiLanguage } = useUiLanguage()
 const files = computed(() => diffFiles(props.summary.changes, props.cwd))
 const preview = computed(() => props.summary.source === 'preview')
 const title = computed(() => t(preview.value ? 'Preview' : 'Changes'))
@@ -113,6 +133,114 @@ const wrap = ref(false)
 const expansion = reactive(new Map<string, boolean>())
 const anyOpen = computed(() => files.value.some(expanded))
 const foldLabel = computed(() => t(anyOpen.value ? 'Collapse all diffs' : 'Expand all diffs'))
+const contextMenu = shallowRef<{ anchor: ContextMenuAnchor; fileKey: string | null; selection: string } | null>(null)
+const contextStatus = ref('')
+const contextStatusFailed = ref(false)
+const contextFile = computed(() => files.value.find(file => file.key === contextMenu.value?.fileKey))
+let contextRevision = 0
+let contextRead: AbortController | null = null
+const contextItems = computed<ContextMenuItem[]>(() => {
+  const menu = contextMenu.value
+  if (!menu) return []
+  const file = contextFile.value
+  const items: ContextMenuItem[] = []
+  if (menu.selection) items.push({ id: 'copy-selection', label: t('Copy selected lines'), icon: IconCodexCopy })
+  if (file) {
+    const paths = diffContextPaths(file.change, props.cwd)
+    if (!props.readOnly && !preview.value) items.push({ id: 'request-changes', label: t('Request changes'), icon: IconCodexComment })
+    if (file.change.operation !== 'delete' && paths.browse) {
+      items.push({ id: 'open-file', label: t('Open file'), icon: IconCodexLinkExternal, dividerBefore: items.length > 0 })
+      if (!props.readOnly && paths.edit) items.push({ id: 'edit-file', label: t('Open in editor'), icon: IconCodexEdit })
+    }
+    items.push(
+      { id: 'copy-absolute-path', label: t('Copy absolute path'), icon: IconCodexCopy, dividerBefore: items.length > 0, disabled: !paths.browse },
+      { id: 'copy-relative-path', label: t('Copy relative path'), icon: IconCodexCopy, disabled: paths.relative === null },
+      { id: 'copy-diff', label: t('Copy diff'), icon: IconCodexCopy, disabled: !file.change.diff
+        && !file.change.diffParts?.some(part => part.diff) && !hasDeferredDiff(file.change) },
+      { id: 'toggle-file', label: t(expanded(file) ? 'Collapse file' : 'Expand file'), icon: IconCodexChevronRight, dividerBefore: true },
+    )
+  }
+  items.push(
+    { id: 'word-wrap', label: t('Word wrap'), checked: wrap.value, dividerBefore: items.length > 0 },
+    { id: 'toggle-all', label: foldLabel.value, icon: anyOpen.value ? IconFold : IconArrowsVertical },
+  )
+  return items
+})
+
+function openContextMenu(event: MouseEvent | KeyboardEvent): void {
+  const anchor = diffContextAnchor(event)
+  if (!anchor) return
+  const section = anchor.target.closest<HTMLElement>('[data-diff-file-key]')
+  event.preventDefault()
+  event.stopPropagation()
+  contextRevision++
+  contextRead?.abort()
+  contextRead = null
+  contextStatus.value = ''
+  contextMenu.value = {
+    anchor,
+    fileKey: section?.dataset.diffFileKey ?? null,
+    selection: section ? selectedDiffContextText(section, anchor, event instanceof KeyboardEvent) : '',
+  }
+}
+
+async function selectContextAction(id: string): Promise<void> {
+  const menu = contextMenu.value
+  const item = contextItems.value.find(candidate => candidate.id === id)
+  if (!menu || !menu.anchor.target.isConnected || !item || item.disabled) return
+  const file = contextFile.value
+  const paths = file && diffContextPaths(file.change, props.cwd)
+  if (id === 'word-wrap') { wrap.value = !wrap.value; return }
+  if (id === 'toggle-all') return toggleAll()
+  if (id === 'toggle-file' && file) { expansion.set(file.key, !expanded(file)); return }
+  if (id === 'open-file' && paths?.browse) { window.open(paths.browse, '_blank', 'noopener,noreferrer'); return }
+  if (id === 'edit-file' && paths?.edit && !props.readOnly) { window.open(paths.edit, '_blank', 'noopener,noreferrer'); return }
+  if (id === 'request-changes' && paths && !props.readOnly && !preview.value) {
+    const reference = paths.relative ?? paths.absolute
+    emit('requestChanges', t('Please update {path}.', { path: reference }) + (menu.selection ? '\n\n' + menu.selection : ''))
+    return
+  }
+  const revision = ++contextRevision
+  const controller = new AbortController()
+  contextRead?.abort()
+  contextRead = controller
+  try {
+    if (id === 'copy-diff' && file && hasDeferredDiff(file.change)) setContextStatus(t('Loading full diff…'))
+    const text = id === 'copy-selection' ? menu.selection
+      : id === 'copy-absolute-path' ? paths?.absolute
+        : id === 'copy-relative-path' ? paths?.relative
+          : id === 'copy-diff' && file ? await loadFileChangeDiff(file.change, controller.signal) : ''
+    if (!text || controller.signal.aborted || revision !== contextRevision) return
+    const copied = await copyText(text)
+    if (!controller.signal.aborted && revision === contextRevision) setContextStatus(t(copied
+      ? 'Copied' : 'Could not copy. Try again or use the keyboard shortcut.'), !copied)
+  } catch {
+    if (!controller.signal.aborted && revision === contextRevision) setContextStatus(t('Could not load changes.'), true)
+  } finally {
+    if (contextRead === controller) contextRead = null
+  }
+}
+
+function setContextStatus(text: string, failed = false): void {
+  contextStatusFailed.value = failed
+  contextStatus.value = text
+}
+
+function resetContext(): void {
+  contextMenu.value = null
+  dismissContextStatus()
+}
+
+function dismissContextStatus(): void {
+  contextStatus.value = ''
+  contextRevision++
+  contextRead?.abort()
+  contextRead = null
+}
+
+watch([uiLanguage, () => props.cwd, () => props.readOnly, () => props.summary.turnId], resetContext)
+watch(contextFile, file => { if (contextMenu.value?.fileKey && !file) resetContext() })
+onBeforeUnmount(resetContext)
 
 function expanded(file: ReturnType<typeof diffFiles>[number]): boolean {
   if (expansion.has(file.key)) return expansion.get(file.key)!
@@ -206,6 +334,11 @@ onMounted(() => {
 .diff-viewer-file-button .diff-stats { @apply ms-auto; }
 .added { color: var(--codex-change-added); }
 .removed { color: var(--codex-change-removed); }
+.diff-context-status { @apply m-0 flex min-h-9 shrink-0 items-center gap-2 px-4 py-2 text-xs; border-top: 1px solid var(--codex-border); color: var(--codex-muted-text); }
+.diff-context-status[role='alert'] { color: var(--codex-change-removed); }
+.diff-context-status button { @apply ms-auto flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md; }
+.diff-context-status button:hover { background: var(--codex-control-hover); }
+.diff-context-status button svg { @apply size-3.5; }
 
 @media (hover: hover) {
   .diff-viewer-file-button:not(:hover, :focus-visible) .diff-chevron { opacity: 0; }

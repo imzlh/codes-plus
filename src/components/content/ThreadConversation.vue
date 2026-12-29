@@ -125,6 +125,7 @@
                         :aria-haspopup="row.change ? 'dialog' : undefined"
                         :onClick="row.change ? () => openFileChange(message, row.change) : undefined"
                         class="activity-file"
+                        :data-file-change-key="row.key || undefined"
                         :data-tooltip="row.path || undefined"
                       >
                         <IconCodexEdit />
@@ -454,6 +455,15 @@
       @select="selectConversationAction"
       @close="conversationMenu = null"
     />
+    <OverlayTransition kind="detail">
+      <ThreadToolOutputPreview
+        v-if="activeToolOutputPreview && toolOutputPreview"
+        :key="toolOutputPreview.key"
+        :thread-id="activeThreadId"
+        :message="activeToolOutputPreview"
+        @close="toolOutputPreview = null"
+      />
+    </OverlayTransition>
     <div v-if="contextActionStatus" class="conversation-context-status" role="status" aria-live="polite">
       {{ contextActionStatus }}
     </div>
@@ -466,6 +476,8 @@
         :initial-file-key="diffRequest?.initialFileKey"
         :scope-label="diffScopeLabel"
         :cwd="props.cwd"
+        :read-only="readOnly || !!editingMessageId || !!retryHistoryEdit"
+        @request-changes="requestDiffChanges"
         @close="closeDiffViewer"
       />
     </OverlayTransition>
@@ -495,6 +507,7 @@ import ThreadMessageRail from './ThreadMessageRail.vue'
 import ThreadImageThumbnail from './ThreadImageThumbnail.vue'
 import ThreadPlanCard from './ThreadPlanCard.vue'
 import ThreadToolCallCard from './ThreadToolCallCard.vue'
+import ThreadToolOutputPreview from './ThreadToolOutputPreview.vue'
 import ThreadAutomationPrompt from './ThreadAutomationPrompt.vue'
 import ThreadErrorRow from './ThreadErrorRow.vue'
 import GoalAutoRetryStatus, { type GoalAutoRetryView } from './GoalAutoRetryStatus.vue'
@@ -513,9 +526,11 @@ import {
   readPlanMarkdown,
   readPlanSteps,
   showPlanCardInThread,
+  showImplementPlanButton,
 } from './threadPlanUtils'
-import { toBrowseUrl as buildBrowseUrl } from './threadFileLinks'
-import { conversationLink, conversationMenuAnchor, copyText, selectedConversationText } from './threadConversationContext'
+import { threadErrorAction } from './threadErrorPresentation'
+import { resolveRelativePath, toBrowseUrl as buildBrowseUrl } from './threadFileLinks'
+import { conversationAgentTargets, conversationLink, conversationMenuAnchor, conversationQuoteText, copyText, selectedConversationText } from './threadConversationContext'
 import { inlineThreadToolOutput, readThreadToolOutput } from './threadToolOutputContent'
 import { parseInlineSegments } from './threadInlineSegments'
 import type { InlineSegment } from './threadInlineSegments'
@@ -552,6 +567,10 @@ import {
   IconCodexLink,
   IconCodexLinkExternal,
   IconCodexWorktree,
+  IconCodexDocumentSearch,
+  IconCodexChat,
+  IconCodexChats,
+  IconCodexDownload,
 } from '../icons/codex'
 import IconCodexGoal from '../icons/codex/IconCodexGoal.vue'
 import { formatTurnDuration } from '../../utils/turnDuration'
@@ -569,8 +588,14 @@ const diffRequest = ref<{
 } | null>(null)
 let nextDiffRequestGeneration = 0
 const diffViewerKey = computed(() => interactionStateKey(String(diffRequest.value?.generation ?? 0), 'diff'))
-type ConversationAction = ContextMenuItem & { run: () => unknown; copy?: boolean }
-const conversationMenu = shallowRef<{ anchor: ContextMenuAnchor; items: ConversationAction[] } | null>(null)
+type ConversationAction = Omit<ContextMenuItem, 'children'> & { run?: () => unknown; copy?: boolean; children?: ConversationAction[] }
+const conversationMenu = shallowRef<{ anchor: ContextMenuAnchor; items: ConversationAction[]; threadId: string } | null>(null)
+const toolOutputPreview = shallowRef<{ key: string; threadId: string } | null>(null)
+const activeToolOutputPreview = computed(() => {
+  const preview = toolOutputPreview.value
+  return preview?.threadId === props.activeThreadId
+    ? displayMessages.value.find(message => messageStateKey(message) === preview.key) : undefined
+})
 const contextActionStatus = ref('')
 let contextStatusTimer: ReturnType<typeof setTimeout> | undefined
 let contextActionRevision = 0
@@ -670,6 +695,12 @@ function closeDiffViewer(): void {
   diffRequest.value = null
 }
 
+function requestDiffChanges(text: string): void {
+  if (props.readOnly || props.editingMessageId || props.retryHistoryEdit || !props.activeThreadId || !text.trim()) return
+  emit('quoteText', { threadId: props.activeThreadId, text })
+  closeDiffViewer()
+}
+
 const props = defineProps<{
   messages: UiMessage[]
   pendingRequests: UiServerRequest[]
@@ -705,6 +736,8 @@ const emit = defineEmits<{
   retryTurn: [turnId?: string]
   respondServerRequest: [payload: { id: number; result?: unknown; error?: { code?: number; message: string } }]
   cancelGoalRetry: []
+  quoteText: [payload: { threadId: string; text: string }]
+  conversationAction: [payload: { threadId: string; action: string }]
 }>()
 
 const isTextAnimationEnabled = computed(() => props.textAnimationsEnabled !== false)
@@ -1192,105 +1225,186 @@ function toBrowseUrl(pathValue: string): string {
 function conversationActions(anchor: ContextMenuAnchor, selection: string): ConversationAction[] {
   const { target } = anchor
   const items: ConversationAction[] = []
-  if (selection) return [{ id: 'copy-selection', label: t('Copy selection'), icon: IconCodexCopy, copy: true, run: () => copyText(selection) }]
+  const append = (actions: ConversationAction[]) => {
+    if (!actions.length) return
+    if (items.length) actions[0] = { ...actions[0], dividerBefore: true }
+    items.push(...actions)
+  }
+  if (selection) items.push({ id: 'copy-selection', label: t('Copy selection'), icon: IconCodexCopy, copy: true, run: () => copyText(selection) })
 
+  const key = target.closest<HTMLElement>('[data-transcript-key]')?.dataset.transcriptKey
+  const message = displayMessages.value.find(candidate => messageStateKey(candidate) === key)
+  const latestMessage = () => displayMessages.value.find(candidate => messageStateKey(candidate) === key)
+  const entryKey = target.closest<HTMLElement>('[data-entry-key]')?.dataset.entryKey
+  const liveError = liveErrorEntry.value
+  const streamError = liveError?.key === entryKey ? liveError?.streamError : undefined
+  const entry = transcript.value.find(candidate => entryStateKey(candidate) === entryKey)
   const link = target.closest<HTMLAnchorElement>('a[href]')
   if (link) {
     const address = conversationLink(link.getAttribute('href') ?? '', window.location.href)
-    if (!address) return items
-    items.push({ id: 'open-link', label: t('Open link'), icon: IconCodexLinkExternal, run: () => window.open(address.href, '_blank', 'noopener,noreferrer') })
-    items.push({ id: 'copy-link', label: t('Copy link'), icon: IconCodexLink, copy: true, run: () => copyText(new URL(address.href, window.location.href).href) })
-    if (address.path) {
-      items.push({ id: 'copy-path', label: t('Copy file path'), icon: IconCodexCopy, copy: true, run: () => copyText(address.path) })
+    if (address) {
+      const links: ConversationAction[] = [
+        { id: 'open-link', label: t('Open link'), icon: IconCodexLinkExternal, run: () => window.open(address.href, '_blank', 'noopener,noreferrer') },
+        { id: 'copy-link', label: t('Copy link'), icon: IconCodexLink, copy: true, run: () => copyText(new URL(address.href, window.location.href).href) },
+      ]
+      if (address.path) links.push({ id: 'copy-path', label: t('Copy file path'), icon: IconCodexCopy, copy: true, run: () => copyText(address.path) })
+      if (address.editUrl && !props.readOnly) links.push({ id: 'edit-file', label: t('Edit file'), icon: IconCodexEdit, run: () => window.open(address.editUrl, '_blank', 'noopener,noreferrer') })
+      append(links)
     }
-    if (address.editUrl && !props.readOnly) {
-      items.push({
-        id: 'edit-file', label: t('Edit file'), icon: IconCodexEdit,
-        run: () => window.open(address.editUrl, '_blank', 'noopener,noreferrer'),
-      })
-    }
-    return items
   }
 
   const code = target.closest('.message-inline-code, .message-code-block')
   if (code) {
     const button = code.querySelector<HTMLButtonElement>('button[data-code-copy="true"]')
-    items.push({
+    append([{
       id: 'copy-code', label: t('Copy code'), icon: IconCodexCopy, copy: true,
       run: () => button ? copyCodeBlock(button) : copyText(code.querySelector('pre code')?.textContent ?? code.textContent ?? ''),
-    })
-    return items
+    }])
   }
 
-  const key = target.closest<HTMLElement>('[data-transcript-key]')?.dataset.transcriptKey
-  const message = displayMessages.value.find(candidate => messageStateKey(candidate) === key)
-
-  if (message?.commandExecution || message?.toolCall) {
+  if (message?.messageType === 'fileChange') {
+    const changeKey = target.closest<HTMLElement>('[data-file-change-key]')?.dataset.fileChangeKey
+    const row = fileChangeActivityRows(message, t).find(candidate => candidate.key === changeKey)
+    const change = message.fileChanges?.find(candidate => fileChangeKey(candidate) === changeKey)
+    if (change) {
+      const actions: ConversationAction[] = []
+      if (row?.change) actions.push({
+        id: 'view-file-changes', label: t('View file changes'), icon: IconCodexEdit,
+        run: () => {
+          const current = latestMessage()
+          const currentRow = current && fileChangeActivityRows(current, t).find(candidate => candidate.key === changeKey)
+          if (current && currentRow?.change) openFileChange(current, currentRow.change)
+        },
+      })
+      const path = resolveRelativePath(change.path, props.cwd)
+      actions.push({ id: 'copy-path', label: t('Copy file path'), icon: IconCodexCopy, copy: true, run: () => copyText(path) })
+      append(actions)
+    }
+  } else if (message?.turnError || streamError) {
+    const error = message?.turnError ?? streamError!
+    const diagnostics = [error.message, error.additionalDetails, ...(error.previousAttempts ?? [])].filter(Boolean).join('\n\n')
+    const errors: ConversationAction[] = [{ id: 'copy-error', label: t('Copy error details'), icon: IconCodexCopy, copy: true, run: () => copyText(diagnostics) }]
+    const action = threadErrorAction(error, Boolean(streamError), props.retryTurnId === message?.turnId)
+    const available = () => !props.readOnly && !props.turnRunning && !props.editingMessageId && props.pendingRequests.length === 0
+    if (action === 'retry' && available()) errors.push({ id: 'retry-turn', label: t('Retry'), icon: IconCodexChevronRight, run: () => { if (available() && props.retryTurnId === message?.turnId) emit('retryTurn', message?.turnId) } })
+    else if (action === 'select-model' && available()) errors.push({ id: 'select-model', label: t('Choose another model'), icon: IconCodexChevronRight, run: () => { if (available()) emit('selectModel') } })
+    const toggle = target.closest('.turn-error-row')?.querySelector<HTMLButtonElement>('.turn-error-details-toggle')
+    if (toggle) errors.push({ id: 'toggle-error', label: t(toggle.getAttribute('aria-expanded') === 'true' ? 'Collapse details' : 'Expand details'), icon: IconCodexChevronRight, run: () => { if (toggle.isConnected) toggle.click() } })
+    append(errors)
+  } else if (message?.commandExecution || message?.toolCall) {
+    const toolActions: ConversationAction[] = []
     if (message.commandExecution) {
       const command = message.commandExecution.command || message.text
-      items.push({ id: 'copy-command', label: t('Copy command'), icon: IconCodexCopy, copy: true, disabled: !command, run: () => copyText(command) })
+      toolActions.push({ id: 'copy-command', label: t('Copy command'), icon: IconCodexCopy, copy: true, disabled: !command, run: () => copyText(command) })
     } else if (message.toolCall?.kind !== 'collab') {
       const input = message.toolCall?.detail?.replace(/^Input:\s*/u, '') || message.toolCall?.query || ''
-      if (input) items.push({ id: 'copy-tool-input', label: t('Copy tool input'), icon: IconCodexCopy, copy: true, run: () => copyText(input) })
+      if (input) toolActions.push({ id: 'copy-tool-input', label: t('Copy tool input'), icon: IconCodexCopy, copy: true, run: () => copyText(input) })
     }
-    // Read a deferred result only after the user explicitly chooses Copy.
-    // The reader is shared with the expanded output so this never doubles RPC.
     if (message.commandExecution || message.toolCall?.kind !== 'collab') {
       const canReadDeferredOutput = message.outputDeferred && !isActivityInProgress(message)
         && Boolean(props.activeThreadId && message.turnId && message.id)
-      items.push({
-        id: 'copy-output', label: t('Copy output'), icon: IconCodexCopy, copy: true,
-        disabled: !canReadDeferredOutput && !inlineThreadToolOutput(message),
-        run: async () => copyText(await readThreadToolOutput(props.activeThreadId,
-          displayMessages.value.find(candidate => messageStateKey(candidate) === key) ?? message)),
+      const outputAvailable = canReadDeferredOutput || Boolean(inlineThreadToolOutput(message))
+      toolActions.push({
+        id: 'view-output', label: t('View full output'), icon: IconCodexDocumentSearch,
+        disabled: !outputAvailable && !isActivityInProgress(message),
+        run: () => {
+          const current = latestMessage()
+          if (current) toolOutputPreview.value = { key: messageStateKey(current), threadId: props.activeThreadId }
+        },
+      }, {
+        id: 'copy-output', label: t('Copy output'), icon: IconCodexCopy, copy: true, disabled: !outputAvailable,
+        run: async () => {
+          const current = latestMessage()
+          if (!current) return false
+          return copyText(await readThreadToolOutput(props.activeThreadId, current))
+        },
       })
+    } else {
+      const directAgent = target.closest<HTMLButtonElement>('.tool-call-agent-link, .tool-call-subagent-activity-row, .tool-call-agent')
+        ?? target.closest('.tool-call-collab-overview-row, .tool-call-collab-row')?.querySelector<HTMLButtonElement>('.tool-call-agent-link')
+      if (directAgent) {
+        toolActions.push({ id: 'open-agent', label: t('Open agent details'), icon: IconCodexChats, run: () => { if (directAgent.isConnected) directAgent.click() } })
+      } else {
+        const agents = conversationAgentTargets(message.toolCall)
+        const agentActions = agents.map<ConversationAction>(agent => ({
+          id: 'open-agent:' + agent.threadId, label: agents.length === 1 ? t('Open agent details') : agent.label,
+          run: () => emit('selectThread', agent.threadId),
+        }))
+        if (agentActions.length === 1) toolActions.push({ ...agentActions[0], icon: IconCodexChats })
+        else if (agentActions.length) toolActions.push({ id: 'open-agents', label: t('Open agent details'), icon: IconCodexChats, children: agentActions })
+      }
     }
+    append(toolActions)
     const toggleSelector = '.command-execution-row[aria-expanded], .tool-call-toggle[aria-expanded], .tool-call-collab-event-toggle[aria-expanded]'
     const toggle = target.closest<HTMLButtonElement>(toggleSelector)
       ?? target.closest('.tool-call-collab-event')?.querySelector<HTMLButtonElement>(toggleSelector)
       ?? target.closest('.command-execution, .tool-call')?.querySelector<HTMLButtonElement>(toggleSelector)
-    if (toggle && !toggle.disabled) {
-      items.push({
-        id: 'toggle-details', label: t(toggle.getAttribute('aria-expanded') === 'true' ? 'Collapse details' : 'Expand details'),
-        icon: IconCodexChevronRight, dividerBefore: items.length > 0,
-        run: () => { if (toggle.isConnected && !toggle.disabled) toggle.click() },
-      })
+    if (toggle && !toggle.disabled) append([{
+      id: 'toggle-details', label: t(toggle.getAttribute('aria-expanded') === 'true' ? 'Collapse details' : 'Expand details'), icon: IconCodexChevronRight,
+      run: () => { if (toggle.isConnected && !toggle.disabled) toggle.click() },
+    }])
+  } else if (message && target.closest('.message-stack')) {
+    const messageActions: ConversationAction[] = []
+    if (showCopyResponseButton(message)) {
+      messageActions.push({ id: 'copy-message', label: message.role === 'assistant' ? t('Copy response') : t('Copy message'), icon: IconCodexCopy, copy: true, run: () => copyResponse(message) })
+    } else if (conversationQuoteText(message)) {
+      messageActions.push({ id: 'copy-message', label: t('Copy message'), icon: IconCodexCopy, copy: true, run: () => copyText(message.text) })
     }
-    return items
+    const stack = target.closest('.message-body') ?? target.closest('.message-stack')?.querySelector('.message-body')
+    const selected = window.getSelection()
+    const quoteSelection = selection && selected?.rangeCount && stack?.contains(selected.anchorNode) && stack.contains(selected.focusNode) ? selection : ''
+    const quote = (!selection || quoteSelection) && conversationQuoteText(message, quoteSelection)
+    if (quote && !props.readOnly && !props.editingMessageId && !props.retryHistoryEdit) messageActions.push({
+      id: 'quote-message', label: t(selection ? 'Quote selection' : 'Quote message'), icon: IconCodexChat,
+      run: () => { if (!props.readOnly && !props.editingMessageId && !props.retryHistoryEdit) emit('quoteText', { threadId: props.activeThreadId, text: quote }) },
+    })
+    if (showEditMessageButton(message)) messageActions.push({ id: 'edit-message', label: t('Edit this message'), icon: IconCodexEdit, run: () => editMessage(message) })
+    else if (showForkResponseButton(message)) messageActions.push({ id: 'fork', label: t('Fork from here'), icon: IconCodexWorktree, run: () => forkResponse(message) })
+    append(messageActions)
+    if (showPlanCardInThread(message)) {
+      const plans: ConversationAction[] = [
+        { id: 'download-plan', label: t('Download plan'), icon: IconCodexDownload, run: () => downloadPlan(message) },
+        { id: 'toggle-plan', label: t(isPlanCollapsed(message) ? 'Expand plan' : 'Collapse plan'), icon: IconCodexChevronRight, run: () => togglePlanCollapsed(message) },
+      ]
+      if (showImplementPlanButton(message) && !props.readOnly) plans.push({ id: 'implement-plan', label: t('Implement plan'), icon: IconCodexChevronRight, disabled: props.implementDisabled, run: () => { if (!props.readOnly && !props.implementDisabled) implementPlan(message) } })
+      append(plans)
+    }
   }
 
-  if (!message || !target.closest('.message-stack')) {
-    // Group headers are useful context targets even before their items mount.
+  // Group headers and their whitespace refer to the same disclosure. Keep
+  // this usable even when collapsed items have not been mounted.
+  if (!message) {
     const activityId = target.closest<HTMLElement>('[data-activity-group]')?.dataset.activityGroup
-    const groupEntry = visibleEntries.value.find(candidate => candidate.groups.some(item => item.id === activityId))
-    const activity = groupEntry?.groups.find(item => item.id === activityId)
-    if (activity && groupEntry && activityGroupNeedsDisclosure(activity)) {
-      items.push({
-        id: 'toggle-group', label: t(disclosures.value.isActivityGroupExpanded(activity) ? 'Collapse details' : 'Expand details'),
-        icon: IconCodexChevronRight, run: () => disclosures.value.toggleActivityGroup(groupEntry, activity),
-      })
-    } else if (target.closest('[data-turn-disclosure-button]')) {
-      const entryKey = target.closest<HTMLElement>('[data-entry-key]')?.dataset.entryKey
-      const workedEntry = visibleEntries.value.find(candidate => entryStateKey(candidate) === entryKey)
-      if (workedEntry?.worked) items.push({
-        id: 'toggle-worked', label: t(disclosures.value.isWorkedEntryExpanded(workedEntry) ? 'Collapse details' : 'Expand details'),
-        icon: IconCodexChevronRight, run: () => disclosures.value.toggleWorkedEntry(workedEntry),
-      })
-    }
-    return items
-  }
-  if (showCopyResponseButton(message)) {
-    items.push({
-      id: 'copy-message', label: message.role === 'assistant' ? t('Copy response') : t('Copy message'),
-      icon: IconCodexCopy, copy: true, run: () => copyResponse(message),
+    const activity = entry?.groups.find(group => group.id === activityId)
+    const groups: ConversationAction[] = []
+    if (activity && entry && activityGroupNeedsDisclosure(activity)) groups.push({
+      id: 'toggle-group', label: t(disclosures.value.isActivityGroupExpanded(activity) ? 'Collapse details' : 'Expand details'), icon: IconCodexChevronRight,
+      run: () => disclosures.value.toggleActivityGroup(entry, activity),
     })
-  } else if (message.text && !message.isUnhandled && (message.role === 'assistant' || message.role === 'user')) {
-    items.push({ id: 'copy-message', label: t('Copy message'), icon: IconCodexCopy, copy: true, run: () => copyText(message.text) })
-  }
-  if (showEditMessageButton(message)) {
-    items.push({ id: 'edit-message', label: t('Edit this message'), icon: IconCodexEdit, run: () => editMessage(message) })
-  } else if (showForkResponseButton(message)) {
-    items.push({ id: 'fork', label: t('Fork from here'), icon: IconCodexWorktree, run: () => forkResponse(message) })
+    if (entry?.worked) groups.push({
+      id: 'toggle-worked', label: t(disclosures.value.isWorkedEntryExpanded(entry) ? 'Collapse work details' : 'Expand work details'), icon: IconCodexChevronRight,
+      run: () => disclosures.value.toggleWorkedEntry(entry),
+    })
+    if (entry) {
+      const index = transcript.value.indexOf(entry)
+      for (let i = index; i >= 0; i--) {
+        const prompt = transcript.value[i].groups[0]?.messages[0]
+        if (prompt?.role !== 'user') continue
+        const promptKey = entryStateKey(transcript.value[i])
+        groups.push({ id: 'jump-to-prompt', label: t('Go to user message'), icon: IconCodexChat, run: () => {
+          const currentIndex = transcript.value.findIndex(candidate => entryStateKey(candidate) === promptKey)
+          if (currentIndex >= 0) return jumpToEntry(currentIndex)
+        } })
+        break
+      }
+    }
+    append(groups)
+    append([{ id: 'jump-to-latest', label: t('Jump to latest'), icon: IconCodexArrowUp, run: jumpToLatest }])
+    if (!entry && props.activeThreadId && !props.parentThreadId) append([
+      { id: 'copy-conversation-link', label: t('Copy conversation link'), icon: IconCodexLink, run: () => emit('conversationAction', { threadId: props.activeThreadId, action: 'copy-link' }) },
+      { id: 'copy-conversation-markdown', label: t('Copy conversation as Markdown'), icon: IconCodexCopy, run: () => emit('conversationAction', { threadId: props.activeThreadId, action: 'copy-markdown' }) },
+      { id: 'export-conversation', label: t('Export chat'), icon: IconCodexDownload, run: () => emit('conversationAction', { threadId: props.activeThreadId, action: 'export' }) },
+    ])
   }
   return items
 }
@@ -1301,7 +1415,7 @@ function onConversationContextMenu(event: MouseEvent | KeyboardEvent): void {
   const items = conversationActions(anchor, selectedConversationText(anchor, event instanceof KeyboardEvent))
   event.preventDefault()
   event.stopPropagation()
-  conversationMenu.value = hasEnabledContextMenuActions(items) ? { anchor, items } : null
+  conversationMenu.value = hasEnabledContextMenuActions(items) ? { anchor, items, threadId: props.activeThreadId } : null
 }
 
 function setContextActionStatus(message: string): void {
@@ -1312,9 +1426,17 @@ function setContextActionStatus(message: string): void {
 
 async function selectConversationAction(id: string): Promise<void> {
   const menu = conversationMenu.value
-  if (!menu?.anchor.target.isConnected) return
-  const action = menu.items.find(item => item.id === id && !item.disabled)
-  if (!action) return
+  if (!menu?.anchor.target.isConnected || menu.threadId !== props.activeThreadId) return
+  const findAction = (items: ConversationAction[]): ConversationAction | undefined => {
+    for (const item of items) {
+      if (item.disabled) continue
+      if (item.id === id) return item
+      const child = item.children && findAction(item.children)
+      if (child) return child
+    }
+  }
+  const action = findAction(menu.items)
+  if (!action?.run) return
   const revision = ++contextActionRevision
   if (id === 'copy-output') {
     const key = menu.anchor.target.closest<HTMLElement>('[data-transcript-key]')?.dataset.transcriptKey
@@ -1903,6 +2025,7 @@ watch(() => props.activeThreadId, () => {
   contextActionStatus.value = ''
   copiedResponseAnchorId.value = ''
   conversationMenu.value = null
+  toolOutputPreview.value = null
   imagePreview.value = null
   attachmentPreview.value = null
   closeDiffViewer()

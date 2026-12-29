@@ -1,6 +1,37 @@
 import { isImeComposingKeydown } from '../../utils/keyboard'
+import type { UiMessage, UiToolCallData } from '../../types/codex'
+import { isImageGeneration } from '../../utils/turnActivity'
 import type { ContextMenuAnchor } from '../common/contextActionMenu'
 import { toEditUrlFromBrowseHref } from './threadFileLinks'
+
+/** Only public message prose can become a draft quote. Tool payloads and
+ * internal records are deliberately excluded even if called outside the UI. */
+export function conversationQuoteText(message: UiMessage, selection = ''): string {
+  if ((message.role !== 'user' && message.role !== 'assistant') || message.isUnhandled || message.automation || isImageGeneration(message)
+    || message.commandExecution || message.toolCall
+    || /^(?:reasoning(?:\.|$)|imageView$|imageGeneration|fileChange$|turnDiff$|turnError$|threadGoal\.|sleep$)/u.test(message.messageType ?? '')) return ''
+  return (selection || message.text).trim()
+}
+
+/** Keep the clicked agent separate from its siblings in a multi-agent card. */
+export function conversationAgentTargets(tool: UiToolCallData): Array<{ threadId: string; label: string }> {
+  const agents = new Map<string, string>()
+  const add = (id: string | null | undefined, label?: string | null) => {
+    const threadId = id?.trim().replace(/^\{(.+)\}$/u, '$1')
+    if (!threadId) return
+    const previous = agents.get(threadId)
+    if (!previous || previous === threadId) agents.set(threadId, label?.trim() || threadId)
+  }
+  const visit = (item: UiToolCallData) => {
+    add(item.subAgentActivity?.agentThreadId, item.subAgentActivity?.displayName || item.subAgentActivity?.agentPath)
+    for (const agent of item.subagentGroup ?? []) add(agent.threadId, agent.displayName || agent.agentPath)
+    for (const agent of item.agents ?? []) add(agent.threadId)
+    for (const threadId of [...item.receiverThreadIds ?? [], ...item.agentIds ?? []]) add(threadId)
+  }
+  visit(tool)
+  for (const event of tool.collabEvents ?? []) if (!event.hidden) visit(event.toolCall)
+  return [...agents].map(([threadId, label]) => ({ threadId, label }))
+}
 
 export async function copyText(text: string): Promise<boolean> {
   if (!text || typeof document === 'undefined') return false

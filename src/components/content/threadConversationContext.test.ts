@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { conversationLink } from './threadConversationContext'
+import type { UiMessage, UiToolCallData } from '../../types/codex'
+import { conversationAgentTargets, conversationLink, conversationQuoteText } from './threadConversationContext'
 
 const currentHref = 'http://localhost:3000/#/thread/example'
 
@@ -24,5 +25,42 @@ describe('conversation context link actions', () => {
     expect(conversationLink('', currentHref)).toBeNull()
     expect(conversationLink('#', currentHref)).toBeNull()
     expect(conversationLink('javascript:alert(1)', currentHref)).toBeNull()
+  })
+})
+
+describe('conversation draft quotation', () => {
+  const message: UiMessage = { id: 'public-answer', role: 'assistant', messageType: 'agentMessage', text: 'Visible answer\nsecond line' }
+
+  it('uses only the chosen public prose and keeps multiline text', () => {
+    expect(conversationQuoteText(message)).toBe('Visible answer\nsecond line')
+    expect(conversationQuoteText(message, 'second line')).toBe('second line')
+    expect(conversationQuoteText({ ...message, role: 'user' }, 'Visible')).toBe('Visible')
+  })
+
+  it('never turns internal or unsupported records into composer text', () => {
+    for (const messageType of ['reasoning', 'reasoning.live', 'turnError', 'fileChange', 'imageView', 'threadGoal.synthetic']) {
+      expect(conversationQuoteText({ ...message, messageType }, 'selected detail')).toBe('')
+    }
+    expect(conversationQuoteText({ ...message, role: 'system' }, 'selected detail')).toBe('')
+    expect(conversationQuoteText({ ...message, isUnhandled: true }, 'selected detail')).toBe('')
+    expect(conversationQuoteText({ ...message, toolCall: { kind: 'generic', name: 'tool', status: 'completed', detail: 'private input' } }, 'selected detail')).toBe('')
+    expect(conversationQuoteText({ ...message, generatedImage: true, messageType: 'imageGeneration' }, 'selected detail')).toBe('')
+    expect(conversationQuoteText({ ...message, automation: { automationId: 'auto', instructions: 'instructions' } })).toBe('')
+  })
+})
+
+describe('merged collaboration context targets', () => {
+  it('keeps all distinct visible agents, preferring their display labels', () => {
+    const event = (toolCall: Partial<UiToolCallData>, hidden = false) => ({ id: 'event', hidden, toolCall: { kind: 'collab', name: 'agent', status: 'completed', ...toolCall } as UiToolCallData })
+    const tool: UiToolCallData = { kind: 'collab', name: 'agents', status: 'completed', agentIds: ['{agent-a}', 'agent-b'], collabEvents: [
+      event({ subagentGroup: [{ threadId: 'agent-b', displayName: 'Builder', agentPath: '/builder', status: 'done' }] }),
+      event({ subagentGroup: [{ threadId: 'agent-c', displayName: 'Reviewer', agentPath: '/reviewer', status: 'done' }] }),
+      event({ receiverThreadIds: ['hidden-agent'] }, true),
+    ] }
+    expect(conversationAgentTargets(tool)).toEqual([
+      { threadId: 'agent-a', label: 'agent-a' },
+      { threadId: 'agent-b', label: 'Builder' },
+      { threadId: 'agent-c', label: 'Reviewer' },
+    ])
   })
 })

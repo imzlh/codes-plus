@@ -1,11 +1,35 @@
 <template>
-  <section class="thread-tree-root" :class="{ 'chats-first': showChatsFirst, 'activity-view': isActivityView }">
+  <section
+    class="thread-tree-root"
+    data-context-menu-surface="sidebar-tree"
+    tabindex="-1"
+    :class="{ 'chats-first': showChatsFirst, 'activity-view': isActivityView }"
+    @contextmenu="openSidebarBackgroundMenu"
+    @keydown="openSidebarBackgroundMenu"
+  >
     <div v-if="copyActionError" class="sidebar-context-error" role="alert">
       <span>{{ copyActionError }}</span>
       <button type="button" :aria-label="t('Close')" @click="copyActionError = ''">
         <IconCodexX aria-hidden="true" />
       </button>
     </div>
+    <form v-if="sectionEditor?.mode === 'create'" class="thread-section-editor thread-section-create-editor" :aria-label="t('Create section')" @submit.prevent="saveThreadSectionEditor">
+      <p v-if="sectionEditor.threadTitle" class="thread-section-editor-label">{{ t('Move “{title}” to a new section', { title: sectionEditor.threadTitle }) }}</p>
+      <input
+        ref="sectionCreateInputRef"
+        v-model="sectionNameDraft"
+        class="thread-section-input"
+        type="text"
+        maxlength="80"
+        :aria-label="t('Section name')"
+        :placeholder="t('Section name')"
+        :disabled="sectionActionBusy || Boolean(sectionEditor.createdSectionId)"
+        @keydown.esc.stop.prevent="cancelThreadSectionEditor"
+      />
+      <button class="thread-section-editor-action is-primary" type="submit" :disabled="sectionActionBusy || !sectionNameDraft.trim()">{{ t(sectionEditor.createdSectionId ? 'Retry move' : 'Save') }}</button>
+      <button class="thread-section-editor-action" type="button" :disabled="sectionActionBusy" @click="cancelThreadSectionEditor">{{ t('Cancel') }}</button>
+    </form>
+    <p v-if="sectionActionError" class="thread-section-error thread-section-operation-error" role="alert">{{ sectionActionError }}</p>
     <template v-if="isActivityView">
       <section
         v-for="(section, index) in activityGroups"
@@ -123,22 +147,6 @@
           <IconCodexPlus class="thread-icon" />
         </button>
       </div>
-      <form v-if="sectionEditor?.mode === 'create'" class="thread-section-editor" @submit.prevent="saveThreadSectionEditor">
-        <input
-          ref="sectionCreateInputRef"
-          v-model="sectionNameDraft"
-          class="thread-section-input"
-          type="text"
-          maxlength="80"
-          :aria-label="t('Section name')"
-          :placeholder="t('Section name')"
-          :disabled="sectionActionBusy"
-          @keydown.esc.stop.prevent="cancelThreadSectionEditor"
-        />
-        <button class="thread-section-editor-action is-primary" type="submit" :disabled="sectionActionBusy || !sectionNameDraft.trim()">{{ t('Save') }}</button>
-        <button class="thread-section-editor-action" type="button" :disabled="sectionActionBusy" @click="cancelThreadSectionEditor">{{ t('Cancel') }}</button>
-      </form>
-      <p v-if="sectionActionError" class="thread-section-error" role="alert">{{ sectionActionError }}</p>
       <div v-if="sectionLoading && !threadSectionState.sections.length" class="thread-tree-loading">{{ t('Loading...') }}</div>
       <div v-else-if="sectionLoadError" class="thread-section-load-error" role="alert">
         <span>{{ sectionLoadError }}</span>
@@ -491,6 +499,15 @@
     />
 
     <ContextActionMenu
+      v-if="sidebarBackgroundMenu"
+      :anchor="sidebarBackgroundMenu"
+      :items="sidebarBackgroundMenuItems"
+      :aria-label="t('Sidebar actions')"
+      @select="onSidebarBackgroundMenuSelect"
+      @close="sidebarBackgroundMenu = null"
+    />
+
+    <ContextActionMenu
       v-if="threadMenu && menuThread"
       :key="threadMenu.threadId"
       :anchor="threadMenu.anchor"
@@ -652,6 +669,8 @@ import {
   IconCodexCopy,
   IconCodexDownload,
   IconCodexFolder,
+  IconCodexFolders,
+  IconCodexLinkExternal,
   IconCodexPencil,
   IconCodexPlus,
   IconCodexThreeDots,
@@ -666,7 +685,7 @@ import { isImeComposingKeydown, shouldHandleEnterKeydown } from '../../utils/key
 import SidebarMenuRow from './SidebarMenuRow.vue'
 import SidebarProjectActions from './SidebarProjectActions.vue'
 import SidebarProjectMenu, { type ProjectMenuAction } from './SidebarProjectMenu.vue'
-import { sidebarMenuAnchor, threadContextLink } from './sidebarContextMenu'
+import { sidebarBackgroundMenuAnchor, sidebarMenuAnchor, threadContextLink } from './sidebarContextMenu'
 import { copyText } from '../content/threadConversationContext'
 import SidebarThreadRow from './SidebarThreadRow.vue'
 import type { usePinnedThreads } from './pinnedThreadUtils'
@@ -714,6 +733,7 @@ const emit = defineEmits<{
   'delete-project': [projectName: string]
   'load-more-thread-history': []
   'export-thread': [threadId: string]
+  'copy-thread-markdown': [threadId: string]
   'fork-thread': [threadId: string]
   'manage-thread-automations': [payload: { threadId: string; cwd: string }]
   'manage-project-automations': [payload: { projectName: string; cwd: string }]
@@ -774,6 +794,7 @@ const projectMenu = shallowRef<{ projectName: string; anchor: ContextMenuAnchor 
 const copyActionError = ref('')
 const projectActions = ref<InstanceType<typeof SidebarProjectActions> | null>(null)
 const threadMenu = shallowRef<{ threadId: string; anchor: ContextMenuAnchor; archived: boolean } | null>(null)
+const sidebarBackgroundMenu = shallowRef<ContextMenuAnchor | null>(null)
 const threadActionLabels = {
   rename: { heading: 'Rename thread', description: 'Make it short and recognizable.', confirm: 'Save' },
   archive: {
@@ -1037,6 +1058,7 @@ const threadMenuItems = computed<ContextMenuItem[]>(() => {
     icon: IconCodexCopy,
     dividerBefore: true,
     children: [
+      ...threadMenu.value?.archived ? [] : [{ id: 'copy-markdown', label: t('Copy conversation as Markdown') }],
       ...thread.parentThreadId ? [] : [{ id: 'copy-link', label: t('Copy link') }],
       { id: 'copy-cwd', label: t('Copy working directory'), disabled: !thread.cwd?.trim() },
       { id: 'copy-id', label: t('Copy ID') },
@@ -1049,20 +1071,20 @@ const threadMenuItems = computed<ContextMenuItem[]>(() => {
   }
   const pinned = isPinned(thread.id)
   const currentSectionId = sectionIdForThread(threadSectionState.value, thread.id)
-  const sectionActions: ContextMenuItem[] = !thread.parentThreadId && threadSectionState.value.sections.length
+  const sectionActions: ContextMenuItem[] = !thread.parentThreadId
     ? [{
         id: 'move-to-section',
         label: t('Move to section'),
         icon: IconCodexFolder,
-        disabled: sectionActionBusy.value,
+        disabled: sectionLoading.value || sectionActionBusy.value || sectionDeleteBusy.value,
         dividerBefore: true,
         children: [
-          {
+          ...threadSectionState.value.sections.length ? [{
             id: 'remove-from-section',
             label: t('No section'),
             checked: !currentSectionId,
             disabled: !currentSectionId,
-          },
+          }] : [],
           ...threadSectionState.value.sections.map((section, index) => ({
             id: 'move-to-section:' + section.id,
             label: section.name,
@@ -1070,10 +1092,13 @@ const threadMenuItems = computed<ContextMenuItem[]>(() => {
             disabled: currentSectionId === section.id,
             dividerBefore: index === 0,
           })),
+          { id: 'create-section-and-move', label: t('New section…'), icon: IconCodexPlus, dividerBefore: threadSectionState.value.sections.length > 0 },
         ],
       }]
     : []
   return [
+    ...thread.parentThreadId ? [] : [{ id: 'open-new-tab', label: t('Open in new tab'), icon: IconCodexLinkExternal }],
+    ...owningProjectForThread(thread.id) ? [{ id: 'new-chat-in-project', label: t('New chat in this project'), icon: IconCodexPlus }] : [],
     { id: 'rename', label: t('Rename thread'), icon: IconCodexPencil, shortcut: 'R' },
     { id: 'pin', label: t(pinned ? 'Unpin thread' : 'Pin thread'), icon: pinned ? IconPinFilled : IconPin, shortcut: 'P' },
     { id: 'automations', label: t('Manage automations'), icon: IconCodexClock, dividerBefore: true },
@@ -1127,7 +1152,7 @@ const sectionLoading = ref(false)
 const sectionLoadError = ref('')
 const sectionActionError = ref('')
 const sectionActionBusy = ref(false)
-const sectionEditor = ref<{ mode: 'create' } | { mode: 'rename'; sectionId: string } | null>(null)
+const sectionEditor = ref<{ mode: 'create'; threadId?: string; threadTitle?: string; createdSectionId?: string } | { mode: 'rename'; sectionId: string } | null>(null)
 const sectionNameDraft = ref('')
 const sectionCreateInputRef = ref<HTMLInputElement | null>(null)
 const sectionRenameInputRef = ref<HTMLInputElement | null>(null)
@@ -1141,9 +1166,80 @@ const sectionNotifiedThreadIds = new Set<string>()
 let stopSectionNotificationStream: (() => void) | null = null
 let sectionFocusListeners: AbortController | null = null
 const threadSectionMenuItems = computed<ContextMenuItem[]>(() => [
-  { id: 'rename-section', label: t('Rename section'), icon: IconCodexPencil, disabled: sectionActionBusy.value || sectionDeleteBusy.value },
+  { id: 'toggle-section', label: t(sectionMenu.value && isThreadSectionCollapsed(sectionMenu.value.sectionId) ? 'Expand section' : 'Collapse section'), icon: IconCodexFolders },
+  { id: 'create-section', label: t('Create section'), icon: IconCodexPlus, disabled: sectionLoading.value || sectionActionBusy.value || sectionDeleteBusy.value },
+  { id: 'rename-section', label: t('Rename section'), icon: IconCodexPencil, dividerBefore: true, disabled: sectionActionBusy.value || sectionDeleteBusy.value },
   { id: 'delete-section', label: t('Delete section'), icon: IconCodexTrash, danger: true, dividerBefore: true, disabled: sectionActionBusy.value || sectionDeleteBusy.value },
 ])
+
+watch(() => sectionMenu.value && threadSectionState.value.sections.some(section => section.id === sectionMenu.value?.sectionId), available => {
+  if (available === false) sectionMenu.value = null
+})
+
+const sidebarBackgroundMenuItems = computed<ContextMenuItem[]>(() => [
+  { id: 'new-chat', label: t('New chat'), icon: IconCodexPlus },
+  { id: 'add-project', label: t('Add project'), icon: IconCodexFolder },
+  { id: 'create-section', label: t('Create section'), icon: IconCodexFolders, disabled: sectionLoading.value || sectionActionBusy.value || sectionDeleteBusy.value },
+  {
+    id: 'sidebar-view', label: t('View'), dividerBefore: true,
+    children: props.isActivityView
+      ? [
+          { id: 'show-activity-priority', label: t('Priority section'), checked: showActivityPriority.value },
+          { id: 'show-activity-pinned', label: t('Pinned section'), checked: showActivityPinned.value },
+        ]
+      : [
+          ...viewOptions.map(mode => ({ id: 'view:' + mode.value, label: t(mode.label), checked: threadViewMode.value === mode.value })),
+          ...isChronologicalView.value ? [] : [
+            { id: 'show-project-chats', label: t('Show project chats'), checked: showProjectsInRecents.value, dividerBefore: true },
+            { id: 'chats-first', label: t('Chats first'), checked: showChatsFirst.value },
+          ],
+        ],
+  },
+  {
+    id: 'sidebar-sort', label: t('Sort by'),
+    children: sortOptions.map(mode => ({ id: 'sort:' + mode.value, label: t(mode.label), checked: chatSortMode.value === mode.value })),
+  },
+  ...props.isActivityView || isChronologicalView.value || !filteredGroups.value.length ? [] : [
+    { id: 'expand-all-projects', label: t('Expand all projects'), icon: IconCodexFolders, dividerBefore: true, disabled: filteredGroups.value.every(group => !isCollapsed(group.projectName)) },
+    { id: 'collapse-all-projects', label: t('Collapse all projects'), icon: IconCodexFolders, disabled: filteredGroups.value.every(group => isCollapsed(group.projectName)) },
+  ],
+  { id: 'archived', label: t('Archived'), icon: IconCodexArchive, dividerBefore: true },
+])
+
+function openSidebarBackgroundMenu(event: MouseEvent | KeyboardEvent): void {
+  const anchor = sidebarBackgroundMenuAnchor(event)
+  if (!anchor) return
+  closeThreadMenu()
+  closeProjectMenu()
+  sectionMenu.value = null
+  isOrganizeMenuOpen.value = false
+  copyActionError.value = ''
+  sidebarBackgroundMenu.value = anchor
+}
+
+function onSidebarBackgroundMenuSelect(action: string): void {
+  if (!sidebarBackgroundMenu.value) return
+  sidebarBackgroundMenu.value = null
+  switch (action) {
+    case 'new-chat': emit('start-new-chat'); return
+    case 'add-project': emit('add-project'); return
+    case 'create-section': void startCreateThreadSection(); return
+    case 'view:project': setThreadViewMode('project'); return
+    case 'view:chronological': setThreadViewMode('chronological'); return
+    case 'sort:updated': setChatSortMode('updated'); return
+    case 'sort:created': setChatSortMode('created'); return
+    case 'show-project-chats': showProjectsInRecents.value = !showProjectsInRecents.value; return
+    case 'chats-first': toggleShowChatsFirst(); return
+    case 'show-activity-priority': showActivityPriority.value = !showActivityPriority.value; return
+    case 'show-activity-pinned': showActivityPinned.value = !showActivityPinned.value; return
+    case 'expand-all-projects':
+      isProjectsSectionExpanded.value = true
+      for (const group of filteredGroups.value) setProjectCollapsed(group.projectName, false)
+      return
+    case 'collapse-all-projects': collapseAllProjects(); return
+    case 'archived': openArchivedThreadsDialog(); return
+  }
+}
 
 function setSectionRenameInputRef(element: Element | ComponentPublicInstance | null): void {
   sectionRenameInputRef.value = element instanceof HTMLInputElement ? element : null
@@ -1225,19 +1321,29 @@ function toggleThreadSection(sectionId: string): void {
   }
 }
 
-async function startCreateThreadSection(): Promise<void> {
-  if (sectionLoading.value || sectionActionBusy.value) return
+async function startCreateThreadSectionForThread(thread?: UiThread): Promise<void> {
+  if (sectionLoading.value || sectionActionBusy.value || sectionDeleteBusy.value || (thread && thread.parentThreadId)) return
+  closeThreadMenu()
+  closeProjectMenu()
+  sectionMenu.value = null
+  sidebarBackgroundMenu.value = null
   sectionActionError.value = ''
   sectionNameDraft.value = ''
-  sectionEditor.value = { mode: 'create' }
+  sectionEditor.value = { mode: 'create', ...(thread ? { threadId: thread.id, threadTitle: thread.title } : {}) }
   await nextTick()
-  sectionCreateInputRef.value?.focus()
+  sectionCreateInputRef.value?.focus({ preventScroll: true })
+  sectionCreateInputRef.value?.scrollIntoView({ block: 'nearest' })
+}
+
+function startCreateThreadSection(): Promise<void> {
+  return startCreateThreadSectionForThread()
 }
 
 async function startRenameThreadSection(sectionId: string): Promise<void> {
   const section = threadSectionState.value.sections.find(item => item.id === sectionId)
   if (!section || sectionActionBusy.value) return
   sectionActionError.value = ''
+  sidebarBackgroundMenu.value = null
   sectionNameDraft.value = section.name
   sectionEditor.value = { mode: 'rename', sectionId }
   collapsedThreadSections.value = { ...collapsedThreadSections.value, [sectionId]: false }
@@ -1261,10 +1367,30 @@ async function saveThreadSectionEditor(): Promise<void> {
   sectionActionError.value = ''
   try {
     if (editor.mode === 'create') {
-      const created = await createThreadSection(name)
-      threadSectionState.value = replaceThreadSections(threadSectionState.value, [...threadSectionState.value.sections, created])
-      collapsedThreadSections.value = { ...collapsedThreadSections.value, [created.id]: false }
+      if (editor.threadId) {
+        const target = threadById.value.get(editor.threadId)
+        if (!target || target.parentThreadId) throw new Error(t('This conversation is no longer available.'))
+      }
+      let sectionId = editor.createdSectionId
+      if (!sectionId) {
+        const created = await createThreadSection(name)
+        sectionId = created.id
+        editor.createdSectionId = sectionId
+        threadSectionState.value = replaceThreadSections(threadSectionState.value, [...threadSectionState.value.sections, created])
+      } else if (!threadSectionState.value.sections.some(section => section.id === sectionId)) {
+        throw new Error(t('This section is no longer available.'))
+      }
+      collapsedThreadSections.value = { ...collapsedThreadSections.value, [sectionId]: false }
       sectionLoadError.value = ''
+      if (editor.threadId) {
+        const target = threadById.value.get(editor.threadId)
+        if (!target || target.parentThreadId) throw new Error(t('The section was created, but this conversation is no longer available.'))
+        // Keep ownership in this transaction. changeThreadSection has its
+        // own busy guard and would skip the move while this save is pending.
+        await moveThreadToSection(editor.threadId, sectionId)
+        sectionNotifiedThreadIds.add(editor.threadId)
+        threadSectionState.value = applyThreadSectionChanged(threadSectionState.value, { threadId: editor.threadId, sectionId })
+      }
     } else {
       const current = threadSectionState.value.sections.find(section => section.id === editor.sectionId)
       if (!current) throw new Error(t('This section is no longer available.'))
@@ -1275,7 +1401,10 @@ async function saveThreadSectionEditor(): Promise<void> {
     sectionEditor.value = null
     sectionNameDraft.value = ''
   } catch (error) {
-    sectionActionError.value = error instanceof Error && error.message ? error.message : t('Failed to save section')
+    const detail = error instanceof Error && error.message ? error.message : t('Failed to save section')
+    sectionActionError.value = editor.mode === 'create' && editor.createdSectionId && editor.threadId
+      ? t('Section created. Could not move the conversation: {error}', { error: detail })
+      : detail
   } finally {
     sectionActionBusy.value = false
   }
@@ -1286,6 +1415,7 @@ function openThreadSectionMenu(event: MouseEvent | KeyboardEvent, sectionId: str
   if (!anchor) return
   closeThreadMenu()
   closeProjectMenu()
+  sidebarBackgroundMenu.value = null
   isOrganizeMenuOpen.value = false
   if (sectionMenu.value?.sectionId === sectionId && event.type === 'click') {
     sectionMenu.value = null
@@ -1299,6 +1429,9 @@ function onThreadSectionMenuSelect(action: string): void {
   const section = threadSectionState.value.sections.find(item => item.id === sectionId)
   sectionMenu.value = null
   if (!section) return
+  if (action === 'toggle-section') return toggleThreadSection(section.id)
+  if (action === 'create-section') return void startCreateThreadSection()
+  if (sectionActionBusy.value || sectionDeleteBusy.value) return
   if (action === 'rename-section') void startRenameThreadSection(section.id)
   if (action === 'delete-section') {
     sectionDeleteError.value = ''
@@ -1465,9 +1598,17 @@ function getNewThreadButtonAriaLabel(projectName: string): string {
 
 function onStartNewThread(projectName: string): void {
   closeProjectMenu()
+  closeThreadMenu()
+  sidebarBackgroundMenu.value = null
   collapsedProjects.value[projectName] = false
   if (isSearchActive.value) collapsedSearchProjects.value[projectName] = false
   emit('start-new-thread', projectName)
+}
+
+function owningProjectForThread(threadId: string): string | undefined {
+  const thread = threadById.value.get(threadId)
+  if (!thread || thread.parentThreadId) return
+  return configuredGroups.value.find(group => group.threads.some(item => item.id === threadId))?.projectName
 }
 
 async function copyTextToClipboard(text: string): Promise<void> {
@@ -1493,6 +1634,7 @@ function closeThreadMenu(): void {
 function onThreadRowContextMenu(anchor: ContextMenuAnchor | null, threadId: string): void {
   if (!anchor) return closeThreadMenu()
   closeProjectMenu()
+  sidebarBackgroundMenu.value = null
   sectionMenu.value = null
   isOrganizeMenuOpen.value = false
   copyActionError.value = ''
@@ -1503,6 +1645,7 @@ function openArchivedThreadMenu(event: MouseEvent | KeyboardEvent, thread: UiThr
   const anchor = sidebarMenuAnchor(event)
   if (!anchor) return
   closeProjectMenu()
+  sidebarBackgroundMenu.value = null
   sectionMenu.value = null
   copyActionError.value = ''
   isOrganizeMenuOpen.value = false
@@ -1515,6 +1658,7 @@ function onThreadMenuSelect(action: string): void {
   if (action === 'copy-id') return void copyTextToClipboard(thread.id)
   if (action === 'copy-link' && !thread.parentThreadId) return void copyTextToClipboard(threadContextLink(thread.id, window.location.href))
   if (action === 'copy-cwd') return void copyTextToClipboard(thread.cwd)
+  if (action === 'copy-markdown') return emit('copy-thread-markdown', thread.id)
   if (threadMenu.value?.archived) {
     const dialog = threadDialog.value
     if (action === 'restore' && dialog?.action === 'archived') {
@@ -1529,15 +1673,29 @@ function onThreadMenuSelect(action: string): void {
     }
     return
   }
+  if (action === 'create-section-and-move') {
+    if (!thread.parentThreadId) void startCreateThreadSectionForThread(thread)
+    return
+  }
   if (action.startsWith('move-to-section:')) {
     const sectionId = action.slice('move-to-section:'.length)
-    if (!thread.parentThreadId && threadSectionState.value.sections.some(section => section.id === sectionId)) {
+    if (!thread.parentThreadId && !sectionActionBusy.value && !sectionLoading.value && !sectionDeleteBusy.value
+      && sectionIdForThread(threadSectionState.value, thread.id) !== sectionId
+      && threadSectionState.value.sections.some(section => section.id === sectionId)) {
       closeThreadMenu()
       void changeThreadSection(thread.id, sectionId)
     }
     return
   }
   switch (action) {
+    case 'open-new-tab':
+      if (!thread.parentThreadId) window.open(threadContextLink(thread.id, window.location.href), '_blank', 'noopener,noreferrer')
+      break
+    case 'new-chat-in-project': {
+      const project = owningProjectForThread(thread.id)
+      if (project) onStartNewThread(project)
+      break
+    }
     case 'rename':
     case 'archive':
     case 'delete':
@@ -1568,6 +1726,7 @@ function showThreadDialog(dialog: ThreadDialog): void {
     ?? (active instanceof HTMLElement ? active : null)
   closeProjectMenu()
   closeThreadMenu()
+  sidebarBackgroundMenu.value = null
   isOrganizeMenuOpen.value = false
   threadDialog.value = dialog
   void nextTick(() => {
@@ -1661,6 +1820,7 @@ function toggleOrganizeMenu(): void {
     closeProjectMenu()
     closeThreadMenu()
     sectionMenu.value = null
+    sidebarBackgroundMenu.value = null
   }
   isOrganizeMenuOpen.value = nextValue
   if (nextValue) void nextTick(() => organizePanelRef.value?.querySelector('button')?.focus({ preventScroll: true }))
@@ -1767,6 +1927,7 @@ function openProjectContextMenu(event: MouseEvent | KeyboardEvent, projectName: 
     return
   }
   closeThreadMenu()
+  sidebarBackgroundMenu.value = null
   sectionMenu.value = null
   isOrganizeMenuOpen.value = false
   copyActionError.value = ''
@@ -2211,6 +2372,15 @@ onBeforeUnmount(() => {
 .thread-tree-root {
   @apply flex flex-col gap-[15px];
 }
+
+.thread-tree-root:focus { outline: none; }
+.thread-section-create-editor,
+.thread-section-operation-error { order: -1; }
+.thread-section-editor-label {
+  @apply m-0 w-full min-w-0 truncate text-xs;
+  color: var(--codex-muted-text);
+}
+.thread-section-create-editor { flex-wrap: wrap; }
 
 .thread-tree-root.activity-view {
   @apply gap-4;

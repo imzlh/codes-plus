@@ -90,6 +90,8 @@ try {
   const copiedText = () => page.evaluate(() => window.__contextCopiedTexts.at(-1))
   const rightClick = async locator => {
     await locator.scrollIntoViewIfNeeded()
+    await page.locator('.conversation-root').evaluateAll(elements => Promise.all(elements.flatMap(element =>
+      element.getAnimations({ subtree: true }).map(animation => animation.finished.catch(() => undefined)))))
     await locator.click({ button: 'right' })
     await menu.waitFor()
   }
@@ -256,8 +258,29 @@ try {
 
   const code = firstResponse.locator('.message-code-block code')
   await rightClick(code)
+  const conversationCodeActions = await menuActions()
+  assert.ok(['copy-code', 'copy-message', 'quote-message', 'fork'].every(action => conversationCodeActions.includes(action)), 'code retains its owning response actions')
   await selectAction('copy-code')
   assert.equal(await copiedText(), 'const spacing = 8\nconsole.log(spacing)', 'copy code omits language and copy button labels')
+
+  await code.evaluate(element => {
+    const range = document.createRange()
+    range.selectNodeContents(element)
+    const selection = window.getSelection()
+    selection?.removeAllRanges()
+    selection?.addRange(range)
+    element.closest('pre')?.setAttribute('tabindex', '0')
+    element.closest('pre')?.focus()
+  })
+  await page.keyboard.press('Shift+F10')
+  await menu.waitFor()
+  const selectedCodeActions = await menuActions()
+  assert.ok(['copy-selection', 'copy-code', 'copy-message', 'quote-message', 'fork'].every(action => selectedCodeActions.includes(action)), 'selected code retains copy, quote and parent response actions')
+  await selectAction('quote-message')
+  assert.deepEqual(await page.evaluate(() => window.__contextControls.events.at(-1)), {
+    action: 'quote', payload: { threadId: 'context-fixture-thread', text: 'const spacing = 8\nconsole.log(spacing)' },
+  }, 'code quoting emits exactly the selected public text and current recipient')
+  await page.evaluate(() => window.getSelection()?.removeAllRanges())
 
   const externalLink = firstResponse.getByRole('link', { name: 'external reference' })
   await externalLink.evaluate(element => {
@@ -270,7 +293,8 @@ try {
   })
   await page.keyboard.press('Shift+F10')
   await menu.waitFor()
-  assert.deepEqual(await menuActions(), ['copy-selection'], 'selected link text takes priority over link and message actions')
+  const selectedLinkActions = await menuActions()
+  assert.ok(['copy-selection', 'open-link', 'copy-link', 'copy-message', 'quote-message', 'fork'].every(action => selectedLinkActions.includes(action)), 'selected link text keeps link and parent message actions')
   await selectAction('copy-selection')
   assert.equal(await copiedText(), 'external reference')
   await page.evaluate(() => window.getSelection()?.removeAllRanges())
@@ -297,18 +321,34 @@ try {
 
   const activityGroup = page.locator('.activity-group-toggle').first()
   await rightClick(activityGroup)
-  assert.deepEqual(await menuActions(), ['toggle-group'], 'folded tool group offers a direct disclosure action')
+  assert.ok((await menuActions()).includes('toggle-group'), 'folded tool group offers its direct disclosure action')
+  assert.ok((await menuActions()).includes('jump-to-prompt'), 'folded tool group can locate its owning user message')
   await selectAction('toggle-group')
   const commandRow = page.locator('.command-execution-row').first()
   await commandRow.waitFor()
   await rightClick(commandRow)
-  assert.deepEqual(await menuActions(), ['copy-command', 'copy-output', 'toggle-details'], 'command row exposes command, output, and disclosure separately')
+  assert.deepEqual(await menuActions(), ['copy-command', 'view-output', 'copy-output', 'toggle-details'], 'command row exposes command, full output preview, copy and disclosure')
   await screenshot('command-menu.png')
   await selectAction('copy-command')
   assert.equal(await copiedText(), 'bun test ui')
   await rightClick(commandRow)
   await selectAction('copy-output')
   await page.waitForFunction(() => window.__contextCopiedTexts.at(-1) === 'First tool output\n2 tests passed\n')
+  await rightClick(commandRow)
+  await selectAction('view-output')
+  const outputDialog = page.getByRole('dialog', { name: 'Command output', exact: true })
+  await outputDialog.waitFor()
+  assert.equal(await outputDialog.locator('.thread-tool-output-text').textContent(), 'First tool output\n2 tests passed\n', 'full output action opens the real tool reader with the clicked command output')
+  const outputBounds = await outputDialog.boundingBox()
+  assert.ok(outputBounds && outputBounds.x > 0 && outputBounds.y > 0 && outputBounds.x + outputBounds.width < 1280 && outputBounds.y + outputBounds.height < 900, 'tool detail floats with space on all four sides')
+  await screenshot('command-output-preview.png')
+  const copiesBeforePreviewButton = await page.evaluate(() => window.__contextCopiedTexts.length)
+  await outputDialog.getByRole('button', { name: 'Copy output', exact: true }).click()
+  await page.waitForFunction(count => window.__contextCopiedTexts.length === count + 1, copiesBeforePreviewButton)
+  assert.equal(await copiedText(), 'First tool output\n2 tests passed\n', 'preview Copy output performs exactly one new copy')
+  await outputDialog.getByRole('button', { name: 'Close', exact: true }).click()
+  await outputDialog.waitFor({ state: 'hidden' })
+  assert.equal(await commandRow.getAttribute('aria-expanded'), 'false', 'floating output preview does not alter inline disclosure state')
   await rightClick(commandRow)
   await selectAction('toggle-details')
   assert.equal(await commandRow.getAttribute('aria-expanded'), 'true', 'command disclosure action expands the actual output')
@@ -329,6 +369,120 @@ try {
   await selectAction('copy-output')
   await page.waitForFunction(() => window.__contextCopiedTexts.at(-1) === '{"spacing":8,"radius":10}')
   await page.getByRole('status').getByText('Copied', { exact: true }).waitFor()
+
+  // A real hit-tested gap belongs to the conversation, not the generic page.
+  await page.evaluate(() => window.getSelection()?.removeAllRanges())
+  const conversationBlank = await page.locator('.conversation-list').evaluate(list => {
+    const bounds = list.getBoundingClientRect()
+    for (let y = bounds.top + 4; y < bounds.bottom - 4; y += 8) {
+      for (const x of [bounds.left + 3, bounds.right - 3, bounds.left + bounds.width / 2]) {
+        if (document.elementFromPoint(x, y) === list) return { x, y }
+      }
+    }
+    return null
+  })
+  assert.ok(conversationBlank, 'conversation fixture has a genuine list background hit target')
+  await page.mouse.click(conversationBlank.x, conversationBlank.y, { button: 'right' })
+  await menu.waitFor()
+  const conversationBlankActions = await menuActions()
+  assert.ok(['jump-to-latest', 'copy-conversation-link', 'copy-conversation-markdown', 'export-conversation']
+    .every(action => conversationBlankActions.includes(action)), 'conversation whitespace exposes useful scoped actions')
+  await selectAction('copy-conversation-markdown')
+  assert.deepEqual(await page.evaluate(() => window.__contextControls.events.at(-1)), {
+    action: 'conversation', payload: { threadId: 'context-fixture-thread', action: 'copy-markdown' },
+  }, 'conversation background emits a captured recipient action')
+
+  // Mount the actual floating diff component. Paths, selection and folding
+  // must refer to the clicked file even when neighboring files are present.
+  await page.locator('#open-diff-fixture').click()
+  const diffDialog = page.getByRole('dialog', { name: 'Changes', exact: true })
+  await diffDialog.waitFor()
+  const diffFile = name => diffDialog.locator('.diff-file').filter({ has: page.locator('.diff-viewer-file-button', { hasText: name }) })
+  const themeFile = diffFile('theme.css')
+  const themeHeader = themeFile.locator('.diff-viewer-file-button')
+  const renamedFile = diffFile('menu.ts')
+  const deletedFile = diffFile('deleted.ts')
+  await rightClick(themeHeader)
+  const diffFileActions = await menuActions()
+  assert.ok(['request-changes', 'open-file', 'edit-file', 'copy-absolute-path', 'copy-relative-path', 'copy-diff', 'toggle-file']
+    .every(action => diffFileActions.includes(action)), 'file menu provides work actions')
+  assert.equal(await menu.locator('[data-action="word-wrap"]').getAttribute('aria-checked'), 'false')
+  await selectAction('copy-absolute-path')
+  await page.waitForFunction(() => window.__contextCopiedTexts.at(-1) === '/work/src/theme.css')
+  await rightClick(themeHeader)
+  await selectAction('copy-relative-path')
+  await page.waitForFunction(() => window.__contextCopiedTexts.at(-1) === 'src/theme.css')
+  await rightClick(themeHeader)
+  await selectAction('copy-diff')
+  await page.waitForFunction(() => window.__contextCopiedTexts.at(-1) === '@@ -1 +1 @@\n-const theme = "old"\n+const theme = "new"')
+  await rightClick(renamedFile.locator('.diff-viewer-file-button'))
+  await selectAction('copy-absolute-path')
+  await page.waitForFunction(() => window.__contextCopiedTexts.at(-1) === '/work/src/menu.ts')
+  await rightClick(deletedFile.locator('.diff-viewer-file-button'))
+  const deletedFileActions = await menuActions()
+  assert.equal(deletedFileActions.includes('open-file'), false, 'deleted source is not offered as an existing file')
+  assert.equal(deletedFileActions.includes('edit-file'), false)
+  await page.keyboard.press('Escape')
+  await rightClick(themeHeader)
+  await selectAction('word-wrap')
+  assert.equal(await diffDialog.getByRole('button', { name: 'Word wrap', exact: true }).getAttribute('aria-pressed'), 'true', 'context wrap action updates the actual viewer control')
+  await rightClick(themeHeader)
+  assert.equal(await menu.locator('[data-action="word-wrap"]').getAttribute('aria-checked'), 'true')
+  await selectAction('toggle-file')
+  assert.equal(await themeHeader.getAttribute('aria-expanded'), 'false', 'context fold closes only the clicked file')
+  assert.equal(await renamedFile.locator('.diff-viewer-file-button').getAttribute('aria-expanded'), 'true', 'neighboring file remains expanded')
+  await rightClick(themeHeader)
+  await selectAction('toggle-file')
+  const addedLine = themeFile.locator('.diff-viewer-line[data-kind="add"] .diff-viewer-line-code')
+  await addedLine.waitFor()
+  await themeFile.evaluate(section => {
+    const first = section.querySelector('.diff-viewer-line[data-kind="remove"] .diff-viewer-line-code')
+    const last = section.querySelector('.diff-viewer-line[data-kind="add"] .diff-viewer-line-code')
+    if (!first || !last) throw new Error('diff selection rows missing')
+    const range = document.createRange()
+    range.setStart(first.firstChild, 0)
+    range.setEnd(last.firstChild, last.textContent.length)
+    const selection = window.getSelection()
+    selection?.removeAllRanges()
+    selection?.addRange(range)
+    section.querySelector('.diff-viewer-lines')?.focus()
+  })
+  await page.keyboard.press('Shift+F10')
+  await menu.waitFor()
+  await selectAction('copy-selection')
+  await page.waitForFunction(() => window.__contextCopiedTexts.at(-1) === 'const theme = "old"\nconst theme = "new"')
+  await addedLine.evaluate(element => {
+    const range = document.createRange()
+    range.selectNodeContents(element)
+    const selection = window.getSelection()
+    selection?.removeAllRanges()
+    selection?.addRange(range)
+    element.closest('.diff-viewer-lines')?.focus()
+  })
+  await page.keyboard.press('Shift+F10')
+  await menu.waitFor()
+  assert.ok((await menuActions()).includes('request-changes'), 'selected diff lines retain their file work actions')
+  assert.ok((await menuActions()).includes('copy-selection'), 'selected diff lines can be copied without gutters')
+  await screenshot('diff-selected-lines-menu.png')
+  await selectAction('copy-selection')
+  await page.waitForFunction(() => window.__contextCopiedTexts.at(-1) === 'const theme = "new"')
+  await addedLine.locator('xpath=ancestor::*[contains(@class,"diff-viewer-lines")][1]').focus()
+  await page.keyboard.press('Shift+F10')
+  await menu.waitFor()
+  await selectAction('request-changes')
+  assert.deepEqual(await page.evaluate(() => window.__contextControls.events.at(-1)), {
+    action: 'request-changes', payload: 'Please update src/theme.css.\n\nconst theme = "new"',
+  }, 'request changes uses exact selected public lines and clicked file path')
+  await page.evaluate(() => { window.getSelection()?.removeAllRanges(); window.__contextControls.readOnly = true })
+  await rightClick(themeHeader)
+  const readOnlyDiffActions = await menuActions()
+  assert.equal(readOnlyDiffActions.includes('request-changes'), false, 'read-only details cannot send a request to a locked composer')
+  assert.equal(readOnlyDiffActions.includes('edit-file'), false)
+  assert.ok(readOnlyDiffActions.includes('copy-diff'), 'read-only details retain inspection and copying')
+  await page.keyboard.press('Escape')
+  await diffDialog.getByRole('button', { name: 'Close diff viewer', exact: true }).click()
+  await diffDialog.waitFor({ state: 'hidden' })
+  await page.evaluate(() => { window.__contextControls.readOnly = false })
 
   await page.locator('#editable').focus()
   await page.keyboard.press('Shift+F10')
@@ -521,7 +675,14 @@ try {
       clipboardCommands: await page.evaluate(() => window.__contextClipboardCommands),
     },
     conversation: conversationActions,
-    tools: ['toggle-group', 'copy-command', 'copy-output', 'toggle-details', 'copy-tool-input'],
+    conversationCodeActions,
+    selectedCodeActions,
+    selectedLinkActions,
+    conversationBlankActions,
+    quoteRecipientAndSelectedText: 'passed',
+    tools: ['toggle-group', 'copy-command', 'view-output', 'copy-output', 'toggle-details', 'copy-tool-input'],
+    toolOutputPreview: { actualReader: true, floatingBounds: true, inlineDisclosureUnchanged: true },
+    diff: { exactPathsIncludingRename: true, deletedOpenersAbsent: true, checkedWrapUpdatesViewer: true, fileFoldIsolation: true, selectedLinesOmitGutters: true, exactRequestChanges: true, readOnlyActions: true },
     submenu: { checkedCurrent: true, hoverTravel: 'passed', keyboardOwnership: 'passed', edgeFlip: 'passed', singleLeafSelect: true, liveStateReplacement: 'passed', invalidParentClosure: 'passed' },
     earlierTurnTargetsAndReadOnly: 'passed',
     viewportCoverage: [1280, 390],
