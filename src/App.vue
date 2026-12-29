@@ -681,7 +681,7 @@ import {
   IconCodexX,
 } from './components/icons/codex'
 import ContextActionMenu from './components/common/ContextActionMenu.vue'
-import type { ContextMenuItem } from './components/common/contextActionMenu'
+import { hasEnabledContextMenuActions, type ContextMenuItem } from './components/common/contextActionMenu'
 import {
   createGlobalContextMenuDetails,
   dispatchGlobalContextMenu,
@@ -1992,9 +1992,6 @@ function buildGlobalContextMenuItems(details: GlobalContextMenuDetails, pasteAll
     if (!editable.disabled) {
       items.push({ id: 'select-all', label: t('Select all'), dividerBefore: items.length > 0, shortcut: '⌘A' })
     }
-    if (items.length === 0) {
-      items.push({ id: 'no-actions', label: t('No actions available'), disabled: true })
-    }
     return items
   }
 
@@ -2011,9 +2008,6 @@ function buildGlobalContextMenuItems(details: GlobalContextMenuDetails, pasteAll
   if (details.image) {
     if (details.image.canCopy) items.push({ id: 'copy-image', label: t('Copy image'), icon: IconCodexCopy, dividerBefore: items.length > 0 })
     if (details.image.canDownload) items.push({ id: 'download-image', label: t('Download image'), icon: IconCodexDownload })
-  }
-  if (items.length === 0) {
-    items.push({ id: 'no-actions', label: t('No actions available'), disabled: true })
   }
   return items
 }
@@ -2032,7 +2026,7 @@ function openGlobalContextMenu(event: MouseEvent | KeyboardEvent): void {
     image: null,
   } satisfies GlobalContextMenuDetails
   const items = buildGlobalContextMenuItems(details, false)
-  globalContextMenu.value = items.length > 0 ? { details, items } : null
+  globalContextMenu.value = hasEnabledContextMenuActions(items) ? { details, items } : null
   if (!details.editable || !canUseClipboardRead()) return
   const initialDetails = details
   void clipboardReadAllowed().then(allowed => {

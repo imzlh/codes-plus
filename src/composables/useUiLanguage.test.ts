@@ -35,6 +35,16 @@ describe('Goal auto retry settings copy', () => {
     expect(t('Current account')).toBe('当前账户')
   })
 
+  it('localizes workspace network controls in execution settings', () => {
+    expect(t('Workspace network access')).toBe('Workspace network access')
+    setUiLanguage('zh-CN')
+    expect(t('Workspace network access')).toBe('工作区网络访问')
+    expect(t('Block network access')).toBe('阻止网络访问')
+    expect(t('Allow network access')).toBe('允许网络访问')
+    expect(t('Controls outbound network access when the workspace-write sandbox is active.'))
+      .toBe('控制工作区可写沙箱启用时的外部网络访问。')
+  })
+
   it('localizes the official stopped-turn status and elapsed duration', () => {
     setUiLanguage('zh-CN')
     expect(t('You stopped')).toBe('你已停止')

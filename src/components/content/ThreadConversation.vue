@@ -472,7 +472,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import ContextActionMenu from '../common/ContextActionMenu.vue'
-import type { ContextMenuAnchor, ContextMenuItem } from '../common/contextActionMenu'
+import { hasEnabledContextMenuActions, type ContextMenuAnchor, type ContextMenuItem } from '../common/contextActionMenu'
 import type { UiFileAttachment, UiFileChange, UiLiveOverlay, UiMessage, UiMessageImage, UiPlanStep, UiServerRequest } from '../../types/codex'
 import { withGoalMessage, type ThreadGoalDisplay } from '../../api/threadGoal'
 import type { ThreadImageOwner } from './useThreadImageSource'
@@ -1237,10 +1237,9 @@ function onConversationContextMenu(event: MouseEvent | KeyboardEvent): void {
   const anchor = conversationMenuAnchor(event)
   if (!anchor) return
   const items = conversationActions(anchor, selectedConversationText(anchor, event instanceof KeyboardEvent))
-  if (!items.length) items.push({ id: 'no-actions', label: t('No actions available'), disabled: true, run: () => {} })
   event.preventDefault()
   event.stopPropagation()
-  conversationMenu.value = { anchor, items }
+  conversationMenu.value = hasEnabledContextMenuActions(items) ? { anchor, items } : null
 }
 
 function selectConversationAction(id: string): void {

@@ -41,6 +41,24 @@
           </option>
         </select>
       </label>
+
+      <label class="execution-settings-field" :for="networkAccessId">
+        <span>
+          <strong>{{ t('Workspace network access') }}</strong>
+          <small>{{ t('Controls outbound network access when the workspace-write sandbox is active.') }}</small>
+          <small v-if="networkAccessSourceMessage" class="execution-settings-source" :data-locked="networkAccessLocked">{{ networkAccessSourceMessage }}</small>
+        </span>
+        <select
+          :id="networkAccessId"
+          :value="networkAccessChoiceValue"
+          :disabled="isLoading || isSaving || !hasLoaded || networkAccessLocked"
+          @change="onNetworkAccessChange"
+        >
+          <option value="default">{{ t('Use Codex default') }}</option>
+          <option value="block">{{ t('Block network access') }}</option>
+          <option value="allow">{{ t('Allow network access') }}</option>
+        </select>
+      </label>
     </div>
 
     <p v-if="hasChanges" class="execution-settings-dirty" role="status">{{ t('Unsaved changes') }}</p>
@@ -65,6 +83,14 @@ import type { ConfigRequirementsReadResponse } from '../../../documentation/app-
 import type { ConfigValueWriteParams } from '../../../documentation/app-server-schemas/typescript/v2/ConfigValueWriteParams'
 import type { ConfigWriteResponse } from '../../../documentation/app-server-schemas/typescript/v2/ConfigWriteResponse'
 import type { SandboxMode } from '../../../documentation/app-server-schemas/typescript/v2/SandboxMode'
+import {
+  readWorkspaceNetworkAccess,
+  workspaceNetworkAccessChoice,
+  workspaceNetworkAccessOrigin,
+  workspaceNetworkAccessValue,
+  workspaceNetworkAccessWrite,
+  type WorkspaceNetworkAccessChoice,
+} from './executionSettingsModel'
 import { CodexApiError } from '../../api/codexErrors'
 import { rpcCall } from '../../api/codexRpcClient'
 import { useUiLanguage } from '../../composables/useUiLanguage'
@@ -75,16 +101,21 @@ const props = withDefaults(defineProps<{ cwd?: string }>(), { cwd: '' })
 const { t } = useUiLanguage()
 const approvalId = useId()
 const sandboxId = useId()
+const networkAccessId = useId()
 const approval = ref<AskForApproval | null>(null)
 const sandbox = ref<SandboxMode | null>(null)
+const networkAccess = ref<boolean | null>(null)
 const pendingFullAccess = ref(false)
 const savedApproval = ref<AskForApproval | null>(null)
 const savedSandbox = ref<SandboxMode | null>(null)
+const savedNetworkAccess = ref<boolean | null>(null)
 const requirements = ref<ConfigRequirementsReadResponse['requirements']>(null)
 const approvalOrigin = ref<ConfigLayerMetadata | null>(null)
 const sandboxOrigin = ref<ConfigLayerMetadata | null>(null)
+const networkAccessOrigin = ref<ConfigLayerMetadata | null>(null)
 const approvalOverrideMessage = ref('')
 const sandboxOverrideMessage = ref('')
+const networkAccessOverrideMessage = ref('')
 const isLoading = ref(false)
 const isSaving = ref(false)
 const hasLoaded = ref(false)
@@ -94,11 +125,22 @@ const savedMessage = ref('')
 
 const approvalValue = computed(() => approval.value ?? '')
 const sandboxValue = computed(() => sandbox.value ?? '')
-const hasChanges = computed(() => approval.value !== savedApproval.value || sandbox.value !== savedSandbox.value)
+const networkAccessChoiceValue = computed(() => workspaceNetworkAccessChoice(networkAccess.value))
+const hasChanges = computed(() =>
+  approval.value !== savedApproval.value
+  || sandbox.value !== savedSandbox.value
+  || networkAccess.value !== savedNetworkAccess.value,
+)
 const approvalLocked = computed(() => isManagedOrigin(approvalOrigin.value) || approvalOverrideMessage.value.length > 0)
 const sandboxLocked = computed(() => isManagedOrigin(sandboxOrigin.value) || sandboxOverrideMessage.value.length > 0)
+const networkAccessLocked = computed(() => isManagedOrigin(networkAccessOrigin.value) || networkAccessOverrideMessage.value.length > 0)
 const approvalSourceMessage = computed(() => formatSourceMessage(approvalOrigin.value, approval.value, approvalOverrideMessage.value))
 const sandboxSourceMessage = computed(() => formatSourceMessage(sandboxOrigin.value, sandbox.value, sandboxOverrideMessage.value))
+const networkAccessSourceMessage = computed(() => formatSourceMessage(
+  networkAccessOrigin.value,
+  networkAccess.value === null ? null : String(networkAccess.value),
+  networkAccessOverrideMessage.value,
+))
 const approvalOptions: Array<{ value: AskForApproval; label: string }> = [
   { value: 'untrusted', label: 'Unless trusted' },
   { value: 'on-failure', label: 'On failure' },
@@ -166,6 +208,12 @@ function onSandboxChange(event: Event): void {
   savedMessage.value = ''
 }
 
+function onNetworkAccessChange(event: Event): void {
+  const choice = (event.target as HTMLSelectElement).value as WorkspaceNetworkAccessChoice
+  networkAccess.value = workspaceNetworkAccessValue(choice)
+  savedMessage.value = ''
+}
+
 function confirmFullAccess(): void {
   pendingFullAccess.value = false
   if (sandboxLocked.value || !isAllowed('sandbox', 'danger-full-access')) return
@@ -182,6 +230,7 @@ async function load(): Promise<void> {
   savedMessage.value = ''
   approvalOverrideMessage.value = ''
   sandboxOverrideMessage.value = ''
+  networkAccessOverrideMessage.value = ''
   const params = { includeLayers: true, cwd: props.cwd?.trim() || null }
   const [configResult, requirementsResult] = await Promise.allSettled([
     rpcCall<ConfigReadResponse>('config/read', params),
@@ -192,10 +241,13 @@ async function load(): Promise<void> {
   } else {
     approval.value = configResult.value.config.approval_policy
     sandbox.value = configResult.value.config.sandbox_mode
+    networkAccess.value = readWorkspaceNetworkAccess(configResult.value.config)
     approvalOrigin.value = configResult.value.origins?.approval_policy ?? null
     sandboxOrigin.value = configResult.value.origins?.sandbox_mode ?? null
+    networkAccessOrigin.value = workspaceNetworkAccessOrigin(configResult.value.origins ?? {})
     savedApproval.value = approval.value
     savedSandbox.value = sandbox.value
+    savedNetworkAccess.value = networkAccess.value
     hasLoaded.value = true
   }
   if (requirementsResult.status === 'fulfilled') {
@@ -231,13 +283,25 @@ async function save(): Promise<void> {
       }
       return rpcCall<ConfigWriteResponse>('config/value/write', params)
     }
-    const approvalResult = await write('approval_policy', approval.value)
-    const sandboxResult = await write('sandbox_mode', sandbox.value)
+    const approvalResult = approval.value !== savedApproval.value
+      ? await write('approval_policy', approval.value)
+      : null
+    const sandboxResult = sandbox.value !== savedSandbox.value
+      ? await write('sandbox_mode', sandbox.value)
+      : null
+    const networkAccessResult = networkAccess.value !== savedNetworkAccess.value && !networkAccessLocked.value
+      ? await rpcCall<ConfigWriteResponse>(
+        'config/value/write',
+        workspaceNetworkAccessWrite(networkAccess.value),
+      )
+      : null
     await load()
-    approvalOverrideMessage.value = approvalResult.overriddenMetadata?.message ?? ''
-    sandboxOverrideMessage.value = sandboxResult.overriddenMetadata?.message ?? ''
-    savedMessage.value = approvalResult.overriddenMetadata?.message
-      || sandboxResult.overriddenMetadata?.message
+    approvalOverrideMessage.value = approvalResult?.overriddenMetadata?.message ?? ''
+    sandboxOverrideMessage.value = sandboxResult?.overriddenMetadata?.message ?? ''
+    networkAccessOverrideMessage.value = networkAccessResult?.overriddenMetadata?.message ?? ''
+    savedMessage.value = approvalResult?.overriddenMetadata?.message
+      || sandboxResult?.overriddenMetadata?.message
+      || networkAccessResult?.overriddenMetadata?.message
       || t('Execution settings saved.')
   } catch (error) {
     errorMessage.value = isUnsupported(error) ? t('Execution settings are unavailable in this Codex version.') : error instanceof Error ? error.message : t('Failed to save execution settings')

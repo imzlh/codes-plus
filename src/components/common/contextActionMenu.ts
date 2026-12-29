@@ -15,3 +15,7 @@ export type ContextMenuItem = {
   danger?: boolean
   shortcut?: string
 }
+
+export function hasEnabledContextMenuActions(items: readonly Pick<ContextMenuItem, 'disabled'>[]): boolean {
+  return items.some(item => !item.disabled)
+}
