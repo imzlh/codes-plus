@@ -3442,7 +3442,7 @@ export function useDesktopState(options: {
     // A new turn never inherits its predecessor's effort or timestamp.
     const sameTurn = !!turnId && turnId === activeTurnIdByThreadId.value[threadId]
     if (!sameTurn) {
-      if (previousTurnId && !previousTurnId.endsWith(':unknown')) steerSelectionByThreadId.delete(threadId)
+      if (previousTurnId && !previousTurnId.endsWith(':unknown')) finishSteerTurn(threadId)
       if (steerConflict.value?.target.threadId === threadId) dismissSteerConflict()
       activeTurnIdByThreadId.value = turnId
         ? { ...activeTurnIdByThreadId.value, [threadId]: turnId }
@@ -5243,7 +5243,7 @@ export function useDesktopState(options: {
 
   function clearCompletedTurnLiveState(threadId: string, options: { preservePendingRequest?: boolean } = {}): void {
     if (!threadId) return
-    steerSelectionByThreadId.delete(threadId)
+    finishSteerTurn(threadId)
     if (steerConflict.value?.target.threadId === threadId) dismissSteerConflict()
     for (const key of earlyCommands.keys()) {
       if (key.startsWith(threadId + '\u0000')) earlyCommands.delete(key)
@@ -9281,6 +9281,11 @@ export function useDesktopState(options: {
     const normalizedThreadId = threadId.trim()
     if (!normalizedThreadId || !normalizedTurnId || normalizedTurnId.endsWith(':unknown')) return
     const previous = knownTurnRunSettingsByThreadId.get(normalizedThreadId)
+    if (previous?.turnId !== normalizedTurnId && steerSelectionByThreadId.has(normalizedThreadId)
+      && sameModelSettings(settings, resolveTurnRunConfig(normalizedThreadId))) {
+      // The next submitted turn or a fresh snapshot confirms the chosen settings.
+      steerSelectionByThreadId.delete(normalizedThreadId)
+    }
     knownTurnRunSettingsByThreadId.set(normalizedThreadId, {
       turnId: normalizedTurnId,
       settings: {
@@ -9363,6 +9368,17 @@ export function useDesktopState(options: {
       ...selection,
       serviceTier: readSpeedModeForThread(threadId) === 'fast' ? 'fast' : null,
     })
+  }
+
+  function finishSteerTurn(threadId: string): void {
+    const baseline = steerSelectionByThreadId.get(threadId)
+    if (!baseline) return
+    // An automatic Goal turn need not use the picker. Keep an unapplied
+    // change distinct from the old settings until a turn acknowledges it.
+    const current = baseline.pendingThreadSettings ? knownThreadRunSettingsById.value[threadId] : baseline
+    if (!current) return
+    if (sameModelSettings(current, resolveTurnRunConfig(threadId))) steerSelectionByThreadId.delete(threadId)
+    else if (current !== baseline) steerSelectionByThreadId.set(threadId, current)
   }
 
   function sameModelSettings(current: KnownThreadRunSettings, desired: TurnRunConfig): boolean {
