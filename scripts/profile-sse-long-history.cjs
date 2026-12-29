@@ -10,7 +10,7 @@ const { createSseNotificationBatch } = require('../src/server/sseNotificationBat
 const { createSseNotificationProjection } = require('../src/server/sseNotificationProjection.ts')
 const { ToolNotificationPreview } = require('../src/server/toolOutputProjection.ts')
 
-const dist = resolve(__dirname, '../dist')
+const dist = resolve(process.env.CODES_SSE_LONG_HISTORY_DIST ?? join(__dirname, '../dist'))
 const threadId = '11111111-1111-4111-8111-111111111111'
 const historyTurnCount = 100
 const historyMessageCount = historyTurnCount * 2
@@ -23,6 +23,8 @@ const heartbeatMs = 20_000
 const toolTicksPerItem = 20
 const throttle = { offline: false, latency: 40, downloadThroughput: 125_000, uploadThroughput: 125_000 }
 const viewport = { width: 1440, height: 980 }
+const scenario = 'expanded-history-detached-reading-folded-tool-output'
+const liveTurnId = 'live-turn'
 
 function listFiles(directory) {
   return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
@@ -40,6 +42,38 @@ function hashDist() {
     hash.update('\0')
   }
   return hash.digest('hex')
+}
+
+function buildIdentity() {
+  const html = readFileSync(join(dist, 'index.html'))
+  const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
+  const assets = [...html.toString().matchAll(/(?:src|href)="(\/assets\/[^"]+)"/gu)].map(match => match[1])
+  if (!assets.some(asset => asset.endsWith('.js'))) throw new Error('Built HTML has no frontend entry asset')
+  return {
+    directorySha256: hashDist(),
+    htmlSha256: sha256(html),
+    entryAssets: assets.map(asset => ({ path: asset, sha256: sha256(readFileSync(join(dist, asset.slice(1)))) })),
+  }
+}
+
+function verifyBuildIdentity(expected) {
+  const observed = buildIdentity()
+  if (JSON.stringify(observed) !== JSON.stringify(expected)) throw new Error('Built frontend changed during benchmark')
+  return observed
+}
+
+function cadenceSummary(samples) {
+  const intervals = samples.slice(1).map((sample, index) => sample.observedMs - samples[index].observedMs)
+  const lateness = samples.flatMap(sample => typeof sample.latenessMs === 'number' ? [sample.latenessMs] : [])
+  return {
+    count: samples.length,
+    firstMs: samples.at(0)?.observedMs ?? null,
+    lastMs: samples.at(-1)?.observedMs ?? null,
+    intervalMs: describe(intervals),
+    sourceLatenessMs: describe(lateness),
+    intervalsOver150Ms: intervals.filter(value => value > 150).length,
+    intervalsUnder50Ms: intervals.filter(value => value < 50).length,
+  }
 }
 
 function makeHistory() {
@@ -73,7 +107,8 @@ function percentile(values, percentage) {
   return sorted[Math.max(0, Math.ceil(sorted.length * percentage) - 1)]
 }
 
-function describe(values) {
+function describe(samples) {
+  const values = samples.filter(value => typeof value === 'number' && Number.isFinite(value))
   return {
     count: values.length,
     min: values.length ? Math.min(...values) : null,
@@ -100,6 +135,8 @@ function fixture(condition) {
     sentBytes: 0,
     byPhase: {},
     notificationFrames: {},
+    sourceTicks: [],
+    sentAssistantTicks: [],
     workload: { assistantDeltas: 0, toolOutputDeltas: 0, suppressedToolOutputDeltas: 0, deferredToolOutputDeltas: 0, deferredToolCompletions: 0, toolsStarted: 0, toolsCompleted: 0, byPhase: {} },
     rpc: {},
     errors: [],
@@ -118,7 +155,7 @@ function fixture(condition) {
   const makeTool = index => ({ id: `live-tool-${index}`, type: 'commandExecution', command: 'bun run test:unit', cwd: '/fixture', status: 'inProgress' })
   let tool = makeTool(0)
   const answer = { id: 'live-answer', type: 'agentMessage', phase: 'final_answer', text: '' }
-  const liveTurn = { id: 'live-turn', status: 'inProgress', items: [] }
+  const liveTurn = { id: liveTurnId, status: 'inProgress', items: [] }
   const preview = new ToolNotificationPreview()
   const encode = createSseNotificationProjection({ reuseText: true, reuseChangedText: true })
   const warmupTicks = Math.ceil(warmupMs / 100)
@@ -136,7 +173,12 @@ function fixture(condition) {
     if (method) counters.notificationFrames[method] = (counters.notificationFrames[method] ?? 0) + 1
   }
 
-  const batch = createSseNotificationBatch(event => noteFrame(`data: ${JSON.stringify(event)}\n\n`, event.method))
+  const batch = createSseNotificationBatch(event => {
+    if (event.method === 'item/agentMessage/delta') counters.sentAssistantTicks.push({
+      observedMs: performance.now() - workloadStartedAt, atIso: event.atIso,
+    })
+    noteFrame(`data: ${JSON.stringify(event)}\n\n`, event.method)
+  })
 
   function emit(method, data) {
     const projected = preview.project({ method, params: { threadId, turnId: liveTurn.id, ...data } }, threadId)
@@ -176,11 +218,14 @@ function fixture(condition) {
       noteFrame('event: heartbeat\ndata: {}\n\n', 'heartbeat')
     }, heartbeatMs)
     if (condition !== 'B') return
+    emit('turn/started', { turn: { ...liveTurn, startedAt: Date.now() } })
     emit('item/started', { item: tool })
     emit('item/started', { item: answer })
     function tickWorkload() {
       const tick = workTick++
       phase = tick < warmupTicks ? 'warmup' : 'measure'
+      const observedMs = performance.now() - workloadStartedAt
+      counters.sourceTicks.push({ tick, phase, observedMs, latenessMs: observedMs - tick * 100 })
       if (tick > 0 && tick % toolTicksPerItem === 0) {
         completeTool()
         tool = makeTool(tick / toolTicksPerItem)
@@ -412,52 +457,137 @@ async function readHistoryCompleteness(page) {
   }, historyTurnCount)
 }
 
-async function runTrial(browser, condition, blockIndex, position, buildHash) {
-  if (hashDist() !== buildHash) throw new Error('Built dist changed during benchmark')
-  const api = fixture(condition)
+async function recordScenarioState(page, label, condition, { requireLive = false, requireEmptyStop = false } = {}) {
+  const state = await page.evaluate(({ thread, turn }) => {
+    const list = document.querySelector('.conversation-list')
+    if (!(list instanceof HTMLElement)) throw new Error('Conversation list is missing')
+    const bounds = list.getBoundingClientRect()
+    const liveRows = [...list.querySelectorAll('.conversation-item')].filter(row => row.dataset.turnKey === 'id:' + turn)
+    const worked = liveRows.find(row => row.dataset.messageType === 'worked')
+    const workedButton = worked?.querySelector('[data-turn-disclosure-button]')
+    const controlled = (workedButton?.getAttribute('aria-controls') ?? '').split(/\s+/u).filter(Boolean)
+      .map(id => document.getElementById(id))
+    const commands = liveRows.flatMap(row => [...row.querySelectorAll('.command-execution-row')])
+    const groups = liveRows.flatMap(row => [...row.querySelectorAll('.activity-group-toggle')])
+    const outputWraps = liveRows.flatMap(row => [...row.querySelectorAll('.command-execution-output-wrap')])
+    let workedEntryIdentity = false
+    try {
+      const key = JSON.parse(worked?.getAttribute('data-entry-key') ?? 'null')
+      workedEntryIdentity = Array.isArray(key) && key[0] === thread && key[1] === 'id:' + turn
+        && key[2] === 'turn-summary:' + turn
+    } catch {}
+    return {
+      following: list.dataset.following,
+      scrollTop: list.scrollTop, scrollHeight: list.scrollHeight, clientHeight: list.clientHeight,
+      bottomGap: list.scrollHeight - list.clientHeight - list.scrollTop,
+      mountedConversationRows: list.querySelectorAll('.conversation-item').length,
+      visibleEntryKeys: [...list.children].filter(row => {
+        const rect = row.getBoundingClientRect()
+        return rect.bottom > bounds.top && rect.top < bounds.bottom
+      }).map(row => row.getAttribute('data-entry-key')).filter(Boolean),
+      status: document.querySelector('.thread-row-item[data-active="true"] .thread-status-indicator')?.getAttribute('data-state'),
+      emptyComposerStop: !!document.querySelector('.thread-composer-stop'),
+      live: {
+        rows: liveRows.length, worked: !!worked, workedEntryIdentity,
+        workedExpanded: workedButton?.getAttribute('aria-expanded') === 'true',
+        firstWorkedGroup: workedButton?.getAttribute('data-turn-disclosure-button'),
+        workedControlsExpanded: controlled.length > 0 && controlled.every(element => element?.getAttribute('aria-hidden') === 'false'),
+        mountedCommands: commands.length, mountedActivityGroups: groups.length,
+        commandOutputsFolded: commands.every(button => button.getAttribute('aria-expanded') === 'false')
+          && outputWraps.every(wrap => wrap.getAttribute('aria-hidden') === 'true'),
+        outerActivityGroupsFolded: groups.every(button => button.getAttribute('aria-expanded') === 'false'),
+        mountedOutputBodies: liveRows.reduce((count, row) => count + row.querySelectorAll('.thread-tool-output, .thread-tool-output-text, .command-execution-output-inner').length, 0),
+      },
+    }
+  }, { thread: threadId, turn: liveTurnId })
+  state.label = label
+  state.history = await readHistoryCompleteness(page)
+  if (state.following !== 'false' || state.bottomGap <= 96 || !state.history.complete) {
+    throw new Error('Expanded detached-history scenario changed: ' + JSON.stringify(state))
+  }
+  if (!state.live.commandOutputsFolded || !state.live.outerActivityGroupsFolded || state.live.mountedOutputBodies) {
+    throw new Error('Folded-tool-output scenario unexpectedly expanded output: ' + JSON.stringify(state))
+  }
+  if (requireLive && (condition !== 'B' || state.status !== 'working' || !state.live.worked
+    || !state.live.workedEntryIdentity || !state.live.workedExpanded || !state.live.workedControlsExpanded
+    || state.live.firstWorkedGroup !== 'activity:live-tool-0')) {
+    throw new Error('Running turn did not enter its matching streaming Worked path: ' + JSON.stringify(state))
+  }
+  const expectedStatus = requireLive ? 'working'
+    : condition === 'A' || label === 'setup' || label === 'completed' ? 'ready' : null
+  if (expectedStatus && state.status !== expectedStatus) {
+    throw new Error('Unexpected thread runtime state: ' + JSON.stringify({ label, expectedStatus, observed: state.status }))
+  }
+  if (expectedStatus === 'ready' && state.emptyComposerStop) throw new Error('Settled composer unexpectedly shows Stop')
+  if (requireEmptyStop && !state.emptyComposerStop) throw new Error('Started empty composer did not show Stop')
+  return state
+}
+
+async function runTrial(browser, condition, blockIndex, position, identity) {
+  const buildHash = identity.directorySha256
   const result = {
     block: blockIndex + 1,
     position,
     condition,
+    scenario,
     historyTurns: historyTurnCount,
     historyMessages: historyMessageCount,
     viewport,
     throttle,
     buildHash,
+    buildIdentity: identity,
     startedAt: new Date().toISOString(),
     loadAverageBefore: loadavg(),
     errors: [],
   }
-  const context = await browser.newContext({ viewport, serviceWorkers: 'block' })
-  const page = await context.newPage()
-  const cdp = await context.newCDPSession(page)
-  const eventSourceRequests = new Set()
-  let receivedSseBytes = 0
-  let terminalSseReceived = false
-  await cdp.send('Network.enable')
-  cdp.on('Network.responseReceived', event => {
-    if (event.response.mimeType === 'text/event-stream') eventSourceRequests.add(event.requestId)
-  })
-  cdp.on('Network.dataReceived', event => {
-    if (eventSourceRequests.has(event.requestId)) receivedSseBytes += event.dataLength
-  })
-  cdp.on('Network.eventSourceMessageReceived', event => {
-    if (!eventSourceRequests.has(event.requestId)) return
-    try {
-      if (JSON.parse(event.data).method === 'turn/completed') terminalSseReceived = true
-    } catch {}
-  })
-  page.on('pageerror', error => result.errors.push(error.message))
-  page.on('console', message => { if (message.type() === 'error') result.errors.push(message.text()) })
-  await cdp.send('Network.emulateNetworkConditions', throttle)
+  let api
+  let context
 
   try {
+    verifyBuildIdentity(identity)
+    api = fixture(condition)
+    context = await browser.newContext({ viewport, serviceWorkers: 'block' })
+    const page = await context.newPage()
+    const cdp = await context.newCDPSession(page)
+    const eventSourceRequests = new Set()
+    let receivedSseBytes = 0
+    let terminalSseReceived = false
+    let startedSseReceived = false
+    let firstCdpTimestamp
+    const receivedAssistantTicks = []
+    const receivedLifecycle = []
+    await cdp.send('Network.enable')
+    cdp.on('Network.responseReceived', event => {
+      if (event.response.mimeType === 'text/event-stream') eventSourceRequests.add(event.requestId)
+    })
+    cdp.on('Network.dataReceived', event => {
+      if (eventSourceRequests.has(event.requestId)) receivedSseBytes += event.dataLength
+    })
+    cdp.on('Network.eventSourceMessageReceived', event => {
+      if (!eventSourceRequests.has(event.requestId)) return
+      try {
+        const notification = JSON.parse(event.data)
+        if (notification.method === 'turn/completed') terminalSseReceived = true
+        if (notification.method === 'turn/started') startedSseReceived = true
+        if (notification.method === 'turn/started' || notification.method === 'turn/completed') {
+          receivedLifecycle.push({ method: notification.method, turnId: notification.params?.turn?.id, cdpTimestamp: event.timestamp })
+        }
+        if (notification.method === 'item/agentMessage/delta') {
+          firstCdpTimestamp ??= event.timestamp
+          receivedAssistantTicks.push({ observedMs: (event.timestamp - firstCdpTimestamp) * 1000, atIso: notification.atIso })
+        }
+      } catch {}
+    })
+    page.on('pageerror', error => result.errors.push(error.message))
+    page.on('console', message => { if (message.type() === 'error') result.errors.push(message.text()) })
+    await cdp.send('Network.emulateNetworkConditions', throttle)
     const navigationStarted = Date.now()
     await page.goto(api.url, { waitUntil: 'domcontentloaded', timeout: 90_000 })
     result.coldLoadMs = Date.now() - navigationStarted
     result.seededRows = await exposeFullHistory(page, api.counters)
     result.historyBefore = await readHistoryCompleteness(page)
     if (!result.historyBefore.complete) throw new Error('Seeded history did not render completely in order')
+    result.scenarioStates = [await recordScenarioState(page, 'setup', condition)]
     const historyRpcCount = api.counters.rpc['thread/turn-page']
     const threadReadCount = api.counters.rpc['thread/read'] ?? 0
     await startBrowserMetrics(page)
@@ -472,33 +602,53 @@ async function runTrial(browser, condition, blockIndex, position, buildHash) {
     const workloadStarted = Date.now()
     api.setPhase('warmup')
     api.beginWorkload()
-    await Bun.sleep(warmupMs)
+    if (condition === 'B') {
+      await page.waitForFunction(turn => {
+        const worked = [...document.querySelectorAll('.conversation-item')].find(row =>
+          row.getAttribute('data-turn-key') === 'id:' + turn && row.getAttribute('data-message-type') === 'worked')
+        return !!worked && document.querySelector('.thread-row-item[data-active="true"] .thread-status-indicator')
+          ?.getAttribute('data-state') === 'working'
+      }, liveTurnId, { timeout: 10_000 })
+      result.scenarioStates.push(await recordScenarioState(page, 'started-live-turn', condition, { requireLive: true, requireEmptyStop: true }))
+    }
+    await Bun.sleep(Math.max(0, workloadStarted + warmupMs - Date.now()))
     api.setPhase('measure')
+    result.scenarioStates.push(await recordScenarioState(page, 'warmup-complete', condition, { requireLive: condition === 'B' }))
 
     const composer = page.locator('textarea.thread-composer-input')
     const inputDurations = []
     const inputProbeErrors = []
+    const inputProbes = []
     let draft = ''
     const measurementStarted = workloadStarted + warmupMs
     const deadline = measurementStarted + durationMs
     let nextProbe = measurementStarted
-    while (Date.now() < deadline) {
-      if (Date.now() >= nextProbe) {
-        nextProbe = measurementStarted + (Math.floor((Date.now() - measurementStarted) / 1000) + 1) * 1000
-        const probeStarted = Date.now()
+    while (true) {
+      const probeStarted = Date.now()
+      if (probeStarted >= deadline) break
+      if (probeStarted >= nextProbe) {
+        nextProbe = measurementStarted + (Math.floor((probeStarted - measurementStarted) / 1000) + 1) * 1000
+        const probe = { dispatchedAtMs: probeStarted - measurementStarted }
         draft += 'x'
         try {
           await composer.fill(draft, { timeout: 15_000 })
           await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
         } catch (error) {
           inputProbeErrors.push(String(error))
+          probe.error = String(error)
         }
-        inputDurations.push(Date.now() - probeStarted)
+        const finished = Date.now()
+        probe.finishedAtMs = finished - measurementStarted
+        probe.durationMs = finished - probeStarted
+        probe.crossedMeasurementEnd = finished > deadline
+        inputProbes.push(probe)
+        inputDurations.push(probe.durationMs)
       }
       await Bun.sleep(Math.min(200, Math.max(0, deadline - Date.now())))
     }
     result.measuredMs = durationMs
     result.measurementDrainMs = Date.now() - measurementStarted - durationMs
+    result.scenarioStates.push(await recordScenarioState(page, 'before-turn-completed', condition, { requireLive: condition === 'B' }))
     api.setPhase('finalize')
     api.finish()
     if (condition === 'B') {
@@ -510,13 +660,25 @@ async function runTrial(browser, condition, blockIndex, position, buildHash) {
         const rows = [...document.querySelectorAll('.conversation-root .message-row[data-role="assistant"] .message-text-flow')]
         return rows.some(row => row.textContent === expected)
       }, api.body(), { timeout: 10_000 })
-      if (!terminalSseReceived) throw new Error('Missing terminal SSE notification in condition B')
+      await page.waitForFunction(() => document.querySelector('.thread-row-item[data-active="true"] .thread-status-indicator')
+        ?.getAttribute('data-state') === 'ready', null, { timeout: 10_000 })
+      if (!startedSseReceived || !terminalSseReceived || receivedLifecycle.length !== 2
+        || receivedLifecycle[0].method !== 'turn/started' || receivedLifecycle[1].method !== 'turn/completed'
+        || receivedLifecycle.some(event => event.turnId !== liveTurnId)) {
+        throw new Error('Missing, duplicated or misowned running-turn SSE lifecycle')
+      }
     }
+    result.scenarioStates.push(await recordScenarioState(page, 'completed', condition))
     result.historyAfter = await readHistoryCompleteness(page)
     result.bodyComplete = result.historyAfter.complete
     result.liveBodyComplete = condition === 'B' ? true : null
     result.draftComplete = (await composer.inputValue()) === draft
-    result.inputLatencyMs = describe(inputDurations)
+    result.wholeFieldFillAndTwoFramesMs = describe(inputDurations)
+    // Keep the legacy field only as an explicitly documented report alias.
+    result.inputLatencyMs = result.wholeFieldFillAndTwoFramesMs
+    result.wholeFieldInputProbes = inputProbes
+    result.successfulInputProbes = inputProbes.filter(probe => !probe.error).length
+    result.probesCrossingMeasurementEnd = inputProbes.filter(probe => probe.crossedMeasurementEnd).length
     result.scheduledInputProbes = Math.ceil(durationMs / 1000)
     result.skippedInputProbes = Math.max(0, result.scheduledInputProbes - inputDurations.length)
     result.inputProbeErrors = inputProbeErrors
@@ -533,6 +695,9 @@ async function runTrial(browser, condition, blockIndex, position, buildHash) {
         maxFrameMs: profile.maxFrameMs,
       }
     })
+    result.browser.longTaskWindowOverlapMs = result.browser.longTaskDurationMs
+    result.browser.longTaskWindowOverlapP50Ms = result.browser.longTaskP50Ms
+    result.browser.longTaskWindowOverlapP95Ms = result.browser.longTaskP95Ms
     result.sse = {
       measuredSentBytes: api.counters.byPhase.measure?.bytes ?? 0,
       measuredFrames: api.counters.byPhase.measure?.frames ?? 0,
@@ -540,7 +705,14 @@ async function runTrial(browser, condition, blockIndex, position, buildHash) {
       requestCount: api.counters.requests,
       methods: api.counters.notificationFrames,
       byPhase: api.counters.byPhase,
+      lifecycle: receivedLifecycle,
+      sourceTickCadence: cadenceSummary(api.counters.sourceTicks),
+      sentAssistantCadence: cadenceSummary(api.counters.sentAssistantTicks),
+      receivedAssistantCadence: cadenceSummary(receivedAssistantTicks),
     }
+    result.sourceTicks = api.counters.sourceTicks
+    result.sentAssistantTicks = api.counters.sentAssistantTicks
+    result.receivedAssistantTicks = receivedAssistantTicks
     result.workloadTicks = api.ticks()
     result.workload = api.counters.workload
     if (condition === 'B' && result.workloadTicks.actual !== result.workloadTicks.total) {
@@ -552,7 +724,8 @@ async function runTrial(browser, condition, blockIndex, position, buildHash) {
       || result.workload.byPhase.measure?.toolOutputDeltas !== result.workloadTicks.measured
       || result.workload.suppressedToolOutputDeltas || result.workload.deferredToolOutputDeltas || result.workload.deferredToolCompletions
       || result.workload.toolsStarted !== Math.ceil(result.workloadTicks.total / toolTicksPerItem)
-      || result.workload.toolsCompleted !== result.workload.toolsStarted)) {
+      || result.workload.toolsCompleted !== result.workload.toolsStarted
+      || api.counters.notificationFrames['turn/started'] !== 1 || api.counters.notificationFrames['turn/completed'] !== 1)) {
       throw new Error('Production projection clipped the tool workload or tool rotation was incomplete')
     }
     result.rpc = api.counters.rpc
@@ -570,8 +743,18 @@ async function runTrial(browser, condition, blockIndex, position, buildHash) {
   } finally {
     result.finishedAt = new Date().toISOString()
     result.loadAverageAfter = loadavg()
-    await context.close()
-    api.close()
+    try { result.buildIdentityAfter = verifyBuildIdentity(identity) } catch (error) {
+      result.failed = true
+      result.errors.push(String(error))
+    }
+    try { await context?.close() } catch (error) {
+      result.failed = true
+      result.errors.push('Browser context cleanup failed: ' + String(error))
+    }
+    try { api?.close() } catch (error) {
+      result.failed = true
+      result.errors.push('Fixture cleanup failed: ' + String(error))
+    }
   }
   return result
 }
@@ -580,8 +763,12 @@ function conditionSummary(trials) {
   const values = accessor => trials.map(accessor)
   return {
     trials: trials.length,
-    inputP50Ms: describe(values(trial => trial.inputLatencyMs.p50)),
-    inputP95Ms: describe(values(trial => trial.inputLatencyMs.p95)),
+    wholeFieldFillAndTwoFramesP50Ms: describe(values(trial => trial.wholeFieldFillAndTwoFramesMs.p50)),
+    wholeFieldFillAndTwoFramesP95Ms: describe(values(trial => trial.wholeFieldFillAndTwoFramesMs.p95)),
+    completedInputProbes: describe(values(trial => trial.wholeFieldFillAndTwoFramesMs.count)),
+    successfulInputProbes: describe(values(trial => trial.successfulInputProbes)),
+    skippedInputProbes: describe(values(trial => trial.skippedInputProbes)),
+    probesCrossingMeasurementEnd: describe(values(trial => trial.probesCrossingMeasurementEnd)),
     longTaskCount: describe(values(trial => trial.browser.longTaskCount)),
     longTaskDurationMs: describe(values(trial => trial.browser.longTaskDurationMs)),
     frameStallsOver50: describe(values(trial => trial.browser.frameStallsOver50)),
@@ -596,33 +783,51 @@ async function main() {
     throw new Error('Warmup must be an integer >= 0; duration must be an integer >= 1000; blocks must be an integer >= 1')
   }
   if (!existsSync(join(dist, 'index.html'))) throw new Error('Build the frontend first with bun run build')
-  const buildHash = hashDist()
-  const browser = await chromium.launch({ headless: true, executablePath:
-    existsSync(chromium.executablePath()) ? chromium.executablePath() : Bun.which('chromium') ?? undefined,
-  })
+  const identity = buildIdentity()
+  const buildHash = identity.directorySha256
   const trials = []
+  const runErrors = []
+  let browser
+  let browserVersion = null
   try {
+    browser = await chromium.launch({ headless: true, executablePath:
+      existsSync(chromium.executablePath()) ? chromium.executablePath() : Bun.which('chromium') ?? undefined,
+    })
+    browserVersion = browser.version()
     for (let block = 0; block < blocks; block++) {
       for (const [index, condition] of [...'ABBA'].entries()) {
-        const trial = await runTrial(browser, condition, block, index + 1, buildHash)
+        const trial = await runTrial(browser, condition, block, index + 1, identity)
         trials.push(trial)
-        console.log(JSON.stringify({ trial: trial.block + ':' + trial.position + condition, inputP95Ms: trial.inputLatencyMs?.p95,
+        console.log(JSON.stringify({ trial: trial.block + ':' + trial.position + condition, wholeFieldFillAndTwoFramesP95Ms: trial.wholeFieldFillAndTwoFramesMs?.p95,
+          completedInputProbes: trial.wholeFieldFillAndTwoFramesMs?.count, skippedInputProbes: trial.skippedInputProbes,
           longTasks: trial.browser?.longTaskCount, frameStallsOver50: trial.browser?.frameStallsOver50,
           frameStallsOver100: trial.browser?.frameStallsOver100, measuredSseBytes: trial.sse?.measuredSentBytes, errors: trial.errors }))
         if (trial.failed) break
       }
       if (trials.at(-1)?.failed) break
     }
+  } catch (error) {
+    runErrors.push('Benchmark run failed: ' + String(error))
   } finally {
-    await browser.close()
+    try { await browser?.close() } catch (error) {
+      runErrors.push('Browser cleanup failed: ' + String(error))
+    }
   }
 
+  let finalBuildIdentity
+  let finalBuildIdentityError
+  try { finalBuildIdentity = verifyBuildIdentity(identity) } catch (error) { finalBuildIdentityError = String(error) }
   const report = {
     kind: 'codes-sse-long-history-abba',
-    seed: 'fixture-v2-rotating-tools',
+    seed: 'fixture-v3-live-turn-rotating-tools',
+    scenario,
+    dist,
     toolTicksPerItem,
     buildHash,
-    chromium: browser.version(),
+    buildIdentity: identity,
+    buildIdentityAfter: finalBuildIdentity ?? null,
+    buildIdentityError: finalBuildIdentityError ?? null,
+    chromium: browserVersion,
     cpuCount: cpus().length,
     viewport,
     throttle,
@@ -634,25 +839,35 @@ async function main() {
     requestedSequence: 'ABBA'.repeat(blocks),
     sequence: trials.map(trial => trial.condition).join(''),
     trials,
+    runErrors,
     summary: {
       A: conditionSummary(trials.filter(trial => trial.condition === 'A' && !trial.failed)),
       B: conditionSummary(trials.filter(trial => trial.condition === 'B' && !trial.failed)),
     },
     notes: [
-      'Synthetic 100-turn history expanded in the production conversation component; no real Codex server or model latency.',
-      'Input latency includes Playwright command dispatch, element readiness and two animation frames.',
+      'Synthetic 100-turn history: all200 public history rows stay mounted while detached from live-tail following; inner command output and outer tool groups remain folded.',
+      'B starts/completes a canonical live turn and checks working status plus its matching synthetic streaming Worked disclosure before completion.',
+      'wholeFieldFillAndTwoFramesMs includes Playwright dispatch/readiness, replacing the entire draft and waiting two animation frames; it is not single-key latency or INP. inputLatencyMs is a legacy alias for that same metric.',
+      'Each probe records dispatch/end relative to the measurement window and marks deadline crossings. Completed/successful/scheduled/skipped probe counts must accompany its percentiles; zero successful probes invalidates the input-performance baseline.',
+      'Public-DOM scenario checkpoints and their Playwright IPC run during the fixed workload and contribute observer overhead; these are instrumented end-to-end probes, not sample-free application input timing.',
       'A blocked input probe reduces completed probe count; the fixed 10 Hz B workload still stops at its scheduled event count.',
-      'Network events count application SSE bytes. Network emulation constrains browser throughput, not operating-system link traffic.',
+      'Source/send clocks are relative to fixture workload start; the CDP receive clock is relative to first received assistant delta. Do not subtract these independent origins for latency. No processing/paint cadence or actual10Hz delivery is inferred from counts alone.',
+      'Cold loading serves uncompressed fixture resources. Network events count application SSE bytes without HTTP/TLS/TCP overhead; emulation constrains browser throughput, not operating-system link traffic or production server capacity.',
+      'Long-task timing is overlap with the measurement window, which can be less than50ms; frame stalls are rAF scheduling gaps, not verified dropped frames.',
       'No CDP trace is collected. Run traces separately and compare repeated paired trials only when host load is controlled.',
     ],
   }
   report.hostLoadExceededCpuCount = trials.some(trial =>
     trial.loadAverageBefore?.[0] > report.cpuCount || trial.loadAverageAfter?.[0] > report.cpuCount)
-  report.correctnessPassed = report.sequence === report.requestedSequence && trials.every(trial => !trial.failed)
-  report.performanceBaselineValid = report.correctnessPassed && !report.hostLoadExceededCpuCount
+  report.correctnessPassed = !runErrors.length && !finalBuildIdentityError
+    && report.sequence === report.requestedSequence && trials.every(trial => !trial.failed)
+  report.inputProbeAvailabilityValid = trials.length > 0 && trials.every(trial => trial.successfulInputProbes > 0)
+  report.performanceBaselineValid = report.correctnessPassed && report.inputProbeAvailabilityValid && !report.hostLoadExceededCpuCount
     && warmupMs >= 30_000 && durationMs >= 60_000 && blocks >= 3
   report.performanceBaselineInvalidReasons = [
-    ...(report.correctnessPassed ? [] : ['Fixture correctness checks failed or requested trial sequence was incomplete.']),
+    ...(report.correctnessPassed ? [] : ['Fixture correctness checks failed, build identity changed or requested trial sequence was incomplete.']),
+    ...(runErrors.length ? ['Benchmark setup, execution or cleanup failed; see runErrors.'] : []),
+    ...(report.inputProbeAvailabilityValid ? [] : ['At least one trial had no successful whole-field input probes.']),
     ...(report.hostLoadExceededCpuCount ? ['Host one-minute load average exceeded the logical CPU count.'] : []),
     ...(warmupMs < 30_000 || durationMs < 60_000 || blocks < 3 ? ['Short smoke configuration; fewer or shorter trials than the default baseline.'] : []),
   ]
@@ -663,7 +878,7 @@ async function main() {
   console.log(JSON.stringify({ report: outputPath, buildHash, chromium: report.chromium, historyMessages: historyMessageCount,
     sequence: report.sequence, correctnessPassed: report.correctnessPassed, performanceBaselineValid: report.performanceBaselineValid,
     performanceBaselineInvalidReasons: report.performanceBaselineInvalidReasons, summary: report.summary }, null, 2))
-  if (trials.some(trial => trial.failed)) process.exitCode = 1
+  if (!report.correctnessPassed) process.exitCode = 1
 }
 
 main().catch(error => {
