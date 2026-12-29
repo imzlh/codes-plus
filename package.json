@@ -42,6 +42,7 @@
     "build:frontend": "bun run typecheck:frontend && vite build",
     "build": "bun run typecheck && vite build",
     "test:unit": "vitest run",
+    "test:permission-menu": "bun scripts/test-permission-dropdown-browser.mjs",
     "preview": "vite preview",
     "profile:browser": "bun scripts/profile-browser-runtime.cjs",
     "profile:thread": "PROFILE_ROUTE='#/thread/019da7c0-4e12-7a91-837c-f7c11cc8ab6c' bun scripts/profile-browser-runtime.cjs",
