@@ -1,11 +1,13 @@
 import { isGoalAutoRetryableError } from '../../api/goalAutoRetryErrors'
 import { isCapacityTurnError, isRetryStatusMessage, missingHttpStatus, turnErrorHttpStatus } from '../../api/threadErrors'
+import { isStepModelSwitchingDisabledError } from '../../api/turnSettings'
 import type { UiMessage, UiTurnError } from '../../types/codex'
 
 export type ThreadErrorKind = 'server-overloaded' | 'model-unavailable' | 'generic'
 export type ThreadErrorAction = 'retry' | 'select-model' | null
 
 const rateLimitSummary = 'Too many requests. Try again later.'
+const stepModelSwitchingDisabledSummary = 'This turn can’t change model settings'
 
 function isTemporaryRateLimit(error: UiTurnError): boolean {
   const status = turnErrorHttpStatus(error)
@@ -33,6 +35,7 @@ export function threadErrorSummary(error: UiTurnError, live: boolean): { key: st
   // Desktop displays the actual failure even for a capacity retry. The busy
   // label belongs only to the active reconnect indicator.
   if (!error.willRetry && kind === 'model-unavailable') return { key: 'This model isn’t available' }
+  if (!error.willRetry && isStepModelSwitchingDisabledError(error.message)) return { key: stepModelSwitchingDisabledSummary }
   if (!error.willRetry && kind === 'generic' && isTemporaryRateLimit(error)) return { key: rateLimitSummary }
   return { key: error.message }
 }

@@ -29,6 +29,16 @@ function bottom(list: HTMLElement): number {
   return list.scrollHeight - list.clientHeight
 }
 
+/** Return the clamped scroll position that centers a row in the transcript's client area. */
+export function centeredEntryScrollTarget(list: HTMLElement, row: HTMLElement): number {
+  const listRect = list.getBoundingClientRect()
+  const rowRect = row.getBoundingClientRect()
+  const viewportCenter = listRect.top + list.clientTop + list.clientHeight / 2
+  const rowCenter = rowRect.top + rowRect.height / 2
+  const end = Math.max(0, bottom(list))
+  return Math.max(0, Math.min(end, list.scrollTop + rowCenter - viewportCenter))
+}
+
 // A gesture in a command, tool result or editor belongs to that nested pane
 // until the browser can chain it to the transcript.
 function consumedByChild(event: Event, list: HTMLElement, delta: number): boolean {
@@ -236,10 +246,10 @@ export function useConversationScroll(
     if (list !== container.value || interaction !== revision) return
     const row = list.querySelector<HTMLElement>('[data-entry-key="' + CSS.escape(key) + '"]')
     if (!row) return
-    const delta = row.getBoundingClientRect().top - list.getBoundingClientRect().top
+    const target = centeredEntryScrollTarget(list, row)
+    const distance = target - list.scrollTop
     const end = bottom(list)
-    const target = Math.min(end, Math.max(0, list.scrollTop + delta))
-    moveTo(list, target, !instant && Math.abs(delta) < list.clientHeight, end - target <= AT_BOTTOM)
+    moveTo(list, target, !instant && Math.abs(distance) < list.clientHeight, end - target <= AT_BOTTOM)
   }
 
   // The sender only runs this callback after a successful local submission.

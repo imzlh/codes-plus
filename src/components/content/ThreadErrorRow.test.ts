@@ -20,6 +20,19 @@ async function render(error: UiTurnError, live: boolean): Promise<string> {
 }
 
 describe('ThreadErrorRow upstream diagnostics', () => {
+  it('localizes the historical model-switching feature rejection and keeps its raw RPC detail collapsed', async ({ onTestFinished }) => {
+    const message = 'turn settings updates require the step_model_switching feature'
+    const error = { turnId: 'turn-1', message, willRetry: false }
+    expect(await render(error, false)).toContain('This turn can’t change model settings')
+    onTestFinished(() => setUiLanguage('auto'))
+    setUiLanguage('zh-CN')
+    const html = await render(error, false)
+    expect(html).toContain('本轮无法更改模型设置')
+    expect(html).not.toContain(message)
+    expect(html).toContain('aria-expanded="false"')
+    expect(threadErrorDisplay(error, false).details).toBe(message)
+  })
+
   it('collapses the Codex 429 deadline and earlier diagnostics under one localized heading', async ({ onTestFinished }) => {
     const message = 'exceeded retry limit, last status: 429 Too Many Requests. Try again at 2026-12-29 02:45:51 UTC.'
     const previousAttempts = ['HTTP 503\nrequest id: previous', 'HTTP 429\nrequest id: retry']

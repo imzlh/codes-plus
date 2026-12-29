@@ -291,6 +291,7 @@ const zhCN: Record<string, string> = {
   'Server is busy. Please try again.': '服务器繁忙，请重试。',
   'Too many requests. Try again later.': '请求过于频繁，请稍后重试。',
   'This model isn’t available': '此模型不可用',
+  'This turn can’t change model settings': '本轮无法更改模型设置',
   'Choose another model': '选择其他模型',
   'Error details': '错误详情',
   'This is open in another app': '已在另一个应用中打开',
