@@ -454,23 +454,23 @@ describe('buildConversationEntries', () => {
     expect(interrupted.every((entry) => !entry.worked)).toBe(true)
   })
 
-  it('folds a recovered retry as a standalone diagnostic before the answer even without tools', () => {
+  it('hides recovered retries without creating an empty Worked disclosure', () => {
     const attempt: UiMessage = {
       id: 'attempt', turnId: 'turn-1', role: 'system', messageType: 'turnError', text: 'Reconnecting 1/5',
       turnError: { message: 'Reconnecting 1/5', additionalDetails: 'HTTP 503', willRetry: true },
     }
     const final = assistantMessage('answer', 'Recovered.', { phase: 'final_answer' })
-    expect(findWorkedAnswerIndex([attempt, final])).toBe(1)
+    expect(findWorkedAnswerIndex([attempt, final])).toBe(-1)
     for (const entries of [
       buildConversationEntries([attempt, final], overlay()),
       buildConversationEntries([attempt, workedMessage(), final]),
     ]) {
-      expect(ids(entries)).toEqual(['turn-summary:turn-1', 'message:answer'])
-      expect(entries[0].groups).toMatchObject([{ kind: 'message', collapsible: true, messages: [attempt] }])
+      expect(ids(entries)).toEqual(['message:answer'])
+      expect(entries[0].groups[0].messages).toEqual([final])
     }
   })
 
-  it('leaves retry details visible while pending, interrupted or followed by a terminal failure', () => {
+  it('keeps retry records out of pending and interrupted history and preserves the terminal failure', () => {
     const attempt: UiMessage = {
       id: 'attempt', turnId: 'turn-1', role: 'system', messageType: 'turnError', text: 'Reconnecting 1/5',
       turnError: { message: 'Reconnecting 1/5', willRetry: true },
@@ -478,12 +478,17 @@ describe('buildConversationEntries', () => {
     const failure: UiMessage = { ...attempt, id: 'failed', text: 'Failed', turnError: { message: 'Failed', willRetry: false } }
     const partial = assistantMessage('partial', 'Started to reply.', { phase: 'final_answer' })
     expect(findWorkedAnswerIndex([failure, partial])).toBe(-1)
-    expect(ids(buildConversationEntries([attempt], overlay()))).toEqual(['message:attempt'])
-    expect(ids(buildConversationEntries([attempt, partial]))).toEqual(['message:attempt', 'message:partial'])
-    expect(ids(buildConversationEntries([attempt, partial, failure]))).toEqual(['message:attempt', 'message:partial', 'message:failed'])
+    expect(buildConversationEntries([attempt], overlay())).toEqual([])
+    expect(ids(buildConversationEntries([attempt, partial]))).toEqual(['message:partial'])
+    expect(ids(buildConversationEntries([attempt, partial, failure]))).toEqual(['message:partial', 'message:failed'])
+    const promoted = { ...failure, id: 'turn-error:attempt:promoted' }
+    expect(buildConversationEntries([attempt, partial, promoted]).at(-1)?.groups[0].messages).toEqual([promoted])
+    const laterAnswer = assistantMessage('later-answer', 'A separate request succeeded.', { turnId: 'turn-2', phase: 'final_answer' })
+    expect(buildConversationEntries([failure, laterAnswer]).flatMap(entry => entry.groups.flatMap(group => group.messages)))
+      .toEqual([failure, laterAnswer])
   })
 
-  it('removes the matching live retry diagnostic even when a later same-turn attempt differs', () => {
+  it('leaves only the live overlay to show the current retry when cached attempts differ', () => {
     const matching: UiMessage = {
       id: 'matching', turnId: 'turn-1', role: 'system', messageType: 'turnError', text: 'HTTP 503',
       turnError: { turnId: 'turn-1', message: 'HTTP 503', additionalDetails: 'upstream', willRetry: true },
@@ -494,7 +499,7 @@ describe('buildConversationEntries', () => {
     }
     const liveError = { turnId: 'turn-1', message: 'HTTP 503', additionalDetails: 'upstream', willRetry: true }
     const entries = buildConversationEntries([matching, later], overlay({ errorText: liveError.message, error: liveError }))
-    expect(entries.flatMap(entry => entry.groups.flatMap(group => group.messages)).map(message => message.id)).toEqual(['later'])
+    expect(entries).toEqual([])
   })
 
   it('keeps the steered work disclosures in place while a streaming answer reconnects', () => {

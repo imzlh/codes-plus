@@ -112,6 +112,15 @@ describe('thread plan utilities', () => {
     expect(showMessageInThread({ ...sleep, messageType: 'dynamicToolCall' })).toBe(true)
   })
 
+  it('keeps transient retry records out of history while preserving promoted terminal diagnostics', () => {
+    const retry = planMessage({
+      id: 'turn-error:attempt:turn-1:last', role: 'system', messageType: 'turnError', text: 'HTTP 503',
+      turnError: { turnId: 'turn-1', message: 'HTTP 503', additionalDetails: 'request id last', willRetry: true },
+    })
+    expect(showMessageInThread(retry)).toBe(false)
+    expect(showMessageInThread({ ...retry, turnError: { ...retry.turnError!, willRetry: false } })).toBe(true)
+  })
+
   it('builds copy text and status markers', () => {
     expect(planStepStatusIcon('completed')).toBe('✓')
     expect(planStepStatusIcon('inProgress')).toBe('•')

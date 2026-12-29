@@ -3443,7 +3443,7 @@ export function useDesktopState(options: {
   ): void {
     const previousTurnId = activeTurnIdByThreadId.value[threadId] ?? ''
     const reconnectError = turnErrorByThreadId.value[threadId]
-    if (hasReconnectAttemptProgress(reconnectError) && reconnectError?.turnId
+    if (isRetryingTurnError(reconnectError) && reconnectError?.turnId
       && previousTurnId === reconnectError.turnId
       && (!turnId || turnId !== reconnectError.turnId && !turnId.endsWith(':unknown'))) {
       clearTransientTurnErrorForThread(threadId, true)
@@ -4875,8 +4875,8 @@ export function useDesktopState(options: {
     }
   }
 
-  function hasReconnectAttemptProgress(error?: UiTurnError | null): boolean {
-    return error?.willRetry === true && /^Reconnecting(?:\.\.\.)?\s+\d+\/\d+$/u.test(error.message.trim())
+  function isRetryingTurnError(error?: UiTurnError | null): boolean {
+    return error?.willRetry === true
   }
 
   function isRetryAttemptError(error?: UiTurnError | null): boolean {
@@ -4886,7 +4886,7 @@ export function useDesktopState(options: {
   function clearTransientTurnErrorForThread(threadId: string, resumedOutput = false): void {
     if (!threadId) return
     const previous = turnErrorByThreadId.value[threadId]
-    if (!previous?.transient || hasReconnectAttemptProgress(previous) && !resumedOutput) return
+    if (!previous?.transient || isRetryingTurnError(previous) && !resumedOutput) return
     setTurnErrorForThread(threadId, null)
   }
 
@@ -4980,11 +4980,11 @@ export function useDesktopState(options: {
     rememberLiveMessageOrder(threadId, messageOrderKey(nextMessage), undefined, retryOrder)
   }
 
-  function clearAllTransientTurnErrors(preserveActiveReconnect = false): void {
+  function clearAllTransientTurnErrors(preserveActiveRetry = false): void {
     const transientThreadIds = Object.entries(turnErrorByThreadId.value)
       .filter(([threadId, state]) => {
         if (!state?.transient) return false
-        if (!preserveActiveReconnect || !hasReconnectAttemptProgress(state)) return true
+        if (!preserveActiveRetry || !isRetryingTurnError(state)) return true
         const activeTurnId = activeTurnIdByThreadId.value[threadId]?.trim() ?? ''
         return !isThreadRunning(threadRuntimeById.value[threadId])
           || !!activeTurnId && !activeTurnId.endsWith(':unknown') && activeTurnId !== state.turnId
@@ -4993,9 +4993,9 @@ export function useDesktopState(options: {
     for (const threadId of transientThreadIds) setTurnErrorForThread(threadId, null)
   }
 
-  function reconnectHasResumed(threadId: string, error: UiTurnError, notification: RpcNotification): boolean {
+  function retryHasResumed(threadId: string, error: UiTurnError, notification: RpcNotification): boolean {
     const turnId = error.turnId?.trim()
-    if (!threadId || !turnId || turnId.endsWith(':unknown') || !hasReconnectAttemptProgress(error)
+    if (!threadId || !turnId || turnId.endsWith(':unknown') || !isRetryingTurnError(error)
       || isSettledTurn(threadId, turnId)) return false
 
     const activeTurnId = activeTurnIdByThreadId.value[threadId]?.trim() ?? ''
@@ -5030,13 +5030,21 @@ export function useDesktopState(options: {
     const itemId = readString(item?.id)
     const itemType = readString(item?.type)
     const text = readString(item?.text)
-    if (!itemId || !text) return false
+    if (!itemId) return false
+    const target = { id: itemId, turnId }
+    const previous = liveMessagesForThread(threadId).find(message => sameTranscriptItem(message, target))
+      ?? persistedMessagesByThreadId.value[threadId]?.find(message => sameTranscriptItem(message, target))
+    // New accepted work is substantive progress even before an assistant
+    // starts writing. A replay or a late completion of an existing tool is
+    // not evidence that the model's retry has resumed.
+    if (itemType === 'commandExecution' || itemType === 'fileChange' || itemType === 'mcpToolCall'
+      || itemType === 'dynamicToolCall' || itemType === 'functionCallOutput' || itemType === 'webSearch'
+      || itemType === 'collabAgentToolCall' || itemType === 'subAgentActivity'
+      || itemType === 'contextCompaction' || itemType === 'imageView' || isImageGenerationItem(item)) return !previous
+    if (!text) return false
     if (itemType === 'agentMessage') {
       // Repeated starts and replayed completions often carry only a prefix of
       // text already displayed. They are not evidence that a retry recovered.
-      const target = { id: itemId, turnId }
-      const previous = liveAgentMessagesByThreadId.value[threadId]?.find((message) => sameTranscriptItem(message, target))
-        ?? persistedMessagesByThreadId.value[threadId]?.find((message) => sameTranscriptItem(message, target))
       return !(previous?.text ?? '').startsWith(text)
     }
     if (itemType === 'plan') {
@@ -7265,12 +7273,12 @@ export function useDesktopState(options: {
       || notification.method === 'turn/completed'
     const existingTransientError = turnErrorByThreadId.value[notificationThreadId]
     if (!notificationErrorState && notificationThreadId && existingTransientError?.transient) {
-      if (hasReconnectAttemptProgress(existingTransientError)) {
+      if (isRetryingTurnError(existingTransientError)) {
         const terminalNotification = notification.method === 'turn/completed'
           || notification.method === 'thread/status/changed' && normalizeThreadStatus(eventParams?.status) === 'error'
           || notification.method === 'codes/thread/activity' && normalizeThreadStatus(eventParams?.status) === 'error'
         if ((ownsActivity || terminalNotification)
-          && reconnectHasResumed(notificationThreadId, existingTransientError, notification)) {
+          && retryHasResumed(notificationThreadId, existingTransientError, notification)) {
           clearTransientTurnErrorForThread(notificationThreadId, true)
         }
       } else if (ownsActivity && resumedTurnOutput) {

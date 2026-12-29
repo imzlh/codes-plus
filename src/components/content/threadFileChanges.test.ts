@@ -51,6 +51,21 @@ function message(options: Partial<UiMessage> = {}): UiMessage {
 }
 
 describe('thread file change utilities', () => {
+  it('keeps interrupted edits anchored to visible work after a trailing retry is hidden', () => {
+    const edit = message({
+      id: 'edit', turnId: 'stopped', fileChanges: [fileChange({ diff: '+saved', addedLineCount: 1 })],
+    })
+    const retry: UiMessage = {
+      id: 'retry', role: 'system', turnId: 'stopped', messageType: 'turnError', text: 'HTTP 503',
+      turnError: { turnId: 'stopped', message: 'HTTP 503', willRetry: true },
+    }
+    const changes = summarizeTurnChanges([edit, retry])
+    expect([...changes.byLastItem.keys()]).toEqual([transcriptItemKey(edit)])
+    expect(changes.byLastItem.get(transcriptItemKey(edit))?.changes).toEqual(edit.fileChanges)
+    const terminal = { ...retry, turnError: { ...retry.turnError!, willRetry: false } }
+    expect([...summarizeTurnChanges([edit, terminal]).byLastItem.keys()]).toEqual([transcriptItemKey(terminal)])
+  })
+
   it('projects completed answer changes as ordered transcript rows after their answer items', () => {
     const first = { ...message({ id: 'answer-a', role: 'assistant', phase: 'final_answer', turnId: 'a' }), fileChanges: [fileChange({ path: 'a.ts', diff: '+a', addedLineCount: 1 })] }
     const unrelated = { ...message({ id: 'note', role: 'assistant', turnId: 'a' }), messageType: 'agentMessage' }

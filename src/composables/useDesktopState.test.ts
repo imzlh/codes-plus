@@ -1841,6 +1841,7 @@ describe('thread lifecycle notifications', () => {
     })
     state.startRealtimeSync()
     emit('turn/started', { turn: { id: 'turn-retry' } })
+    emit('item/started', { turnId: 'turn-retry', item: { id: 'late-command', type: 'commandExecution', command: 'cat', cwd: '/tmp' } })
     emit('error', {
       turnId: 'turn-retry', willRetry: true,
       error: { message: 'Reconnecting 1/5', codexErrorInfo: 'serverOverloaded', additionalDetails: 'private details' },
@@ -1953,7 +1954,7 @@ describe('thread lifecycle notifications', () => {
 
       it.each([
         ['completed', 'ready'], ['interrupted', 'interrupted'], ['failed', 'error'],
-      ])('keeps the diagnostic when timing alone says %s', async (status, runtimeStatus) => {
+      ])('retains raw diagnostic metadata while omitting it from %s history', async (status, runtimeStatus) => {
         const state = startRetry('Retrying')
         const answer = uiMessage({ id: 'answer', role: 'assistant', phase: 'final_answer', text: 'Done', turnId, turnIndex: 0 })
         gatewayMocks.getThreadDetail.mockResolvedValueOnce({
@@ -1964,19 +1965,10 @@ describe('thread lifecycle notifications', () => {
         expect(state.selectedLiveOverlay.value).toBeNull()
         expect(state.messages.value.filter(row => row.turnError)).toMatchObject([{ turnError: { ...error, willRetry: true } }])
         const entries = buildConversationEntries(state.messages.value)
-        if (status === 'completed') {
-          expect(entries).toMatchObject([
-            { groups: [{ messages: [{ id: prompt.id }] }] },
-            {
-              worked: { turnId, text: 'Worked for 1s' },
-              groups: [{ collapsible: true, messages: [{ turnError: { willRetry: true } }] }],
-            },
-            { groups: [{ collapsible: false, messages: [{ id: answer.id }] }] },
-          ])
-          expect(state.messages.value.at(-1)?.id).toBe(answer.id)
-        } else {
-          expect(entries.some(entry => entry.worked)).toBe(false)
-        }
+        expect(entries.flatMap(entry => entry.groups.flatMap(group => group.messages)).map(message => message.id))
+          .toEqual([prompt.id, answer.id])
+        expect(entries.some(entry => entry.worked)).toBe(false)
+        if (status === 'completed') expect(state.messages.value.at(-1)?.id).toBe(answer.id)
         expect(retryablePrompt(state.messages.value)).toBeUndefined()
         state.stopRealtimeSync()
       })
@@ -4048,6 +4040,33 @@ describe('live transcript continuity', () => {
     expect(state.selectedLiveOverlay.value).toBeNull()
     emit('error', { error: { message: 'Reconnecting 2/5' }, willRetry: true })
     expect(state.selectedLiveOverlay.value).toBeNull()
+    state.stopRealtimeSync()
+  })
+
+  it.each(['Reconnecting 2/5', 'Retrying', 'HTTP 429 temporarily limited'])('keeps %s until substantive same-turn output rather than empty or replayed starts', message => {
+    const { state, emit } = startThreadStream()
+    emit('item/started', { item: { type: 'agentMessage', id: 'answer', text: 'Already displayed', phase: 'commentary' } })
+    emit('error', { error: { message }, willRetry: true })
+    emit('item/started', { item: { type: 'agentMessage', id: 'empty', text: '', phase: 'commentary' } })
+    emit('item/completed', { item: { type: 'agentMessage', id: 'answer', text: 'Already', phase: 'commentary' } })
+    emit('item/started', { turnId: 'unrelated', item: { type: 'commandExecution', id: 'other', command: 'bun other' } })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe(message)
+    emit('item/agentMessage/delta', { itemId: 'resumed-answer', delta: 'A new response continues', phase: 'commentary' })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    expect(buildConversationEntries(state.messages.value).flatMap(entry => entry.groups.flatMap(group => group.messages))
+      .some(row => row.turnError)).toBe(false)
+    state.stopRealtimeSync()
+  })
+
+  it.each([
+    { id: 'new-command', type: 'commandExecution', command: 'bun verify', cwd: '/tmp' },
+    { id: 'new-tool', type: 'mcpToolCall', server: 'fixture', tool: 'verify', arguments: {}, status: 'inProgress' },
+    { id: 'new-image', type: 'imageGeneration', status: 'inProgress' },
+  ])('clears a retry when accepted new $type work starts without waiting for prose', item => {
+    const { state, emit } = startThreadStream()
+    emit('error', { willRetry: true, error: { message: 'Reconnecting 1/5', additionalDetails: 'HTTP 503' } })
+    emit('item/started', { item })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
     state.stopRealtimeSync()
   })
 

@@ -134,16 +134,26 @@ describe('ThreadConversation turn changes', () => {
     expect(html.match(/file-change-summary-row is-live/g)).toHaveLength(1)
   })
 
-  it('shows the current provider failure only once without hiding earlier matching attempts', async () => {
+  it('shows only the current transient failure and removes all recovered attempt rows', async () => {
     const failure = { turnId, willRetry: true, message: 'HTTP 503 provider temporarily unavailable' }
     const attempts = ['attempt-1', 'attempt-2'].map((id): UiMessage => ({
       id, turnId, role: 'system', text: failure.message, messageType: 'turnError', turnError: failure,
     }))
     const live = await render({ ...active, error: failure, errorText: failure.message }, attempts)
-    expect(live.match(/retry-attempt-error/g)).toHaveLength(1)
-    expect(live.match(/data-message-type="stream-error"/g)).toHaveLength(1)
+    expect(live).not.toContain('retry-attempt-error')
+    expect(live.match(/data-will-retry="true"/g)).toHaveLength(1)
     const recovered = await render(active, attempts)
-    expect(recovered.match(/retry-attempt-error/g)).toHaveLength(2)
+    expect(recovered).not.toContain('retry-attempt-error')
+    expect(recovered).not.toContain(failure.message)
+    const settled = await render(null, [...attempts, answer])
+    expect(settled).toContain('message:answer')
+    expect(settled).not.toMatch(/retry-attempt-error|worked-separator|stream-error/)
+    const onlyAttempts = await render(null, attempts)
+    expect(onlyAttempts).toContain('No messages in this thread yet.')
+    const terminal = { ...attempts[1], id: 'turn-error:attempt:promoted', turnError: { ...failure, willRetry: false } }
+    const failed = await render(null, [attempts[0], terminal])
+    expect(failed.match(/data-will-retry="false"/g)).toHaveLength(1)
+    expect(failed).toContain(failure.message)
   })
 
   it('hides the summary without moving it into the transcript while approval is pending', async () => {

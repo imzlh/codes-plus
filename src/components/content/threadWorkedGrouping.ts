@@ -132,7 +132,7 @@ function appendWorkedSegments(entries: ConversationEntry[], groups: WorkedActivi
   }
 }
 
-function visibleConversationMessages(messages: readonly UiMessage[], live?: UiLiveOverlay | null): UiMessage[] {
+function visibleConversationMessages(messages: readonly UiMessage[]): UiMessage[] {
   // A replayed completion updates the original call in place. Moving it to
   // the end would group it with calls after a later message or steer. Items
   // without an app-server id cannot be safely de-duplicated: the empty id is
@@ -154,26 +154,7 @@ function visibleConversationMessages(messages: readonly UiMessage[], live?: UiLi
       ordered[previous] = message
     }
   }
-  const source = ordered.filter(showMessageInThread)
-  const liveTurnId = liveTranscriptTurnId(live)
-  const retry = live?.error
-  if (retry?.willRetry && liveTurnId) {
-    // A replay can append a different retry diagnostic after the one currently
-    // represented by the live overlay. Search for the matching diagnostic
-    // instead of stopping at the newest row; otherwise the same failure is
-    // rendered once from history and once as the stream error.
-    for (let index = source.length - 1; index >= 0; index--) {
-      const row = source[index]
-      const attempt = row.turnError
-      if (!attempt || (attempt.turnId?.trim() || row.turnId?.trim()) !== liveTurnId) continue
-      if (attempt.willRetry && attempt.message === retry.message && attempt.additionalDetails === retry.additionalDetails
-        && attempt.itemId === retry.itemId && JSON.stringify(attempt.codexErrorInfo) === JSON.stringify(retry.codexErrorInfo)) {
-        source.splice(index, 1)
-        break
-      }
-    }
-  }
-  return source
+  return ordered.filter(showMessageInThread)
 }
 
 function buildTurnEntries(turn: readonly UiMessage[], key: string, streaming: boolean): ConversationEntry[] {
@@ -233,7 +214,7 @@ function projectConversationTurns(source: readonly UiMessage[], liveTurnId: stri
 
 /** Group before pagination: a long run is one selectable row, even without a Worked marker. */
 export function buildConversationEntries(messages: readonly UiMessage[], live?: UiLiveOverlay | null): ConversationEntry[] {
-  return projectConversationTurns(visibleConversationMessages(messages, live), liveTranscriptTurnId(live),
+  return projectConversationTurns(visibleConversationMessages(messages), liveTranscriptTurnId(live),
     (source, start, end, key, streaming) => buildTurnEntries(source.slice(start, end), key, streaming))
 }
 
@@ -307,7 +288,7 @@ export function createConversationEntriesProjector(): (messages: readonly UiMess
       previousEntries = []
     }
     const nextTurns = new Map<string, CachedTurnProjection[]>()
-    const entries = projectConversationTurns(visibleConversationMessages(messages, live), liveTranscriptTurnId(live),
+    const entries = projectConversationTurns(visibleConversationMessages(messages), liveTranscriptTurnId(live),
       (source, start, end, key, streaming) => {
         // A turn can recur after another segment. Its occurrence is part of
         // the lookup so disjoint runs never share one cached projection.

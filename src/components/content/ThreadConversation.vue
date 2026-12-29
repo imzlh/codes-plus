@@ -547,8 +547,9 @@ const displayMessages = computed(() => {
   // The pending retry owns the same failure's diagnostics. Keep the original
   // row intact so canceling restores the terminal error and its manual action.
   const retryTurn = props.goalRetry?.failedTurnId
-  const items = retryTurn ? props.messages.filter(message => !(message.turnId === retryTurn
-    && message.turnError && !message.turnError.willRetry && !message.turnError.itemId)) : props.messages
+  const items = props.messages.filter(message => !(message.messageType === 'turnError' && message.turnError?.willRetry === true)
+    && !(retryTurn && message.turnId === retryTurn
+      && message.turnError && !message.turnError.willRetry && !message.turnError.itemId))
   return withGoalMessage(items, props.goalDisplay)
 })
 const goalElapsedTime = computed(() => formatTurnDuration(

@@ -63,6 +63,10 @@ export function showPlanCardInThread(message: UiMessage): boolean {
 
 export function showMessageInThread(message: UiMessage): boolean {
   if (message.messageType === 'sleep') return false
+  // Retry attempts are retained for terminal diagnostics, but only the
+  // current live overlay owns their transient display. Recovery or history
+  // replay must not turn earlier attempts into conversation messages.
+  if (message.messageType === 'turnError' && message.turnError?.willRetry === true) return false
   // A turn diff replaces the previous summary. It isn't a tool or a break
   // between adjacent tool calls, even when it arrives mid-stream.
   if (message.messageType === 'turnDiff') return false
