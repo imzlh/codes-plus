@@ -128,6 +128,13 @@
 1. 检查来自初始线程快照的会话只显示在指定 Section，不重复出现在项目或最近会话下；没有会话的 Section 仍显示。依次创建、重命名和删除 Section；删除前先取消一次，确认没有 RPC 写入。
 2. 从未分配会话的线程菜单移动到已有 Section，检查通知后只出现一次并从项目/最近会话中移出；再移回未分配 Section，确认分组更新。
 
+## MCP 启动状态通知
+
+先运行 `bun run test:mcp-panel`。隔离的 Chromium 挂载真实 `McpServersPanel`，由本地 RPC 与 SSE 模拟服务推送启动和 OAuth 通知，不访问真实 Codex 服务。
+
+1. 推送不匹配当前 threadId 的启动失败，确认不显示；推送当前线程的 starting、全局 ready、当前线程 failed/reauthenticationRequired，检查状态文案。
+2. starting 不额外刷新 `mcpServerStatus/list`；ready、failed 及 OAuth success/failure 都会刷新，并显示授权结果和错误。
+
 ## Plan 卡片
 
 ### 步骤
@@ -194,6 +201,8 @@
 - 回合先结束时，未完成的生成先显示中断；同回合同一调用的迟到结果可原位更新。明确失败或中断的调用保持原状态。
 
 ## Composer 交互
+
+`bun run test:model-picker` 通过生产构建的隔离 Chromium fixture 挂载真实 `ComposerModelPicker`，验证多词筛选、模型选择、思考强度键盘/鼠标调节、重置和焦点关闭行为；不连接 app-server。
 
 ### 步骤
 

@@ -46,6 +46,8 @@
     "test:attachment-preview": "bun scripts/test-attachment-preview-browser.mjs",
     "test:context-menu": "bun scripts/test-global-context-menu-browser.mjs",
     "test:thread-sections": "bun scripts/test-thread-sections-browser.mjs",
+    "test:mcp-panel": "bun scripts/test-mcp-panel-browser.mjs",
+    "test:model-picker": "bun scripts/test-model-picker-browser.mjs",
     "test:goal-retry": "bun scripts/test-goal-retry-browser.mjs",
     "preview": "vite preview",
     "profile:browser": "bun scripts/profile-browser-runtime.cjs",
