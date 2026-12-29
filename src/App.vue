@@ -670,12 +670,8 @@ import IconTablerLayoutSidebar from './components/icons/IconTablerLayoutSidebar.
 import IconTablerLayoutSidebarFilled from './components/icons/IconTablerLayoutSidebarFilled.vue'
 import {
   IconCodexBranch,
-  IconCodexCopy,
-  IconCodexDownload,
   IconCodexFolder,
   IconCodexHomepageLogo,
-  IconCodexLink,
-  IconCodexLinkExternal,
   IconCodexPlus,
   IconCodexSkills,
   IconCodexX,
@@ -684,10 +680,11 @@ import ContextActionMenu from './components/common/ContextActionMenu.vue'
 import { hasEnabledContextMenuActions, type ContextMenuItem } from './components/common/contextActionMenu'
 import {
   createGlobalContextMenuDetails,
+  buildGlobalContextMenuItems,
   dispatchGlobalContextMenu,
   isGlobalContextMenuKey,
+  runGlobalEditableContextAction,
   type GlobalContextMenuDetails,
-  type GlobalEditableTarget,
 } from './components/common/globalContextMenu'
 import { buildInspectorPlanProgress } from './components/content/inspectorProgress'
 import {
@@ -1913,40 +1910,6 @@ function onWindowKeyDown(event: KeyboardEvent): void {
   }
 }
 
-function globalEditableIsActive(editable: GlobalEditableTarget): boolean {
-  if (!editable.element.isConnected || editable.disabled) return false
-  const root = editable.element.getRootNode()
-  const shadowActive = root instanceof ShadowRoot && root.activeElement === editable.element
-  if (editable.contentEditable) {
-    return editable.element === document.activeElement
-      || editable.element.contains(document.activeElement)
-      || shadowActive
-  }
-  return document.activeElement === editable.element
-    || shadowActive
-}
-
-function restoreGlobalEditableSelection(editable: GlobalEditableTarget): boolean {
-  if (!editable.element.isConnected || editable.disabled) return false
-  editable.element.focus({ preventScroll: true })
-  if (editable.contentEditable) {
-    if (!editable.selectionRange) return true
-    const selection = window.getSelection()
-    if (!selection) return false
-    selection.removeAllRanges()
-    selection.addRange(editable.selectionRange.cloneRange())
-    return true
-  }
-  if (editable.selectionStart === null || editable.selectionEnd === null) return true
-  if (!(editable.element instanceof HTMLInputElement || editable.element instanceof HTMLTextAreaElement)) return false
-  try {
-    editable.element.setSelectionRange(editable.selectionStart, editable.selectionEnd)
-    return true
-  } catch {
-    return false
-  }
-}
-
 function editableSupportsCommand(command: 'copy' | 'cut'): boolean {
   try {
     return document.queryCommandSupported?.(command) !== false
@@ -1974,44 +1937,6 @@ async function clipboardReadAllowed(): Promise<boolean> {
   }
 }
 
-function buildGlobalContextMenuItems(details: GlobalContextMenuDetails, pasteAllowed: boolean): ContextMenuItem[] {
-  const items: ContextMenuItem[] = []
-  const editable = details.editable
-  if (editable) {
-    const hasSelection = Boolean(editable.selectionText)
-    const canEdit = !editable.disabled && !editable.readOnly
-    if (hasSelection && canEdit && editableSupportsCommand('cut')) {
-      items.push({ id: 'cut', label: t('Cut'), shortcut: '⌘X' })
-    }
-    if (hasSelection && (canUseClipboardWrite() || editableSupportsCommand('copy'))) {
-      items.push({ id: 'copy-editable', label: t('Copy'), icon: IconCodexCopy, shortcut: '⌘C' })
-    }
-    if (canEdit && pasteAllowed) {
-      items.push({ id: 'paste', label: t('Paste'), shortcut: '⌘V' })
-    }
-    if (!editable.disabled) {
-      items.push({ id: 'select-all', label: t('Select all'), dividerBefore: items.length > 0, shortcut: '⌘A' })
-    }
-    return items
-  }
-
-  if (details.selectionText) {
-    items.push({ id: 'copy-selection', label: t('Copy selection'), icon: IconCodexCopy })
-  }
-  if (details.link) {
-    items.push({ id: 'open-link', label: t('Open link'), icon: IconCodexLinkExternal })
-    items.push({ id: 'copy-link', label: t('Copy link'), icon: IconCodexLink, dividerBefore: items.length > 0 })
-    if (details.link.filePath) {
-      items.push({ id: 'copy-path', label: t('Copy file path'), icon: IconCodexCopy })
-    }
-  }
-  if (details.image) {
-    if (details.image.canCopy) items.push({ id: 'copy-image', label: t('Copy image'), icon: IconCodexCopy, dividerBefore: items.length > 0 })
-    if (details.image.canDownload) items.push({ id: 'download-image', label: t('Download image'), icon: IconCodexDownload })
-  }
-  return items
-}
-
 function openGlobalContextMenu(event: MouseEvent | KeyboardEvent): void {
   const details = createGlobalContextMenuDetails(event) ?? {
     anchor: {
@@ -2025,14 +1950,22 @@ function openGlobalContextMenu(event: MouseEvent | KeyboardEvent): void {
     link: null,
     image: null,
   } satisfies GlobalContextMenuDetails
-  const items = buildGlobalContextMenuItems(details, false)
+  const capabilities = {
+    cutSupported: editableSupportsCommand('cut'),
+    copySupported: canUseClipboardWrite() || editableSupportsCommand('copy'),
+    pasteAllowed: false,
+  }
+  const items = buildGlobalContextMenuItems(details, capabilities, t)
   globalContextMenu.value = hasEnabledContextMenuActions(items) ? { details, items } : null
   if (!details.editable || !canUseClipboardRead()) return
   const initialDetails = details
   void clipboardReadAllowed().then(allowed => {
     const current = globalContextMenu.value
     if (!current || current.details !== initialDetails) return
-    globalContextMenu.value = { details: current.details, items: buildGlobalContextMenuItems(current.details, allowed) }
+    globalContextMenu.value = {
+      details: current.details,
+      items: buildGlobalContextMenuItems(current.details, { ...capabilities, pasteAllowed: allowed }, t),
+    }
   })
 }
 
@@ -2042,24 +1975,6 @@ function onGlobalContextMenu(event: MouseEvent): void {
 
 function onGlobalContextMenuKeydown(event: KeyboardEvent): void {
   if (isGlobalContextMenuKey(event)) dispatchGlobalContextMenu(event, openGlobalContextMenu)
-}
-
-function replaceEditableText(editable: GlobalEditableTarget, text: string): boolean {
-  if (!restoreGlobalEditableSelection(editable)) return false
-  if (editable.contentEditable) {
-    try {
-      return document.execCommand('insertText', false, text)
-    } catch {
-      return false
-    }
-  }
-  const control = editable.element
-  if (!(control instanceof HTMLInputElement || control instanceof HTMLTextAreaElement)) return false
-  const start = control.selectionStart ?? control.value.length
-  const end = control.selectionEnd ?? start
-  control.setRangeText(text, start, end, 'end')
-  control.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: text }))
-  return true
 }
 
 async function selectGlobalContextAction(id: string): Promise<void> {
@@ -2091,32 +2006,7 @@ async function selectGlobalContextAction(id: string): Promise<void> {
     return
   }
   const editable = details.editable
-  if (!editable || !globalEditableIsActive(editable)) return
-  if (id === 'cut' || id === 'copy-editable') {
-    if (!restoreGlobalEditableSelection(editable)) return
-    try { document.execCommand(id === 'cut' ? 'cut' : 'copy') } catch {}
-    return
-  }
-  if (id === 'select-all') {
-    editable.element.focus({ preventScroll: true })
-    if (editable.contentEditable) {
-      const selection = window.getSelection()
-      if (!selection) return
-      const range = document.createRange()
-      range.selectNodeContents(editable.element)
-      selection.removeAllRanges()
-      selection.addRange(range)
-    } else if (editable.element instanceof HTMLInputElement || editable.element instanceof HTMLTextAreaElement) {
-      editable.element.select()
-    }
-    return
-  }
-  if (id === 'paste' && canUseClipboardRead()) {
-    try {
-      const text = await navigator.clipboard.readText()
-      replaceEditableText(editable, text)
-    } catch {}
-  }
+  if (editable) await runGlobalEditableContextAction(editable, id)
 }
 
 function shouldInterruptSelectedTurnFromEscape(event: KeyboardEvent): boolean {

@@ -44,6 +44,8 @@
     "test:unit": "vitest run",
     "test:permission-menu": "bun scripts/test-permission-dropdown-browser.mjs",
     "test:attachment-preview": "bun scripts/test-attachment-preview-browser.mjs",
+    "test:context-menu": "bun scripts/test-global-context-menu-browser.mjs",
+    "test:thread-sections": "bun scripts/test-thread-sections-browser.mjs",
     "test:goal-retry": "bun scripts/test-goal-retry-browser.mjs",
     "preview": "vite preview",
     "profile:browser": "bun scripts/profile-browser-runtime.cjs",

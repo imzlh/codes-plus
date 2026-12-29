@@ -1580,6 +1580,12 @@ function toUiThread(summary: Thread): UiThread {
     comparableCwd.includes('/.codex/worktrees/') ||
     comparableCwd.includes('/.git/worktrees/')
   const parentThreadId = readParentThreadId(summary)
+  const rawSection = rawSummary.section && typeof rawSummary.section === 'object'
+    ? rawSummary.section as Record<string, unknown>
+    : null
+  const sectionId = typeof rawSection?.id === 'string' && rawSection.id.trim()
+    ? rawSection.id.trim()
+    : rawSummary.section === null ? null : undefined
   const runtimeStatus = readThreadRuntimeStatus(summary)
   const preview = attachmentPreview(summary.preview)
 
@@ -1589,6 +1595,7 @@ function toUiThread(summary: Thread): UiThread {
     projectName: toHistoryProjectName(cwd),
     path,
     cwd,
+    ...(sectionId !== undefined ? { sectionId } : {}),
     ...(parentThreadId ? { parentThreadId } : {}),
     hasWorktree,
     createdAtIso: toIso(summary.createdAt),

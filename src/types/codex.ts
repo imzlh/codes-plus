@@ -101,6 +101,8 @@ export type UiThread = {
   projectName: string
   path: string
   cwd: string
+  /** Current app-server section assignment, when the server exposes it. */
+  sectionId?: string | null
   parentThreadId?: string | null
   hasWorktree: boolean
   createdAtIso: string

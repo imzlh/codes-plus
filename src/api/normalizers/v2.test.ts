@@ -1710,3 +1710,17 @@ describe('thread runtime status', () => {
     expect(readActiveTurnIdFromResponse(payload)).toBe('')
   })
 })
+
+describe('thread sections in list and read summaries', () => {
+  it('normalizes the current optional section identity and safely leaves old payloads unassigned', () => {
+    const assigned = threadReadResponseWithContent([])
+    Object.assign(assigned.thread, { section: { id: 'section-a', name: 'Review', appearance: null } })
+    const unassigned = threadReadResponseWithContent([])
+    Object.assign(unassigned.thread, { section: null })
+    const oldPayload = threadReadResponseWithContent([])
+
+    expect(normalizeThreadSummaryV2(assigned).sectionId).toBe('section-a')
+    expect(normalizeThreadSummaryV2(unassigned).sectionId).toBeNull()
+    expect(normalizeThreadSummaryV2(oldPayload)).not.toHaveProperty('sectionId')
+  })
+})

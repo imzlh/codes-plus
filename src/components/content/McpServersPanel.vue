@@ -44,6 +44,14 @@
             <div class="mcp-server-name-wrap">
               <strong class="mcp-server-name">{{ server.name }}</strong>
               <span class="mcp-server-auth">{{ authStatusLabel(server.authStatus) }}</span>
+              <span
+                v-if="startupFeedback(server.name)"
+                class="mcp-server-startup-status"
+                :data-state="startupFeedback(server.name)?.status"
+                role="status"
+              >
+                {{ startupStatusLabel(startupFeedback(server.name)!) }}
+              </span>
             </div>
           </div>
           <div class="mcp-server-actions">
@@ -129,6 +137,7 @@
 
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import {
   listDirectoryMcpServers,
@@ -146,8 +155,17 @@ import {
   type McpServerConfig,
   type McpServerDraft,
 } from '../../api/mcpServerConfig'
+import {
+  mcpNotificationMatchesThread,
+  mcpStartupFeedbackKey,
+  readMcpServerOauthUpdate,
+  readMcpServerStartupUpdate,
+  resolveMcpStartupFeedback,
+  type McpStartupFeedback,
+} from './mcpServerNotifications'
 
-const { t } = useUiLanguage()
+const { t, uiLanguage } = useUiLanguage()
+const route = useRoute()
 const servers = ref<DirectoryMcpServerStatus[]>([])
 const isLoading = ref(false)
 const isReloading = ref(false)
@@ -165,7 +183,31 @@ const editingServer = ref<McpServerConfig | null>(null)
 const draft = ref<McpServerDraft>({ name: '', transport: 'http', url: '', bearerTokenEnvVar: '', enabled: true })
 const argsDraft = ref('')
 const envDraft = ref('')
+const startupFeedbackByKey = ref<Record<string, McpStartupFeedback>>({})
 let unsubscribeNotifications: (() => void) | null = null
+
+function currentThreadId(): string {
+  if (route.name !== 'thread') return ''
+  return typeof route.params.threadId === 'string' ? route.params.threadId.trim() : ''
+}
+
+function startupFeedback(name: string): McpStartupFeedback | null {
+  return resolveMcpStartupFeedback(startupFeedbackByKey.value, name, currentThreadId())
+}
+
+function startupStatusLabel(feedback: McpStartupFeedback): string {
+  const detail = feedback.failureReason === 'reauthenticationRequired'
+    ? (uiLanguage.value === 'zh-CN' ? '需要重新认证' : 'Reauthentication required')
+    : feedback.error
+  const label = feedback.status === 'starting'
+    ? t('Starting')
+    : feedback.status === 'ready'
+      ? t('Ready')
+      : feedback.status === 'failed'
+        ? t('Failed')
+        : (uiLanguage.value === 'zh-CN' ? '已取消' : 'Cancelled')
+  return detail ? `${label} · ${detail}` : label
+}
 
 function authStatusLabel(status: string): string {
   switch (status) {
@@ -322,7 +364,24 @@ async function login(name: string): Promise<void> {
 
 onMounted(() => {
   unsubscribeNotifications = subscribeCodexNotifications((notification) => {
-    if (notification.method === 'mcpServer/status/updated' || notification.method === 'mcpServer/oauthLogin/completed') {
+    const startupUpdate = readMcpServerStartupUpdate(notification)
+    if (startupUpdate && mcpNotificationMatchesThread(startupUpdate.threadId, currentThreadId())) {
+      startupFeedbackByKey.value = {
+        ...startupFeedbackByKey.value,
+        [mcpStartupFeedbackKey(startupUpdate.threadId, startupUpdate.name)]: startupUpdate,
+      }
+      if (startupUpdate.status === 'ready' || startupUpdate.status === 'failed' || startupUpdate.status === 'cancelled') {
+        void load()
+      }
+      return
+    }
+
+    const oauthUpdate = readMcpServerOauthUpdate(notification)
+    if (oauthUpdate && mcpNotificationMatchesThread(oauthUpdate.threadId, currentThreadId())) {
+      loginUrl.value = ''
+      loginMessage.value = oauthUpdate.success
+        ? `${oauthUpdate.name}: ${t('OAuth connected')}`
+        : `${oauthUpdate.name}: ${t('Failed')}${oauthUpdate.error ? ` · ${oauthUpdate.error}` : ''}`
       void load()
     }
   })
@@ -370,6 +429,10 @@ onUnmounted(() => {
 .mcp-server-name-wrap { @apply grid min-w-0 gap-0.5; }
 .mcp-server-name { @apply truncate text-sm; color: var(--codex-text); }
 .mcp-server-auth { @apply text-[11px]; color: var(--codex-muted-text); }
+.mcp-server-startup-status { @apply text-[11px] leading-4; color: var(--codex-muted-text); }
+.mcp-server-startup-status[data-state='starting'] { color: var(--codex-warning-text, #b45309); }
+.mcp-server-startup-status[data-state='ready'] { color: var(--codex-success-fg); }
+.mcp-server-startup-status[data-state='failed'] { color: var(--codex-danger-text, #b91c1c); }
 .mcp-server-actions { @apply shrink-0; }
 .mcp-server-details { @apply grid gap-3 border-t px-3 py-3; border-color: var(--codex-border); background: var(--codex-panel-surface); }
 .mcp-server-detail-group h4 { @apply m-0 flex items-center justify-between text-xs font-semibold; color: var(--codex-text); }

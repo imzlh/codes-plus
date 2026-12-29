@@ -1,7 +1,8 @@
 import { isImeComposingKeydown } from '../../utils/keyboard'
 import { getPathLeafName } from '../../pathUtils'
 import { normalizeFileUrlToPath } from '../../utils/imageUrls'
-import type { ContextMenuAnchor } from './contextActionMenu'
+import { IconCodexCopy, IconCodexDownload, IconCodexLink, IconCodexLinkExternal } from '../icons/codex'
+import type { ContextMenuAnchor, ContextMenuItem } from './contextActionMenu'
 
 export type GlobalEditableTarget = {
   element: HTMLInputElement | HTMLTextAreaElement | HTMLElement
@@ -36,6 +37,142 @@ export type GlobalContextMenuDetails = {
   editable: GlobalEditableTarget | null
   link: GlobalLinkTarget | null
   image: GlobalImageTarget | null
+}
+
+export type GlobalContextMenuCapabilities = {
+  cutSupported: boolean
+  copySupported: boolean
+  pasteAllowed: boolean
+}
+
+export function buildGlobalContextMenuItems(
+  details: GlobalContextMenuDetails,
+  capabilities: GlobalContextMenuCapabilities,
+  translate: (key: string) => string,
+): ContextMenuItem[] {
+  const items: ContextMenuItem[] = []
+  const editable = details.editable
+  if (editable) {
+    const hasSelection = Boolean(editable.selectionText)
+    const canEdit = !editable.disabled && !editable.readOnly
+    if (hasSelection && canEdit && capabilities.cutSupported) {
+      items.push({ id: 'cut', label: translate('Cut'), shortcut: '⌘X' })
+    }
+    if (hasSelection && capabilities.copySupported) {
+      items.push({ id: 'copy-editable', label: translate('Copy'), icon: IconCodexCopy, shortcut: '⌘C' })
+    }
+    if (canEdit && capabilities.pasteAllowed) {
+      items.push({ id: 'paste', label: translate('Paste'), shortcut: '⌘V' })
+    }
+    if (!editable.disabled) {
+      items.push({ id: 'select-all', label: translate('Select all'), dividerBefore: items.length > 0, shortcut: '⌘A' })
+    }
+    return items
+  }
+
+  if (details.selectionText) {
+    items.push({ id: 'copy-selection', label: translate('Copy selection'), icon: IconCodexCopy })
+  }
+  if (details.link) {
+    items.push({ id: 'open-link', label: translate('Open link'), icon: IconCodexLinkExternal })
+    items.push({ id: 'copy-link', label: translate('Copy link'), icon: IconCodexLink, dividerBefore: items.length > 0 })
+    if (details.link.filePath) {
+      items.push({ id: 'copy-path', label: translate('Copy file path'), icon: IconCodexCopy })
+    }
+  }
+  if (details.image) {
+    if (details.image.canCopy) items.push({ id: 'copy-image', label: translate('Copy image'), icon: IconCodexCopy, dividerBefore: items.length > 0 })
+    if (details.image.canDownload) items.push({ id: 'download-image', label: translate('Download image'), icon: IconCodexDownload })
+  }
+  return items
+}
+
+export async function runGlobalEditableContextAction(
+  editable: GlobalEditableTarget,
+  action: string,
+): Promise<boolean> {
+  if (!editableElementIsActive(editable)) return false
+  if (action === 'cut' || action === 'copy-editable') {
+    if (!restoreEditableSelection(editable)) return false
+    try { return document.execCommand(action === 'cut' ? 'cut' : 'copy') } catch { return false }
+  }
+  if (action === 'select-all') {
+    editable.element.focus({ preventScroll: true })
+    if (editable.contentEditable) {
+      const selection = window.getSelection()
+      if (!selection) return false
+      const range = document.createRange()
+      range.selectNodeContents(editable.element)
+      selection.removeAllRanges()
+      selection.addRange(range)
+      return true
+    }
+    if (editable.element instanceof HTMLInputElement || editable.element instanceof HTMLTextAreaElement) {
+      editable.element.select()
+      return true
+    }
+    return false
+  }
+  if (action === 'paste') {
+    try {
+      const text = await navigator.clipboard.readText()
+      return replaceEditableText(editable, text)
+    } catch {
+      return false
+    }
+  }
+  return false
+}
+
+function editableElementIsActive(editable: GlobalEditableTarget): boolean {
+  if (!editable.element.isConnected || editable.disabled) return false
+  const root = editable.element.getRootNode()
+  const shadowActive = root instanceof ShadowRoot && root.activeElement === editable.element
+  if (editable.contentEditable) {
+    return editable.element === document.activeElement
+      || editable.element.contains(document.activeElement)
+      || shadowActive
+  }
+  return document.activeElement === editable.element || shadowActive
+}
+
+function restoreEditableSelection(editable: GlobalEditableTarget): boolean {
+  if (!editable.element.isConnected || editable.disabled) return false
+  editable.element.focus({ preventScroll: true })
+  if (editable.contentEditable) {
+    if (!editable.selectionRange) return true
+    const selection = window.getSelection()
+    if (!selection) return false
+    selection.removeAllRanges()
+    selection.addRange(editable.selectionRange.cloneRange())
+    return true
+  }
+  if (editable.selectionStart === null || editable.selectionEnd === null) return true
+  if (!(editable.element instanceof HTMLInputElement || editable.element instanceof HTMLTextAreaElement)) return false
+  try {
+    editable.element.setSelectionRange(editable.selectionStart, editable.selectionEnd)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function replaceEditableText(editable: GlobalEditableTarget, text: string): boolean {
+  if (!restoreEditableSelection(editable)) return false
+  if (editable.contentEditable) {
+    try {
+      return document.execCommand('insertText', false, text)
+    } catch {
+      return false
+    }
+  }
+  const control = editable.element
+  if (!(control instanceof HTMLInputElement || control instanceof HTMLTextAreaElement)) return false
+  const start = control.selectionStart ?? control.value.length
+  const end = control.selectionEnd ?? start
+  control.setRangeText(text, start, end, 'end')
+  control.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: text }))
+  return true
 }
 
 const globalContextMenuEventPaths = new WeakMap<Event, readonly EventTarget[]>()

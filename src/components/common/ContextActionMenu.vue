@@ -63,7 +63,10 @@ const listeners = new AbortController()
 function finish(item?: ContextMenuItem): void {
   if (item?.disabled || listeners.signal.aborted) return
   listeners.abort()
-  const trigger = props.anchor.target.closest<HTMLElement>('button, a[href], [tabindex], dialog[open]')
+  const trigger = props.anchor.target.closest<HTMLElement>(
+    'button, a[href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), '
+    + '[contenteditable="true"], [tabindex], dialog[open]',
+  )
   trigger?.focus({ preventScroll: true })
   if (item) emit('select', item.id)
   emit('close')

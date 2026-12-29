@@ -103,6 +103,110 @@
       </ul>
     </section>
 
+    <section v-if="!isActivityView && !isChronologicalView" class="thread-sections-section">
+      <div class="sidebar-section-heading">
+        <h2 class="sidebar-section-title thread-sections-heading">{{ t('Sections') }}</h2>
+        <button
+          class="sidebar-section-action"
+          type="button"
+          :aria-label="t('Create section')"
+          :data-tooltip="t('Create section')"
+          :disabled="sectionLoading || sectionActionBusy"
+          @click="startCreateThreadSection"
+        >
+          <IconCodexPlus class="thread-icon" />
+        </button>
+      </div>
+      <form v-if="sectionEditor?.mode === 'create'" class="thread-section-editor" @submit.prevent="saveThreadSectionEditor">
+        <input
+          ref="sectionCreateInputRef"
+          v-model="sectionNameDraft"
+          class="thread-section-input"
+          type="text"
+          maxlength="80"
+          :aria-label="t('Section name')"
+          :placeholder="t('Section name')"
+          :disabled="sectionActionBusy"
+          @keydown.esc.stop.prevent="cancelThreadSectionEditor"
+        />
+        <button class="thread-section-editor-action is-primary" type="submit" :disabled="sectionActionBusy || !sectionNameDraft.trim()">{{ t('Save') }}</button>
+        <button class="thread-section-editor-action" type="button" :disabled="sectionActionBusy" @click="cancelThreadSectionEditor">{{ t('Cancel') }}</button>
+      </form>
+      <p v-if="sectionActionError" class="thread-section-error" role="alert">{{ sectionActionError }}</p>
+      <div v-if="sectionLoading && !threadSectionState.sections.length" class="thread-tree-loading">{{ t('Loading...') }}</div>
+      <div v-else-if="sectionLoadError" class="thread-section-load-error" role="alert">
+        <span>{{ sectionLoadError }}</span>
+        <button type="button" @click="loadThreadSections">{{ t('Retry') }}</button>
+      </div>
+      <div v-else-if="!threadSectionDisplayGroups.length && !sectionEditor" class="thread-section-empty">
+        {{ t(isSearchActive ? 'No sections match this search.' : 'No sections yet.') }}
+      </div>
+      <article v-for="group in threadSectionDisplayGroups" :key="group.section.id" class="thread-section-group">
+        <div class="thread-section-row" :data-menu-open="sectionMenu?.sectionId === group.section.id">
+          <button
+            class="thread-section-toggle"
+            type="button"
+            :aria-expanded="!isThreadSectionCollapsed(group.section.id)"
+            @click="toggleThreadSection(group.section.id)"
+          >
+            <SidebarNavIcon name="chevron" class="thread-icon thread-section-chevron" :data-collapsed="isThreadSectionCollapsed(group.section.id)" />
+            <IconCodexFolders class="thread-icon thread-section-icon" aria-hidden="true" />
+            <span class="thread-section-title">{{ group.section.name }}</span>
+            <span v-if="isThreadListFullyLoaded" class="thread-section-count">{{ group.threads.length }}</span>
+          </button>
+          <button
+            class="thread-section-menu-trigger"
+            type="button"
+            aria-haspopup="menu"
+            :aria-expanded="sectionMenu?.sectionId === group.section.id"
+            :aria-label="t('Section actions for {name}', { name: group.section.name })"
+            :data-tooltip="t('Section actions')"
+            @click="openThreadSectionMenu($event, group.section.id)"
+          >
+            <IconCodexThreeDots class="thread-icon" />
+          </button>
+        </div>
+        <form v-if="sectionEditor?.mode === 'rename' && sectionEditor.sectionId === group.section.id" class="thread-section-editor" @submit.prevent="saveThreadSectionEditor">
+          <input
+            :ref="setSectionRenameInputRef"
+            v-model="sectionNameDraft"
+            class="thread-section-input"
+            type="text"
+            maxlength="80"
+            :aria-label="t('Section name')"
+            :disabled="sectionActionBusy"
+            @keydown.esc.stop.prevent="cancelThreadSectionEditor"
+          />
+          <button class="thread-section-editor-action is-primary" type="submit" :disabled="sectionActionBusy || !sectionNameDraft.trim()">{{ t('Save') }}</button>
+          <button class="thread-section-editor-action" type="button" :disabled="sectionActionBusy" @click="cancelThreadSectionEditor">{{ t('Cancel') }}</button>
+        </form>
+        <ul v-if="!isThreadSectionCollapsed(group.section.id) && !(sectionEditor?.mode === 'rename' && sectionEditor.sectionId === group.section.id)" class="thread-list thread-section-list">
+          <SidebarThreadRow
+            v-for="thread in group.threads"
+            :key="thread.id"
+            :thread="thread"
+            :active="thread.id === selectedThreadId"
+            :pinned="isPinned(thread.id)"
+            :menu-target="threadMenu?.threadId === thread.id ? threadMenu.anchor.target : undefined"
+            :project-name="projectDisplayNameById[thread.projectName]"
+            :get-thread-reply="getThreadReply"
+            :read-preview="readPreview"
+            @select="emit('select', $event)"
+            @pin="onTogglePinFromMenu"
+            @archive="openArchiveThreadDialog"
+            @menu="onThreadRowContextMenu"
+          />
+          <li v-if="!group.threads.length" class="thread-section-empty-row">
+            <span v-if="isThreadListFullyLoaded">{{ t('No conversations in this section.') }}</span>
+            <template v-else>
+              <span>{{ t('No loaded conversations in this section.') }}</span>
+              <button type="button" :disabled="isLoadingMoreThreadHistory" @click="emit('load-more-thread-history')">{{ isLoadingMoreThreadHistory ? t('Loading...') : t('Load more') }}</button>
+            </template>
+          </li>
+        </ul>
+      </article>
+    </section>
+
     <section v-if="!isActivityView && !isChronologicalView" class="projects-section">
       <div class="sidebar-section-heading">
         <button
@@ -384,6 +488,39 @@
       @close="closeThreadMenu"
     />
 
+    <ContextActionMenu
+      v-if="sectionMenu"
+      :key="sectionMenu.sectionId"
+      :anchor="sectionMenu.anchor"
+      :items="threadSectionMenuItems"
+      :aria-label="t('Section actions')"
+      @select="onThreadSectionMenuSelect"
+      @close="sectionMenu = null"
+    />
+
+    <OverlayTransition kind="dialog">
+      <dialog
+        v-if="sectionDeleteTarget"
+        ref="sectionDeleteDialogRef"
+        class="rename-thread-panel section-delete-panel"
+        aria-modal="true"
+        aria-labelledby="section-delete-title"
+        :aria-busy="sectionDeleteBusy"
+        @keydown.esc.stop.prevent="closeThreadSectionDelete"
+        @cancel.prevent="closeThreadSectionDelete"
+      >
+        <h3 id="section-delete-title" class="rename-thread-title">{{ t('Delete section?') }}</h3>
+        <p class="rename-thread-subtitle">{{ t('Delete the section “{name}”? Conversations remain available in history.', { name: sectionDeleteTarget.name }) }}</p>
+        <p v-if="sectionDeleteError" class="thread-dialog-error" role="alert">{{ sectionDeleteError }}</p>
+        <div class="rename-thread-actions">
+          <button class="rename-thread-button" type="button" :disabled="sectionDeleteBusy" @click="closeThreadSectionDelete">{{ t('Cancel') }}</button>
+          <button class="rename-thread-button rename-thread-button-danger" type="button" :disabled="sectionDeleteBusy" @click="confirmDeleteThreadSection">
+            {{ sectionDeleteBusy ? t('Deleting…') : t('Delete section') }}
+          </button>
+        </div>
+      </dialog>
+    </OverlayTransition>
+
     <OverlayTransition kind="dialog">
       <dialog
         v-if="threadDialog"
@@ -466,7 +603,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type { ComponentPublicInstance } from 'vue'
 import { autoUpdate, flip, offset, shift, size, useFloating } from '@floating-ui/vue'
 import { loadBoolPref, saveBoolPref } from '../../app/preferences'
@@ -476,6 +613,24 @@ import type { ContextMenuAnchor, ContextMenuItem } from '../common/contextAction
 import SidebarNavIcon from './SidebarNavIcon.vue'
 import { getArchivedThreadGroupsPage, unarchiveThread } from '../../api/codexGateway'
 import type { UiProjectGroup, UiThread } from '../../types/codex'
+import { subscribeCodexNotifications } from '../../api/codexGateway'
+import {
+  createThreadSection,
+  deleteThreadSection,
+  listThreadSections,
+  moveThreadToSection,
+  updateThreadSection,
+  type ThreadSection,
+} from '../../api/threadSections'
+import {
+  applyThreadSectionChanged,
+  emptyThreadSectionState,
+  removeThreadSection,
+  replaceThreadSections,
+  sectionIdForThread,
+  type ThreadSectionState,
+} from '../../api/threadSectionState'
+import { isLoadedThreadInKnownSection, loadedThreadSectionGroups } from './threadSectionsSidebar'
 import { createThreadPreviewReader } from '../../api/threadPreview'
 import {
   IconCodexArchive,
@@ -799,9 +954,19 @@ const sidebarGroups = computed<ReturnType<typeof sidebarProjectGroups>>((previou
   sidebarProjectGroups(props.groups, props.configuredProjectRoots, props.projectRootRealPaths, chatSortMode.value, previous?.projects),
 )
 const configuredGroups = computed(() => sidebarGroups.value.projects)
+const allLoadedThreads = computed(() => props.groups.flatMap(group => group.threads))
+const loadedSectionGroups = computed(() => loadedThreadSectionGroups(threadSectionState.value, allLoadedThreads.value))
+const threadSectionDisplayGroups = computed(() => loadedSectionGroups.value
+  .map(group => ({
+    section: group.section,
+    threads: group.threads.filter(threadMatchesSearch),
+  }))
+  .filter(group => !isSearchActive.value || group.threads.length > 0))
+const sectionedThreadIdSet = computed(() => new Set(loadedSectionGroups.value.flatMap(group => group.threads.map(thread => thread.id))))
 const filteredGroups = computed<UiProjectGroup[]>(() => {
   const groups = configuredGroups.value.flatMap((group) => {
-    const threads = group.threads.filter(isVisibleConversation)
+    const threads = group.threads.filter(thread => isVisibleConversation(thread)
+      && !isLoadedThreadInKnownSection(threadSectionState.value, thread.id))
     return threads.length || !isSearchActive.value ? [{ ...group, threads }] : []
   })
   const ranks = projectPinRanks.value
@@ -816,9 +981,10 @@ const orderedThreads = computed<UiThread[]>((previous) =>
 const globalThreads = computed(() => orderedThreads.value.filter(isVisibleConversation))
 
 const chatThreads = computed(() => {
-  if (isChronologicalView.value || showProjectsInRecents.value || isSearchActive.value) return globalThreads.value
+  if (isChronologicalView.value) return globalThreads.value
+  if (showProjectsInRecents.value || isSearchActive.value) return globalThreads.value.filter(thread => !sectionedThreadIdSet.value.has(thread.id))
   const registered = new Set(configuredGroups.value.flatMap((group) => group.threads.map((thread) => thread.id)))
-  return globalThreads.value.filter((thread) => !registered.has(thread.id))
+  return globalThreads.value.filter((thread) => !registered.has(thread.id) && !sectionedThreadIdSet.value.has(thread.id))
 })
 
 const visibleChatThreads = computed(() => {
@@ -843,6 +1009,48 @@ const threadById = computed(() => {
   return map
 })
 
+const threadMenuItems = computed<ContextMenuItem[]>(() => {
+  const thread = menuThread.value
+  if (!thread) return []
+  const copy = [
+    { id: 'copy-path', label: t('Copy thread path'), icon: IconCodexFolder, disabled: !thread.path?.trim(), dividerBefore: true },
+    { id: 'copy-id', label: t('Copy ID'), icon: IconCodexCopy },
+  ]
+  if (threadMenu.value?.archived) {
+    const dialog = threadDialog.value
+    const disabled = dialog?.action !== 'archived' || dialog.busy || dialog.loading
+    return [{ id: 'restore', label: t('Restore'), icon: IconCodexUndo, disabled }, ...copy]
+  }
+  const pinned = isPinned(thread.id)
+  const currentSectionId = sectionIdForThread(threadSectionState.value, thread.id)
+  const sectionActions: ContextMenuItem[] = !thread.parentThreadId && threadSectionState.value.sections.length
+    ? [
+        {
+          id: 'remove-from-section',
+          label: t('Remove from section'),
+          disabled: sectionActionBusy.value || !currentSectionId,
+          dividerBefore: true,
+        },
+        ...threadSectionState.value.sections.map(section => ({
+          id: 'move-to-section:' + section.id,
+          label: t('Move to {section}', { section: section.name }),
+          disabled: sectionActionBusy.value || currentSectionId === section.id,
+        })),
+      ]
+    : []
+  return [
+    { id: 'rename', label: t('Rename thread'), icon: IconCodexPencil, shortcut: 'R' },
+    { id: 'pin', label: t(pinned ? 'Unpin thread' : 'Pin thread'), icon: pinned ? IconPinFilled : IconPin, shortcut: 'P' },
+    { id: 'automations', label: t('Manage automations'), icon: IconCodexClock, dividerBefore: true },
+    ...thread.parentThreadId ? [] : [{ id: 'fork', label: t('Create chat fork'), icon: IconCodexBranch }],
+    { id: 'export', label: t('Export chat'), icon: IconCodexDownload },
+    ...sectionActions,
+    ...copy,
+    { id: 'archive', label: t('Archive thread'), icon: IconCodexArchive, shortcut: 'A', dividerBefore: true },
+    { id: 'delete', label: t('Delete thread'), icon: IconCodexTrash, danger: true },
+  ]
+})
+
 watch([pinnedThreadIds, () => props.isLoading], ([ids, loading]) => {
   if (loading) return
   for (const id of ids) {
@@ -865,31 +1073,6 @@ watch(menuThread, thread => {
   if (!thread) closeThreadMenu()
 })
 
-const threadMenuItems = computed<ContextMenuItem[]>(() => {
-  const thread = menuThread.value
-  if (!thread) return []
-  const copy = [
-    { id: 'copy-path', label: t('Copy thread path'), icon: IconCodexFolder, disabled: !thread.path?.trim(), dividerBefore: true },
-    { id: 'copy-id', label: t('Copy ID'), icon: IconCodexCopy },
-  ]
-  if (threadMenu.value?.archived) {
-    const dialog = threadDialog.value
-    const disabled = dialog?.action !== 'archived' || dialog.busy || dialog.loading
-    return [{ id: 'restore', label: t('Restore'), icon: IconCodexUndo, disabled }, ...copy]
-  }
-  const pinned = isPinned(thread.id)
-  return [
-    { id: 'rename', label: t('Rename thread'), icon: IconCodexPencil, shortcut: 'R' },
-    { id: 'pin', label: t(pinned ? 'Unpin thread' : 'Pin thread'), icon: pinned ? IconPinFilled : IconPin, shortcut: 'P' },
-    { id: 'automations', label: t('Manage automations'), icon: IconCodexClock, dividerBefore: true },
-    ...thread.parentThreadId ? [] : [{ id: 'fork', label: t('Create chat fork'), icon: IconCodexBranch }],
-    { id: 'export', label: t('Export chat'), icon: IconCodexDownload },
-    ...copy,
-    { id: 'archive', label: t('Archive thread'), icon: IconCodexArchive, shortcut: 'A', dividerBefore: true },
-    { id: 'delete', label: t('Delete thread'), icon: IconCodexTrash, danger: true },
-  ]
-})
-
 const visiblePinnedThreads = computed(() =>
   pinnedThreadIds.value
     .map((threadId) => threadById.value.get(threadId))
@@ -904,6 +1087,234 @@ const showActivityPinned = ref(loadBoolPref(activityPinnedKey, false))
 watch(showActivityPriority, value => saveBoolPref(activityPriorityKey, value))
 watch(showActivityPinned, value => saveBoolPref(activityPinnedKey, value))
 const activityDate = ref(new Date())
+const threadSectionState = ref<ThreadSectionState>(emptyThreadSectionState())
+const sectionLoading = ref(false)
+const sectionLoadError = ref('')
+const sectionActionError = ref('')
+const sectionActionBusy = ref(false)
+const sectionEditor = ref<{ mode: 'create' } | { mode: 'rename'; sectionId: string } | null>(null)
+const sectionNameDraft = ref('')
+const sectionCreateInputRef = ref<HTMLInputElement | null>(null)
+const sectionRenameInputRef = ref<HTMLInputElement | null>(null)
+const sectionDeleteTarget = ref<ThreadSection | null>(null)
+const sectionDeleteBusy = ref(false)
+const sectionDeleteError = ref('')
+const sectionDeleteDialogRef = ref<HTMLDialogElement | null>(null)
+const sectionMenu = shallowRef<{ sectionId: string; anchor: ContextMenuAnchor } | null>(null)
+const collapsedThreadSections = ref<Record<string, boolean>>({})
+const sectionNotifiedThreadIds = new Set<string>()
+let stopSectionNotificationStream: (() => void) | null = null
+let sectionFocusListeners: AbortController | null = null
+const threadSectionMenuItems = computed<ContextMenuItem[]>(() => [
+  { id: 'rename-section', label: t('Rename section'), icon: IconCodexPencil },
+  { id: 'delete-section', label: t('Delete section'), icon: IconCodexTrash, danger: true, dividerBefore: true },
+])
+
+function setSectionRenameInputRef(element: Element | ComponentPublicInstance | null): void {
+  sectionRenameInputRef.value = element instanceof HTMLInputElement ? element : null
+}
+
+watch(
+  () => props.groups.flatMap(group => group.threads.map(thread => ({ id: thread.id, sectionId: thread.sectionId }))),
+  snapshots => {
+    const assignments = { ...threadSectionState.value.sectionIdByThreadId }
+    let changed = false
+    for (const snapshot of snapshots) {
+      if (sectionNotifiedThreadIds.has(snapshot.id)) continue
+      if (typeof snapshot.sectionId === 'string' && snapshot.sectionId.trim()) {
+        if (assignments[snapshot.id] !== snapshot.sectionId.trim()) {
+          assignments[snapshot.id] = snapshot.sectionId.trim()
+          changed = true
+        }
+      } else if (Object.prototype.hasOwnProperty.call(assignments, snapshot.id)) {
+        delete assignments[snapshot.id]
+        changed = true
+      }
+    }
+    if (changed) threadSectionState.value = { ...threadSectionState.value, sectionIdByThreadId: assignments }
+  },
+  { immediate: true },
+)
+
+watch(sectionDeleteTarget, async target => {
+  if (!target) return
+  await nextTick()
+  if (sectionDeleteTarget.value === target && !sectionDeleteDialogRef.value?.open) sectionDeleteDialogRef.value?.showModal()
+})
+
+onMounted(() => {
+  stopSectionNotificationStream = subscribeCodexNotifications(notification => {
+    if (notification.method !== 'thread/section/changed' || !notification.params || typeof notification.params !== 'object') return
+    const params = notification.params as Record<string, unknown>
+    if (typeof params.threadId !== 'string' || !(params.sectionId === null || typeof params.sectionId === 'string')) return
+    const threadId = params.threadId.trim()
+    if (!threadId || (typeof params.sectionId === 'string' && !params.sectionId.trim())) return
+    sectionNotifiedThreadIds.add(threadId)
+    threadSectionState.value = applyThreadSectionChanged(threadSectionState.value, {
+      threadId,
+      sectionId: params.sectionId,
+    })
+  })
+  sectionFocusListeners = new AbortController()
+  const refreshIfVisible = () => {
+    if (document.visibilityState === 'visible') void loadThreadSections()
+  }
+  window.addEventListener('focus', refreshIfVisible, { signal: sectionFocusListeners.signal })
+  document.addEventListener('visibilitychange', refreshIfVisible, { signal: sectionFocusListeners.signal })
+  void loadThreadSections()
+})
+
+async function loadThreadSections(): Promise<void> {
+  if (sectionLoading.value || sectionActionBusy.value || sectionDeleteBusy.value) return
+  sectionLoading.value = true
+  sectionLoadError.value = ''
+  try {
+    const sections = await listThreadSections()
+    threadSectionState.value = replaceThreadSections(threadSectionState.value, sections)
+    sectionLoadError.value = ''
+  } catch (error) {
+    sectionLoadError.value = error instanceof Error && error.message ? error.message : t('Failed to load sections')
+  } finally {
+    sectionLoading.value = false
+  }
+}
+
+function isThreadSectionCollapsed(sectionId: string): boolean {
+  return collapsedThreadSections.value[sectionId] === true
+}
+
+function toggleThreadSection(sectionId: string): void {
+  collapsedThreadSections.value = {
+    ...collapsedThreadSections.value,
+    [sectionId]: !isThreadSectionCollapsed(sectionId),
+  }
+}
+
+async function startCreateThreadSection(): Promise<void> {
+  if (sectionLoading.value || sectionActionBusy.value) return
+  sectionActionError.value = ''
+  sectionNameDraft.value = ''
+  sectionEditor.value = { mode: 'create' }
+  await nextTick()
+  sectionCreateInputRef.value?.focus()
+}
+
+async function startRenameThreadSection(sectionId: string): Promise<void> {
+  const section = threadSectionState.value.sections.find(item => item.id === sectionId)
+  if (!section || sectionActionBusy.value) return
+  sectionActionError.value = ''
+  sectionNameDraft.value = section.name
+  sectionEditor.value = { mode: 'rename', sectionId }
+  collapsedThreadSections.value = { ...collapsedThreadSections.value, [sectionId]: false }
+  await nextTick()
+  sectionRenameInputRef.value?.focus()
+  sectionRenameInputRef.value?.select()
+}
+
+function cancelThreadSectionEditor(): void {
+  if (sectionActionBusy.value) return
+  sectionEditor.value = null
+  sectionNameDraft.value = ''
+  sectionActionError.value = ''
+}
+
+async function saveThreadSectionEditor(): Promise<void> {
+  const editor = sectionEditor.value
+  const name = sectionNameDraft.value.trim()
+  if (!editor || !name || sectionActionBusy.value) return
+  sectionActionBusy.value = true
+  sectionActionError.value = ''
+  try {
+    if (editor.mode === 'create') {
+      const created = await createThreadSection(name)
+      threadSectionState.value = replaceThreadSections(threadSectionState.value, [...threadSectionState.value.sections, created])
+      collapsedThreadSections.value = { ...collapsedThreadSections.value, [created.id]: false }
+      sectionLoadError.value = ''
+    } else {
+      const current = threadSectionState.value.sections.find(section => section.id === editor.sectionId)
+      if (!current) throw new Error(t('This section is no longer available.'))
+      const updated = await updateThreadSection(editor.sectionId, name, current.appearance)
+      threadSectionState.value = replaceThreadSections(threadSectionState.value,
+        threadSectionState.value.sections.map(section => section.id === updated.id ? updated : section))
+    }
+    sectionEditor.value = null
+    sectionNameDraft.value = ''
+  } catch (error) {
+    sectionActionError.value = error instanceof Error && error.message ? error.message : t('Failed to save section')
+  } finally {
+    sectionActionBusy.value = false
+  }
+}
+
+function openThreadSectionMenu(event: MouseEvent | KeyboardEvent, sectionId: string): void {
+  const anchor = sidebarMenuAnchor(event)
+  if (!anchor) return
+  closeThreadMenu()
+  closeProjectMenu()
+  isOrganizeMenuOpen.value = false
+  if (sectionMenu.value?.sectionId === sectionId && event.type === 'click') {
+    sectionMenu.value = null
+    return
+  }
+  sectionMenu.value = { sectionId, anchor }
+}
+
+function onThreadSectionMenuSelect(action: string): void {
+  const sectionId = sectionMenu.value?.sectionId
+  const section = threadSectionState.value.sections.find(item => item.id === sectionId)
+  sectionMenu.value = null
+  if (!section) return
+  if (action === 'rename-section') void startRenameThreadSection(section.id)
+  if (action === 'delete-section') {
+    sectionDeleteError.value = ''
+    sectionDeleteTarget.value = section
+  }
+}
+
+async function changeThreadSection(threadId: string, sectionId: string | null): Promise<void> {
+  if (sectionActionBusy.value) return
+  sectionActionBusy.value = true
+  sectionActionError.value = ''
+  try {
+    await moveThreadToSection(threadId, sectionId)
+    sectionNotifiedThreadIds.add(threadId)
+    threadSectionState.value = applyThreadSectionChanged(threadSectionState.value, { threadId, sectionId })
+  } catch (error) {
+    sectionActionError.value = error instanceof Error && error.message ? error.message : t('Failed to move conversation')
+  } finally {
+    sectionActionBusy.value = false
+  }
+}
+
+function closeThreadSectionDelete(): void {
+  if (sectionDeleteBusy.value) return
+  sectionDeleteTarget.value = null
+  sectionDeleteError.value = ''
+}
+
+async function confirmDeleteThreadSection(): Promise<void> {
+  const section = sectionDeleteTarget.value
+  if (!section || sectionDeleteBusy.value) return
+  sectionDeleteBusy.value = true
+  sectionDeleteError.value = ''
+  try {
+    await deleteThreadSection(section.id)
+    for (const [threadId, assignedSectionId] of Object.entries(threadSectionState.value.sectionIdByThreadId)) {
+      if (assignedSectionId === section.id) sectionNotifiedThreadIds.add(threadId)
+    }
+    threadSectionState.value = removeThreadSection(threadSectionState.value, section.id)
+    const nextCollapsed = { ...collapsedThreadSections.value }
+    delete nextCollapsed[section.id]
+    collapsedThreadSections.value = nextCollapsed
+    sectionDeleteTarget.value = null
+    emit('refresh-thread-list')
+  } catch (error) {
+    sectionDeleteError.value = error instanceof Error && error.message ? error.message : t('Failed to delete section')
+  } finally {
+    sectionDeleteBusy.value = false
+  }
+}
+
 const activityGroups = computed(() => activitySections(globalThreads.value, visiblePinnedThreads.value, {
   showPriority: showActivityPriority.value,
   showPinned: showActivityPinned.value,
@@ -1059,6 +1470,21 @@ function onThreadMenuSelect(action: string): void {
     const dialog = threadDialog.value
     if (action === 'restore' && dialog?.action === 'archived') {
       void restoreArchivedThread(thread, dialog.threads.indexOf(thread))
+    }
+    return
+  }
+  if (action === 'remove-from-section') {
+    if (!thread.parentThreadId && sectionIdForThread(threadSectionState.value, thread.id)) {
+      closeThreadMenu()
+      void changeThreadSection(thread.id, null)
+    }
+    return
+  }
+  if (action.startsWith('move-to-section:')) {
+    const sectionId = action.slice('move-to-section:'.length)
+    if (!thread.parentThreadId && threadSectionState.value.sections.some(section => section.id === sectionId)) {
+      closeThreadMenu()
+      void changeThreadSection(thread.id, sectionId)
     }
     return
   }
@@ -1711,6 +2137,8 @@ watch(isOrganizeMenuOpen, (isOpen, _, onCleanup) => {
 })
 
 onBeforeUnmount(() => {
+  stopSectionNotificationStream?.()
+  sectionFocusListeners?.abort()
   for (const element of projectGroupElementByName.values()) {
     projectGroupResizeObserver?.unobserve(element)
   }
@@ -1791,14 +2219,18 @@ onBeforeUnmount(() => {
   @apply order-1;
 }
 
+.thread-sections-section {
+  @apply order-2;
+}
+
 .projects-section,
 .thread-tree-root.chats-first .chats-section {
-  @apply order-2;
+  @apply order-3;
 }
 
 .chats-section,
 .thread-tree-root.chats-first .projects-section {
-  @apply order-3;
+  @apply order-4;
 }
 
 .sidebar-section-heading {
@@ -1822,6 +2254,11 @@ onBeforeUnmount(() => {
 
 .sidebar-section-title {
   @apply ms-6;
+}
+
+.thread-sections-heading {
+  margin-block: 0;
+  cursor: default;
 }
 
 .sidebar-section-action,
@@ -1915,6 +2352,131 @@ onBeforeUnmount(() => {
 
 .thread-history-more-button:disabled {
   color: var(--codex-muted-text);
+}
+
+.thread-section-row {
+  @apply flex h-[34px] min-w-0 items-center rounded-[10px] transition-colors;
+}
+
+.thread-section-row:is(:hover, :focus-within, [data-menu-open='true']) {
+  background: var(--codex-control-hover);
+}
+
+.thread-section-toggle {
+  @apply flex h-full min-w-0 flex-1 items-center gap-2 rounded-[inherit] px-2 ps-6 text-left;
+  color: var(--codex-text);
+}
+
+.thread-section-toggle:focus-visible,
+.thread-section-menu-trigger:focus-visible {
+  outline: 1px solid var(--codex-focus-ring);
+  outline-offset: -1px;
+}
+
+.thread-section-chevron {
+  @apply size-3.5 shrink-0 transition-transform duration-150;
+  color: var(--codex-muted-text);
+}
+
+.thread-section-chevron[data-collapsed='true'] {
+  transform: rotate(-90deg);
+}
+
+.thread-section-icon {
+  @apply size-4 shrink-0;
+  color: var(--codex-muted-text);
+}
+
+.thread-section-title {
+  @apply min-w-0 flex-1 truncate text-sm;
+}
+
+.thread-section-count {
+  @apply shrink-0 rounded-md px-1.5 text-[11px] tabular-nums;
+  color: var(--codex-muted-text);
+  background: color-mix(in srgb, var(--codex-muted-surface) 68%, transparent);
+}
+
+.thread-section-menu-trigger {
+  @apply me-1 flex size-6 shrink-0 items-center justify-center rounded-full border-0 bg-transparent p-0;
+  color: var(--codex-activity-text);
+}
+
+.thread-section-menu-trigger:hover,
+.thread-section-menu-trigger[aria-expanded='true'] {
+  color: var(--codex-text);
+  background: var(--codex-control-hover);
+}
+
+.thread-section-list {
+  @apply ps-1;
+}
+
+.thread-section-empty,
+.thread-section-empty-row,
+.thread-section-load-error {
+  @apply flex min-h-8 items-center gap-2 px-2 ps-8 text-xs;
+  color: var(--codex-muted-text);
+}
+
+.thread-section-load-error {
+  @apply justify-between;
+  color: var(--codex-error-text, #b42318);
+}
+
+.thread-section-load-error button,
+.thread-section-empty-row button {
+  @apply shrink-0 rounded-md px-1.5 py-1 text-xs;
+  color: var(--codex-text);
+}
+
+.thread-section-load-error button:hover,
+.thread-section-empty-row button:hover:not(:disabled) {
+  background: var(--codex-control-hover);
+}
+
+.thread-section-empty-row button:disabled {
+  @apply opacity-60;
+}
+
+.thread-section-editor {
+  @apply flex min-w-0 items-center gap-1 px-2 ps-6 py-1;
+}
+
+.thread-section-input {
+  @apply h-8 min-w-0 flex-1 rounded-md border bg-transparent px-2 text-sm outline-none;
+  border-color: var(--codex-border-heavy);
+  color: var(--codex-text);
+}
+
+.thread-section-input:focus {
+  border-color: var(--codex-focus-ring);
+  box-shadow: 0 0 0 1px var(--codex-focus-ring);
+}
+
+.thread-section-editor-action {
+  @apply shrink-0 rounded-md px-2 py-1 text-xs disabled:cursor-not-allowed disabled:opacity-50;
+  color: var(--codex-text);
+}
+
+.thread-section-editor-action:hover:not(:disabled) {
+  background: var(--codex-control-hover);
+}
+
+.thread-section-editor-action.is-primary {
+  background: var(--codex-control-bg);
+  box-shadow: inset 0 0 0 1px var(--codex-border-heavy);
+}
+
+.thread-section-error {
+  @apply mx-2 my-1 break-words rounded-md px-2 py-1 text-xs;
+  color: var(--codex-error-text, #b42318);
+  background: color-mix(in srgb, var(--codex-error-text, #b42318) 8%, transparent);
+}
+
+.section-delete-panel {
+  background: var(--codex-popover-surface, light-dark(#fff, #242424));
+  color: var(--codex-text, light-dark(#181818, #f2f2f2));
 }
 
 .thread-tree-action-error {
