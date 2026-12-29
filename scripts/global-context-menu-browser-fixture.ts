@@ -16,12 +16,25 @@ import ThreadDiffViewer from '../src/components/content/ThreadDiffViewer.vue'
 import type { TurnFileChangeSummary } from '../src/components/content/threadFileChanges'
 import { copyText } from '../src/components/content/threadConversationContext'
 import { setUiLanguage, t, type UiLanguagePreference } from '../src/composables/useUiLanguage'
-import type { UiMessage } from '../src/types/codex'
+import type { ThreadGoalDisplay } from '../src/api/threadGoal'
+import type { UiLiveOverlay, UiMessage } from '../src/types/codex'
 
 type MenuState = { details: GlobalContextMenuDetails; items: ReturnType<typeof buildGlobalContextMenuItems> } | null
 type FixtureState = { handled: boolean; defaultPrevented: boolean; target: string; action: string; actionSucceeded: boolean }
 const controls = reactive({
   readOnly: false,
+  activeThreadId: 'context-fixture-thread',
+  cwd: '/work',
+  messages: [] as UiMessage[],
+  liveOverlay: null as UiLiveOverlay | null,
+  turnRunning: false,
+  textAnimationsEnabled: false,
+  editingMessageId: '',
+  editingMessageTurnId: '',
+  retryHistoryEdit: false,
+  historyDraft: '',
+  implementDisabled: false,
+  goalDisplay: null as ThreadGoalDisplay | null,
   diffOpen: false,
   events: [] as Array<{ action: string; payload: unknown }>,
   submenuActions: [] as string[],
@@ -66,6 +79,7 @@ const messages: UiMessage[] = [
   { id: 'prompt-2', turnId: 'turn-2', turnIndex: 1, role: 'user', messageType: 'userMessage', text: 'Follow-up prompt' },
   { id: 'reply-2', turnId: 'turn-2', turnIndex: 1, role: 'assistant', messageType: 'agentMessage', phase: 'final_answer', text: 'Second response keeps the earlier actions attached to the correct turn.' },
 ]
+controls.messages = messages
 const diffSummary: TurnFileChangeSummary = {
   source: 'metadata',
   turnId: 'diff-fixture-turn',
@@ -85,11 +99,13 @@ declare global {
     __contextOpenedLinks: string[]
     __contextClipboardDenied: boolean
     __contextControls: typeof controls
+    __contextEntryUpdates: Record<string, number>
     __setContextLanguage: (language: UiLanguagePreference) => void
   }
 }
 window.__contextControls = controls
 window.__setContextLanguage = setUiLanguage
+window.__contextEntryUpdates = {}
 
 const app = createApp({
   setup() {
@@ -170,19 +186,31 @@ const app = createApp({
       ]),
       h('div', { id: 'contenteditable', contenteditable: true, class: 'fixture-editor', role: 'textbox', 'aria-label': 'Rich text draft', style: 'min-height: 36px' }, 'Rich text draft'),
       h(ThreadConversation, {
-        activeThreadId: 'context-fixture-thread',
+        activeThreadId: controls.activeThreadId,
         readOnly: controls.readOnly,
-        cwd: '/work',
+        cwd: controls.cwd,
         isLoading: false,
         pendingRequests: [],
-        turnRunning: false,
-        liveOverlay: null,
-        textAnimationsEnabled: false,
-        messages,
+        turnRunning: controls.turnRunning,
+        liveOverlay: controls.liveOverlay,
+        textAnimationsEnabled: controls.textAnimationsEnabled,
+        editingMessageId: controls.editingMessageId,
+        editingMessageTurnId: controls.editingMessageTurnId,
+        retryHistoryEdit: controls.retryHistoryEdit,
+        implementDisabled: controls.implementDisabled,
+        goalDisplay: controls.goalDisplay,
+        messages: controls.messages,
         onEditHistoryMessage: (payload: unknown) => controls.events.push({ action: 'edit', payload }),
         onForkThread: (payload: unknown) => controls.events.push({ action: 'fork', payload }),
         onQuoteText: (payload: unknown) => controls.events.push({ action: 'quote', payload }),
         onConversationAction: (payload: unknown) => controls.events.push({ action: 'conversation', payload }),
+      }, {
+        'history-editor': () => h('textarea', {
+          'data-history-editor-fixture': true,
+          'aria-label': 'History message draft',
+          value: controls.historyDraft,
+          onInput: (event: Event) => { controls.historyDraft = (event.target as HTMLTextAreaElement).value },
+        }),
       }),
       controls.diffOpen ? h(ThreadDiffViewer, {
         summary: diffSummary,
@@ -205,4 +233,15 @@ const app = createApp({
   },
 })
 
+// Test-only public Vue lifecycle instrumentation. No production component
+// hooks or private component-instance fields are used to count row updates.
+app.mixin({
+  updated() {
+    const entry = this.$props.entry as { id?: string; groups?: Array<{ messages?: UiMessage[] }> } | undefined
+    const first = entry?.groups?.[0]?.messages?.[0]
+    if (!entry?.id || !first) return
+    const key = JSON.stringify([first.turnId ?? '', entry.id])
+    window.__contextEntryUpdates[key] = (window.__contextEntryUpdates[key] ?? 0) + 1
+  },
+})
 app.mount('#app')

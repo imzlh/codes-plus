@@ -8,6 +8,7 @@ import { build } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import tailwindcss from '@tailwindcss/vite'
 import { chromium } from 'playwright'
+import { checkConversationRenderTransitions } from './conversation-render-browser-checks.mjs'
 
 const browserErrors = []
 const blockedRequests = []
@@ -91,7 +92,8 @@ try {
   const rightClick = async locator => {
     await locator.scrollIntoViewIfNeeded()
     await page.locator('.conversation-root').evaluateAll(elements => Promise.all(elements.flatMap(element =>
-      element.getAnimations({ subtree: true }).map(animation => animation.finished.catch(() => undefined)))))
+      element.getAnimations({ subtree: true }).filter(animation => animation.effect?.getComputedTiming().iterations !== Infinity)
+        .map(animation => animation.finished.catch(() => undefined)))))
     await locator.click({ button: 'right' })
     await menu.waitFor()
   }
@@ -662,6 +664,10 @@ try {
   await screenshot('submenu-dark-zh.png')
   await page.locator('#outside').click()
 
+  const renderTransitions = await checkConversationRenderTransitions(page, {
+    menu, rightClick, selectAction, copiedText, screenshot,
+  })
+
   assert.deepEqual(browserErrors, [])
   assert.deepEqual(blockedRequests, [])
   console.log(JSON.stringify({
@@ -685,6 +691,7 @@ try {
     diff: { exactPathsIncludingRename: true, deletedOpenersAbsent: true, checkedWrapUpdatesViewer: true, fileFoldIsolation: true, selectedLinesOmitGutters: true, exactRequestChanges: true, readOnlyActions: true },
     submenu: { checkedCurrent: true, hoverTravel: 'passed', keyboardOwnership: 'passed', edgeFlip: 'passed', singleLeafSelect: true, liveStateReplacement: 'passed', invalidParentClosure: 'passed' },
     earlierTurnTargetsAndReadOnly: 'passed',
+    renderTransitions,
     viewportCoverage: [1280, 390],
     browserErrors,
     blockedRequests,

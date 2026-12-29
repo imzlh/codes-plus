@@ -69,249 +69,10 @@
         :data-turn-key="activityTurnKey(entry.groups[0].messages[0])"
         :data-entry-key="entryStateKey(entry)"
       >
-        <div class="message-row" :data-role="entryRole(entry)" :data-message-type="entryType(entry)">
-          <ThreadWorkedTurn
-            v-slot="{ group }"
-            :message="entry.worked"
-            :groups="entry.groups"
-            :expanded="disclosures.isWorkedEntryExpanded(entry)"
-            :animate="autoFollowOutput || disclosures.hasWorkedPreference(entry)"
-            @toggle-worked="disclosures.toggleWorkedEntry(entry)"
-          >
-            <ThreadStoppedTurnStatus v-if="entry.stopped" :message="entry.stopped" />
-            <ThreadActivityGroup
-              v-else
-              :key="group.id"
-              :group="group"
-              :expanded="disclosures.isActivityGroupExpanded(group)"
-              :plain="!activityGroupNeedsDisclosure(group)"
-              :live="groupOwnsLiveActivity(group, liveState, liveOverlay)"
-              :text-animations-enabled="isTextAnimationEnabled"
-              @toggle="disclosures.toggleActivityGroup(entry, group)"
-            >
-              <div v-if="group.kind === 'image'" class="viewed-images">
-                <ThreadImageThumbnail
-                  v-for="(src, index) in viewedImages(group.messages)"
-                  :key="index"
-                  :src="src"
-                  :alt="t('Viewed image')"
-                  variant="viewed"
-                  @open="openImageModal(viewedImages(group.messages), index)"
-                />
-              </div>
-              <template v-else>
-                <template v-for="message in group.messages" :key="messageStateKey(message)">
-                  <ThreadCommandExecution
-                    v-if="message.commandExecution"
-                    :data-transcript-key="messageStateKey(message)"
-                    :message="message"
-                    :thread-id="activeThreadId"
-                    :live="group.messages.length === 1 && groupOwnsLiveActivity(group, liveState, liveOverlay) && isActivityInProgress(message)"
-                    :text-animations-enabled="isTextAnimationEnabled"
-                    :disclosure="disclosures.itemDisclosure(message)"
-                    @toggle="disclosures.toggleItem(entry, group, message)"
-                  >
-                  </ThreadCommandExecution>
-                  <div
-                    v-else-if="message.messageType === 'fileChange'"
-                    class="activity-edits"
-                    :data-transcript-key="messageStateKey(message)"
-                    :data-status="message.fileChangeStatus"
-                  >
-                    <div v-for="row in fileChangeActivityRows(message, t)" :key="row.key" class="activity-file-row">
-                      <component
-                        :is="row.change ? 'button' : 'span'"
-                        :type="row.change ? 'button' : undefined"
-                        :aria-haspopup="row.change ? 'dialog' : undefined"
-                        :onClick="row.change ? () => openFileChange(message, row.change) : undefined"
-                        class="activity-file"
-                        :data-file-change-key="row.key || undefined"
-                        :data-tooltip="row.path || undefined"
-                      >
-                        <IconCodexEdit />
-                        <ThinkingShimmer
-                          v-if="isLiveFileRow(group)"
-                          variant="activity"
-                          start-with-sweep
-                          :message="row.label"
-                          :active="isTextAnimationEnabled"
-                        />
-                        <span v-else>{{ row.label }}</span>
-                      </component>
-                    </div>
-                  </div>
-                  <div
-                    v-else
-                    class="message-stack"
-                    :data-transcript-key="messageStateKey(message)"
-                    :data-role="message.role"
-                  >
-                    <slot v-if="isEditingHistoryMessage(message)" name="history-editor" />
-                    <ThreadErrorRow
-                      v-else-if="message.messageType === 'turnError' && message.turnError"
-                      :error="message.turnError"
-                      :allow-retry="!!retryTurnId && retryTurnId === message.turnId"
-                      :read-only="readOnly || turnRunning || !!editingMessageId || pendingRequests.length > 0"
-                      @select-model="emit('selectModel')"
-                      @retry="emit('retryTurn', message.turnId)"
-                    />
-                    <article v-else class="message-body" :data-role="message.role">
-                      <ThreadImageGeneration
-                        v-if="isImageGeneration(message)"
-                        :thread-id="activeThreadId"
-                        :message="message"
-                        :animate="isTextAnimationEnabled && groupOwnsLiveActivity(group, liveState, liveOverlay)"
-                        @open-image="(url, owner) => openImageModal([url], 0, owner)"
-                      >
-                      </ThreadImageGeneration>
-                      <ThreadMessageAttachments
-                        v-if="message.role === 'user' && (message.images?.length || message.fileAttachments?.length)"
-                        :images="message.images ?? []"
-                        :files="message.fileAttachments ?? []"
-                        :cwd="props.cwd"
-                        :owner="imageOwner(message)"
-                        @open="openAttachment(message, $event)"
-                      />
-                      <ul
-                        v-else-if="message.images && message.images.length > 0"
-                        class="message-image-list"
-                        :class="{ 'message-generated-image-list': message.generatedImage }"
-                      >
-                        <li v-for="(image, index) in message.images" :key="index" class="message-image-item">
-                          <ThreadImageThumbnail
-                            :src="image"
-                            :owner="imageOwner(message)"
-                            :alt="message.generatedImage ? t('Generated image') : t('User attachment')"
-                            :variant="message.generatedImage ? 'generated' : undefined"
-                            @open="openImageModal(message.images!, index, imageOwner(message))"
-                          />
-                        </li>
-                      </ul>
-
-                      <div v-if="message.skills && message.skills.length > 0" class="message-skill-attachments">
-                        <a
-                          v-for="skill in message.skills"
-                          :key="`${messageStateKey(message)}:${skill.path}`"
-                          class="message-skill-chip"
-                          :href="toBrowseUrl(skill.path)"
-                          :data-tooltip="skill.path"
-                        >
-                          <span class="message-skill-chip-prefix">{{ t('Skill') }}</span>
-                          <span class="message-skill-chip-name">{{ skill.name }}</span>
-                        </a>
-                      </div>
-
-                      <article
-                        v-if="!isImageGeneration(message) && (message.text.length > 0 || message.toolCall || message.isUnhandled)"
-                        class="message-card"
-                        :class="{ 'message-card-final-answer': message.phase === 'final_answer' && message.role === 'assistant' }"
-                        :data-role="message.role"
-                      >
-                        <details v-if="message.isUnhandled" class="message-unhandled-item">
-                          <summary>{{ message.messageType ? t('Unsupported app-server item: {type}', { type: message.messageType }) : t('Unsupported app-server item') }}</summary>
-                          <pre>{{ message.rawPayload || t('(no payload)') }}</pre>
-                        </details>
-                        <ThreadAutomationPrompt v-if="message.automation" :prompt="message.automation" />
-                        <ThreadToolCallCard
-                          v-if="message.toolCall"
-                          :data="message.toolCall"
-                          :message="message"
-                          :thread-id="activeThreadId"
-                          :expanded="disclosures.isItemExpanded(message)"
-                          :expanded-details="disclosures.itemDetails.get(messageStateKey(message))"
-                          :live="group.messages.length === 1 && groupOwnsLiveActivity(group, liveState, liveOverlay) && isActivityInProgress(message)"
-                          :text-animations-enabled="isTextAnimationEnabled"
-                          @toggle="disclosures.toggleItem(entry, group, message)"
-                          @toggle-detail="disclosures.toggleItemDetail(message, $event)"
-                          @select-thread="emit('selectThread', $event)"
-                        />
-                        <ThreadPlanCard
-                          v-else-if="showPlanCardInThread(message)"
-                          :read-only="readOnly"
-                          :implement-disabled="implementDisabled"
-                          :message="message"
-                          :collapsed="isPlanCollapsed(message)"
-                          :copied="copiedResponseAnchorId === messageStateKey(message)"
-                          :text-animations-enabled="isTextAnimationEnabled"
-                          :render-markdown-as-html="renderMarkdownBlocksAsHtml"
-                          @download="downloadPlan(message)"
-                          @copy="copyResponse(message)"
-                          @toggle-collapse="togglePlanCollapsed(message)"
-                          @implement="implementPlan(message)"
-                        />
-                        <p v-else-if="message.role === 'user' && !message.automation" class="message-text message-text-plain">{{ message.text }}</p>
-                        <ThreadMessageMarkdown
-                          v-else-if="message.role !== 'user' && !message.automation"
-                          :message-id="messageStateKey(message)"
-                          :blocks="getMessageBlocks(message)"
-                          :cwd="props.cwd"
-                          :highlight-version="highlightCacheVersion"
-                          :math-render-version="mathRenderVersion"
-                          :get-inline-segments="getInlineSegments"
-                          :to-browse-url="toBrowseUrl"
-                          :render-list-item-content-as-html="renderListItemContentAsHtml"
-                          :render-highlighted-code-as-html="renderCachedHighlightedCodeAsHtml"
-                          @open-image="openImageModal"
-                        />
-                      </article>
-
-                      <div
-                        v-if="showMessageToolbar(message)"
-                        class="message-toolbar"
-                        :class="{ 'message-toolbar--goal': isGoalSource(message) || isGoalAnswer(message) }"
-                        :data-role="message.role"
-                      >
-                        <button
-                          v-if="showCopyResponseButton(message)"
-                          type="button"
-                          class="message-copy-button"
-                          :data-copied="copiedResponseAnchorId === messageStateKey(message)"
-                          :aria-label="copyMessageButtonLabel(message)"
-                          :data-tooltip="copyMessageButtonLabel(message)"
-                          data-tooltip-side="bottom"
-                          @click="copyResponse(message)"
-                        >
-                          <IconCodexCopy />
-                        </button>
-                        <button
-                          v-if="showEditMessageButton(message)"
-                          type="button"
-                          class="message-edit-button"
-                          :aria-label="t('Edit this message')"
-                          :data-tooltip="t('Edit this message')"
-                          data-tooltip-side="bottom"
-                          @click="editMessage(message)"
-                        >
-                          <IconCodexEdit />
-                        </button>
-                        <button
-                          v-else-if="showForkResponseButton(message)"
-                          type="button"
-                          class="message-fork-button"
-                          :aria-label="t('Fork from here')"
-                          :data-tooltip="t('Fork from here')"
-                          data-tooltip-side="bottom"
-                          @click="forkResponse(message)"
-                        >
-                          <IconCodexWorktree />
-                        </button>
-                        <span v-if="isGoalSource(message)" class="message-goal-source" data-goal-source="true">
-                          <IconCodexGoal class="message-goal-icon" />
-                          <span>{{ t('Sent as goal') }}</span>
-                        </span>
-                        <span v-if="isGoalAnswer(message)" class="message-goal-achieved" data-goal-achieved="true">
-                          <span class="message-goal-divider" aria-hidden="true" />
-                          <IconCodexCheckCircle class="message-goal-achieved-icon" />
-                          <span>{{ t('Goal achieved in {time}', { time: goalElapsedTime }) }}</span>
-                        </span>
-                      </div>
-                    </article>
-                  </div>
-                </template>
-              </template>
-            </ThreadActivityGroup>
-          </ThreadWorkedTurn>
-        </div>
+        <ThreadConversationEntryBody v-if="editingEntryKey !== entryStateKey(entry)" :entry="entry" />
+        <ThreadConversationEntryBody v-else :entry="entry">
+          <template #history-editor><slot name="history-editor" /></template>
+        </ThreadConversationEntryBody>
       </li>
       <li
         v-for="row in answerChangeRows(entry)"
@@ -485,7 +246,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, provide, ref, shallowRef, toRef, watch } from 'vue'
 import ContextActionMenu from '../common/ContextActionMenu.vue'
 import { hasEnabledContextMenuActions, type ContextMenuAnchor, type ContextMenuItem } from '../common/contextActionMenu'
 import type { UiFileAttachment, UiFileChange, UiLiveOverlay, UiMessage, UiMessageImage, UiPlanStep, UiServerRequest } from '../../types/codex'
@@ -496,26 +257,18 @@ import OverlayTransition from '../ui/OverlayTransition.vue'
 import { isActiveWriterError } from '../../composables/useDesktopState'
 import { reapplyTurnFiles, undoTurnFiles } from '../../api/codexGateway'
 import ThinkingShimmer from './ThinkingShimmer.vue'
-import ThreadCommandExecution from './ThreadCommandExecution.vue'
 import ThreadDiffViewer from './ThreadDiffViewer.vue'
 import ThreadFileChangeSummary from './ThreadFileChangeSummary.vue'
-import ThreadMessageAttachments from './ThreadMessageAttachments.vue'
-import ThreadMessageMarkdown from './ThreadMessageMarkdown.vue'
-import ThreadImageGeneration from './ThreadImageGeneration.vue'
 import ThreadImagePreview from './ThreadImagePreview.vue'
 import ThreadMessageRail from './ThreadMessageRail.vue'
-import ThreadImageThumbnail from './ThreadImageThumbnail.vue'
-import ThreadPlanCard from './ThreadPlanCard.vue'
+import ThreadConversationEntryBody from './ThreadConversationEntryBody.vue'
+import { conversationEntryContextKey } from './threadConversationEntryContext'
 import ThreadToolCallCard from './ThreadToolCallCard.vue'
 import ThreadToolOutputPreview from './ThreadToolOutputPreview.vue'
-import ThreadAutomationPrompt from './ThreadAutomationPrompt.vue'
 import ThreadErrorRow from './ThreadErrorRow.vue'
 import GoalAutoRetryStatus, { type GoalAutoRetryView } from './GoalAutoRetryStatus.vue'
-import ThreadWorkedTurn from './ThreadWorkedTurn.vue'
-import ThreadStoppedTurnStatus from './ThreadStoppedTurnStatus.vue'
-import ThreadActivityGroup from './ThreadActivityGroup.vue'
 import { activityGroupNeedsDisclosure, createConversationEntriesProjector, groupOwnsLiveActivity, isActivityInProgress, liveActivityState, liveTranscriptTurnId, liveTurnErrorEntryIndex } from './threadWorkedGrouping'
-import type { ConversationEntry, WorkedActivityGroup } from './threadWorkedGrouping'
+import type { ConversationEntry } from './threadWorkedGrouping'
 import { useThreadDisclosures } from './threadDisclosureState'
 import { useConversationScroll } from './useConversationScroll'
 import { activityTurnKey, isImageGeneration, transcriptItemKey } from '../../utils/turnActivity'
@@ -560,7 +313,6 @@ import {
 
 import {
   IconCodexArrowUp,
-  IconCodexCheckCircle,
   IconCodexCopy,
   IconCodexEdit,
   IconCodexChevronRight,
@@ -572,7 +324,6 @@ import {
   IconCodexChats,
   IconCodexDownload,
 } from '../icons/codex'
-import IconCodexGoal from '../icons/codex/IconCodexGoal.vue'
 import { formatTurnDuration } from '../../utils/turnDuration'
 
 type HighlightJsModule = (typeof import('highlight.js/lib/common'))['default']
@@ -664,10 +415,6 @@ function isCopyableAssistantMessage(message: UiMessage): boolean {
     && message.phase !== 'partial_answer'
     && !workedProcessIds.value.has(transcriptItemKey(message))
     && !(message.messageType ?? '').endsWith('.live')
-}
-
-function isLiveFileRow(group: WorkedActivityGroup): boolean {
-  return !activityGroupNeedsDisclosure(group) && groupOwnsLiveActivity(group, liveState.value, props.liveOverlay)
 }
 
 function openFileChange(message: UiMessage, change: UiFileChange | null): void {
@@ -841,6 +588,11 @@ const {
 } = useConversationScroll(props, conversationListRef, transcript, entryStateKey, preserveDisclosureFocus)
 const disclosures = computed(() => useThreadDisclosures(messageStateKey, pauseForDisclosure, viewKey.value))
 const visibleEntries = computed(() => transcript.value.slice(renderWindowStart.value))
+const editingEntryKey = computed(() => {
+  if (!props.editingMessageId || !props.editingMessageTurnId || props.retryHistoryEdit) return ''
+  const entry = transcript.value.find(item => item.groups.some(group => group.messages.some(isEditingHistoryMessage)))
+  return entry ? entryStateKey(entry) : ''
+})
 const renderEntries = computed(() => {
   const live = liveErrorEntry.value
   if (!live || live.index < renderWindowStart.value) return visibleEntries.value
@@ -971,13 +723,6 @@ function showMessageToolbar(message: UiMessage): boolean {
   return showCopyResponseButton(message)
     || showEditMessageButton(message)
     || showForkResponseButton(message)
-}
-
-function copyMessageButtonLabel(message: UiMessage): string {
-  if (copiedResponseAnchorId.value === messageStateKey(message)) {
-    return message.role === 'assistant' ? t('Response copied') : t('Message copied')
-  }
-  return message.role === 'assistant' ? t('Copy response') : t('Copy message')
 }
 
 const turnChanges = computed(() => summarizeTurnChanges(
@@ -2031,10 +1776,6 @@ watch(() => props.activeThreadId, () => {
   closeDiffViewer()
 })
 
-function viewedImages(messages: UiMessage[]): string[] {
-  return messages.flatMap((message) => message.images ?? []).filter(image => typeof image === 'string')
-}
-
 function imageOwner(message: UiMessage): ThreadImageOwner | undefined {
   if (!message.turnId || !props.activeThreadId) return
   if (message.messageType === 'userMessage') {
@@ -2062,6 +1803,52 @@ function openAttachment(message: UiMessage, index: number): void {
 function openImageModal(images: UiMessageImage[], index: number, owner?: ThreadImageOwner): void {
   imagePreview.value = { images, index, owner }
 }
+
+provide(conversationEntryContextKey, {
+  activeThreadId: toRef(props, 'activeThreadId'),
+  cwd: toRef(props, 'cwd'),
+  readOnly: toRef(props, 'readOnly'),
+  implementDisabled: toRef(props, 'implementDisabled'),
+  errorActionsReadOnly: computed(() => Boolean(props.readOnly || props.turnRunning
+    || props.editingMessageId || props.pendingRequests.length > 0)),
+  retryTurnId: toRef(props, 'retryTurnId'),
+  textAnimationsEnabled: isTextAnimationEnabled,
+  autoFollowOutput,
+  highlightCacheVersion,
+  mathRenderVersion,
+  goalElapsedTime,
+  copiedResponseAnchorId,
+  disclosures,
+  messageStateKey,
+  groupIsLive: group => groupOwnsLiveActivity(group, liveState.value, props.liveOverlay),
+  isEditingHistoryMessage,
+  isGoalSource,
+  isGoalAnswer,
+  isPlanCollapsed,
+  showMessageToolbar,
+  showCopyResponseButton,
+  showEditMessageButton,
+  showForkResponseButton,
+  getMessageBlocks,
+  getInlineSegments,
+  toBrowseUrl,
+  renderListItemContentAsHtml,
+  renderCachedHighlightedCodeAsHtml,
+  renderMarkdownBlocksAsHtml,
+  imageOwner,
+  openAttachment,
+  openImageModal,
+  openFileChange,
+  downloadPlan,
+  copyResponse,
+  togglePlanCollapsed,
+  implementPlan,
+  editMessage,
+  forkResponse,
+  selectThread: threadId => emit('selectThread', threadId),
+  selectModel: () => emit('selectModel'),
+  retryTurn: turnId => emit('retryTurn', turnId),
+})
 
 onBeforeUnmount(() => {
   contextActionRevision++
@@ -2173,10 +1960,6 @@ onBeforeUnmount(() => {
     animation: message-arrive 150ms cubic-bezier(.2, .75, .25, 1);
   }
 
-  .message-card.message-rail-highlight {
-    animation: message-rail-highlight 1400ms ease-out;
-  }
-
   .live-overlay-label,
   .live-overlay-error {
     transition: opacity 110ms ease-out;
@@ -2186,11 +1969,6 @@ onBeforeUnmount(() => {
 
 @keyframes message-arrive {
   from { opacity: .55; transform: translateY(3px); }
-}
-
-@keyframes message-rail-highlight {
-  0%, 35% { background-color: color-mix(in srgb, var(--codex-text) 14%, var(--codex-message-bubble-bg)); }
-  100% { background-color: var(--codex-message-bubble-bg); }
 }
 
 .conversation-item-turn-diff { @apply flex-col; }
@@ -2363,245 +2141,6 @@ onBeforeUnmount(() => {
   @apply m-0 flex items-start justify-between gap-3 text-sm leading-5 whitespace-pre-wrap;
   color: var(--codex-muted-text);
 }
-
-.message-body {
-  @apply flex flex-col min-w-0 max-w-full;
-  width: fit-content;
-}
-
-.message-body[data-role='assistant'],
-.message-body[data-role='system'] {
-  width: 100%;
-}
-
-.message-body[data-role='user'] {
-  @apply ml-auto items-end;
-  align-self: flex-end;
-}
-
-.message-toolbar {
-  @apply relative mt-1.5 self-start inline-flex items-center gap-0.5 opacity-0 transition-opacity duration-150;
-}
-
-.message-toolbar[data-role='user'] {
-  @apply self-end;
-}
-
-.message-toolbar--goal,
-.message-stack:hover .message-toolbar,
-.message-toolbar:focus-within {
-  @apply opacity-100;
-}
-
-.message-toolbar--goal[data-role='assistant'] {
-  @apply mt-2.5;
-}
-
-@media (hover: hover) {
-  .message-stack:not(:hover) .message-toolbar--goal[data-role='user']:not(:focus-within) > button {
-    opacity: 0;
-  }
-}
-
-@media (hover: none) {
-  .message-toolbar {
-    @apply opacity-100;
-  }
-}
-
-.message-toolbar > button {
-  @apply inline-flex size-6 items-center justify-center rounded-md border border-transparent bg-transparent p-0 transition-colors;
-  color: var(--codex-muted-text);
-}
-
-.message-toolbar > button:hover {
-  background-color: var(--codex-control-hover);
-  color: var(--codex-text);
-}
-
-.message-toolbar > button:focus-visible {
-  outline: 2px solid var(--codex-focus-ring);
-}
-
-.message-toolbar > button > svg {
-  @apply size-4;
-}
-
-@media (pointer: coarse) {
-  .message-toolbar > button { @apply size-8; }
-}
-
-.message-toolbar > .message-copy-button[data-copied='true'] {
-  background-color: var(--codex-success-bg);
-  color: var(--codex-success-fg);
-}
-
-.message-goal-source {
-  @apply mx-1 inline-flex items-center gap-2 text-xs leading-5;
-  color: var(--codex-muted-text);
-}
-
-.message-goal-icon,
-.message-goal-achieved-icon {
-  @apply size-4 shrink-0;
-}
-
-.message-goal-achieved {
-  @apply ms-1.5 inline-flex h-full items-center gap-1.5 text-xs leading-5;
-  color: var(--codex-muted-text);
-}
-
-.message-goal-divider {
-  @apply h-3 shrink-0 border-s;
-  border-color: var(--codex-border);
-}
-
-.message-image-list {
-  @apply m-0 mb-2 flex max-w-full list-none flex-wrap items-end gap-2 p-0;
-}
-
-.message-generated-image-list {
-  @apply my-2 gap-3;
-}
-
-.message-image-item {
-  @apply m-0 min-w-0 max-w-full;
-}
-
-.message-attachments + :is(.message-card, .message-skill-attachments) {
-  @apply mt-2;
-}
-
-.message-skill-attachments {
-  @apply mb-2 flex flex-wrap justify-end gap-1.5;
-}
-
-.message-skill-chip {
-  @apply inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs no-underline transition;
-  border-color: var(--codex-skill-border);
-  background-color: var(--codex-skill-bg);
-  color: var(--codex-skill-fg);
-}
-
-.message-skill-chip:hover {
-  border-color: var(--codex-skill);
-  background-color: color-mix(in srgb, var(--codex-skill-bg) 78%, var(--codex-skill) 22%);
-  color: var(--codex-skill-fg);
-}
-
-.message-skill-chip-prefix {
-  @apply shrink-0 font-medium;
-  color: var(--codex-skill-fg);
-}
-
-.message-skill-chip-name {
-  @apply min-w-0 max-w-48 truncate font-mono;
-}
-
-.message-card {
-  @apply max-w-[min(48rem,100%)] px-0 py-0 bg-transparent border-none rounded-none;
-}
-
-.message-text {
-  @apply m-0 whitespace-pre-wrap break-words;
-  color: var(--codex-text);
-  font-size: var(--codex-chat-font-size);
-  line-height: var(--codex-chat-line-height);
-  overflow-wrap: anywhere;
-}
-
-/* 用户气泡常含长路径/URL，这类连续串不含换行点，
-   仅靠 overflow-wrap 会被整体挪到下一行、导致上一行右侧留大片空白，
-   故对纯文本用户消息允许在行尾任意字符处断行以填满行宽 */
-.message-text-plain {
-  word-break: break-all;
-}
-
-.message-stack[data-role='user'] {
-  @apply items-end;
-}
-
-.message-stack[data-role='assistant'],
-.message-stack[data-role='system'] {
-  @apply items-start;
-}
-
-.message-card[data-role='user'] {
-  @apply rounded-2xl px-4 py-3 max-w-[min(560px,100%)];
-  background-color: var(--codex-message-bubble-bg);
-  width: fit-content;
-  margin-left: auto;
-  align-self: flex-end;
-}
-
-.message-card[data-role='assistant'],
-.message-card[data-role='system'] {
-  @apply px-0 py-0 bg-transparent border-none rounded-none;
-}
-
-.message-unhandled-item {
-  @apply max-w-[min(48rem,100%)] rounded-lg border px-3 py-2 text-xs;
-  border-color: var(--codex-file-summary-border);
-  background-color: var(--codex-file-summary-bg);
-  color: var(--codex-muted-text);
-}
-
-.message-unhandled-item summary {
-  @apply cursor-pointer font-medium;
-  color: var(--codex-text);
-}
-
-.message-unhandled-item pre {
-  @apply mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-words;
-  font-family: var(--codex-code-font-family);
-}
-
-:global(.dark) .message-skill-chip {
-  border-color: var(--codex-skill-border);
-  background-color: var(--codex-skill-bg);
-  color: var(--codex-skill-fg);
-}
-
-:global(.dark) .message-skill-chip-prefix {
-  color: var(--codex-skill-fg);
-}
-
-.conversation-item[data-message-type='worked'] .message-stack:not([data-role='user']),
-.conversation-item[data-message-type='worked'] .message-body:not([data-role='user']),
-.conversation-item[data-message-type='worked'] .message-card:not([data-role='user']) {
-  @apply w-full max-w-full;
-}
-
-.conversation-item[data-message-type='fileChange'] .message-stack,
-.conversation-item[data-message-type='fileChange'] .message-body,
-.conversation-item[data-message-type='fileChange'] .message-card {
-  @apply w-full max-w-full;
-}
-
-.viewed-images {
-  @apply flex min-w-0 items-start gap-1 overflow-x-auto;
-}
-
-.viewed-image { @apply shrink-0; }
-
-.activity-edits {
-  @apply flex w-full min-w-0 flex-col gap-1.5;
-}
-
-.activity-file-row { @apply flex min-w-0 items-center; }
-
-.activity-file {
-  @apply inline-flex min-w-0 max-w-full items-center gap-2 border-0 bg-transparent p-0;
-  color: var(--codex-activity-text);
-  font-size: var(--codex-chat-font-size);
-  line-height: calc(var(--codex-chat-font-size) + 8px);
-}
-
-.activity-file svg { @apply size-4 shrink-0; }
-.activity-file span { @apply truncate; }
-button.activity-file { @apply cursor-pointer; }
-button.activity-file:is(:hover, :focus-visible) { color: var(--codex-text); }
-.activity-edits:is([data-status='failed'], [data-status='declined']) .activity-file { color: var(--codex-muted-text); }
 
 </style>
 
