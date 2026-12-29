@@ -5462,12 +5462,28 @@ describe('live transcript continuity', () => {
     state.stopRealtimeSync()
   })
 
-  it('does not show Worked for a cancelled turn even when final text was already sent', () => {
+  it('shows You stopped when an interrupted turn already emitted a final-looking item', () => {
     const { state, emit } = startThreadStream()
     emit('item/completed', { item: { id: 'cmd', type: 'commandExecution', command: 'ls', status: 'completed', exitCode: 0 } })
     emit('item/completed', { item: { id: 'final', type: 'agentMessage', phase: 'final_answer', text: 'Partial answer.' } })
     emit('turn/completed', { turn: { id: 'turn-stream', status: 'interrupted' } })
-    expect(state.messages.value.map((item) => item.id)).toEqual(['cmd', 'final'])
+    expect(state.messages.value.map((item) => item.id)).toEqual(['cmd', 'final', 'turn-summary:turn-stream'])
+    expect(state.messages.value.at(-1)).toMatchObject({
+      text: 'You stopped', messageType: 'worked', turnId: 'turn-stream',
+    })
+    state.stopRealtimeSync()
+  })
+
+  it('uses the server-reported duration in the live stopped status', () => {
+    const { state, emit } = startThreadStream()
+    emit('item/completed', { item: { id: 'progress', type: 'agentMessage', phase: 'commentary', text: 'Checking.' } })
+    emit('turn/completed', {
+      turn: { id: 'turn-stream', status: 'interrupted', startedAt: 1_798_000_000, completedAt: 1_798_000_012, durationMs: 12_000 },
+    })
+    expect(state.messages.value.at(-1)).toMatchObject({
+      id: 'turn-summary:turn-stream', text: 'You stopped after 12s', messageType: 'worked', turnId: 'turn-stream',
+    })
+    state.stopRealtimeSync()
   })
 
   it.each(['imageGeneration', 'imageView'] as const)('keeps one generated image call in place through steering, %s completion and stale history', async type => {
@@ -7147,6 +7163,9 @@ describe('runtime worked summaries', () => {
     ])
     const withWorked = insertTurnSummaryMessages([command, final], [summary])
     expect(insertTurnSummaryMessages(withWorked, [{ ...summary, cancelled: true }])).toEqual([command, final])
+    expect(insertTurnSummaryMessages([command, progress], [{ ...summary, cancelled: true, stopped: true }])).toMatchObject([
+      { id: 'cmd' }, { id: 'progress' }, { id: 'turn-summary:turn-1', text: 'You stopped after 2s', messageType: 'worked' },
+    ])
   })
 
   it('anchors runtime work to the answer after the last steer in its own turn', () => {
@@ -10449,6 +10468,7 @@ describe('manual interruption state', () => {
     emit('item/agentMessage/delta', { threadId, turnId, itemId: 'partial', delta: 'Checking mobile' })
     const transcript = () => state.messages.value.map(message => message.text)
     const expected = ['Do the task', 'ls', 'Check mobile too', 'Checking mobile']
+    const stopped = [...expected, 'You stopped']
     expect(transcript()).toEqual(expected)
 
     let accept!: () => void
@@ -10466,13 +10486,13 @@ describe('manual interruption state', () => {
       await state.reloadThreadMessages(threadId)
     }
     expect(gatewayMocks.getThreadDetail).toHaveBeenCalledTimes(2)
-    expect(transcript()).toEqual(expected)
+    expect(transcript()).toEqual(first === 'interrupted' ? stopped : expected)
     expect(state.selectedManualInterruptedTurnId.value).toBe('')
     accept()
     await stop
     if (first === 'idle') interrupt()
     expect(state.selectedManualInterruptedTurnId.value).toBe(turnId)
-    expect(transcript()).toEqual(expected)
+    expect(transcript()).toEqual(stopped)
     expect(state.messages.value[1].commandExecution).toMatchObject({ status: 'interrupted', aggregatedOutput: 'file.ts' })
     state.stopRealtimeSync()
   })
@@ -10550,7 +10570,7 @@ describe('manual interruption state', () => {
     await state.reloadThreadMessages(threadId)
     if (!completionFirst) emit('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } })
     expect(state.messages.value.map(message => message.text)).toEqual([
-      'Do the task', 'Also check the mobile layout.', 'Checking the mobile layout now.',
+      'Do the task', 'Also check the mobile layout.', 'Checking the mobile layout now.', 'You stopped',
     ])
     expect(state.messages.value.filter(message => message.id === 'manual-partial')).toHaveLength(1)
     expect(state.messages.value[2]).toMatchObject({ messageType: 'agentMessage', phase: 'commentary', turnId })
@@ -10605,12 +10625,12 @@ describe('manual interruption state', () => {
     if (completionFirst) emit('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } })
     await state.reloadThreadMessages(threadId)
     expect(state.messages.value.map(message => message.text)).toEqual([
-      'Older task', 'Older answer', 'Do a new task', 'Working on the new task.',
+      'Older task', 'Older answer', 'Do a new task', 'Working on the new task.', ...(completionFirst ? ['You stopped'] : []),
     ])
 
     if (!completionFirst) emit('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } })
     expect(state.messages.value.map(message => message.text)).toEqual([
-      'Older task', 'Older answer', 'Do a new task', 'Working on the new task.',
+      'Older task', 'Older answer', 'Do a new task', 'Working on the new task.', 'You stopped',
     ])
     expect(state.messages.value.filter(message => message.id === 'new-user')).toHaveLength(1)
     expect(state.messages.value.filter(message => message.id === 'new-partial')).toHaveLength(1)

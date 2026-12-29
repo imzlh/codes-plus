@@ -1,11 +1,24 @@
 import { describe, expect, it } from 'vitest'
-import { filterModelMenuOptions } from './modelMenuOptions'
+import { afterEach } from 'vitest'
+import { setUiLanguage } from '../../composables/useUiLanguage'
+import { filterModelMenuOptions, reasoningEffortLabel } from './modelMenuOptions'
 
 const options = [
   { value: 'openai/gpt-5.5-codex', label: 'GPT-5.5 Codex' },
   { value: 'provider-a/fast-model', label: 'Fast coding model' },
   { value: 'provider-b/large-model', label: 'Large coding model' },
 ]
+
+afterEach(() => setUiLanguage('auto'))
+
+describe('reasoning effort labels', () => {
+  it('uses the current desktop copy for the low reasoning level', () => {
+    setUiLanguage('en')
+    expect(reasoningEffortLabel('low')).toBe('Light')
+    setUiLanguage('zh-CN')
+    expect(reasoningEffortLabel('low')).toBe('较低')
+  })
+})
 
 describe('model menu search', () => {
   it('matches display labels and provider IDs with case-insensitive words', () => {

@@ -34,4 +34,10 @@ describe('Goal auto retry settings copy', () => {
     setUiLanguage('zh-CN')
     expect(t('Current account')).toBe('当前账户')
   })
+
+  it('localizes the official stopped-turn status and elapsed duration', () => {
+    setUiLanguage('zh-CN')
+    expect(t('You stopped')).toBe('你已停止')
+    expect(t('You stopped after {time}', { time: '12s' })).toBe('你已停止，耗时 12s')
+  })
 })

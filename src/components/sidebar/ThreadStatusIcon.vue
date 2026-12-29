@@ -10,6 +10,7 @@
   >
     <IconCodexAlert v-if="state === 'error'" />
     <IconCodexCheckCircle v-else-if="state === 'ready'" />
+    <IconCodexStop v-else-if="state === 'interrupted'" />
     <IconCodexShieldExclamation v-else-if="state === 'awaiting-approval'" />
     <IconCodexQuestionMarkCircle v-else-if="state === 'awaiting-response'" />
     <template v-else-if="state === 'working'">
@@ -32,6 +33,7 @@ import {
   IconCodexCheckCircle,
   IconCodexQuestionMarkCircle,
   IconCodexShieldExclamation,
+  IconCodexStop,
 } from '../icons/codex'
 
 const props = defineProps<{ thread: UiThread }>()
@@ -42,6 +44,7 @@ const labels = {
   error: 'Error',
   working: 'Working',
   ready: 'Ready',
+  interrupted: 'Stopped',
   unread: 'Unread',
 }
 const state = computed(() => {
@@ -51,6 +54,7 @@ const state = computed(() => {
   // The list can still report the previous turn's systemError after a new turn starts.
   if (runtimeStatus === 'working' || (!runtimeStatus && inProgress)) return 'working'
   if (props.thread.systemError || runtimeStatus === 'error') return 'error'
+  if (runtimeStatus === 'interrupted') return 'interrupted'
   // The app-server uses both `ready` and `idle` for a settled thread. `idle`
   // is the normal value for a loaded conversation after its turn completes;
   // keep the same completed checkmark for both states instead of dropping the
@@ -86,6 +90,10 @@ const label = computed(() => {
 
 .thread-status-indicator[data-state='error'] {
   color: light-dark(#c62c33, #ff8585);
+}
+
+.thread-status-indicator[data-state='interrupted'] {
+  color: color-mix(in srgb, var(--codex-muted-text) 82%, transparent);
 }
 
 .thread-status-indicator[data-state='awaiting-approval'] {

@@ -6498,12 +6498,10 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
 
   function ensureExternalThreadEvents(): void {
     stopExternalThreadEvents ??= appServer.onExternalThreadActivity((method, activity) => {
-      // An item read can finish after this thread stops or advances. Dropping
-      // its identity prevents that old result from superseding the next turn.
-      const pending = externalItemsReads.get(activity.threadId)
-      if (pending && (activity.status.type !== 'active' || pending.some(item => item.turnId !== activity.turnId))) {
-        externalItemsReads.delete(activity.threadId)
-      }
+      // Transcript item reads already admitted to the queue are ordered
+      // history. Keep them through turn advancement/idle; the UI reconciles by
+      // turn ID, while dropping them here loses valid tool/message completions
+      // whenever their thread/items/read RPC is slower than the next event.
       emitBridgeNotification(method, activity)
     }, enqueueExternalTurnItems)
   }
@@ -6538,11 +6536,14 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
     if (projected) emitBridgeNotification(projected.method, projected.params)
   }
 
-  function enqueueExternalTurnItems(threadId: string, turnId: string, entries: TranscriptEntry[], internal = false): void {
-    const key = threadId + '\u0000' + turnId
+  function enqueueExternalTurnItems(threadId: string, turnId: string, entries: TranscriptEntry[]): void {
     const queue = externalItemsReads.get(threadId)
     let state = queue?.find(item => item.turnId === turnId)
-    if ((!entries.length && !internal) || (!queue && externalItemsReads.size >= 256)) {
+    if (!entries.length) {
+      emitBridgeNotification('codes/thread/itemsChanged', { threadId, turnId, unresolved: true })
+      return
+    }
+    if (!queue && externalItemsReads.size >= 256) {
       emitBridgeNotification('codes/thread/itemsChanged', { threadId, turnId, unresolved: true })
       return
     }
@@ -6556,95 +6557,97 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
       else externalItemsReads.set(threadId, [state])
     }
     for (const entry of entries) state.entries.add(entry)
-    if (state.running) return
+    startExternalItemsRead(threadId, queue?.[0] ?? state)
+  }
+
+  function startExternalItemsRead(threadId: string, state: ExternalItemsRead): void {
+    if (state.running || !state.entries.size || externalItemsReads.get(threadId)?.[0] !== state) return
     state.running = true
+    void drainExternalItemsRead(threadId, state)
+  }
+
+  async function drainExternalItemsRead(threadId: string, state: ExternalItemsRead): Promise<void> {
+    const turnId = state.turnId
+    const key = threadId + '\u0000' + turnId
     const current = () => !disposed && externalItemsReads.get(threadId)?.includes(state!) === true
-    void (async () => {
-      try {
-        while (current() && state.entries.size) {
-          const batch: string[] = []
-          // A later delta must not jump ahead of an earlier tool or user
-          // message while its public snapshot is being read.
-          for (const entry of state.entries) {
-            if (batch.length && typeof entry !== 'string') break
-            state.entries.delete(entry)
-            if (typeof entry === 'string') batch.push(entry)
-            else emitExternalDelta(threadId, key, entry)
-            if (batch.length === 100) break
-          }
-          if (!batch.length) continue
-          const changed = await appServer.readExternalThreadItems(threadId, turnId, batch).catch(() => [])
-          if (!current()) return
-          if (changed.length < batch.length) {
-            const resolved = new Set(changed.map(item => item.id))
-            const itemIds = batch.filter(id => !resolved.has(id))
-            emitBridgeNotification('codes/thread/itemsChanged', { threadId, turnId, itemIds, unresolved: true })
-          }
-          if (!changed.length) continue
-          const turn = { id: turnId, items: publicTurnItems(changed, turnId) }
-          const page = projectThreadToolItems({ thread: { id: threadId, turns: [turn] } })
-          const sanitized = await sanitizeThreadTurnsInlinePayloads('thread/read', page, true)
-          if (!current()) return
-          const projected = asRecord(projectDiffPage(sanitized, deferredDiffs))
-          const projectedThread = asRecord(projected?.thread)
-          const projectedTurn = Array.isArray(projectedThread?.turns) ? asRecord(projectedThread.turns[0]) : null
-          const projectedItems = Array.isArray(projectedTurn?.items) ? projectedTurn.items : []
-          for (const value of projectedItems) {
-            const item = asRecord(value)
-            const itemId = readNonEmptyString(item?.id)
-            const itemType = readNonEmptyString(item?.type)
-            if (!item || !itemId || !itemType || hiddenTurnItem(item)) continue
-            const cacheKey = key + '\u0000' + itemId
-            const previous = externalItemSnapshots.get(cacheKey)
-            const text = itemType === 'agentMessage' && typeof item.text === 'string' ? item.text : undefined
-            const previousText = previous?.agentText
-            const status = item.status
-            const inProgress = status === 'inProgress' || status === 'in_progress'
-              || status == null && item.completedAtMs === null && typeof item.startedAtMs === 'number'
-            const raw = JSON.stringify(item)
-            if (raw === previous?.raw || (previous?.completed && inProgress)) continue
-            if (inProgress && text !== undefined && previousText !== undefined && previousText.startsWith(text)
-              && (previousText !== text || previous?.phase === item.phase)) continue
-            rememberExternalItem(cacheKey, { raw, agentText: text, phase: item.phase, completed: !inProgress })
-            if (previousText !== undefined && text && text.startsWith(previousText) && text.length > previousText.length) {
-              emitBridgeNotification('item/agentMessage/delta', {
-                threadId, turnId, itemId, delta: text.slice(previousText.length),
-                ...(typeof item.phase === 'string' ? { phase: item.phase } : {}),
-              })
-              if (inProgress) continue
-            }
-            emitBridgeNotification(inProgress ? 'item/started' : 'item/completed', {
-              threadId, turnId, item,
+    try {
+      while (current() && state.entries.size) {
+        const batch: string[] = []
+        // A later delta must not jump ahead of an earlier tool or user
+        // message while its public snapshot is being read.
+        for (const entry of state.entries) {
+          if (batch.length && typeof entry !== 'string') break
+          state.entries.delete(entry)
+          if (typeof entry === 'string') batch.push(entry)
+          else emitExternalDelta(threadId, threadId + '\u0000' + turnId, entry)
+          if (batch.length === 100) break
+        }
+        if (!batch.length) continue
+        const changed = await appServer.readExternalThreadItems(threadId, turnId, batch).catch(() => [])
+        if (!current()) return
+        if (changed.length < batch.length) {
+          const resolved = new Set(changed.map(item => item.id))
+          const itemIds = batch.filter(id => !resolved.has(id))
+          emitBridgeNotification('codes/thread/itemsChanged', { threadId, turnId, itemIds, unresolved: true })
+        }
+        if (!changed.length) continue
+        const turn = { id: turnId, items: publicTurnItems(changed, turnId) }
+        const page = projectThreadToolItems({ thread: { id: threadId, turns: [turn] } })
+        const sanitized = await sanitizeThreadTurnsInlinePayloads('thread/read', page, true)
+        if (!current()) return
+        const projected = asRecord(projectDiffPage(sanitized, deferredDiffs))
+        const projectedThread = asRecord(projected?.thread)
+        const projectedTurn = Array.isArray(projectedThread?.turns) ? asRecord(projectedThread.turns[0]) : null
+        const projectedItems = Array.isArray(projectedTurn?.items) ? projectedTurn.items : []
+        for (const value of projectedItems) {
+          const item = asRecord(value)
+          const itemId = readNonEmptyString(item?.id)
+          const itemType = readNonEmptyString(item?.type)
+          if (!item || !itemId || !itemType || hiddenTurnItem(item)) continue
+          const cacheKey = threadId + '\u0000' + turnId + '\u0000' + itemId
+          const previous = externalItemSnapshots.get(cacheKey)
+          const text = itemType === 'agentMessage' && typeof item.text === 'string' ? item.text : undefined
+          const previousText = previous?.agentText
+          const status = item.status
+          const inProgress = status === 'inProgress' || status === 'in_progress'
+            || status == null && item.completedAtMs === null && typeof item.startedAtMs === 'number'
+          const raw = JSON.stringify(item)
+          if (raw === previous?.raw || (previous?.completed && inProgress)) continue
+          if (inProgress && text !== undefined && previousText !== undefined && previousText.startsWith(text)
+            && (previousText !== text || previous?.phase === item.phase)) continue
+          rememberExternalItem(cacheKey, { raw, agentText: text, phase: item.phase, completed: !inProgress })
+          if (previousText !== undefined && text && text.startsWith(previousText) && text.length > previousText.length) {
+            emitBridgeNotification('item/agentMessage/delta', {
+              threadId, turnId, itemId, delta: text.slice(previousText.length),
+              ...(typeof item.phase === 'string' ? { phase: item.phase } : {}),
             })
+            if (inProgress) continue
           }
-        }
-      } catch {
-        if (current()) emitBridgeNotification('codes/thread/itemsChanged', { threadId, turnId, unresolved: true })
-      } finally {
-        state.running = false
-        const pending = externalItemsReads.get(threadId)
-        if (!pending || !pending.includes(state)) return
-        if (state.entries.size) {
-          // A notification arrived between the loop's final check and this
-          // cleanup. Keep this state at the head and drain it again.
-          enqueueExternalTurnItems(threadId, turnId, [], true)
-          return
-        }
-        const index = pending.indexOf(state)
-        if (index >= 0) pending.splice(index, 1)
-        if (!pending.length) {
-          externalItemsReads.delete(threadId)
-          return
-        }
-        const next = pending[0]
-        if (!next.running) {
-          // Re-enter through the same drain path without fabricating an
-          // unresolved notification for the already queued entries.
-          next.running = true
-          enqueueExternalTurnItems(threadId, next.turnId, [], true)
+          emitBridgeNotification(inProgress ? 'item/started' : 'item/completed', {
+            threadId, turnId, item,
+          })
         }
       }
-    })()
+    } catch {
+      if (current()) emitBridgeNotification('codes/thread/itemsChanged', { threadId, turnId, unresolved: true })
+    } finally {
+      state.running = false
+      const pending = externalItemsReads.get(threadId)
+      if (!pending || !pending.includes(state)) return
+      if (state.entries.size) {
+        // A notification arrived between the loop's final check and this
+        // cleanup. Drain it again before advancing to a later turn.
+        startExternalItemsRead(threadId, state)
+        return
+      }
+      const index = pending.indexOf(state)
+      if (index >= 0) pending.splice(index, 1)
+      if (!pending.length) {
+        externalItemsReads.delete(threadId)
+        return
+      }
+      startExternalItemsRead(threadId, pending[0])
+    }
   }
 
   function stopExternalThreadEventsIfUnused(): void {

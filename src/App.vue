@@ -672,9 +672,8 @@ import ContextActionMenu from './components/common/ContextActionMenu.vue'
 import type { ContextMenuItem } from './components/common/contextActionMenu'
 import {
   createGlobalContextMenuDetails,
-  isContextActionMenuTarget,
+  dispatchGlobalContextMenu,
   isGlobalContextMenuKey,
-  rememberGlobalContextMenuEventPath,
   type GlobalContextMenuDetails,
   type GlobalEditableTarget,
 } from './components/common/globalContextMenu'
@@ -703,6 +702,7 @@ import { useTelegramConfig } from './composables/useTelegramConfig'
 import { useHomeDirectory } from './composables/useHomeDirectory'
 import { useScreenWakeLock } from './composables/useScreenWakeLock'
 import { useUiLanguage } from './composables/useUiLanguage'
+import { canonicalSubagentRoute } from './app/subagentRoute'
 import OverlayTransition from './components/ui/OverlayTransition.vue'
 import AppTooltip from './components/ui/AppTooltip.vue'
 import {
@@ -2027,23 +2027,12 @@ function openGlobalContextMenu(event: MouseEvent | KeyboardEvent): void {
   })
 }
 
-function scheduleGlobalContextMenu(event: MouseEvent | KeyboardEvent): void {
-  rememberGlobalContextMenuEventPath(event)
-  queueMicrotask(() => {
-    if (event.defaultPrevented || isContextActionMenuTarget(event.target)) return
-    event.preventDefault()
-    openGlobalContextMenu(event)
-  })
-}
-
 function onGlobalContextMenu(event: MouseEvent): void {
-  if (event.defaultPrevented || isContextActionMenuTarget(event.target)) return
-  scheduleGlobalContextMenu(event)
+  dispatchGlobalContextMenu(event, openGlobalContextMenu)
 }
 
 function onGlobalContextMenuKeydown(event: KeyboardEvent): void {
-  if (!isGlobalContextMenuKey(event) || event.defaultPrevented || isContextActionMenuTarget(event.target)) return
-  scheduleGlobalContextMenu(event)
+  if (isGlobalContextMenuKey(event)) dispatchGlobalContextMenu(event, openGlobalContextMenu)
 }
 
 function replaceEditableText(editable: GlobalEditableTarget, text: string): boolean {
@@ -3116,9 +3105,15 @@ async function syncThreadSelectionWithRoute(): Promise<void> {
           await ensureThreadSummaryLoaded(threadId)
           if (threadId !== routeThreadId.value) continue
         }
-        const parent = parentOfThread(threadId)
-        if (parent && parent !== route.query.agent) {
-          await router.replace({ name: 'thread', params: { threadId: parent }, query: { agent: route.query.agent || threadId } })
+        const agentQuery = typeof route.query.agent === 'string' ? route.query.agent.trim() : ''
+        const subagentRoute = canonicalSubagentRoute(
+          threadId,
+          parentOfThread(threadId),
+          route.query.agent,
+          agentQuery ? parentOfThread(agentQuery) : '',
+        )
+        if (subagentRoute) {
+          await router.replace(subagentRoute)
           hasPendingRouteSync = true
           continue
         }

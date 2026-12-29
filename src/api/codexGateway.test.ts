@@ -402,7 +402,12 @@ describe('active turn changes', () => {
 
     const snapshot = await getThreadDetail('chat')
     expect(snapshot.unloaded).toBe(true)
-    expect(snapshot.messages).toEqual([expect.objectContaining({ id: 'answer' })])
+    expect(snapshot.messages).toEqual(status === 'interrupted'
+      ? [
+          expect.objectContaining({ id: 'answer' }),
+          expect.objectContaining({ id: 'turn-summary:turn', messageType: 'worked', text: 'You stopped' }),
+        ]
+      : [expect.objectContaining({ id: 'answer' })])
   })
 
   it('does not mark loaded or idle shells as unloaded', async () => {

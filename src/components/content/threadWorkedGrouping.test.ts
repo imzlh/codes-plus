@@ -84,6 +84,7 @@ function overlay(overrides: Partial<UiLiveOverlay> = {}): UiLiveOverlay {
 
 function ids(entries: ReturnType<typeof buildConversationEntries>): string[] {
   return entries.map((entry) => {
+    if (entry.stopped) return entry.id
     if (entry.worked) return entry.worked.id
     const group = entry.groups[0]!
     return `${group.kind}:${group.messages[0]!.id}`
@@ -209,6 +210,35 @@ describe('buildConversationEntries', () => {
     expect(ids(entries)).toEqual(['message:ask', 'turn-summary:turn-1', 'message:final'])
     expect(entries[1].worked?.text).toBe('Worked for 1m 1s')
     expect(entries[1].groups.filter(group => group.collapsible).flatMap(group => group.messages)).toEqual(progress)
+  })
+
+  it.each(['mcp', 'generic', 'webSearch'] as const)('does not wrap a single running %s card in a second disclosure', kind => {
+    const tool = toolMessage('lookup', kind)
+    tool.toolCall = { kind, name: 'Lookup', status: 'inProgress', detail: '{"query":"needle"}', query: 'needle' }
+    const group = buildConversationEntries([tool], overlay())[0]!.groups[0]!
+
+    expect(group.messages).toEqual([tool])
+    expect(activityGroupNeedsDisclosure(group)).toBe(false)
+  })
+
+  it('appends a stopped status after the preserved tool groups without folding work under it', () => {
+    const stopped: UiMessage = {
+      id: 'turn-summary:turn-1', turnId: 'turn-1', turnIndex: 0, role: 'system',
+      messageType: 'worked', text: 'You stopped after 12s',
+    }
+    const entries = buildConversationEntries([
+      userMessage('ask', 'turn-1', 'Inspect the project'),
+      commandMessage('read'), toolMessage('lookup', 'mcp'), stopped,
+    ])
+    const status = entries.at(-1)
+
+    expect(ids(entries)).toEqual(['message:ask', 'activity:read', 'stopped:turn-summary:turn-1'])
+    expect(entries.slice(0, -1).every(entry => !entry.worked && !entry.stopped)).toBe(true)
+    expect(entries[1]?.groups[0]?.messages.map(message => message.id)).toEqual(['read', 'lookup'])
+    expect(activityGroupNeedsDisclosure(entries[1]!.groups[0]!)).toBe(true)
+    expect(status?.stopped).toBe(stopped)
+    expect(status?.groups[0]?.messages).toEqual([stopped])
+    expect(status?.worked).toBeUndefined()
   })
 
   it('gives each steering prompt its own process without assigning it the whole turn duration', () => {

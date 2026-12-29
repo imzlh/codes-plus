@@ -78,7 +78,9 @@
             :animate="autoFollowOutput || disclosures.hasWorkedPreference(entry)"
             @toggle-worked="disclosures.toggleWorkedEntry(entry)"
           >
+            <ThreadStoppedTurnStatus v-if="entry.stopped" :message="entry.stopped" />
             <ThreadActivityGroup
+              v-else
               :key="group.id"
               :group="group"
               :expanded="disclosures.isActivityGroupExpanded(group)"
@@ -216,6 +218,8 @@
                           :thread-id="activeThreadId"
                           :expanded="disclosures.isItemExpanded(message)"
                           :expanded-details="disclosures.itemDetails.get(messageStateKey(message))"
+                          :live="group.messages.length === 1 && groupOwnsLiveActivity(group, liveState, liveOverlay) && isActivityInProgress(message)"
+                          :text-animations-enabled="isTextAnimationEnabled"
                           @toggle="disclosures.toggleItem(entry, group, message)"
                           @toggle-detail="disclosures.toggleItemDetail(message, $event)"
                           @select-thread="emit('selectThread', $event)"
@@ -492,6 +496,7 @@ import ThreadAutomationPrompt from './ThreadAutomationPrompt.vue'
 import ThreadErrorRow from './ThreadErrorRow.vue'
 import GoalAutoRetryStatus, { type GoalAutoRetryView } from './GoalAutoRetryStatus.vue'
 import ThreadWorkedTurn from './ThreadWorkedTurn.vue'
+import ThreadStoppedTurnStatus from './ThreadStoppedTurnStatus.vue'
 import ThreadActivityGroup from './ThreadActivityGroup.vue'
 import { activityGroupNeedsDisclosure, buildConversationEntries, groupOwnsLiveActivity, isActivityInProgress, liveActivityState, liveTranscriptTurnId, liveTurnErrorEntryIndex } from './threadWorkedGrouping'
 import type { ConversationEntry, WorkedActivityGroup } from './threadWorkedGrouping'
@@ -1232,7 +1237,7 @@ function onConversationContextMenu(event: MouseEvent | KeyboardEvent): void {
   const anchor = conversationMenuAnchor(event)
   if (!anchor) return
   const items = conversationActions(anchor, selectedConversationText(anchor, event instanceof KeyboardEvent))
-  if (!items.length) return
+  if (!items.length) items.push({ id: 'no-actions', label: t('No actions available'), disabled: true, run: () => {} })
   event.preventDefault()
   event.stopPropagation()
   conversationMenu.value = { anchor, items }

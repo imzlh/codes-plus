@@ -991,19 +991,22 @@ describe('external turn changes', () => {
     return { bridge, stream, append }
   }
 
-  it('shares each projected tool read and drops a late result from the previous external turn', async () => {
+  it('preserves delayed previous-turn items and drains external turn reads in order', async () => {
     const { bridge, stream, append } = await watchRollout()
     const projected = await request(bridge, 'events?projection=1&deferDiff=1&reuseText=2')
     const calls: Array<{ id: number; method: string; params: Record<string, unknown> }> = []
     children[0].stdin.on('data', chunk => calls.push(JSON.parse(chunk.toString())))
     const snapshot = { type: 'exec_command_begin', call_id: 'cmd' }
     await append({ type: 'task_started', turn_id: 'old' }, snapshot)
+    await vi.waitFor(() => expect(calls).toHaveLength(1))
     await append({ type: 'task_complete', turn_id: 'old' }, { type: 'task_started', turn_id: ids.turnId }, snapshot)
-    expect(calls.map(call => call.method)).toEqual(['thread/items/read', 'thread/items/read'])
-    expect(calls[1].params).toMatchObject({ ...ids, itemIds: ['cmd'], deferImages: true, deferOutput: { commandExecution: true } })
+    expect(calls).toHaveLength(1)
+    expect(calls[0].params).toMatchObject({ threadId: ids.threadId, turnId: 'old', itemIds: ['cmd'], deferImages: true, deferOutput: { commandExecution: true } })
     const item = { id: 'cmd', type: 'commandExecution', command: 'pwd', status: 'inProgress', rawReasoning: 'hidden' }
+    children[0].send({ id: calls[0].id, result: { data: [{ threadId: ids.threadId, turnId: 'old', item: { ...item, command: 'old' } }] } })
+    await vi.waitFor(() => expect(calls).toHaveLength(2))
+    expect(calls[1].params).toMatchObject({ ...ids, itemIds: ['cmd'], deferImages: true, deferOutput: { commandExecution: true } })
     children[0].send({ id: calls[1].id, result: { data: [{ ...ids, item }] } })
-    children[0].send({ id: calls[0].id, result: { data: [{ ...ids, turnId: 'old', item: { ...item, command: 'stale' } }] } })
     await vi.advanceTimersByTimeAsync(40)
     await append({ type: 'exec_command_output_delta', call_id: 'cmd', delta: 'x'.repeat(50_000) })
     expect(calls).toHaveLength(2)
@@ -1011,8 +1014,9 @@ describe('external turn changes', () => {
       const events = eventNotifications(client.chunks).map(createSseNotificationDecoder())
       expect(events).not.toContain(null)
       const items = events.filter(event => event?.method.startsWith('item/'))
-      expect(items[0]).toMatchObject({ method: 'item/started', params: { ...ids, item: { command: 'pwd' } } })
-      for (const event of items.slice(1)) {
+      expect(items[0]).toMatchObject({ method: 'item/started', params: { threadId: ids.threadId, turnId: 'old', item: { command: 'old' } } })
+      expect(items[1]).toMatchObject({ method: 'item/started', params: { ...ids, item: { command: 'pwd' } } })
+      for (const event of items.slice(2)) {
         expect(event).toMatchObject({ method: 'item/commandExecution/outputDelta', params: { ...ids, itemId: 'cmd' } })
       }
       expect(items.at(-1)).toMatchObject({ params: { outputDeferred: true } })
@@ -1025,22 +1029,26 @@ describe('external turn changes', () => {
     const { stream, append } = await watchRollout()
     const calls: Array<{ id: number; method: string; params: Record<string, unknown> }> = []
     children[0].stdin.on('data', chunk => calls.push(JSON.parse(chunk.toString())) )
-    await append({ type: 'task_started', turn_id: 'turn-1' })
     await append(
+      { type: 'task_started', turn_id: 'turn-1' },
       { type: 'item_completed', turn_id: 'turn-1', item: { type: 'CommandExecution', id: 'first', status: 'completed' } },
+    )
+    await vi.waitFor(() => expect(calls).toHaveLength(1))
+    await append(
       { type: 'task_complete', turn_id: 'turn-1' },
       { type: 'task_started', turn_id: 'turn-2' },
       { type: 'item_completed', turn_id: 'turn-2', item: { type: 'CommandExecution', id: 'second', status: 'completed' } },
     )
+    expect(calls).toHaveLength(1)
+    expect(calls[0].params).toMatchObject({ threadId: ids.threadId, turnId: 'turn-1', itemIds: ['first'] })
+    children[0].send({ id: calls[0].id, result: {
+      data: [{ threadId: ids.threadId, turnId: 'turn-1', item: { id: 'first', type: 'commandExecution', status: 'completed' } }],
+    } })
     await vi.waitFor(() => expect(calls).toHaveLength(2))
-    expect(calls.map(call => call.params.itemIds)).toEqual([['first'], ['second']])
-    for (const call of calls) {
-      const turnId = call.params.turnId
-      const itemId = (call.params.itemIds as string[])[0]
-      children[0].send({ id: call.id, result: {
-        data: [{ threadId: ids.threadId, turnId, item: { id: itemId, type: 'commandExecution', status: 'completed' } }],
-      } })
-    }
+    expect(calls[1].params).toMatchObject({ threadId: ids.threadId, turnId: 'turn-2', itemIds: ['second'] })
+    children[0].send({ id: calls[1].id, result: {
+      data: [{ threadId: ids.threadId, turnId: 'turn-2', item: { id: 'second', type: 'commandExecution', status: 'completed' } }],
+    } })
     await vi.advanceTimersByTimeAsync(100)
     const items = eventNotifications(stream.chunks).filter(event => event.method === 'item/completed')
     expect(items.map(event => [event.params.turnId, event.params.item.id])).toEqual([

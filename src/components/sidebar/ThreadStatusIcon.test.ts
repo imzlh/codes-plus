@@ -49,6 +49,16 @@ describe('ThreadStatusIcon', () => {
     expect(html).not.toMatch(/>Ready</u)
   })
 
+  it('keeps a manually interrupted conversation distinct from both Ready and Error', async () => {
+    const html = await render({ runtimeStatus: 'interrupted', unread: true })
+    expect(html).toContain('data-state="interrupted"')
+    expect(html).toContain('data-tooltip="Stopped · Unread"')
+    expect(html).toContain('aria-label="Stopped · Unread"')
+    expect(html).toContain('viewbox="0 0 20 20"')
+    expect(html).not.toContain('data-state="ready"')
+    expect(html).not.toContain('data-state="error"')
+  })
+
   it.each([
     ['live status', { runtimeStatus: 'working' as const, inProgress: true }],
     ['progress flag only', { inProgress: true }],

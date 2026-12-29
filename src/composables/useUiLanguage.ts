@@ -400,7 +400,7 @@ const zhCN: Record<string, string> = {
   'Reset reasoning effort to default': '恢复默认推理强度',
   'Keep holding to enable': '继续按住即可启用',
   'Consumes usage faster': '使用额度消耗更快',
-  'Low': '轻度',
+  'Low': '较低',
   'Medium': '中',
   'High': '高',
   'Extra High': '极高',
@@ -477,6 +477,8 @@ const zhCN: Record<string, string> = {
   'Worked': '已完成工作',
   'Work details': '工作过程',
   'Worked for {time}': '用时 {time}',
+  'You stopped': '你已停止',
+  'You stopped after {time}': '你已停止，耗时 {time}',
   'Sent as goal': '设为目标',
   'More actions': '更多操作',
   'Goal achieved in {time}': '已在 {time} 内达成目标',
@@ -1263,6 +1265,10 @@ export function setUiLanguage(language: UiLanguagePreference): void {
 export function t(message: string, params?: Record<string, string | number>): string {
   const translated = currentLanguage.value === 'zh-CN' ? (zhCN[message] ?? message) : message
   return formatTemplate(translated, params)
+}
+
+export function getCurrentUiLanguage(): UiLanguage {
+  return currentLanguage.value
 }
 
 export function useUiLanguage() {

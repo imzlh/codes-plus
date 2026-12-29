@@ -1476,6 +1476,7 @@ type TurnSummaryState = {
   turnId: string
   durationMs: number | null
   cancelled?: boolean
+  stopped?: boolean
 }
 
 type TurnSummariesByTurnIdState = Record<string, TurnSummaryState>
@@ -1520,7 +1521,8 @@ function parseIsoTimestamp(value: string): number | null {
 function areTurnSummariesEqual(first?: TurnSummaryState, second?: TurnSummaryState): boolean {
   if (!first && !second) return true
   if (!first || !second) return false
-  return first.turnId === second.turnId && first.durationMs === second.durationMs && first.cancelled === second.cancelled
+  return first.turnId === second.turnId && first.durationMs === second.durationMs
+    && first.cancelled === second.cancelled && first.stopped === second.stopped
 }
 
 function areTurnActivitiesEqual(first?: TurnActivityState, second?: TurnActivityState): boolean {
@@ -1539,7 +1541,9 @@ function buildTurnSummaryMessage(summary: TurnSummaryState): UiMessage {
   return {
     id: `turn-summary:${summary.turnId}`,
     role: 'system',
-    text: summary.durationMs === null ? 'Worked' : `Worked for ${formatTurnDuration(summary.durationMs)}`,
+    text: summary.stopped
+      ? summary.durationMs === null ? 'You stopped' : `You stopped after ${formatTurnDuration(summary.durationMs)}`
+      : summary.durationMs === null ? 'Worked' : `Worked for ${formatTurnDuration(summary.durationMs)}`,
     messageType: WORKED_MESSAGE_TYPE,
     turnId: summary.turnId,
   }
@@ -1559,20 +1563,28 @@ export function insertTurnSummaryMessages(
   messages: UiMessage[],
   summaries: readonly TurnSummaryState[],
 ): UiMessage[] {
-  const cancelledTurnIds = new Set(summaries.filter((summary) => summary.cancelled).map((summary) => summary.turnId))
+  const cancelledTurnIds = new Set(summaries.filter((summary) => summary.cancelled && !summary.stopped).map((summary) => summary.turnId))
   if (cancelledTurnIds.size > 0) {
     messages = messages.filter((message) => message.messageType !== WORKED_MESSAGE_TYPE || !cancelledTurnIds.has(readMessageTurnId(message)))
   }
   const entries = summaries
     .filter((summary) => {
       const turnId = summary.turnId.trim()
-      return !!turnId && !summary.cancelled && !hasWorkedMessageForTurn(messages, turnId)
+      return !!turnId && (!summary.cancelled || summary.stopped) && !hasWorkedMessageForTurn(messages, turnId)
     })
-    .map((summary, order) => ({
-      order,
-      summary,
-      insertIndex: findWorkedAnswerIndex(messages, summary.turnId),
-    }))
+    .map((summary, order) => {
+      let insertIndex = findWorkedAnswerIndex(messages, summary.turnId)
+      if (summary.stopped) {
+        insertIndex = -1
+        for (let index = messages.length - 1; index >= 0; index--) {
+          if (readMessageTurnId(messages[index]) === summary.turnId) {
+            insertIndex = index + 1
+            break
+          }
+        }
+      }
+      return { order, summary, insertIndex }
+    })
     .filter((entry) => entry.insertIndex >= 0)
 
   if (entries.length === 0) return messages
@@ -7295,7 +7307,27 @@ export function useDesktopState(options: {
       }
       if (pendingTurnRequestByThreadId.value[completedThreadId]?.retryOfTurnId === completedTurn.turnId) return
       if (!activeId && lastSettledTurnByThreadId.get(completedTurn.threadId) === completedTurn.turnId
-        && !pendingTurnStartsById.has(completedTurn.turnId) && !liveMessagesForThread(completedTurn.threadId).length) return
+        && !pendingTurnStartsById.has(completedTurn.turnId) && !liveMessagesForThread(completedThreadId).length) {
+        // A status notification may settle the turn before Codex sends its
+        // interrupted completion. Preserve the explicit manual stop outcome
+        // even though the ordinary duplicate-completion guard would discard
+        // this late terminal event.
+        const manualStop = manualInterruptByThreadId.value[completedThreadId]
+        if (completedTurn.interrupted && manualStop?.turnId === completedTurn.turnId) {
+          const startedAtMs = completedTurn.startedAtMs
+          const durationMs = readNumber(asRecord(notification.params)?.durationMs)
+            ?? readNumber(asRecord(asRecord(notification.params)?.turn)?.durationMs)
+            ?? (typeof startedAtMs === 'number' ? completedTurn.completedAtMs - startedAtMs : null)
+          setTurnSummaryForThread(completedThreadId, {
+            turnId: completedTurn.turnId,
+            durationMs: typeof durationMs === 'number' && durationMs > 0 ? durationMs : null,
+            cancelled: true,
+            stopped: true,
+          })
+          setThreadRuntimeStatus(completedThreadId, 'interrupted', { preserveLive: true })
+        }
+        return
+      }
       const startedTurnState = pendingTurnStartsById.get(completedTurn.turnId)
       if (threadGoalById.value[completedTurn.threadId] || threadGoalMutationRevisionById.has(completedTurn.threadId)) {
         const timings = turnTimingByTurnIdByThreadId.value[completedTurn.threadId] ??= {}
@@ -7323,6 +7355,7 @@ export function useDesktopState(options: {
         turnId: completedTurn.turnId,
         durationMs,
         cancelled: completedTurn.cancelled || !!turnErrorMessage,
+        stopped: completedTurn.interrupted,
       })
       // A delayed completion still contributes its duration to history, but
       // must never finish a newer turn or release its writer lock.

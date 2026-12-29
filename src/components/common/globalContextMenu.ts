@@ -52,10 +52,57 @@ export function isGlobalContextMenuKey(event: KeyboardEvent): boolean {
 }
 
 export function isContextActionMenuTarget(target: EventTarget | null): boolean {
-  return target instanceof Element && Boolean(target.closest('.context-action-menu'))
+  return typeof Element !== 'undefined' && target instanceof Element && Boolean(target.closest('.context-action-menu'))
+}
+
+const localContextMenuOwnerSelector = [
+  '.conversation-root',
+  '.thread-row',
+  '.project-row',
+  '.archived-thread-row',
+  '.message-image-button',
+  '.attachment-file-button',
+  '.attachment-preview',
+  '.attachment-file',
+].join(', ')
+
+/**
+ * These surfaces have richer, component-owned context actions. Every other
+ * contextmenu must be cancelled synchronously by the app-level capture
+ * handler; waiting for a microtask is too late to reliably suppress the
+ * browser's native menu.
+ */
+export function shouldHandleGlobalContextMenu(event: MouseEvent | KeyboardEvent): boolean {
+  if (event.defaultPrevented || isContextActionMenuTarget(event.target)) return false
+  const source = eventPathElement(event)
+  if (!source) return true
+  // Editors have browser menus by default but no component-owned menu. The
+  // global menu keeps the same copy/cut/paste/select-all behavior there.
+  if (readEditableTarget(source, event)) return true
+  const owner = source.closest(localContextMenuOwnerSelector)
+  if (!owner) return true
+  if (owner.matches('.conversation-root') && !source.closest('.conversation-list')) return true
+  if (source.closest('audio, video, select, iframe')) return true
+  // Attachment menus intentionally yield when text is selected. Let the
+  // global menu copy that selection instead of exposing the browser menu.
+  if (!owner.matches('.conversation-root') && selectionRangeWithin(owner, event).text) return true
+  return false
+}
+
+/** Cancel the browser menu before invoking the app menu callback. */
+export function dispatchGlobalContextMenu(
+  event: MouseEvent | KeyboardEvent,
+  open: (event: MouseEvent | KeyboardEvent) => void,
+): boolean {
+  if (!shouldHandleGlobalContextMenu(event)) return false
+  rememberGlobalContextMenuEventPath(event)
+  event.preventDefault()
+  open(event)
+  return true
 }
 
 function eventPathElement(event: MouseEvent | KeyboardEvent): Element | null {
+  if (typeof Element === 'undefined' || typeof Node === 'undefined') return null
   const path = globalContextMenuEventPaths.get(event)
     ?? (typeof event.composedPath === 'function' ? event.composedPath() : [])
   for (const entry of path) {

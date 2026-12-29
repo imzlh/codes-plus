@@ -16,6 +16,8 @@ export type WorkedActivityGroup = {
 export type ConversationEntry = {
   id: string
   worked?: UiMessage
+  /** A stopped turn ends with a status row, not a collapsible Worked summary. */
+  stopped?: UiMessage
   /** The current turn has started streaming its answer but hasn't settled. */
   streaming?: boolean
   groups: WorkedActivityGroup[]
@@ -74,9 +76,11 @@ export function activityGroupNeedsDisclosure(group: WorkedActivityGroup): boolea
   if (group.messages.length > 1) return true
   const item = group.messages[0]
   if (item?.messageType === 'fileChange') return (item.fileChanges?.length ?? 0) > 1
-  // A command has its own disclosure. Keep that same button and its output
-  // mounted from item/started through steering and item/completed.
-  return !!item && !item.commandExecution && isActivityInProgress(item)
+  // Commands and tool cards own their own disclosure. An outer progress
+  // disclosure around one of them would force two clicks before input/output
+  // is reachable. Keep the item card mounted from item/started through its
+  // completion; its own label carries live progress.
+  return !!item && !item.commandExecution && !item.toolCall && isActivityInProgress(item)
 }
 
 /** Standalone events split a run. Use the first call rather than its changing size as the key. */
@@ -179,6 +183,21 @@ export function buildConversationEntries(messages: readonly UiMessage[], live?: 
     start = end
     const marker = turn.find((message) => message.messageType === 'worked')
     const items = turn.filter((message) => message.messageType !== 'worked')
+    if (marker?.text.trim() === 'You stopped' || marker?.text.trim().startsWith('You stopped after ') === true) {
+      // A stopped turn can have no final answer. Preserve every tool/card
+      // entry as ordinary transcript content, then append the stop marker as
+      // its own terminal status row instead of folding the work under it.
+      for (const group of groupActivities(items)) entries.push({ id: group.id, groups: [group] })
+      const statusGroup: WorkedActivityGroup = {
+        id: 'message:' + marker.id,
+        kind: 'message',
+        messages: [marker],
+        sourceIndex: items.length,
+        collapsible: false,
+      }
+      entries.push({ id: 'stopped:' + marker.id, stopped: marker, groups: [statusGroup] })
+      continue
+    }
     // An active thread may still only have the *previous* turn in its history.
     // A missing turn ID must not make that history live or unfold older work.
     const streaming = !!liveTurnId && liveTurnId === turn[0].turnId?.trim() && end === source.length

@@ -533,6 +533,25 @@ it('observes a terminal record between large rows and skips the incomplete overs
   expect(changed.mock.calls).toEqual([[threadId, 'next', ['new']]])
 })
 
+it('reads valid public rows after more than 4 MiB in a single append', async () => {
+  mkdirSync(directory, { recursive: true })
+  stop = watchExternalThreadEvents(home, emit, undefined, changed)
+  writeFileSync(rollout, lifecycle('task_started'))
+  await expectCount(1)
+
+  const oversizedNonPublic = row('response_item', { type: 'reasoning', content: 'x'.repeat(4 * 1024 * 1024 + 128 * 1024) })
+  appendFileSync(rollout,
+    oversizedNonPublic
+    + row('event_msg', {
+      type: 'item_completed', turn_id: 'turn-1',
+      item: { type: 'CommandExecution', id: 'after-large-row', status: 'completed' },
+    }),
+  )
+
+  await vi.waitFor(() => expect(changed).toHaveBeenCalledWith(threadId, 'turn-1', ['after-large-row']))
+  expect(emit).toHaveBeenCalledTimes(1)
+})
+
 it('stops after the in-flight block, closes the file and suppresses pending notifications', async () => {
   mkdirSync(directory, { recursive: true })
   writeFileSync(rollout, '')

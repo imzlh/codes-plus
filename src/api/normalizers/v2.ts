@@ -1478,13 +1478,15 @@ function readTurnDurationMs(turn: Turn): number | null {
     ? completedAtMs - startedAtMs : null
 }
 
-function buildHistoricalWorkedMessage(turn: Turn, turnIndex: number): UiMessage {
+function buildHistoricalWorkedMessage(turn: Turn, turnIndex: number, stopped = false): UiMessage {
   const turnId = turn.id?.trim() || undefined
   const durationMs = readTurnDurationMs(turn)
   return {
     id: 'turn-summary:' + (turnId ?? 'index:' + turnIndex),
     role: 'system',
-    text: durationMs === null ? 'Worked' : `Worked for ${formatTurnDuration(durationMs)}`,
+    text: stopped
+      ? durationMs === null ? 'You stopped' : `You stopped after ${formatTurnDuration(durationMs)}`
+      : durationMs === null ? 'Worked' : `Worked for ${formatTurnDuration(durationMs)}`,
     messageType: WORKED_MESSAGE_TYPE,
     turnId,
     turnIndex,
@@ -1492,6 +1494,15 @@ function buildHistoricalWorkedMessage(turn: Turn, turnIndex: number): UiMessage 
 }
 
 function insertHistoricalWorkedMessage(turn: Turn, turnIndex: number, messages: UiMessage[]): UiMessage[] {
+  if (turn.status === 'interrupted') {
+    if (messages.some((message) => message.messageType === WORKED_MESSAGE_TYPE)) return messages
+    // A stopped turn may have no final answer. Keep its stop marker after the
+    // last visible item so the user can distinguish an intentional stop from
+    // a transcript that simply ended early.
+    if (!messages.some((message) => message.role === 'assistant' || message.commandExecution || message.toolCall
+      || message.fileChangeStatus || message.messageType === 'plan')) return messages
+    return [...messages, buildHistoricalWorkedMessage(turn, turnIndex, true)]
+  }
   if (turn.status !== 'completed') return messages
   if (messages.some((message) => message.messageType === WORKED_MESSAGE_TYPE)) return messages
 

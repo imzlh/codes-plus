@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { isGlobalContextMenuKey } from './globalContextMenu'
+import { dispatchGlobalContextMenu, isGlobalContextMenuKey } from './globalContextMenu'
 
 function key(overrides: Partial<KeyboardEvent> = {}): KeyboardEvent {
   return {
@@ -33,5 +33,36 @@ describe('global context menu keyboard trigger', () => {
     key({ key: 'F10' }),
   ])('rejects unsupported keyboard events', event => {
     expect(isGlobalContextMenuKey(event)).toBe(false)
+  })
+})
+
+describe('global context menu dispatch', () => {
+  it('cancels the browser default synchronously before opening the app menu', () => {
+    const order: string[] = []
+    const event = {
+      target: null,
+      defaultPrevented: false,
+      composedPath: () => [],
+      preventDefault() {
+        this.defaultPrevented = true
+        order.push('preventDefault')
+      },
+    } as unknown as MouseEvent
+
+    expect(dispatchGlobalContextMenu(event, () => order.push('open'))).toBe(true)
+    expect(order).toEqual(['preventDefault', 'open'])
+  })
+
+  it('does not take an event already claimed by a component context menu', () => {
+    const order: string[] = []
+    const event = {
+      target: null,
+      defaultPrevented: true,
+      composedPath: () => [],
+      preventDefault: () => order.push('preventDefault'),
+    } as unknown as MouseEvent
+
+    expect(dispatchGlobalContextMenu(event, () => order.push('open'))).toBe(false)
+    expect(order).toEqual([])
   })
 })

@@ -178,8 +178,14 @@
           :class="{ 'is-expanded': expanded, 'is-hidden': !hasDetails }"
         />
         <component :is="kindIcon" class="tool-call-icon" />
-        <span class="tool-call-name">{{ displayName }}</span>
-        <span v-if="summary" class="tool-call-summary" :data-tooltip="summary">{{ summary }}</span>
+        <ActivityLabelTransition
+          v-if="live && liveLabel"
+          class="tool-call-name"
+          :message="liveLabel"
+          :text-animations-enabled="textAnimationsEnabled"
+        />
+        <span v-else class="tool-call-name">{{ displayName }}</span>
+        <span v-if="summary && !live" class="tool-call-summary" :data-tooltip="summary">{{ summary }}</span>
         <span v-if="data.status === 'failed' || data.status === 'interrupted'" class="tool-call-status">
           <span class="tool-call-status-dot" aria-hidden="true" />
           {{ statusLabel }}
@@ -219,7 +225,9 @@ import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import ThreadToolCallAvatar from './ThreadToolCallAvatar.vue'
 import ThreadDisclosure from './ThreadDisclosure.vue'
 import ThreadToolOutput from './ThreadToolOutput.vue'
+import ActivityLabelTransition from './ActivityLabelTransition.vue'
 import { joinSubagentSummaries } from './subagentStatus'
+import { activitySummary } from './activitySummary'
 import { readSubagentActivitySummary, subagentActivitySummaryParts, type SubagentActivitySummary } from '../../api/subagentActivitySummary'
 import type { UiMessage, UiSubAgentActivity, UiSubAgentGroup, UiToolCallData } from '../../types/codex'
 import { useUiLanguage } from '../../composables/useUiLanguage'
@@ -240,7 +248,9 @@ const props = withDefaults(defineProps<{
   threadId?: string
   expanded?: boolean
   expandedDetails?: ReadonlySet<string>
-}>(), { expanded: false })
+  live?: boolean
+  textAnimationsEnabled?: boolean
+}>(), { expanded: false, live: false, textAnimationsEnabled: true })
 const emit = defineEmits<{ selectThread: [threadId: string]; toggle: []; toggleDetail: [detail: string] }>()
 const { t, uiLanguage } = useUiLanguage()
 const detailsId = useId()
@@ -260,6 +270,9 @@ const statusLabel = computed(() => t(({
   interrupted: 'Interrupted',
 } as Record<string, string>)[props.data.status] ?? 'Unknown'))
 const displayName = computed(() => props.data.subAgentActivity ? t('Agent activity') : t(props.data.name))
+const liveLabel = computed(() => props.live && props.message
+  ? activitySummary([props.message], true, uiLanguage.value, t).label
+  : '')
 const isCollabCard = computed(() => props.data.kind === 'collab')
 const standaloneActivityLabel = computed(() => {
   const activity = props.data.subAgentActivity

@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import { h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { turnErrorMessage } from '../../api/threadErrors'
+import { setUiLanguage } from '../../composables/useUiLanguage'
 import type { UiLiveOverlay, UiMessage, UiServerRequest } from '../../types/codex'
 import ThreadConversation from './ThreadConversation.vue'
 
@@ -24,6 +25,8 @@ const messages: UiMessage[] = [
     ],
   },
 ]
+
+afterEach(() => setUiLanguage('auto'))
 
 function render(liveOverlay: UiLiveOverlay | null, items = messages, pendingRequests: UiServerRequest[] = []) {
   return renderToString(h(ThreadConversation, {
@@ -60,6 +63,15 @@ describe('ThreadConversation user attachments', () => {
 })
 
 describe('ThreadConversation turn changes', () => {
+  it('shows and localizes the official stopped duration row', async () => {
+    const stopped: UiMessage = {
+      id: 'turn-summary:turn-1', turnId, role: 'system', messageType: 'worked', text: 'You stopped after 12s',
+    }
+    expect(await render(null, [messages[0], stopped])).toContain('You stopped after 12s')
+    setUiLanguage('zh-CN')
+    expect(await render(null, [messages[0], stopped])).toContain('你已停止，耗时 12秒')
+  })
+
   it('shows a single Goal retry countdown, restoring the terminal action on cancellation', async () => {
     const failure = { turnId, message: 'Selected model is at capacity.', willRetry: false, codexErrorInfo: 'serverOverloaded' }
     const items = [
@@ -100,6 +112,19 @@ describe('ThreadConversation turn changes', () => {
     expect(html.match(/file-change-summary-row is-live/g)).toHaveLength(1)
     expect(html).toMatch(/<\/ul>.*data-in-progress-fixed-content.*file-change-summary-row is-live/s)
     expect(html).toContain('+5 · -2')
+  })
+
+  it('keeps a running tool card directly reachable with one live highlighted disclosure', async () => {
+    const tool: UiMessage = {
+      id: 'lookup', turnId, role: 'system', text: 'Lookup', messageType: 'mcpToolCall',
+      toolCall: { kind: 'mcp', name: 'Lookup', status: 'inProgress', detail: '{"query":"needle"}' },
+    }
+    const html = await render({ ...active, activityLabel: 'Running MCP tool' }, [tool])
+
+    expect(html).not.toContain('activity-group-toggle')
+    expect(html.match(/tool-call-toggle[^>]*aria-expanded="false"/g)).toHaveLength(1)
+    expect(html).toContain('Calling Lookup')
+    expect(html).toContain('thinking-shimmer')
   })
 
   it('anchors a retry after a partial answer without finalizing its changes', async () => {

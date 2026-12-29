@@ -604,6 +604,18 @@ describe('normalizeThreadMessagesV2', () => {
     expect(messages[2]?.sentAtIso).toBeUndefined()
   })
 
+  it('keeps an official stopped marker with elapsed time after interrupted history', () => {
+    const messages = normalizeThreadMessagesV2(threadReadResponseWithContent([
+      { type: 'agentMessage', id: 'assistant-progress', phase: 'commentary', text: 'Checking the files.' },
+      { type: 'commandExecution', id: 'cmd-stopped', command: 'bun test', cwd: '/tmp', status: 'interrupted', aggregatedOutput: 'still running', exitCode: null },
+    ], { status: 'interrupted', startedAt: 1_798_000_000, completedAt: 1_798_000_012, durationMs: 12_000 }))
+
+    expect(messages.map(message => message.id)).toEqual(['assistant-progress', 'cmd-stopped', 'turn-summary:turn-1'])
+    expect(messages.at(-1)).toMatchObject({
+      id: 'turn-summary:turn-1', role: 'system', text: 'You stopped after 12s', messageType: 'worked', turnId: 'turn-1',
+    })
+  })
+
   it('places one duration before the last final when steering introduces the first tool call', () => {
     const first = { type: 'agentMessage' as const, id: 'first', phase: 'final_answer', text: 'First result.' }
     const messages = normalizeThreadMessagesV2(threadReadResponseWithContent([
@@ -652,7 +664,7 @@ describe('normalizeThreadMessagesV2', () => {
     expect(messages[2]?.text).toBe('Worked for 12s')
   })
 
-  it('does not mistake ongoing, interrupted or post-answer prose for finished work', () => {
+  it('does not mistake ongoing or post-answer prose for finished work', () => {
     const note = { type: 'agentMessage' as const, id: 'note', text: 'Checking the current files.' }
     const final = { ...note, id: 'answer', text: 'Done.', phase: 'final_answer' }
     const progress = { ...note, id: 'later', phase: 'commentary' }
@@ -661,7 +673,6 @@ describe('normalizeThreadMessagesV2', () => {
       threadReadResponseWithContent([final, progress]),
       threadReadResponseWithContent([note, progress]),
       threadReadResponseWithContent([note, final], { status: 'inProgress' }),
-      threadReadResponseWithContent([note, final], { status: 'interrupted' }),
       threadReadResponseWithContent([note, final], { status: 'failed' }),
     ]) {
       expect(normalizeThreadMessagesV2(payload).some(message => message.messageType === 'worked')).toBe(false)
