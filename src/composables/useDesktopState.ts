@@ -20,6 +20,7 @@ import {
   getOlderThreadMessages,
   getThreadHistoryPageLimit,
   interruptThreadTurn,
+  isStepModelSwitchingEnabled,
   pickCodexRateLimitSnapshot,
   replyToServerRequest,
   revertThreadFileChanges,
@@ -114,6 +115,7 @@ import { getPathParent, isAbsoluteLikePath, isProjectlessChatPath, normalizePath
 import { isWorktreePath } from '../utils/pathHelpers'
 import { DEFAULT_MODEL_REASONING_EFFORTS, normalizeReasoningEffort, resolveDefaultReasoningEffort } from '../reasoningEffort.js'
 import { receiveThreadPermissionSettings, type ThreadPermissionOverrides } from '../api/threadPermissions'
+import { isStepModelSwitchingDisabledError } from '../api/turnSettings'
 import { historyBeforeTurn } from '../app/turnHistoryActions'
 import { isCapacityTurnError, isRetryStatusMessage, normalizeTurnError, turnErrorAttemptMessage, turnErrorBrief, turnErrorMessage } from '../api/threadErrors'
 import { retryAttemptCause, sameTurnErrorDiagnostic } from '../api/retryAttempt'
@@ -2087,7 +2089,9 @@ export function useDesktopState(options: {
     serviceTier?: ComposerServiceTier
     collaborationMode?: CollaborationModeKind
   }
-  type SendMessageToThreadOptions = Partial<TurnRunConfig> & {
+  type SteerInput = Pick<QueuedMessage, 'text' | 'imageUrls' | 'skills' | 'fileAttachments'> & { imageFiles?: HistoryImageFile[] }
+  type SteerOptions = Partial<TurnRunConfig> & { useCurrentTurnSettings?: boolean }
+  type SendMessageToThreadOptions = SteerOptions & {
     mode?: 'steer' | 'queue'
     queueInsertIndex?: number
     imageFiles?: HistoryImageFile[]
@@ -2192,7 +2196,12 @@ export function useDesktopState(options: {
   const knownThreadRunSettingsById = ref<Record<string, KnownThreadRunSettings>>({})
   const threadRunSettingsUpdateById = new Map<string, Promise<void>>()
   const knownTurnRunSettingsByThreadId = new Map<string, { turnId: string; settings: Omit<KnownThreadRunSettings, 'collaborationMode'> }>()
-  const turnRunSettingsUpdateById = new Map<string, Promise<void>>()
+  const steerSelectionByThreadId = new Map<string, KnownThreadRunSettings & { pendingThreadSettings?: boolean }>()
+  const steerConflict = ref<{
+    target: { threadId: string; turnId: string; queueId?: string }
+    input: SteerInput
+    settings: TurnRunConfig
+  } | null>(null)
   const steeringByThreadId = new Map<string, Promise<boolean>>()
   const turnIndexByTurnIdByThreadId = ref<Record<string, Record<string, number>>>({})
   const turnSummaryByThreadId = ref<Record<string, TurnSummariesByTurnIdState>>({})
@@ -2923,6 +2932,7 @@ export function useDesktopState(options: {
   function setSelectedThreadId(nextThreadId: string): void {
     if (selectedThreadId.value === nextThreadId) return
     realtimeBatch.flush()
+    dismissSteerConflict()
     continuationRevision += 1
     agentThreadId.value = ''
     selectedThreadId.value = nextThreadId
@@ -2938,6 +2948,7 @@ export function useDesktopState(options: {
   function setSelectedModelIdForThread(threadId: string, modelId: string): void {
     const normalizedModelId = modelId.trim()
     const contextId = toThreadContextId(threadId)
+    rememberSteerSelection(contextId)
     const previousEffort = readReasoningEffortForThread(contextId)
     const preserveEffort = explicitEffortContexts.has(contextId) || readModelIdForThread(contextId) === normalizedModelId
     setThreadModelId(contextId, normalizedModelId)
@@ -3431,6 +3442,8 @@ export function useDesktopState(options: {
     // A new turn never inherits its predecessor's effort or timestamp.
     const sameTurn = !!turnId && turnId === activeTurnIdByThreadId.value[threadId]
     if (!sameTurn) {
+      if (previousTurnId && !previousTurnId.endsWith(':unknown')) steerSelectionByThreadId.delete(threadId)
+      if (steerConflict.value?.target.threadId === threadId) dismissSteerConflict()
       activeTurnIdByThreadId.value = turnId
         ? { ...activeTurnIdByThreadId.value, [threadId]: turnId }
         : omitKey(activeTurnIdByThreadId.value, threadId)
@@ -3662,6 +3675,7 @@ export function useDesktopState(options: {
     const contextId = toThreadContextId(threadId)
     const option = findModelOption(readModelIdForThread(contextId))
     if (effort && option && !option.reasoningEfforts.includes(effort)) return
+    rememberSteerSelection(contextId)
     if (effort) {
       explicitEffortContexts.add(contextId)
       setThreadReasoningEffort(contextId, effort)
@@ -3694,6 +3708,7 @@ export function useDesktopState(options: {
 
   function restoreQueuedServiceTier(threadId: string, tier: ComposerServiceTier | undefined): void {
     const contextId = toThreadContextId(threadId)
+    rememberSteerSelection(contextId)
     speedByContext.value[contextId] = {
       observed: speedByContext.value[contextId]?.observed,
       explicit: tier === null ? 'standard' : tier,
@@ -3710,6 +3725,7 @@ export function useDesktopState(options: {
 
     try {
       await setCodexSpeedMode(mode)
+      rememberSteerSelection(contextId)
       defaultSpeedMode.value = mode
       speedByContext.value[contextId] = { ...speedByContext.value[contextId], explicit: mode }
     } catch (unknownError) {
@@ -4032,6 +4048,9 @@ export function useDesktopState(options: {
     knownThreadRunSettingsById.value = pruneThreadStateMap(knownThreadRunSettingsById.value, activeThreadIds)
     for (const id of knownTurnRunSettingsByThreadId.keys()) {
       if (!activeThreadIds.has(id)) knownTurnRunSettingsByThreadId.delete(id)
+    }
+    for (const id of steerSelectionByThreadId.keys()) {
+      if (!activeThreadIds.has(id)) steerSelectionByThreadId.delete(id)
     }
     loadedMessagesByThreadId.value = pruneThreadStateMap(loadedMessagesByThreadId.value, activeThreadIds)
     hasMoreOlderMessagesByThreadId.value = pruneThreadStateMap(hasMoreOlderMessagesByThreadId.value, activeThreadIds)
@@ -5224,6 +5243,8 @@ export function useDesktopState(options: {
 
   function clearCompletedTurnLiveState(threadId: string, options: { preservePendingRequest?: boolean } = {}): void {
     if (!threadId) return
+    steerSelectionByThreadId.delete(threadId)
+    if (steerConflict.value?.target.threadId === threadId) dismissSteerConflict()
     for (const key of earlyCommands.keys()) {
       if (key.startsWith(threadId + '\u0000')) earlyCommands.delete(key)
     }
@@ -9273,10 +9294,8 @@ export function useDesktopState(options: {
   }
 
   function threadRunSettingsMatch(current: KnownThreadRunSettings, desired: TurnRunConfig): boolean {
-    return current.modelId === desired.modelId.trim()
-      && current.reasoningEffort === desired.reasoningEffort
+    return sameModelSettings(current, desired)
       && (!desired.collaborationMode || current.collaborationMode === desired.collaborationMode)
-      && (desired.serviceTier === undefined || current.serviceTier === desired.serviceTier)
   }
 
   function sameTurnRunConfig(first: TurnRunConfig, second: TurnRunConfig): boolean {
@@ -9332,49 +9351,54 @@ export function useDesktopState(options: {
     return tracked
   }
 
-  function ensureActiveTurnRunSettings(
-    threadId: string,
-    turnId: string,
-    desired: TurnRunConfig,
-    epoch: number,
-  ): Promise<void> | undefined {
-    if (!desired.modelId.trim()) return
-    const previous = turnRunSettingsUpdateById.get(threadId)
-    const apply = async () => {
-      const current = knownTurnRunSettingsByThreadId.get(threadId)
-      if (!current && !knownThreadRunSettingsById.value[threadId] && !hasExplicitThreadRunSelection(threadId)) return
-      if (current?.turnId === turnId && current.settings.modelId === desired.modelId.trim()
-        && current.settings.reasoningEffort === desired.reasoningEffort
-        && (desired.serviceTier === undefined || current.settings.serviceTier === desired.serviceTier)) return
-      if (epoch !== runtimeStateEpoch || activeTurnIdByThreadId.value[threadId] !== turnId
-        || !isThreadRunning(threadRuntimeById.value[threadId])) {
-        throw new Error('The active turn changed before its settings could be updated')
-      }
-      assertThreadWritable(threadId)
-      if (threadId === agentThreadId.value || parentOfThread(threadId)) {
-        throw new Error('Cannot update settings for a read-only sub-agent')
-      }
-      await updateTurnRunSettings(threadId, turnId, {
-        modelId: desired.modelId,
-        reasoningEffort: desired.reasoningEffort,
-        ...(desired.serviceTier !== undefined ? { serviceTier: desired.serviceTier } : {}),
-      })
-      if (epoch !== runtimeStateEpoch || activeTurnIdByThreadId.value[threadId] !== turnId
-        || !isThreadRunning(threadRuntimeById.value[threadId])) {
-        throw new Error('The active turn changed before the message could be sent')
-      }
-      recordKnownTurnRunSettings(threadId, turnId, desired)
-    }
-    const current = knownTurnRunSettingsByThreadId.get(threadId)
-    if (current?.turnId === turnId && current.settings.modelId === desired.modelId.trim()
-      && current.settings.reasoningEffort === desired.reasoningEffort
-      && (desired.serviceTier === undefined || current.settings.serviceTier === desired.serviceTier) && !previous) return
-    const request = previous ? previous.catch(() => undefined).then(apply) : apply()
-    const tracked = request.finally(() => {
-      if (turnRunSettingsUpdateById.get(threadId) === tracked) turnRunSettingsUpdateById.delete(threadId)
+  // Restored picker values and the effective settings of an active (especially
+  // Persistent) turn can differ. Only a picker change or a distinct queued
+  // selection should make a steer attempt to change the running model.
+  function rememberSteerSelection(threadId: string): void {
+    if (!isThreadRunning(threadRuntimeById.value[threadId])) return
+    if (steerConflict.value?.target.threadId === threadId && !steerConflict.value.target.queueId) dismissSteerConflict()
+    if (steerSelectionByThreadId.has(threadId)) return
+    const selection = resolveTurnRunConfig(threadId)
+    steerSelectionByThreadId.set(threadId, {
+      ...selection,
+      serviceTier: readSpeedModeForThread(threadId) === 'fast' ? 'fast' : null,
     })
-    turnRunSettingsUpdateById.set(threadId, tracked)
-    return tracked
+  }
+
+  function sameModelSettings(current: KnownThreadRunSettings, desired: TurnRunConfig): boolean {
+    return current.modelId === desired.modelId.trim()
+      && current.reasoningEffort === desired.reasoningEffort
+      && (desired.serviceTier === undefined || current.serviceTier === desired.serviceTier)
+  }
+
+  function sameSteerInput(first: SteerInput, second: SteerInput): boolean {
+    return first.text === second.text && areStringArraysEqual(first.imageUrls, second.imageUrls)
+      && areSkillArraysEqual(first.skills, second.skills) && areUiFileAttachmentsEqual(first.fileAttachments, second.fileAttachments)
+      && first.fileAttachments.every((file, index) => file.fsPath === second.fileAttachments[index]?.fsPath)
+      && first.imageFiles?.length === second.imageFiles?.length
+      && (first.imageFiles ?? []).every((file, index) => file.index === second.imageFiles?.[index]?.index
+        && file.fileId === second.imageFiles?.[index]?.fileId)
+  }
+
+  function matchesSteerRequest(threadId: string, queueId: string | undefined, input: SteerInput, settings: TurnRunConfig): boolean {
+    if (queueId === undefined) return sameTurnRunConfig(settings, resolveTurnRunConfig(threadId))
+    const queued = queuedMessagesByThreadId.value[threadId]?.find(entry => entry.id === queueId)
+    return !!queued && sameSteerInput(input, queued)
+      && sameTurnRunConfig(settings, resolveTurnRunConfig(threadId, { ...queued, serviceTier: queued.serviceTier }))
+  }
+
+  const selectedSteerConflict = computed(() => {
+    const conflict = steerConflict.value
+    if (!conflict) return null
+    const { threadId, turnId, queueId } = conflict.target
+    if (threadId !== selectedThreadId.value || writerLocks.value[threadId] || !isThreadRunning(threadRuntimeById.value[threadId])
+      || activeTurnIdByThreadId.value[threadId] !== turnId
+      || !matchesSteerRequest(threadId, queueId, conflict.input, conflict.settings)) return null
+    return conflict.target
+  })
+
+  function dismissSteerConflict(): void {
+    steerConflict.value = null
   }
 
   function handleTurnStartFailure(threadId: string, cause: unknown, previous: UiThreadRuntimeStatus): void {
@@ -9393,22 +9417,12 @@ export function useDesktopState(options: {
   }
 
   async function submitSteer(
-    threadId: string,
-    input: Pick<QueuedMessage, 'text' | 'imageUrls' | 'skills' | 'fileAttachments'> & { imageFiles?: HistoryImageFile[] },
-    queueId?: string,
-    options: Partial<TurnRunConfig> = {},
+    threadId: string, input: SteerInput, queueId?: string, options: SteerOptions = {},
   ): Promise<boolean> {
     const previous = steeringByThreadId.get(threadId)
-    if (previous) {
-      const request = previous.catch(() => false).then(() => submitSteerCore(threadId, input, queueId, options))
-      steeringByThreadId.set(threadId, request)
-      try {
-        return await request
-      } finally {
-        if (steeringByThreadId.get(threadId) === request) steeringByThreadId.delete(threadId)
-      }
-    }
-    const request = submitSteerCore(threadId, input, queueId, options)
+    const request = previous
+      ? previous.catch(() => false).then(() => submitSteerCore(threadId, input, queueId, options))
+      : submitSteerCore(threadId, input, queueId, options)
     steeringByThreadId.set(threadId, request)
     try {
       return await request
@@ -9418,10 +9432,7 @@ export function useDesktopState(options: {
   }
 
   async function submitSteerCore(
-    threadId: string,
-    input: Pick<QueuedMessage, 'text' | 'imageUrls' | 'skills' | 'fileAttachments'> & { imageFiles?: HistoryImageFile[] },
-    queueId?: string,
-    options: Partial<TurnRunConfig> = {},
+    threadId: string, input: SteerInput, queueId: string | undefined, options: SteerOptions,
   ): Promise<boolean> {
     if (!isThreadRunning(threadRuntimeById.value[threadId]) || writerLocks.value[threadId]
       || continuingThreads.value.has(threadId) || isUpdatingSpeedMode.value) return false
@@ -9432,102 +9443,102 @@ export function useDesktopState(options: {
     }
 
     const epoch = runtimeStateEpoch
-    const isActiveComposerContext = () => selectedThreadId.value === threadId || agentThreadId.value === threadId
+    const selection = continuationRevision
     const runConfig = resolveTurnRunConfig(threadId, options)
+    const useCurrent = options.useCurrentTurnSettings === true
+    if (useCurrent) {
+      const conflict = steerConflict.value
+      if (!conflict || selectedSteerConflict.value?.threadId !== threadId || conflict.target.queueId !== queueId
+        || !sameSteerInput(conflict.input, input) || !sameTurnRunConfig(conflict.settings, runConfig)) return false
+    }
+    dismissSteerConflict()
     if (findModelOption(runConfig.modelId)?.isSelectable === false) {
       setTurnErrorForThread(threadId, MODEL_SELECTION_REQUIRED_MESSAGE, { transient: true })
       return false
     }
     error.value = ''
     clearTransientTurnErrorForThread(threadId)
-    const optimistic = appendOptimisticUserMessage(threadId, input.text, input.imageUrls, input.skills, input.fileAttachments, input.imageFiles, turnId)
-    const clientUserMessageId = optimistic.id
-    const request = { ...input, clientUserMessageId }
+    const baseline = steerSelectionByThreadId.get(threadId)
+    const changeSettings = !useCurrent && !!runConfig.modelId
+      && (baseline?.pendingThreadSettings || !sameModelSettings(baseline ?? resolveTurnRunConfig(threadId), runConfig))
+    let requestTurnId = turnId
+    const ownsTurn = () => epoch === runtimeStateEpoch && selection === continuationRevision
+      && selectedThreadId.value === threadId && activeTurnIdByThreadId.value[threadId] === requestTurnId
+    const isCurrent = () => ownsTurn() && isThreadRunning(threadRuntimeById.value[threadId]) && !writerLocks.value[threadId]
+      && !isUpdatingSpeedMode.value && matchesSteerRequest(threadId, queueId, input, runConfig)
 
-    const handleSteerFailure = (cause: unknown): boolean => {
-      removeOptimisticUserMessage(threadId, optimistic.id)
-      if (!isActiveComposerContext()) return false
-      if (activeTurnIdByThreadId.value[threadId] !== turnId && activeTurnIdByThreadId.value[threadId] !== requestTurnId) {
-        return false
+    let optimistic: UiMessage | undefined
+    const steer = async (): Promise<boolean> => {
+      if (!isCurrent()) return false
+      if (changeSettings) {
+        if (threadId === agentThreadId.value || parentOfThread(threadId)) {
+          throw new Error('Cannot update settings for a read-only sub-agent')
+        }
+        const current = knownTurnRunSettingsByThreadId.get(threadId)
+        if (current?.turnId !== requestTurnId || !sameModelSettings(current.settings, runConfig)) {
+          const enabled = await isStepModelSwitchingEnabled(threadId)
+          if (!isCurrent()) return false
+          const offerCurrent = () => {
+            if (isCurrent()) steerConflict.value = { target: { threadId, turnId: requestTurnId, queueId }, input, settings: runConfig }
+            return false
+          }
+          if (!enabled) return offerCurrent()
+          try {
+            await updateTurnRunSettings(threadId, requestTurnId, {
+              modelId: runConfig.modelId,
+              reasoningEffort: runConfig.reasoningEffort,
+              ...(runConfig.serviceTier !== undefined ? { serviceTier: runConfig.serviceTier } : {}),
+            })
+          } catch (cause) {
+            if (isStepModelSwitchingDisabledError(cause)) return offerCurrent()
+            throw cause
+          }
+          if (epoch !== runtimeStateEpoch || activeTurnIdByThreadId.value[threadId] !== requestTurnId) return false
+          recordKnownTurnRunSettings(threadId, requestTurnId, runConfig)
+          // The active model has already changed, even if the user switched
+          // back while waiting or saving the future-turn settings fails.
+          steerSelectionByThreadId.set(threadId, { ...runConfig, pendingThreadSettings: true })
+          if (!isCurrent()) return false
+        }
+        const settings = ensureThreadRunSettings(threadId, runConfig, epoch)
+        if (settings) await settings
+        if (!isCurrent()) return false
+        steerSelectionByThreadId.set(threadId, runConfig)
       }
+      optimistic ??= appendOptimisticUserMessage(threadId, input.text, input.imageUrls, input.skills, input.fileAttachments, input.imageFiles, requestTurnId)
+      await steerThreadTurn(threadId, requestTurnId, { ...input, clientUserMessageId: optimistic.id }, queueId)
+      return epoch === runtimeStateEpoch
+    }
+
+    let sent = false
+    try {
+      try {
+        sent = await steer()
+      } catch (cause) {
+        const mismatch = expectedActiveTurnMismatch(cause, requestTurnId)
+        // An explicit fallback only applies to the original turn. A normal
+        // steer can follow one corrected ID after reconnect, keeping its ID.
+        if (useCurrent || !mismatch || mismatch.expected !== requestTurnId || mismatch.actual === requestTurnId
+          || !isCurrent() || mismatch.actual.endsWith(':unknown') || isSettledTurn(threadId, mismatch.actual)) throw cause
+        requestTurnId = mismatch.actual
+        if (optimistic) retargetOptimisticSteerMessage(threadId, optimistic.id, requestTurnId)
+        if (typeof turnIndexByTurnIdByThreadId.value[threadId]?.[requestTurnId] !== 'number') {
+          setTurnIndexForThread(threadId, requestTurnId, inferNextTurnIndex(threadId))
+        }
+        updateActiveTurnMetadata(threadId, requestTurnId, '', null)
+        sent = await steer()
+      }
+      return sent
+    } catch (cause) {
+      if (!ownsTurn()) return false
       if (!lockThreadForActiveWriter(threadId, cause)) {
         const message = cause instanceof Error ? cause.message : t('Failed to message')
         setTurnErrorForThread(threadId, message, { transient: true })
         error.value = message
       }
       throw cause
-    }
-
-    let requestTurnId = turnId
-    try {
-      const threadSettingsRequest = ensureThreadRunSettings(threadId, runConfig, epoch)
-      if (threadSettingsRequest) await threadSettingsRequest
-      const turnSettingsRequest = ensureActiveTurnRunSettings(threadId, requestTurnId, runConfig, epoch)
-      if (turnSettingsRequest) await turnSettingsRequest
-      const currentRunConfig = queueId === undefined ? resolveTurnRunConfig(threadId) : resolveTurnRunConfig(threadId, options)
-      if (!sameTurnRunConfig(runConfig, currentRunConfig)) {
-        removeOptimisticUserMessage(threadId, optimistic.id)
-        return false
-      }
-      if (epoch !== runtimeStateEpoch || !isActiveComposerContext()) {
-        removeOptimisticUserMessage(threadId, optimistic.id)
-        return false
-      }
-      if (epoch !== runtimeStateEpoch || !isActiveComposerContext()
-        || activeTurnIdByThreadId.value[threadId] !== requestTurnId || !isThreadRunning(threadRuntimeById.value[threadId])) {
-        removeOptimisticUserMessage(threadId, optimistic.id)
-        return false
-      }
-      await steerThreadTurn(threadId, requestTurnId, request, queueId)
-      return epoch === runtimeStateEpoch
-    } catch (cause) {
-      if (epoch !== runtimeStateEpoch) return false
-
-      const mismatch = expectedActiveTurnMismatch(cause, requestTurnId)
-      const canRetryMismatch = mismatch
-        && mismatch.expected === requestTurnId
-        && mismatch.actual !== requestTurnId
-        && isActiveComposerContext()
-        && isThreadRunning(threadRuntimeById.value[threadId])
-        && activeTurnIdByThreadId.value[threadId] === requestTurnId
-        && !mismatch.actual.endsWith(':unknown')
-        && !isSettledTurn(threadId, mismatch.actual)
-
-      if (canRetryMismatch) {
-        requestTurnId = mismatch.actual
-        retargetOptimisticSteerMessage(threadId, optimistic.id, requestTurnId)
-        if (typeof turnIndexByTurnIdByThreadId.value[threadId]?.[requestTurnId] !== 'number') {
-          setTurnIndexForThread(threadId, requestTurnId, inferNextTurnIndex(threadId))
-        }
-        updateActiveTurnMetadata(
-          threadId,
-          requestTurnId,
-          activeTurnReasoningEffortByThreadId.value[threadId] ?? '',
-          activeTurnStartedAtMsByThreadId.value[threadId] ?? null,
-        )
-        try {
-          const retryThreadSettingsRequest = ensureThreadRunSettings(threadId, runConfig, epoch)
-          if (retryThreadSettingsRequest) await retryThreadSettingsRequest
-          const retryTurnSettingsRequest = ensureActiveTurnRunSettings(threadId, requestTurnId, runConfig, epoch)
-          if (retryTurnSettingsRequest) await retryTurnSettingsRequest
-          const currentRetryRunConfig = queueId === undefined ? resolveTurnRunConfig(threadId) : resolveTurnRunConfig(threadId, options)
-          if (!sameTurnRunConfig(runConfig, currentRetryRunConfig)) {
-            removeOptimisticUserMessage(threadId, optimistic.id)
-            return false
-          }
-          if (!isActiveComposerContext() || activeTurnIdByThreadId.value[threadId] !== requestTurnId) {
-            removeOptimisticUserMessage(threadId, optimistic.id)
-            return false
-          }
-          await steerThreadTurn(threadId, requestTurnId, request, queueId)
-          return epoch === runtimeStateEpoch
-        } catch (retryCause) {
-          if (epoch !== runtimeStateEpoch) return false
-          return handleSteerFailure(retryCause)
-        }
-      }
-
-      return handleSteerFailure(cause)
+    } finally {
+      if (!sent && optimistic) removeOptimisticUserMessage(threadId, optimistic.id)
     }
   }
 
@@ -9544,6 +9555,9 @@ export function useDesktopState(options: {
     const targetThreadId = threadId.trim()
     const nextText = text.trim()
     if (writerLocks.value[targetThreadId]) return false
+    if (options.useCurrentTurnSettings && (selectedSteerConflict.value?.threadId !== targetThreadId
+      || selectedSteerConflict.value.queueId !== undefined || options.mode === 'queue'
+      || pendingServerRequestsByThreadId.value[targetThreadId]?.length)) return false
     cancelGoalAutoRetry(targetThreadId)
     const imageFiles = options.imageFiles?.length
       ? options.imageFiles.map(({ index, fileId }) => ({ index, fileId })).sort((a, b) => a.index - b.index)
@@ -9560,7 +9574,7 @@ export function useDesktopState(options: {
     const mode = options.mode ?? 'steer'
 
     if (continuingThreads.value.has(targetThreadId)) return false
-    const answered = imageFiles ? null : maybeReplyToPendingUserInputRequest(targetThreadId, nextText, imageUrls, skills, fileAttachments)
+    const answered = imageFiles || options.useCurrentTurnSettings ? null : maybeReplyToPendingUserInputRequest(targetThreadId, nextText, imageUrls, skills, fileAttachments)
     if (answered !== null) return answered
 
     const isInProgress = isThreadRunning(threadRuntimeById.value[targetThreadId]) || Boolean(compactions.value[targetThreadId])
@@ -9569,7 +9583,7 @@ export function useDesktopState(options: {
         targetThreadId,
         { text: nextText, imageUrls, skills, fileAttachments, ...(imageFiles ? { imageFiles } : {}) },
         undefined,
-        runConfig,
+        { ...runConfig, useCurrentTurnSettings: options.useCurrentTurnSettings },
       )
     }
     if (isInProgress) {
@@ -9907,6 +9921,7 @@ export function useDesktopState(options: {
     queuedMessagesByThreadId.value = queue.length
       ? { ...queuedMessagesByThreadId.value, [threadId]: queue }
       : omitKey(queuedMessagesByThreadId.value, threadId)
+    if (steerConflict.value?.target.queueId && !selectedSteerConflict.value) dismissSteerConflict()
   }
 
   async function refreshQueueState(): Promise<void> {
@@ -9923,6 +9938,7 @@ export function useDesktopState(options: {
         if (messages.length === 0) delete next[threadId]
       }
       queuedMessagesByThreadId.value = next
+      if (steerConflict.value?.target.queueId && !selectedSteerConflict.value) dismissSteerConflict()
     } catch {
       // Backend queue state is optional during transient bridge failures.
     } finally {
@@ -10427,7 +10443,8 @@ export function useDesktopState(options: {
     knownThreadRunSettingsById.value = {}
     knownTurnRunSettingsByThreadId.clear()
     threadRunSettingsUpdateById.clear()
-    turnRunSettingsUpdateById.clear()
+    steerSelectionByThreadId.clear()
+    dismissSteerConflict()
     steeringByThreadId.clear()
     agentReadFailed.value = false
     pendingThreadsRefresh = false
@@ -10590,7 +10607,7 @@ export function useDesktopState(options: {
     }
   }
 
-  async function steerQueuedMessage(messageId: string): Promise<void> {
+  async function steerQueuedMessage(messageId: string, useCurrentTurnSettings = false): Promise<void> {
     const threadId = selectedThreadId.value
     if (!threadId || selectedQueueBusy.value) return
     const queue = queuedMessagesByThreadId.value[threadId]
@@ -10603,6 +10620,7 @@ export function useDesktopState(options: {
     try {
       const { text, imageUrls, skills, fileAttachments } = msg
       if (!await submitSteer(threadId, { text, imageUrls, skills, fileAttachments }, messageId, {
+        useCurrentTurnSettings,
         modelId: msg.modelId,
         reasoningEffort: msg.reasoningEffort,
         serviceTier: msg.serviceTier,
@@ -10746,6 +10764,8 @@ export function useDesktopState(options: {
     selectedQueueError,
     selectedQueueBusy,
     dismissQueueError,
+    selectedSteerConflict,
+    dismissSteerConflict,
     removeQueuedMessage,
     reorderQueuedMessage,
     steerQueuedMessage,

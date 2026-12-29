@@ -1882,6 +1882,8 @@ export async function updateThreadRunSettings(threadId: string, settings: Thread
   await callRpc('thread/settings/update', { threadId: normalizedThreadId, ...params })
 }
 
+export { isStepModelSwitchingEnabled } from './turnSettings'
+
 export async function updateTurnRunSettings(threadId: string, turnId: string, settings: TurnRunSettings): Promise<void> {
   const normalizedThreadId = threadId.trim()
   const normalizedTurnId = turnId.trim()

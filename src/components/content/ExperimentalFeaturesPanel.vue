@@ -41,9 +41,9 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { rpcCall } from '../../api/codexRpcClient'
+import { listExperimentalFeatures } from '../../api/turnSettings'
 import type { ConfigWriteResponse } from '../../../documentation/app-server-schemas/typescript/v2/ConfigWriteResponse'
 import type { ExperimentalFeature } from '../../../documentation/app-server-schemas/typescript/v2/ExperimentalFeature'
-import type { ExperimentalFeatureListResponse } from '../../../documentation/app-server-schemas/typescript/v2/ExperimentalFeatureListResponse'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import CodexSwitch from '../ui/CodexSwitch.vue'
 
@@ -68,26 +68,12 @@ function stageLabel(stage: ExperimentalFeature['stage']): string {
   }
 }
 
-async function readAllFeatures(): Promise<ExperimentalFeature[]> {
-  const all: ExperimentalFeature[] = []
-  const seenCursors = new Set<string>()
-  let cursor: string | null = null
-  do {
-    const payload: ExperimentalFeatureListResponse = await rpcCall<ExperimentalFeatureListResponse>('experimentalFeature/list', { ...(cursor ? { cursor } : {}), limit: 100 })
-    all.push(...payload.data)
-    cursor = payload.nextCursor
-    if (cursor && seenCursors.has(cursor)) throw new Error(t('Codex returned a repeated experimental feature cursor.'))
-    if (cursor) seenCursors.add(cursor)
-  } while (cursor)
-  return all
-}
-
 async function loadFeatures(): Promise<void> {
   if (isLoading.value || isSaving.value) return
   isLoading.value = true
   errorMessage.value = ''
-  try { features.value = await readAllFeatures() }
-  catch (error) { errorMessage.value = error instanceof Error ? error.message : t('Failed to load experimental features') }
+  try { features.value = await listExperimentalFeatures() }
+  catch (error) { errorMessage.value = t(error instanceof Error ? error.message : 'Failed to load experimental features') }
   finally { isLoading.value = false }
 }
 
@@ -100,9 +86,9 @@ async function setFeatureEnabled(feature: ExperimentalFeature, enabled: boolean)
     const response = await rpcCall<ConfigWriteResponse>('config/value/write', {
       keyPath: 'features.' + feature.name, value: enabled, mergeStrategy: 'upsert', filePath: null, expectedVersion: null,
     })
-    features.value = await readAllFeatures()
+    features.value = await listExperimentalFeatures()
     featureMessages.value = { ...featureMessages.value, [feature.name]: response.overriddenMetadata?.message || t('Feature setting saved.') }
-  } catch (error) { errorMessage.value = error instanceof Error ? error.message : t('Failed to update experimental feature') }
+  } catch (error) { errorMessage.value = t(error instanceof Error ? error.message : 'Failed to update experimental feature') }
   finally { isSaving.value = false }
 }
 

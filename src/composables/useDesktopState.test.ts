@@ -45,6 +45,7 @@ const gatewayMocks = vi.hoisted(() => ({
   getWorkspaceRootsState: vi.fn(),
   generateThreadTitle: vi.fn(),
   interruptThreadTurn: vi.fn(),
+  isStepModelSwitchingEnabled: vi.fn(),
   listLoadedThreads: vi.fn(),
   persistThreadTitle: vi.fn(),
   renameThread: vi.fn(),
@@ -6195,6 +6196,7 @@ function uiMessage(overrides: Partial<UiMessage> & Pick<UiMessage, 'id' | 'role'
 
 beforeEach(() => {
   vi.clearAllMocks()
+  gatewayMocks.isStepModelSwitchingEnabled.mockResolvedValue(true)
   gatewayMocks.getThreadQueueState.mockResolvedValue({})
   gatewayMocks.getThreadTitleCache.mockResolvedValue({ titles: {} })
   gatewayMocks.getWorkspaceRootsState.mockRejectedValue(new Error('no workspace roots state'))
@@ -9095,20 +9097,65 @@ describe('Codex CLI availability', () => {
 })
 
 describe('model selection', () => {
-  it('updates both future and active turn settings before a steer after switching models', async () => {
-    installTestWindow()
-    setupRefreshMocks([{ projectName: 'project', threads: [thread('running-model', '/tmp/project')] }])
+  async function openRunningThread() {
+    const { emit } = installRealtimeWindow()
+    const threadId = 'running-model'
+    setupRefreshMocks([{ projectName: 'project', threads: [thread(threadId, '/tmp/project')] }])
+    gatewayMocks.steerThreadTurn.mockReset().mockResolvedValue('turn-running')
+    gatewayMocks.updateThreadRunSettings.mockReset().mockResolvedValue(undefined)
+    gatewayMocks.updateTurnRunSettings.mockReset().mockResolvedValue(undefined)
     gatewayMocks.getEffectiveModelCatalog.mockResolvedValue({ options: [modelOption('gpt-5.4'), modelOption('new-model')] })
     gatewayMocks.getThreadDetail.mockResolvedValue({
       context: { model: 'gpt-5.4', effort: 'medium', cwd: '/tmp/project', parentThreadId: '', agentNickname: '' },
       messages: [], inProgress: true, activeTurnId: 'turn-running', hasMoreOlder: false, turnIndexByTurnId: { 'turn-running': 0 },
     })
-    gatewayMocks.updateThreadRunSettings.mockResolvedValue(undefined)
-    gatewayMocks.updateTurnRunSettings.mockResolvedValue(undefined)
-    gatewayMocks.steerThreadTurn.mockResolvedValue('turn-running')
     const state = useDesktopState()
     await state.refreshAll({ awaitAncillaryRefreshes: true })
     state.startRealtimeSync()
+    return { state, threadId, emit }
+  }
+
+  async function openQueuedModelConflict() {
+    const running = await openRunningThread()
+    const { state, threadId } = running
+    gatewayMocks.isStepModelSwitchingEnabled.mockResolvedValue(false)
+    state.setSelectedModelId('new-model')
+    const text = 'Use the queued model'
+    await state.sendMessageToSelectedThread(text, [], [], 'queue')
+    const id = state.selectedThreadQueuedMessages.value[0]!.id
+    await state.steerQueuedMessage(id)
+    expect(state.selectedSteerConflict.value).toMatchObject({ threadId, turnId: 'turn-running', queueId: id })
+    return { ...running, id, text }
+  }
+
+  it.each(['SSE', 'turn mismatch'])('steers into a new Goal turn discovered via %s without reapplying unchanged settings', async source => {
+    const { state, threadId, emit } = await openRunningThread()
+    emit('thread/goal/updated', { threadId, goal: goalSnapshot(threadId, 'Keep working') })
+    if (source === 'SSE') {
+      emit('turn/completed', { threadId, turn: { id: 'turn-running', status: 'completed' } })
+      emit('turn/started', { threadId, turn: { id: 'goal-next', status: 'inProgress' } })
+    } else {
+      gatewayMocks.steerThreadTurn.mockRejectedValueOnce(new Error('expected active turn id turn-running but found goal-next'))
+    }
+    gatewayMocks.steerThreadTurn.mockResolvedValueOnce('goal-next')
+    await state.sendMessageToSelectedThread('Check the tests too', [], [], 'queue')
+    const id = state.selectedThreadQueuedMessages.value[0]!.id
+    await state.steerQueuedMessage(id)
+    expect(gatewayMocks.isStepModelSwitchingEnabled).not.toHaveBeenCalled()
+    expect(gatewayMocks.updateThreadRunSettings).not.toHaveBeenCalled()
+    expect(gatewayMocks.updateTurnRunSettings).not.toHaveBeenCalled()
+    expect(gatewayMocks.steerThreadTurn.mock.calls.map(([, turnId]) => turnId)).toEqual(
+      source === 'SSE' ? ['goal-next'] : ['turn-running', 'goal-next'],
+    )
+    expect(gatewayMocks.steerThreadTurn).toHaveBeenLastCalledWith(threadId, 'goal-next',
+      expect.objectContaining({ text: 'Check the tests too' }), id)
+    expect(state.selectedThreadQueuedMessages.value).toEqual([])
+    expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
+    state.stopRealtimeSync()
+  })
+
+  it('updates both future and active turn settings before a steer after switching models', async () => {
+    const { state } = await openRunningThread()
     state.setSelectedModelId('new-model')
     await state.sendMessageToThread('running-model', 'Use the new model')
     expect(gatewayMocks.updateTurnRunSettings).toHaveBeenCalledExactlyOnceWith('running-model', 'turn-running', {
@@ -9118,8 +9165,10 @@ describe('model selection', () => {
       modelId: 'new-model', reasoningEffort: 'medium', collaborationMode: 'default',
     })
     expect(gatewayMocks.steerThreadTurn).toHaveBeenCalledTimes(1)
+    expect(gatewayMocks.isStepModelSwitchingEnabled.mock.invocationCallOrder[0]).toBeLessThan(gatewayMocks.updateTurnRunSettings.mock.invocationCallOrder[0])
     expect(gatewayMocks.updateTurnRunSettings.mock.invocationCallOrder[0]).toBeLessThan(gatewayMocks.steerThreadTurn.mock.invocationCallOrder[0])
     await state.sendMessageToThread('running-model', 'Use the new model again')
+    expect(gatewayMocks.isStepModelSwitchingEnabled).toHaveBeenCalledExactlyOnceWith('running-model')
     expect(gatewayMocks.updateThreadRunSettings).toHaveBeenCalledTimes(1)
     expect(gatewayMocks.updateTurnRunSettings).toHaveBeenCalledTimes(1)
     expect(gatewayMocks.steerThreadTurn).toHaveBeenCalledTimes(2)
@@ -9127,19 +9176,102 @@ describe('model selection', () => {
   })
 
   it('removes the optimistic steer and does not steer when active turn settings are unavailable', async () => {
-    installTestWindow()
-    setupRefreshMocks([{ projectName: 'project', threads: [thread('failed-model', '/tmp/project')] }])
-    gatewayMocks.getEffectiveModelCatalog.mockResolvedValue({ options: [modelOption('gpt-5.4'), modelOption('new-model')] })
-    gatewayMocks.getThreadDetail.mockResolvedValue({ messages: [], inProgress: true, activeTurnId: 'turn-failed', hasMoreOlder: false,
-      turnIndexByTurnId: { 'turn-failed': 0 }, context: { model: 'gpt-5.4', effort: 'medium', cwd: '/tmp/project', parentThreadId: '', agentNickname: '' } })
+    const { state, threadId } = await openRunningThread()
     gatewayMocks.updateTurnRunSettings.mockRejectedValueOnce(new Error('target unavailable'))
-    const state = useDesktopState()
-    await state.refreshAll({ awaitAncillaryRefreshes: true })
-    state.startRealtimeSync()
     state.setSelectedModelId('new-model')
-    await expect(state.sendMessageToThread('failed-model', 'Keep this draft')).rejects.toThrow('target unavailable')
+    await expect(state.sendMessageToThread(threadId, 'Keep this draft')).rejects.toThrow('target unavailable')
     expect(gatewayMocks.steerThreadTurn).not.toHaveBeenCalled()
     expect(state.messages.value).toEqual([])
+    state.stopRealtimeSync()
+  })
+
+  it('keeps the draft and offers a choice when the server rejects a change after a positive capability check', async () => {
+    const { state, threadId } = await openRunningThread()
+    const submissions = createDraftSubmissions()
+    const clearDraft = vi.fn()
+    state.setSelectedReasoningEffort('high')
+    gatewayMocks.updateTurnRunSettings.mockRejectedValueOnce(new Error('turn settings updates require the step_model_switching feature'))
+    const send = (useCurrentTurnSettings = false) => submissions.submit(threadId, () => state.sendMessageToThread(
+      threadId, 'Keep this draft', [], [], [], { useCurrentTurnSettings },
+    ), clearDraft)
+    await expect(send()).resolves.toBe(false)
+    expect(clearDraft).not.toHaveBeenCalled()
+    expect(submissions.isPending(threadId)).toBe(false)
+    expect(gatewayMocks.isStepModelSwitchingEnabled).toHaveBeenCalledExactlyOnceWith(threadId)
+    expect(gatewayMocks.updateTurnRunSettings).toHaveBeenCalledTimes(1)
+    expect(gatewayMocks.steerThreadTurn).not.toHaveBeenCalled()
+    expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
+    expect(state.messages.value).toEqual([])
+    expect(state.selectedThreadInProgress.value).toBe(true)
+    expect(state.selectedSteerConflict.value).toMatchObject({ threadId, turnId: 'turn-running' })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    expect(state.error.value).toBe('')
+    await expect(send(true)).resolves.toBe(true)
+    expect(clearDraft).toHaveBeenCalledTimes(1)
+    expect(state.selectedSteerConflict.value).toBeNull()
+    expect(state.selectedReasoningEffort.value).toBe('high')
+    expect(gatewayMocks.updateThreadRunSettings).not.toHaveBeenCalled()
+    expect(gatewayMocks.updateTurnRunSettings).toHaveBeenCalledTimes(1)
+    expect(gatewayMocks.steerThreadTurn).toHaveBeenCalledExactlyOnceWith(threadId, 'turn-running',
+      expect.objectContaining({ text: 'Keep this draft' }), undefined)
+    state.stopRealtimeSync()
+  })
+
+  it('preserves a queued model change when live switching is disabled and requires an explicit current-settings choice', async () => {
+    const { state, threadId, id, text } = await openQueuedModelConflict()
+    expect(gatewayMocks.isStepModelSwitchingEnabled).toHaveBeenCalledExactlyOnceWith(threadId)
+    expect(state.selectedThreadQueuedMessages.value).toMatchObject([{ id, text, modelId: 'new-model' }])
+    expect(gatewayMocks.updateTurnRunSettings).not.toHaveBeenCalled()
+    expect(gatewayMocks.steerThreadTurn).not.toHaveBeenCalled()
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    await state.steerQueuedMessage(id, true)
+    expect(gatewayMocks.steerThreadTurn).toHaveBeenCalledExactlyOnceWith(threadId, 'turn-running', expect.objectContaining({ text }), id)
+    expect(gatewayMocks.updateThreadRunSettings).not.toHaveBeenCalled()
+    expect(gatewayMocks.updateTurnRunSettings).not.toHaveBeenCalled()
+    expect(state.selectedThreadQueuedMessages.value).toEqual([])
+    expect(state.selectedSteerConflict.value).toBeNull()
+    expect(state.selectedModelId.value).toBe('new-model')
+    state.stopRealtimeSync()
+  })
+
+  it('never retargets a current-settings choice to a different turn or starts one after the original ends', async () => {
+    const { state, threadId, emit, id, text } = await openQueuedModelConflict()
+    gatewayMocks.steerThreadTurn.mockRejectedValueOnce(new Error('expected active turn id turn-running but found another-turn'))
+    await state.steerQueuedMessage(id, true)
+    expect(gatewayMocks.steerThreadTurn).toHaveBeenCalledExactlyOnceWith(threadId, 'turn-running', expect.objectContaining({ text }), id)
+    expect(state.selectedThreadQueuedMessages.value).toMatchObject([{ id, text }])
+    emit('turn/completed', { threadId, turn: { id: 'turn-running', status: 'completed' } })
+    expect(state.selectedSteerConflict.value).toBeNull()
+    await expect(state.sendMessageToThread(threadId, text, [], [], [], { useCurrentTurnSettings: true })).resolves.toBe(false)
+    expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
+    expect(gatewayMocks.steerThreadTurn).toHaveBeenCalledTimes(1)
+    state.stopRealtimeSync()
+  })
+
+  it('retires a queue-specific choice as soon as another client consumes the message', async () => {
+    const { state, threadId, emit, id } = await openQueuedModelConflict()
+    emit('thread/queue/changed', { threadId, queue: [] })
+    expect(state.selectedSteerConflict.value).toBeNull()
+    await state.steerQueuedMessage(id, true)
+    expect(gatewayMocks.steerThreadTurn).not.toHaveBeenCalled()
+    expect(state.messages.value).toEqual([])
+    state.stopRealtimeSync()
+  })
+
+  it('does not apply a capability check to a different turn that started in the meantime', async () => {
+    const { state, threadId, emit } = await openRunningThread()
+    state.setSelectedModelId('new-model')
+    gatewayMocks.isStepModelSwitchingEnabled.mockImplementationOnce(async () => {
+      emit('turn/completed', { threadId, turn: { id: 'turn-running', status: 'completed' } })
+      emit('turn/started', { threadId, turn: { id: 'goal-next', status: 'inProgress' } })
+      return true
+    })
+    await expect(state.sendMessageToThread(threadId, 'First turn only')).resolves.toBe(false)
+    expect(state.selectedLiveOverlay.value?.turnId).toBe('goal-next')
+    expect(state.selectedSteerConflict.value).toBeNull()
+    expect(gatewayMocks.updateTurnRunSettings).not.toHaveBeenCalled()
+    expect(gatewayMocks.steerThreadTurn).not.toHaveBeenCalled()
+    expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
     state.stopRealtimeSync()
   })
 
@@ -9165,6 +9297,9 @@ describe('model selection', () => {
     expect(state.readServiceTierForThread('old')).toBeUndefined()
     state.startRealtimeSync()
     await state.sendMessageToSelectedThread('first steer')
+    expect(gatewayMocks.isStepModelSwitchingEnabled).not.toHaveBeenCalled()
+    expect(gatewayMocks.updateThreadRunSettings).not.toHaveBeenCalled()
+    expect(gatewayMocks.updateTurnRunSettings).not.toHaveBeenCalled()
     expect(gatewayMocks.steerThreadTurn).toHaveBeenCalledExactlyOnceWith('old', 'turn-1', {
       text: 'first steer', imageUrls: [], skills: [], fileAttachments: [], clientUserMessageId: state.messages.value.at(-1)!.id,
     }, undefined)

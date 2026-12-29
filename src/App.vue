@@ -464,6 +464,18 @@
                     <span>{{ t(selectedQueueError) }}</span>
                     <button type="button" :aria-label="t('Close')" @click="dismissQueueError"><IconCodexX /></button>
                   </div>
+                  <div v-if="selectedSteerConflict && (selectedSteerConflict.queueId || steerDraft)"
+                    class="thread-writer-lock steer-choice" role="status">
+                    <span>{{ selectedSteerConflict.queueId
+                      ? t('Model settings can’t change mid-turn. Your message is still queued.')
+                      : t('Model settings can’t change mid-turn. You can queue this message for the next turn.') }}</span>
+                    <div class="ml-auto flex items-center">
+                      <button type="button" data-steer-current :disabled="!canSteerWithCurrentSettings" @click="steerWithCurrentSettings">
+                        {{ t('Steer with current settings') }}
+                      </button>
+                      <button type="button" :aria-label="t('Close')" @click="dismissSteerConflict"><IconCodexX /></button>
+                    </div>
+                  </div>
                   <div v-if="historyImageError" class="thread-writer-lock" role="alert">
                     <span>{{ t('Image failed to load') }}</span>
                     <button type="button" :aria-label="t('Close')" @click="historyImageError = false"><IconCodexX /></button>
@@ -518,7 +530,7 @@
                       :permission-context-ready="permissionContextReady"
                       :sent-message-history="composerSentMessageHistory"
                       :is-submitting="goalRetry?.status === 'running' || isContinuingInterruptedTurn || draftSubmissions.isPending(composerThreadContextId)"
-                      @draft-edited="draftSubmissions.noteEdit"
+                      @draft-edited="onThreadDraftEdited"
                       :has-more-sent-message-history="hasMoreOlderMessages"
                       :is-loading-sent-message-history="isLoadingOlderMessages"
                       :load-older-sent-message-history="loadOlderMessages"
@@ -856,6 +868,8 @@ const {
   selectedQueueBusy,
   selectedQueueError,
   dismissQueueError,
+  selectedSteerConflict,
+  dismissSteerConflict,
   removeQueuedMessage,
   reorderQueuedMessage,
   steerQueuedMessage,
@@ -2390,7 +2404,33 @@ async function onContinueInterruptedTurn(source: 'manual' | 'restart'): Promise<
   }
 }
 
-async function onSubmitThreadMessage(payload: ThreadSubmitPayload): Promise<void> {
+// Only offer the exact draft validated by the composer. Edits (including a
+// new upload) can arrive while the feature check is still in flight.
+const steerDraft = shallowRef<ThreadSubmitPayload>()
+let threadDraftRevision = 0
+function invalidateSteerDraft(): void {
+  threadDraftRevision++
+  if (steerDraft.value) dismissSteerConflict()
+}
+function onThreadDraftEdited(draftId: string): void {
+  draftSubmissions.noteEdit(draftId)
+  invalidateSteerDraft()
+}
+watch(selectedSteerConflict, () => { steerDraft.value = undefined }, { flush: 'sync' })
+watch([composerDraftId, routeThreadId, threadComposerRef, composerSelectedModelId, composerSelectedReasoningEffort, selectedSpeedMode],
+  invalidateSteerDraft, { flush: 'sync' })
+const canSteerWithCurrentSettings = computed(() => selectedSteerConflict.value?.threadId === routeThreadId.value
+  && !selectedQueueBusy.value && !selectedThreadPendingRequest.value && !selectedThreadWriterLocked.value
+  && !isContinuingInterruptedTurn.value && !isUpdatingSpeedMode.value && !selectedThreadCompactionPending.value
+  && permissionsReady.value && !draftSubmissions.isPending(composerThreadContextId.value))
+function steerWithCurrentSettings(): void {
+  if (!canSteerWithCurrentSettings.value) return
+  const queueId = selectedSteerConflict.value?.queueId
+  if (queueId) void steerQueuedMessage(queueId, true)
+  else if (steerDraft.value) void onSubmitThreadMessage(steerDraft.value, true)
+}
+
+async function onSubmitThreadMessage(payload: ThreadSubmitPayload, useCurrentTurnSettings = false): Promise<void> {
   if (payload.goalMode) {
     await onComposerCommand({
       id: 'goal',
@@ -2406,11 +2446,17 @@ async function onSubmitThreadMessage(payload: ThreadSubmitPayload): Promise<void
   const composer = isHomeRoute.value ? homeThreadComposerRef : threadComposerRef
   const submitted = composer.value?.getDraftPayload()
   if (!submitted) return
+  const revision = threadDraftRevision
   try {
-    await draftSubmissions.submit(contextId, () => submitThreadMessage(payload), () => {
+    const sent = await draftSubmissions.submit(contextId, () => submitThreadMessage(payload, useCurrentTurnSettings), () => {
       if (composerDraftId.value === contextId && composer.value) composer.value.clearDraft()
       else discardStoredDraft(contextId, submitted)
     })
+    const conflict = selectedSteerConflict.value
+    if (!sent && payload.mode === 'steer' && conflict?.threadId === contextId && !conflict.queueId) {
+      if (revision === threadDraftRevision) steerDraft.value = payload
+      else dismissSteerConflict()
+    }
   } catch (error) {
     if (isActiveWriterError(error)) return
     // Keep the composer payload intact on transport failures. The shared state
@@ -2420,7 +2466,7 @@ async function onSubmitThreadMessage(payload: ThreadSubmitPayload): Promise<void
   }
 }
 
-async function submitThreadMessage(payload: ThreadSubmitPayload): Promise<boolean> {
+async function submitThreadMessage(payload: ThreadSubmitPayload, useCurrentTurnSettings: boolean): Promise<boolean> {
   const text = payload.text
   if (isHomeRoute.value) {
     return submitFirstMessageForNewThread(text, payload.imageUrls, payload.skills, payload.fileAttachments)
@@ -2439,6 +2485,7 @@ async function submitThreadMessage(payload: ThreadSubmitPayload): Promise<boolea
       ...runConfig,
       mode: payload.mode,
       queueInsertIndex,
+      useCurrentTurnSettings,
     },
   ))
   if (!sent) return false
@@ -3559,6 +3606,11 @@ async function loadWorktreeBranches(sourceCwd: string): Promise<void> {
 
 .thread-writer-lock button:hover:not(:disabled) {
   background: var(--codex-control-hover);
+}
+
+.steer-choice {
+  @apply flex-wrap justify-start gap-y-0 py-0 text-[13px] leading-5;
+  width: var(--composer-rail-width);
 }
 
 .history-edit-composer-stack {
