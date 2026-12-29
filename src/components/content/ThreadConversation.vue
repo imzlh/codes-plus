@@ -454,6 +454,9 @@
       @select="selectConversationAction"
       @close="conversationMenu = null"
     />
+    <div v-if="contextActionStatus" class="conversation-context-status" role="status" aria-live="polite">
+      {{ contextActionStatus }}
+    </div>
 
     <OverlayTransition kind="detail">
       <ThreadDiffViewer
@@ -513,6 +516,7 @@ import {
 } from './threadPlanUtils'
 import { toBrowseUrl as buildBrowseUrl } from './threadFileLinks'
 import { conversationLink, conversationMenuAnchor, copyText, selectedConversationText } from './threadConversationContext'
+import { inlineThreadToolOutput, readThreadToolOutput } from './threadToolOutputContent'
 import { parseInlineSegments } from './threadInlineSegments'
 import type { InlineSegment } from './threadInlineSegments'
 import {
@@ -544,6 +548,7 @@ import {
   IconCodexCheckCircle,
   IconCodexCopy,
   IconCodexEdit,
+  IconCodexChevronRight,
   IconCodexLink,
   IconCodexLinkExternal,
   IconCodexWorktree,
@@ -564,8 +569,11 @@ const diffRequest = ref<{
 } | null>(null)
 let nextDiffRequestGeneration = 0
 const diffViewerKey = computed(() => interactionStateKey(String(diffRequest.value?.generation ?? 0), 'diff'))
-type ConversationAction = ContextMenuItem & { run: () => void }
+type ConversationAction = ContextMenuItem & { run: () => unknown; copy?: boolean }
 const conversationMenu = shallowRef<{ anchor: ContextMenuAnchor; items: ConversationAction[] } | null>(null)
+const contextActionStatus = ref('')
+let contextStatusTimer: ReturnType<typeof setTimeout> | undefined
+let contextActionRevision = 0
 const { t, uiLanguage } = useUiLanguage()
 
 /**
@@ -1098,10 +1106,12 @@ function markCodeCopyButtonCopied(button: HTMLButtonElement): void {
   }, 1600)
 }
 
-async function copyCodeBlock(button: HTMLButtonElement): Promise<void> {
+async function copyCodeBlock(button: HTMLButtonElement): Promise<boolean> {
   const block = button.closest('.message-code-block')
   const code = block?.querySelector<HTMLElement>('.message-code-pre code')
-  if (await copyText(code?.textContent ?? '')) markCodeCopyButtonCopied(button)
+  const copied = await copyText(code?.textContent ?? '')
+  if (copied) markCodeCopyButtonCopied(button)
+  return copied
 }
 
 function onConversationClick(event: MouseEvent): void {
@@ -1116,11 +1126,11 @@ function onConversationClick(event: MouseEvent): void {
   void copyCodeBlock(codeCopyButton)
 }
 
-async function copyResponse(message: UiMessage): Promise<void> {
+async function copyResponse(message: UiMessage): Promise<boolean> {
   const actionKey = transcriptItemKey(message)
   const stateKey = messageStateKey(message)
   const content = copyableMessageContentByAnchorId.value[actionKey] ?? ''
-  if (!await copyText(content)) return
+  if (!await copyText(content)) return false
 
   copiedResponseAnchorId.value = stateKey
   if (copiedMessageResetTimer) {
@@ -1132,6 +1142,7 @@ async function copyResponse(message: UiMessage): Promise<void> {
     }
     copiedMessageResetTimer = null
   }, 1800)
+  return true
 }
 
 function forkResponse(message: UiMessage): void {
@@ -1180,19 +1191,16 @@ function toBrowseUrl(pathValue: string): string {
 function conversationActions(anchor: ContextMenuAnchor, selection: string): ConversationAction[] {
   const { target } = anchor
   const items: ConversationAction[] = []
-  const selectionAction: ConversationAction | null = selection
-    ? { id: 'copy-selection', label: t('Copy selection'), icon: IconCodexCopy, run: () => copyText(selection) }
-    : null
+  if (selection) return [{ id: 'copy-selection', label: t('Copy selection'), icon: IconCodexCopy, copy: true, run: () => copyText(selection) }]
 
   const link = target.closest<HTMLAnchorElement>('a[href]')
   if (link) {
     const address = conversationLink(link.getAttribute('href') ?? '', window.location.href)
     if (!address) return items
     items.push({ id: 'open-link', label: t('Open link'), icon: IconCodexLinkExternal, run: () => window.open(address.href, '_blank', 'noopener,noreferrer') })
-    if (selectionAction) items.push({ ...selectionAction, dividerBefore: true })
-    items.push({ id: 'copy-link', label: t('Copy link'), icon: IconCodexLink, run: () => copyText(address.href) })
+    items.push({ id: 'copy-link', label: t('Copy link'), icon: IconCodexLink, copy: true, run: () => copyText(new URL(address.href, window.location.href).href) })
     if (address.path) {
-      items.push({ id: 'copy-path', label: t('Copy file path'), icon: IconCodexCopy, run: () => copyText(address.path) })
+      items.push({ id: 'copy-path', label: t('Copy file path'), icon: IconCodexCopy, copy: true, run: () => copyText(address.path) })
     }
     if (address.editUrl && !props.readOnly) {
       items.push({
@@ -1203,27 +1211,80 @@ function conversationActions(anchor: ContextMenuAnchor, selection: string): Conv
     return items
   }
 
-  if (selectionAction) items.push(selectionAction)
-
   const code = target.closest('.message-inline-code, .message-code-block')
   if (code) {
     const button = code.querySelector<HTMLButtonElement>('button[data-code-copy="true"]')
     items.push({
-      id: 'copy-code', label: t('Copy code'), icon: IconCodexCopy,
-      run: () => button ? copyCodeBlock(button) : copyText(code.textContent ?? ''),
+      id: 'copy-code', label: t('Copy code'), icon: IconCodexCopy, copy: true,
+      run: () => button ? copyCodeBlock(button) : copyText(code.querySelector('pre code')?.textContent ?? code.textContent ?? ''),
     })
     return items
   }
 
-  if (selection || !target.closest('.message-body')) return items
-  const key = target.closest<HTMLElement>('.message-stack')?.dataset.transcriptKey
+  const key = target.closest<HTMLElement>('[data-transcript-key]')?.dataset.transcriptKey
   const message = displayMessages.value.find(candidate => messageStateKey(candidate) === key)
-  if (!message || !showMessageToolbar(message)) return items
+
+  if (message?.commandExecution || message?.toolCall) {
+    if (message.commandExecution) {
+      const command = message.commandExecution.command || message.text
+      items.push({ id: 'copy-command', label: t('Copy command'), icon: IconCodexCopy, copy: true, disabled: !command, run: () => copyText(command) })
+    } else if (message.toolCall?.kind !== 'collab') {
+      const input = message.toolCall?.detail?.replace(/^Input:\s*/u, '') || message.toolCall?.query || ''
+      if (input) items.push({ id: 'copy-tool-input', label: t('Copy tool input'), icon: IconCodexCopy, copy: true, run: () => copyText(input) })
+    }
+    // Read a deferred result only after the user explicitly chooses Copy.
+    // The reader is shared with the expanded output so this never doubles RPC.
+    if (message.commandExecution || message.toolCall?.kind !== 'collab') {
+      const canReadDeferredOutput = message.outputDeferred && !isActivityInProgress(message)
+        && Boolean(props.activeThreadId && message.turnId && message.id)
+      items.push({
+        id: 'copy-output', label: t('Copy output'), icon: IconCodexCopy, copy: true,
+        disabled: !canReadDeferredOutput && !inlineThreadToolOutput(message),
+        run: async () => copyText(await readThreadToolOutput(props.activeThreadId,
+          displayMessages.value.find(candidate => messageStateKey(candidate) === key) ?? message)),
+      })
+    }
+    const toggleSelector = '.command-execution-row[aria-expanded], .tool-call-toggle[aria-expanded], .tool-call-collab-event-toggle[aria-expanded]'
+    const toggle = target.closest<HTMLButtonElement>(toggleSelector)
+      ?? target.closest('.tool-call-collab-event')?.querySelector<HTMLButtonElement>(toggleSelector)
+      ?? target.closest('.command-execution, .tool-call')?.querySelector<HTMLButtonElement>(toggleSelector)
+    if (toggle && !toggle.disabled) {
+      items.push({
+        id: 'toggle-details', label: t(toggle.getAttribute('aria-expanded') === 'true' ? 'Collapse details' : 'Expand details'),
+        icon: IconCodexChevronRight, dividerBefore: items.length > 0,
+        run: () => { if (toggle.isConnected && !toggle.disabled) toggle.click() },
+      })
+    }
+    return items
+  }
+
+  if (!message || !target.closest('.message-stack')) {
+    // Group headers are useful context targets even before their items mount.
+    const activityId = target.closest<HTMLElement>('[data-activity-group]')?.dataset.activityGroup
+    const groupEntry = visibleEntries.value.find(candidate => candidate.groups.some(item => item.id === activityId))
+    const activity = groupEntry?.groups.find(item => item.id === activityId)
+    if (activity && groupEntry && activityGroupNeedsDisclosure(activity)) {
+      items.push({
+        id: 'toggle-group', label: t(disclosures.value.isActivityGroupExpanded(activity) ? 'Collapse details' : 'Expand details'),
+        icon: IconCodexChevronRight, run: () => disclosures.value.toggleActivityGroup(groupEntry, activity),
+      })
+    } else if (target.closest('[data-turn-disclosure-button]')) {
+      const entryKey = target.closest<HTMLElement>('[data-entry-key]')?.dataset.entryKey
+      const workedEntry = visibleEntries.value.find(candidate => entryStateKey(candidate) === entryKey)
+      if (workedEntry?.worked) items.push({
+        id: 'toggle-worked', label: t(disclosures.value.isWorkedEntryExpanded(workedEntry) ? 'Collapse details' : 'Expand details'),
+        icon: IconCodexChevronRight, run: () => disclosures.value.toggleWorkedEntry(workedEntry),
+      })
+    }
+    return items
+  }
   if (showCopyResponseButton(message)) {
     items.push({
       id: 'copy-message', label: message.role === 'assistant' ? t('Copy response') : t('Copy message'),
-      icon: IconCodexCopy, run: () => copyResponse(message),
+      icon: IconCodexCopy, copy: true, run: () => copyResponse(message),
     })
+  } else if (message.text && !message.isUnhandled && (message.role === 'assistant' || message.role === 'user')) {
+    items.push({ id: 'copy-message', label: t('Copy message'), icon: IconCodexCopy, copy: true, run: () => copyText(message.text) })
   }
   if (showEditMessageButton(message)) {
     items.push({ id: 'edit-message', label: t('Edit this message'), icon: IconCodexEdit, run: () => editMessage(message) })
@@ -1242,9 +1303,32 @@ function onConversationContextMenu(event: MouseEvent | KeyboardEvent): void {
   conversationMenu.value = hasEnabledContextMenuActions(items) ? { anchor, items } : null
 }
 
-function selectConversationAction(id: string): void {
+function setContextActionStatus(message: string): void {
+  if (contextStatusTimer !== undefined) clearTimeout(contextStatusTimer)
+  contextActionStatus.value = message
+  contextStatusTimer = setTimeout(() => { contextActionStatus.value = '' }, 3000)
+}
+
+async function selectConversationAction(id: string): Promise<void> {
   const menu = conversationMenu.value
-  if (menu?.anchor.target.isConnected) menu.items.find(item => item.id === id)?.run()
+  if (!menu?.anchor.target.isConnected) return
+  const action = menu.items.find(item => item.id === id && !item.disabled)
+  if (!action) return
+  const revision = ++contextActionRevision
+  if (id === 'copy-output') {
+    const key = menu.anchor.target.closest<HTMLElement>('[data-transcript-key]')?.dataset.transcriptKey
+    if (displayMessages.value.find(message => messageStateKey(message) === key)?.outputDeferred) {
+      setContextActionStatus(t('Loading full output…'))
+    }
+  }
+  try {
+    const result = await action.run()
+    if (revision !== contextActionRevision) return
+    if (action.copy) setContextActionStatus(t(result === false ? 'Could not copy. Try again or use the keyboard shortcut.' : 'Copied'))
+  } catch {
+    if (revision === contextActionRevision) setContextActionStatus(t(action.copy
+      ? 'Could not copy. Try again or use the keyboard shortcut.' : 'Could not complete this action. Try again.'))
+  }
 }
 
 watch([uiLanguage, () => props.readOnly], () => { conversationMenu.value = null })
@@ -1814,6 +1898,8 @@ watch(
 )
 
 watch(() => props.activeThreadId, () => {
+  contextActionRevision++
+  contextActionStatus.value = ''
   copiedResponseAnchorId.value = ''
   conversationMenu.value = null
   imagePreview.value = null
@@ -1854,6 +1940,8 @@ function openImageModal(images: UiMessageImage[], index: number, owner?: ThreadI
 }
 
 onBeforeUnmount(() => {
+  contextActionRevision++
+  if (contextStatusTimer !== undefined) clearTimeout(contextStatusTimer)
   clearRenderCaches()
   if (copiedMessageResetTimer) {
     clearTimeout(copiedMessageResetTimer)
@@ -1872,6 +1960,23 @@ onBeforeUnmount(() => {
 
 .conversation-root {
   @apply relative h-full min-h-0 min-w-0 p-0 flex flex-col overflow-y-hidden overflow-x-hidden bg-transparent border-none rounded-none;
+}
+
+.conversation-context-status {
+  position: absolute;
+  z-index: 30;
+  inset-inline-start: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  max-width: calc(100% - 32px);
+  padding: 7px 12px;
+  border-radius: 10px;
+  background: var(--codex-popover-surface);
+  box-shadow: 0 0 0 0.5px var(--codex-border-heavy), 0 3px 12px rgb(0 0 0 / 12%);
+  color: var(--codex-text);
+  font-size: 12px;
+  line-height: 18px;
+  pointer-events: none;
 }
 
 .conversation-loading {

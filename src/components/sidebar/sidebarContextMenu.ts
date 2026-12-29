@@ -1,6 +1,13 @@
 import type { ContextMenuAnchor } from '../common/contextActionMenu'
 import { isImeComposingKeydown } from '../../utils/keyboard'
 
+export function threadContextLink(threadId: string, currentHref: string): string {
+  const url = new URL(currentHref)
+  url.search = ''
+  url.hash = '/thread/' + encodeURIComponent(threadId)
+  return url.href
+}
+
 export function sidebarMenuAnchor(event: MouseEvent | KeyboardEvent): ContextMenuAnchor | null {
   if (event.defaultPrevented) return null
   if (event instanceof KeyboardEvent && (

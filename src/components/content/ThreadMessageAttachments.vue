@@ -104,7 +104,7 @@ function fileContextItems(index: number): ContextMenuItem[] {
 
 function onFileContextMenu(event: MouseEvent, index: number): void {
   const target = event.currentTarget
-  if (!(target instanceof HTMLElement) || hasTextSelectionWithin(target)) return
+  if (event.defaultPrevented || !(target instanceof HTMLElement) || hasTextSelectionWithin(target, event)) return
   const anchor = attachmentContextAnchor(event)
   if (!anchor) return
   event.preventDefault()
@@ -113,7 +113,7 @@ function onFileContextMenu(event: MouseEvent, index: number): void {
 }
 
 function onFileContextKeydown(event: KeyboardEvent, index: number): void {
-  if ((event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) || event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return
+  if (event.defaultPrevented) return
   const anchor = attachmentContextAnchor(event)
   if (!anchor) return
   event.preventDefault()

@@ -1,6 +1,7 @@
 import { getPathLeafName } from '../../pathUtils'
 import type { ContextMenuAnchor } from '../common/contextActionMenu'
 import { normalizeFileUrlToPath } from '../../utils/imageUrls'
+import { isGlobalContextMenuKey } from '../common/globalContextMenu'
 
 export function clipboardImageBlob(source: string): Promise<Blob> {
   return fetch(source, { credentials: 'same-origin' }).then(async response => {
@@ -64,17 +65,25 @@ export function imageSourceName(source: string, fallback: string): string {
   return fallback
 }
 
-export function hasTextSelectionWithin(target: Node): boolean {
+export function hasTextSelectionWithin(target: Node, event?: MouseEvent | KeyboardEvent): boolean {
   const selection = window.getSelection()
   if (!selection || selection.isCollapsed || !selection.rangeCount) return false
   try {
-    return selection.getRangeAt(0).intersectsNode(target)
+    const range = selection.getRangeAt(0)
+    if (!range.intersectsNode(target)) return false
+    if (event instanceof MouseEvent) {
+      const rects = Array.from(range.getClientRects())
+      if (rects.length && !rects.some(rect => event.clientX >= rect.left && event.clientX <= rect.right
+        && event.clientY >= rect.top && event.clientY <= rect.bottom)) return false
+    }
+    return true
   } catch {
     return false
   }
 }
 
 export function attachmentContextAnchor(event: MouseEvent | KeyboardEvent): ContextMenuAnchor | null {
+  if (event.defaultPrevented || (event instanceof KeyboardEvent && !isGlobalContextMenuKey(event))) return null
   const target = event instanceof KeyboardEvent && event.target instanceof HTMLElement
     ? event.target.closest<HTMLElement>('button, a[href], [tabindex]') ?? event.target
     : event.currentTarget instanceof HTMLElement ? event.currentTarget : null

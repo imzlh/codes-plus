@@ -159,7 +159,7 @@ const contextItems = computed<ContextMenuItem[]>(() => file.value
 
 function onContextMenu(event: MouseEvent): void {
   const target = event.target
-  if (!(target instanceof Node) || hasTextSelectionWithin(event.currentTarget as Node)) return
+  if (event.defaultPrevented || !(target instanceof Node) || hasTextSelectionWithin(event.currentTarget as Node, event)) return
   if (target instanceof Element && target.closest('audio, video, input, textarea, select')) return
   const anchor = attachmentContextAnchor(event)
   if (!anchor) return
@@ -194,6 +194,7 @@ async function restoreFocus(event: FocusEvent): Promise<void> {
 }
 
 function onKeydown(event: KeyboardEvent): void {
+  if (event.defaultPrevented) return
   if ((event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))
     && !event.repeat && !event.ctrlKey && !event.altKey && !event.metaKey && !event.isComposing
     && !(event.target instanceof Element && event.target.closest('audio, video, input, textarea, select, iframe'))) {

@@ -75,7 +75,7 @@ const contextItems = computed<ContextMenuItem[]>(() => [
 
 function onContextMenu(event: MouseEvent): void {
   const target = event.currentTarget
-  if (!(target instanceof HTMLElement) || hasTextSelectionWithin(target)) return
+  if (event.defaultPrevented || !(target instanceof HTMLElement) || hasTextSelectionWithin(target, event)) return
   const anchor = attachmentContextAnchor(event)
   if (!anchor) return
   event.preventDefault()
@@ -84,7 +84,7 @@ function onContextMenu(event: MouseEvent): void {
 }
 
 function onContextKeydown(event: KeyboardEvent): void {
-  if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return
+  if (event.defaultPrevented) return
   const anchor = attachmentContextAnchor(event)
   if (!anchor) return
   event.preventDefault()

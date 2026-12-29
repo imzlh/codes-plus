@@ -1,8 +1,9 @@
 import { isImeComposingKeydown } from '../../utils/keyboard'
+import { detectShortcutPlatform, type ShortcutPlatform } from '../../utils/shortcuts'
 import { getPathLeafName } from '../../pathUtils'
 import { normalizeFileUrlToPath } from '../../utils/imageUrls'
 import { IconCodexCopy, IconCodexDownload, IconCodexLink, IconCodexLinkExternal } from '../icons/codex'
-import type { ContextMenuAnchor, ContextMenuItem } from './contextActionMenu'
+import type { ContextMenuAnchor, ContextMenuItem, ContextMenuShortcut } from './contextActionMenu'
 
 export type GlobalEditableTarget = {
   element: HTMLInputElement | HTMLTextAreaElement | HTMLElement
@@ -13,6 +14,7 @@ export type GlobalEditableTarget = {
   selectionEnd: number | null
   selectionRange: Range | null
   selectionText: string
+  copyProtected?: boolean
 }
 
 export type GlobalLinkTarget = {
@@ -43,6 +45,9 @@ export type GlobalContextMenuCapabilities = {
   cutSupported: boolean
   copySupported: boolean
   pasteAllowed: boolean
+  undoEnabled?: boolean
+  redoEnabled?: boolean
+  platform?: ShortcutPlatform
 }
 
 export function buildGlobalContextMenuItems(
@@ -53,20 +58,18 @@ export function buildGlobalContextMenuItems(
   const items: ContextMenuItem[] = []
   const editable = details.editable
   if (editable) {
-    const hasSelection = Boolean(editable.selectionText)
+    const hasSelection = Boolean(editable.selectionText) && !editable.copyProtected
     const canEdit = !editable.disabled && !editable.readOnly
-    if (hasSelection && canEdit && capabilities.cutSupported) {
-      items.push({ id: 'cut', label: translate('Cut'), shortcut: '⌘X' })
-    }
-    if (hasSelection && capabilities.copySupported) {
-      items.push({ id: 'copy-editable', label: translate('Copy'), icon: IconCodexCopy, shortcut: '⌘C' })
-    }
-    if (canEdit && capabilities.pasteAllowed) {
-      items.push({ id: 'paste', label: translate('Paste'), shortcut: '⌘V' })
-    }
-    if (!editable.disabled) {
-      items.push({ id: 'select-all', label: translate('Select all'), dividerBefore: items.length > 0, shortcut: '⌘A' })
-    }
+    const platform = capabilities.platform ?? detectShortcutPlatform()
+    const shortcut = (action: GlobalEditShortcut) => ({ shortcut: globalEditShortcut(action, platform), shortcutKeys: globalEditShortcutKeys(action, platform) })
+    items.push(
+      { id: 'undo', label: translate('Undo'), ...shortcut('undo'), disabled: !canEdit || !capabilities.undoEnabled },
+      { id: 'redo', label: translate('Redo'), ...shortcut('redo'), disabled: !canEdit || !capabilities.redoEnabled },
+      { id: 'cut', label: translate('Cut'), ...shortcut('cut'), dividerBefore: true, disabled: !hasSelection || !canEdit || !capabilities.cutSupported },
+      { id: 'copy-editable', label: translate('Copy'), icon: IconCodexCopy, ...shortcut('copy'), disabled: !hasSelection || editable.disabled || !capabilities.copySupported },
+      { id: 'paste', label: translate('Paste'), ...shortcut('paste'), disabled: !canEdit || !capabilities.pasteAllowed },
+      { id: 'select-all', label: translate('Select all'), dividerBefore: true, ...shortcut('select-all'), disabled: editable.disabled },
+    )
     return items
   }
 
@@ -87,17 +90,54 @@ export function buildGlobalContextMenuItems(
   return items
 }
 
+type GlobalEditShortcut = 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'select-all'
+
+export function globalEditShortcut(action: GlobalEditShortcut, platform: ShortcutPlatform = detectShortcutPlatform()): string {
+  if (action === 'redo') return platform === 'mac' ? '⇧⌘Z' : platform === 'windows' ? 'Ctrl+Y' : 'Ctrl+Shift+Z'
+  const key = { undo: 'Z', cut: 'X', copy: 'C', paste: 'V', 'select-all': 'A' }[action]
+  return platform === 'mac' ? `⌘${key}` : `Ctrl+${key}`
+}
+
+export function globalEditShortcutKeys(action: GlobalEditShortcut, platform: ShortcutPlatform = detectShortcutPlatform()): ContextMenuShortcut {
+  const primary = platform === 'mac' ? { meta: true } : { ctrl: true }
+  if (action === 'redo') return platform === 'windows'
+    ? { key: 'Y', ...primary }
+    : { key: 'Z', ...primary, shift: true }
+  return { key: { undo: 'Z', cut: 'X', copy: 'C', paste: 'V', 'select-all': 'A' }[action], ...primary }
+}
+
+export function globalEditableHistoryCapabilities(editable: GlobalEditableTarget | null): { undoEnabled: boolean; redoEnabled: boolean } {
+  const enabled = (command: string): boolean => {
+    if (!editable || editable.readOnly || !editableElementIsActive(editable)) return false
+    try { return document.queryCommandEnabled?.(command) === true } catch { return false }
+  }
+  return { undoEnabled: enabled('undo'), redoEnabled: enabled('redo') }
+}
+
 export async function runGlobalEditableContextAction(
   editable: GlobalEditableTarget,
   action: string,
 ): Promise<boolean> {
-  if (!editableElementIsActive(editable)) return false
+  if (!editableTargetIsAvailable(editable)) return false
+  const changesText = action === 'undo' || action === 'redo' || action === 'cut' || action === 'paste'
+  if (changesText && editableTargetIsReadOnly(editable)) return false
+  if (!restoreEditableSelection(editable)) return false
+  if (action === 'undo' || action === 'redo') return executeEditingCommand(action)
   if (action === 'cut' || action === 'copy-editable') {
-    if (!restoreEditableSelection(editable)) return false
-    try { return document.execCommand(action === 'cut' ? 'cut' : 'copy') } catch { return false }
+    if (!editable.selectionText || editable.copyProtected
+      || (editable.element instanceof HTMLInputElement && editable.element.type === 'password')) return false
+    if (executeEditingCommand(action === 'cut' ? 'cut' : 'copy')) return true
+    if (!navigator.clipboard?.writeText) return false
+    const unchanged = unchangedEditableSelection(editable)
+    try {
+      await navigator.clipboard.writeText(editable.selectionText)
+      if (action === 'copy-editable') return true
+      return unchanged() && replaceEditableText(editable, '', 'deleteByCut')
+    } catch {
+      return false
+    }
   }
   if (action === 'select-all') {
-    editable.element.focus({ preventScroll: true })
     if (editable.contentEditable) {
       const selection = window.getSelection()
       if (!selection) return false
@@ -114,9 +154,13 @@ export async function runGlobalEditableContextAction(
     return false
   }
   if (action === 'paste') {
+    const unchanged = unchangedEditableSelection(editable)
     try {
       const text = await navigator.clipboard.readText()
-      return replaceEditableText(editable, text)
+      if (!text) return true
+      // A permission prompt or clipboard read may outlive the editor/selection.
+      // Never move focus back or overwrite newer typing when that happens.
+      return unchanged() && replaceEditableText(editable, text, 'insertFromPaste')
     } catch {
       return false
     }
@@ -124,8 +168,50 @@ export async function runGlobalEditableContextAction(
   return false
 }
 
+function executeEditingCommand(command: string, value?: string): boolean {
+  try { return document.execCommand(command, false, value) } catch { return false }
+}
+
+function unchangedEditableSelection(editable: GlobalEditableTarget): () => boolean {
+  const control = editable.element
+  const text = editable.contentEditable ? control.innerHTML : (control as HTMLInputElement).value
+  const selection = editable.contentEditable ? window.getSelection() : null
+  const range = selection?.rangeCount ? selection.getRangeAt(0).cloneRange() : null
+  const start = editable.contentEditable ? null : (control as HTMLInputElement).selectionStart
+  const end = editable.contentEditable ? null : (control as HTMLInputElement).selectionEnd
+  return () => {
+    if (!editableElementIsActive(editable)) return false
+    if (editable.contentEditable) {
+      if (control.innerHTML !== text) return false
+      const currentSelection = window.getSelection()
+      const current = currentSelection?.rangeCount ? currentSelection.getRangeAt(0) : null
+      return range && current
+        ? range.startContainer === current.startContainer && range.startOffset === current.startOffset
+          && range.endContainer === current.endContainer && range.endOffset === current.endOffset
+        : range === null && current === null
+    }
+    const input = control as HTMLInputElement
+    return input.value === text && input.selectionStart === start && input.selectionEnd === end
+  }
+}
+
+function editableTargetIsAvailable(editable: GlobalEditableTarget): boolean {
+  const element = editable.element
+  if (!element.isConnected || editable.disabled) return false
+  return element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement
+    ? !element.disabled
+    : element.getAttribute('aria-disabled') !== 'true'
+}
+
+function editableTargetIsReadOnly(editable: GlobalEditableTarget): boolean {
+  const element = editable.element
+  return editable.readOnly || (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement
+    ? element.readOnly
+    : !element.isContentEditable || element.getAttribute('aria-readonly') === 'true')
+}
+
 function editableElementIsActive(editable: GlobalEditableTarget): boolean {
-  if (!editable.element.isConnected || editable.disabled) return false
+  if (!editableTargetIsAvailable(editable)) return false
   const root = editable.element.getRootNode()
   const shadowActive = root instanceof ShadowRoot && root.activeElement === editable.element
   if (editable.contentEditable) {
@@ -137,7 +223,7 @@ function editableElementIsActive(editable: GlobalEditableTarget): boolean {
 }
 
 function restoreEditableSelection(editable: GlobalEditableTarget): boolean {
-  if (!editable.element.isConnected || editable.disabled) return false
+  if (!editableTargetIsAvailable(editable)) return false
   editable.element.focus({ preventScroll: true })
   if (editable.contentEditable) {
     if (!editable.selectionRange) return true
@@ -157,21 +243,23 @@ function restoreEditableSelection(editable: GlobalEditableTarget): boolean {
   }
 }
 
-function replaceEditableText(editable: GlobalEditableTarget, text: string): boolean {
-  if (!restoreEditableSelection(editable)) return false
-  if (editable.contentEditable) {
-    try {
-      return document.execCommand('insertText', false, text)
-    } catch {
-      return false
-    }
-  }
+function replaceEditableText(editable: GlobalEditableTarget, text: string, inputType: 'insertFromPaste' | 'deleteByCut'): boolean {
+  if (!editableElementIsActive(editable) || editableTargetIsReadOnly(editable)) return false
+  // insertText participates in the browser's native undo history for both
+  // textarea/input and contenteditable. setRangeText is only a fallback.
+  if (executeEditingCommand('insertText', text)) return true
+  if (editable.contentEditable) return false
   const control = editable.element
   if (!(control instanceof HTMLInputElement || control instanceof HTMLTextAreaElement)) return false
-  const start = control.selectionStart ?? control.value.length
-  const end = control.selectionEnd ?? start
-  control.setRangeText(text, start, end, 'end')
-  control.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: text }))
+  const start = control.selectionStart
+  const end = control.selectionEnd
+  if (start === null || end === null) return false
+  const beforeInput = new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType, data: text })
+  if (!control.dispatchEvent(beforeInput)) return false
+  const maxLength = control.maxLength
+  const value = maxLength >= 0 ? text.slice(0, Math.max(0, maxLength - control.value.length + end - start)) : text
+  try { control.setRangeText(value, start, end, 'end') } catch { return false }
+  control.dispatchEvent(new InputEvent('input', { bubbles: true, inputType, data: value }))
   return true
 }
 
@@ -195,6 +283,7 @@ export function isContextActionMenuTarget(target: EventTarget | null): boolean {
 const localContextMenuOwnerSelector = [
   '.conversation-root',
   '.thread-row',
+  '.thread-section-row',
   '.project-row',
   '.archived-thread-row',
   '.message-image-button',
@@ -321,6 +410,7 @@ function readEditableTarget(target: Element, event: MouseEvent | KeyboardEvent):
       selectionEnd,
       selectionRange: null,
       selectionText,
+      copyProtected: control instanceof HTMLInputElement && control.type === 'password',
     }
   }
 

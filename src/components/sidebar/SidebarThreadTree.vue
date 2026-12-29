@@ -1,5 +1,11 @@
 <template>
   <section class="thread-tree-root" :class="{ 'chats-first': showChatsFirst, 'activity-view': isActivityView }">
+    <div v-if="copyActionError" class="sidebar-context-error" role="alert">
+      <span>{{ copyActionError }}</span>
+      <button type="button" :aria-label="t('Close')" @click="copyActionError = ''">
+        <IconCodexX aria-hidden="true" />
+      </button>
+    </div>
     <template v-if="isActivityView">
       <section
         v-for="(section, index) in activityGroups"
@@ -142,7 +148,12 @@
         {{ t(isSearchActive ? 'No sections match this search.' : 'No sections yet.') }}
       </div>
       <article v-for="group in threadSectionDisplayGroups" :key="group.section.id" class="thread-section-group">
-        <div class="thread-section-row" :data-menu-open="sectionMenu?.sectionId === group.section.id">
+        <div
+          class="thread-section-row"
+          :data-menu-open="sectionMenu?.sectionId === group.section.id"
+          @contextmenu="openThreadSectionMenu($event, group.section.id)"
+          @keydown="openThreadSectionMenu($event, group.section.id)"
+        >
           <button
             class="thread-section-toggle"
             type="button"
@@ -456,6 +467,7 @@
       :anchor="projectMenu.anchor"
       :pinned="projectPinRanks.has(projectMenu.projectName)"
       :archive-disabled="isThreadListFullyLoaded && !projectHasChats"
+      :path-available="Boolean(projectCwdByName[projectMenu.projectName]?.trim())"
       @select="onProjectMenuSelect"
       @close="closeProjectMenu"
     />
@@ -645,6 +657,7 @@ import {
   IconCodexThreeDots,
   IconCodexTrash,
   IconCodexUndo,
+  IconCodexX,
 } from '../icons/codex'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import OverlayTransition from '../ui/OverlayTransition.vue'
@@ -653,7 +666,8 @@ import { isImeComposingKeydown, shouldHandleEnterKeydown } from '../../utils/key
 import SidebarMenuRow from './SidebarMenuRow.vue'
 import SidebarProjectActions from './SidebarProjectActions.vue'
 import SidebarProjectMenu, { type ProjectMenuAction } from './SidebarProjectMenu.vue'
-import { sidebarMenuAnchor } from './sidebarContextMenu'
+import { sidebarMenuAnchor, threadContextLink } from './sidebarContextMenu'
+import { copyText } from '../content/threadConversationContext'
 import SidebarThreadRow from './SidebarThreadRow.vue'
 import type { usePinnedThreads } from './pinnedThreadUtils'
 import { activitySections } from './sidebarActivity'
@@ -757,6 +771,7 @@ const pinnedThreadIds = computed(() => props.pinnedThreads.ids.value)
 const pinnedProjects = ref(loadPinnedProjects())
 const projectPinRanks = computed(() => new Map(pinnedProjects.value.map((name, index) => [name, index])))
 const projectMenu = shallowRef<{ projectName: string; anchor: ContextMenuAnchor } | null>(null)
+const copyActionError = ref('')
 const projectActions = ref<InstanceType<typeof SidebarProjectActions> | null>(null)
 const threadMenu = shallowRef<{ threadId: string; anchor: ContextMenuAnchor; archived: boolean } | null>(null)
 const threadActionLabels = {
@@ -955,7 +970,11 @@ const sidebarGroups = computed<ReturnType<typeof sidebarProjectGroups>>((previou
 )
 const configuredGroups = computed(() => sidebarGroups.value.projects)
 const allLoadedThreads = computed(() => props.groups.flatMap(group => group.threads))
-const loadedSectionGroups = computed(() => loadedThreadSectionGroups(threadSectionState.value, allLoadedThreads.value))
+const loadedSectionGroups = computed(() => loadedThreadSectionGroups(
+  threadSectionState.value,
+  allLoadedThreads.value,
+  pinnedThreadIdSet.value,
+))
 const threadSectionDisplayGroups = computed(() => loadedSectionGroups.value
   .map(group => ({
     section: group.section,
@@ -1012,10 +1031,17 @@ const threadById = computed(() => {
 const threadMenuItems = computed<ContextMenuItem[]>(() => {
   const thread = menuThread.value
   if (!thread) return []
-  const copy = [
-    { id: 'copy-path', label: t('Copy thread path'), icon: IconCodexFolder, disabled: !thread.path?.trim(), dividerBefore: true },
-    { id: 'copy-id', label: t('Copy ID'), icon: IconCodexCopy },
-  ]
+  const copy: ContextMenuItem[] = [{
+    id: 'copy',
+    label: t('Copy'),
+    icon: IconCodexCopy,
+    dividerBefore: true,
+    children: [
+      ...thread.parentThreadId ? [] : [{ id: 'copy-link', label: t('Copy link') }],
+      { id: 'copy-cwd', label: t('Copy working directory'), disabled: !thread.cwd?.trim() },
+      { id: 'copy-id', label: t('Copy ID') },
+    ],
+  }]
   if (threadMenu.value?.archived) {
     const dialog = threadDialog.value
     const disabled = dialog?.action !== 'archived' || dialog.busy || dialog.loading
@@ -1024,19 +1050,28 @@ const threadMenuItems = computed<ContextMenuItem[]>(() => {
   const pinned = isPinned(thread.id)
   const currentSectionId = sectionIdForThread(threadSectionState.value, thread.id)
   const sectionActions: ContextMenuItem[] = !thread.parentThreadId && threadSectionState.value.sections.length
-    ? [
-        {
-          id: 'remove-from-section',
-          label: t('Remove from section'),
-          disabled: sectionActionBusy.value || !currentSectionId,
-          dividerBefore: true,
-        },
-        ...threadSectionState.value.sections.map(section => ({
-          id: 'move-to-section:' + section.id,
-          label: t('Move to {section}', { section: section.name }),
-          disabled: sectionActionBusy.value || currentSectionId === section.id,
-        })),
-      ]
+    ? [{
+        id: 'move-to-section',
+        label: t('Move to section'),
+        icon: IconCodexFolder,
+        disabled: sectionActionBusy.value,
+        dividerBefore: true,
+        children: [
+          {
+            id: 'remove-from-section',
+            label: t('No section'),
+            checked: !currentSectionId,
+            disabled: !currentSectionId,
+          },
+          ...threadSectionState.value.sections.map((section, index) => ({
+            id: 'move-to-section:' + section.id,
+            label: section.name,
+            checked: currentSectionId === section.id,
+            disabled: currentSectionId === section.id,
+            dividerBefore: index === 0,
+          })),
+        ],
+      }]
     : []
   return [
     { id: 'rename', label: t('Rename thread'), icon: IconCodexPencil, shortcut: 'R' },
@@ -1106,8 +1141,8 @@ const sectionNotifiedThreadIds = new Set<string>()
 let stopSectionNotificationStream: (() => void) | null = null
 let sectionFocusListeners: AbortController | null = null
 const threadSectionMenuItems = computed<ContextMenuItem[]>(() => [
-  { id: 'rename-section', label: t('Rename section'), icon: IconCodexPencil },
-  { id: 'delete-section', label: t('Delete section'), icon: IconCodexTrash, danger: true, dividerBefore: true },
+  { id: 'rename-section', label: t('Rename section'), icon: IconCodexPencil, disabled: sectionActionBusy.value || sectionDeleteBusy.value },
+  { id: 'delete-section', label: t('Delete section'), icon: IconCodexTrash, danger: true, dividerBefore: true, disabled: sectionActionBusy.value || sectionDeleteBusy.value },
 ])
 
 function setSectionRenameInputRef(element: Element | ComponentPublicInstance | null): void {
@@ -1437,12 +1472,18 @@ function onStartNewThread(projectName: string): void {
 
 async function copyTextToClipboard(text: string): Promise<void> {
   const value = text.trim()
-  if (!value || typeof navigator === 'undefined' || !navigator.clipboard) return
-  try {
-    await navigator.clipboard.writeText(value)
-  } catch {
-    // 剪贴板写入可能会被浏览器权限拦截；此菜单动作尽力执行即可。
+  if (!value) return
+  const archivedDialog = threadMenu.value?.archived && threadDialog.value?.action === 'archived'
+    ? threadDialog.value
+    : null
+  copyActionError.value = ''
+  if (archivedDialog) archivedDialog.error = ''
+  if (await copyText(value)) return
+  if (archivedDialog && threadDialog.value === archivedDialog) {
+    archivedDialog.error = t('Could not copy to clipboard')
+    return
   }
+  copyActionError.value = t('Could not copy to clipboard')
 }
 
 function closeThreadMenu(): void {
@@ -1452,20 +1493,28 @@ function closeThreadMenu(): void {
 function onThreadRowContextMenu(anchor: ContextMenuAnchor | null, threadId: string): void {
   if (!anchor) return closeThreadMenu()
   closeProjectMenu()
+  sectionMenu.value = null
   isOrganizeMenuOpen.value = false
+  copyActionError.value = ''
   threadMenu.value = { threadId, anchor, archived: false }
 }
 
 function openArchivedThreadMenu(event: MouseEvent | KeyboardEvent, thread: UiThread): void {
   const anchor = sidebarMenuAnchor(event)
-  if (anchor) threadMenu.value = { threadId: thread.id, anchor, archived: true }
+  if (!anchor) return
+  closeProjectMenu()
+  sectionMenu.value = null
+  copyActionError.value = ''
+  isOrganizeMenuOpen.value = false
+  threadMenu.value = { threadId: thread.id, anchor, archived: true }
 }
 
 function onThreadMenuSelect(action: string): void {
   const thread = menuThread.value
   if (!thread) return
   if (action === 'copy-id') return void copyTextToClipboard(thread.id)
-  if (action === 'copy-path') return void copyTextToClipboard(thread.path)
+  if (action === 'copy-link' && !thread.parentThreadId) return void copyTextToClipboard(threadContextLink(thread.id, window.location.href))
+  if (action === 'copy-cwd') return void copyTextToClipboard(thread.cwd)
   if (threadMenu.value?.archived) {
     const dialog = threadDialog.value
     if (action === 'restore' && dialog?.action === 'archived') {
@@ -1611,6 +1660,7 @@ function toggleOrganizeMenu(): void {
   if (nextValue) {
     closeProjectMenu()
     closeThreadMenu()
+    sectionMenu.value = null
   }
   isOrganizeMenuOpen.value = nextValue
   if (nextValue) void nextTick(() => organizePanelRef.value?.querySelector('button')?.focus({ preventScroll: true }))
@@ -1717,7 +1767,9 @@ function openProjectContextMenu(event: MouseEvent | KeyboardEvent, projectName: 
     return
   }
   closeThreadMenu()
+  sectionMenu.value = null
   isOrganizeMenuOpen.value = false
+  copyActionError.value = ''
   projectMenu.value = { projectName, anchor }
 }
 
@@ -1731,6 +1783,9 @@ function onProjectMenuSelect(action: ProjectMenuAction): void {
   const trigger = menu.anchor.target.closest('.project-row')?.querySelector<HTMLElement>('.project-main-button') ?? menu.anchor.target
   closeProjectMenu()
   switch (action) {
+    case 'new-thread':
+      onStartNewThread(projectName)
+      break
     case 'collapse-all-projects':
       collapseAllProjects()
       break
@@ -1744,6 +1799,9 @@ function onProjectMenuSelect(action: ProjectMenuAction): void {
       break
     case 'open':
       emit('browse-project-files', projectName)
+      break
+    case 'copy-path':
+      void copyTextToClipboard(props.projectCwdByName[projectName] ?? '')
       break
     case 'archive':
       projectActions.value?.openArchive(projectName, trigger)
@@ -2157,6 +2215,16 @@ onBeforeUnmount(() => {
 .thread-tree-root.activity-view {
   @apply gap-4;
 }
+
+.sidebar-context-error {
+  @apply order-first flex items-center gap-2 px-2 py-1.5 text-xs;
+  color: var(--codex-danger-text, light-dark(#c62c33, #ff8585));
+}
+
+.sidebar-context-error span { @apply min-w-0 flex-1; }
+.sidebar-context-error button { @apply flex size-6 shrink-0 items-center justify-center rounded-md; }
+.sidebar-context-error button:hover { background: var(--codex-control-hover); }
+.sidebar-context-error button svg { @apply size-3.5; }
 
 .activity-section .sidebar-section-heading {
   @apply sticky top-0 z-10 h-[30px];

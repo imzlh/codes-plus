@@ -28,39 +28,6 @@
   </div>
 </template>
 
-<script lang="ts">
-import { getThreadItem } from '../../api/codexGateway'
-
-// A tool may move between standalone, grouped and Worked rows while a read
-// is in flight. Reuse that read, and keep only a bounded set of completed text.
-const outputCache = new Map<string, string>()
-const pendingLoads = new Map<string, Promise<string>>()
-const MAX_CACHED_CHARS = 8 * 1024 * 1024
-let cachedChars = 0
-
-function readOutput(key: string, threadId: string, turnId: string, itemId: string, type?: string): Promise<string> {
-  const pending = pendingLoads.get(key)
-  if (pending) return pending
-  const request = getThreadItem(threadId, turnId, itemId).then((result) => {
-    const output = result.commandExecution?.aggregatedOutput ?? result.toolCall?.output
-    if (result.messageType !== type || typeof output !== 'string') {
-      throw new Error('Unexpected thread item type')
-    }
-    if (output.length > MAX_CACHED_CHARS) return output
-    outputCache.set(key, output)
-    cachedChars += output.length
-    while (outputCache.size > 64 || cachedChars > MAX_CACHED_CHARS) {
-      const oldest = outputCache.keys().next().value!
-      cachedChars -= outputCache.get(oldest)!.length
-      outputCache.delete(oldest)
-    }
-    return output
-  }).finally(() => pendingLoads.delete(key))
-  pendingLoads.set(key, request)
-  return request
-}
-</script>
-
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
@@ -68,6 +35,7 @@ import type { UiMessage } from '../../types/codex'
 import { isImageGeneration } from '../../utils/turnActivity'
 import type { ItemDisclosure } from './threadDisclosureState'
 import { commandOutputBottom, isOutputAtBottom } from './threadOutputScroll'
+import { cachedThreadToolOutput, readThreadToolOutput, threadToolOutputKey } from './threadToolOutputContent'
 
 const PAGE_SIZE = 32_000
 
@@ -89,7 +57,7 @@ const isCommand = computed(() => Boolean(props.message?.commandExecution))
 const running = computed(() => props.message?.commandExecution?.status === 'inProgress'
   || props.message?.toolCall?.status === 'inProgress')
 const deferred = computed(() => props.message?.outputDeferred === true)
-const cacheKey = computed(() => JSON.stringify([props.threadId, props.message?.turnId, props.message?.id, props.message?.messageType]))
+const cacheKey = computed(() => threadToolOutputKey(props.threadId, props.message))
 // Unlike a tool disclosure, an image caption is mounted in the transcript
 // before any interaction. Its full text must remain opt-in.
 const inlineNote = computed(() => !!props.message && isImageGeneration(props.message) && deferred.value)
@@ -184,13 +152,13 @@ watch([cacheKey, deferred, running, previewOnly, retry], async ([key], _, onClea
     return
   }
 
-  loaded.value = outputCache.get(key) ?? null
+  loaded.value = cachedThreadToolOutput(key) ?? null
   if (loaded.value !== null) return
   let active = true
   onCleanup(() => { active = false })
   loading.value = true
   try {
-    const output = await readOutput(key, threadId, message.turnId, message.id, message.messageType)
+    const output = await readThreadToolOutput(threadId, message)
     if (active) loaded.value = output
   } catch {
     if (active) loadFailed.value = true

@@ -41,4 +41,15 @@ describe('sidebar thread sections', () => {
     expect(loadedThreadSectionGroups(state, [thread('one')])).toEqual([])
     expect(isLoadedThreadInKnownSection(state, 'one')).toBe(false)
   })
+
+  it('hides excluded threads from section rows without dropping their section or assignment', () => {
+    let state = replaceThreadSections(emptyThreadSectionState(), [section('review'), section('later')])
+    state = applyThreadSectionChanged(state, { threadId: 'one', sectionId: 'review' })
+
+    expect(loadedThreadSectionGroups(state, [thread('one')], new Set(['one']))).toEqual([
+      { section: section('review'), threads: [] },
+      { section: section('later'), threads: [] },
+    ])
+    expect(isLoadedThreadInKnownSection(state, 'one')).toBe(true)
+  })
 })

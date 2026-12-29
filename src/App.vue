@@ -620,11 +620,17 @@
     :open-folder="onConfirmExistingFolder"
     @close="onCloseExistingFolderPanel"
   />
-  <div v-if="forkError" class="conversation-action-toast" role="alert">
+  <Teleport v-if="contextActionError" :to="contextActionErrorDialog ?? 'body'">
+    <div class="conversation-action-toast" :class="{ 'conversation-action-toast-modal': contextActionErrorDialog }" role="alert">
+      <span>{{ t(contextActionError) }}</span>
+      <button type="button" :aria-label="t('Close')" @click="clearContextActionError"><IconCodexX class="size-4" /></button>
+    </div>
+  </Teleport>
+  <div v-if="!contextActionError && forkError" class="conversation-action-toast" role="alert">
     <span>{{ t(forkError) }}</span>
     <button type="button" :aria-label="t('Close')" @click="forkError = ''"><IconCodexX class="size-4" /></button>
   </div>
-  <div v-else-if="archivedUndoThread" class="conversation-action-toast" role="status" aria-live="polite">
+  <div v-else-if="!contextActionError && archivedUndoThread" class="conversation-action-toast" role="status" aria-live="polite">
     <span>{{ t('Thread archived') }}</span>
     <button type="button" @click="undoArchiveThread">{{ t('Undo') }}</button>
   </div>
@@ -682,6 +688,7 @@ import {
   createGlobalContextMenuDetails,
   buildGlobalContextMenuItems,
   dispatchGlobalContextMenu,
+  globalEditableHistoryCapabilities,
   isGlobalContextMenuKey,
   runGlobalEditableContextAction,
   type GlobalContextMenuDetails,
@@ -987,6 +994,31 @@ type GlobalContextMenuState = {
   items: readonly ContextMenuItem[]
 }
 const globalContextMenu = shallowRef<GlobalContextMenuState | null>(null)
+const contextActionError = ref('')
+const contextActionErrorDialog = shallowRef<HTMLDialogElement | null>(null)
+let contextActionRevision = 0
+watch(contextActionErrorDialog, (dialog, _, onCleanup) => {
+  if (!dialog) return
+  if (!dialog.isConnected || !dialog.open) {
+    contextActionErrorDialog.value = null
+    return
+  }
+  const fallBackToPage = () => {
+    if (!dialog.isConnected || !dialog.open) contextActionErrorDialog.value = null
+  }
+  dialog.addEventListener('close', fallBackToPage)
+  // Vue may remove a modal without a close event. Observe only while its
+  // feedback is visible so the toast can return to the page when it unmounts.
+  const observer = new MutationObserver(fallBackToPage)
+  observer.observe(dialog, { attributes: true, attributeFilter: ['open'] })
+  for (let ancestor = dialog.parentElement; ancestor; ancestor = ancestor.parentElement) {
+    observer.observe(ancestor, { childList: true })
+  }
+  onCleanup(() => {
+    dialog.removeEventListener('close', fallBackToPage)
+    observer.disconnect()
+  })
+}, { flush: 'post' })
 // A settings notification may arrive while this thread's composer is unmounted.
 onUnmounted(onThreadPermissionSettings(pendingPermissions.receiveSettings))
 const busyGoalContexts = ref(new Set<string>())
@@ -1473,6 +1505,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  clearContextActionError()
   onCloseExistingFolderPanel()
   window.removeEventListener('keydown', onWindowKeyDown)
   window.removeEventListener('contextmenu', onGlobalContextMenu, true)
@@ -1926,18 +1959,8 @@ function canUseClipboardRead(): boolean {
   return typeof navigator !== 'undefined' && Boolean(navigator.clipboard?.readText)
 }
 
-async function clipboardReadAllowed(): Promise<boolean> {
-  if (!canUseClipboardRead()) return false
-  if (!navigator.permissions?.query) return true
-  try {
-    const permission = await navigator.permissions.query({ name: 'clipboard-read' as PermissionName })
-    return permission.state !== 'denied'
-  } catch {
-    return true
-  }
-}
-
 function openGlobalContextMenu(event: MouseEvent | KeyboardEvent): void {
+  clearContextActionError()
   const details = createGlobalContextMenuDetails(event) ?? {
     anchor: {
       x: event instanceof MouseEvent ? event.clientX : 0,
@@ -1951,22 +1974,13 @@ function openGlobalContextMenu(event: MouseEvent | KeyboardEvent): void {
     image: null,
   } satisfies GlobalContextMenuDetails
   const capabilities = {
-    cutSupported: editableSupportsCommand('cut'),
+    cutSupported: editableSupportsCommand('cut') || canUseClipboardWrite(),
     copySupported: canUseClipboardWrite() || editableSupportsCommand('copy'),
-    pasteAllowed: false,
+    pasteAllowed: canUseClipboardRead(),
+    ...globalEditableHistoryCapabilities(details.editable),
   }
   const items = buildGlobalContextMenuItems(details, capabilities, t)
   globalContextMenu.value = hasEnabledContextMenuActions(items) ? { details, items } : null
-  if (!details.editable || !canUseClipboardRead()) return
-  const initialDetails = details
-  void clipboardReadAllowed().then(allowed => {
-    const current = globalContextMenu.value
-    if (!current || current.details !== initialDetails) return
-    globalContextMenu.value = {
-      details: current.details,
-      items: buildGlobalContextMenuItems(current.details, { ...capabilities, pasteAllowed: allowed }, t),
-    }
-  })
 }
 
 function onGlobalContextMenu(event: MouseEvent): void {
@@ -1981,32 +1995,40 @@ async function selectGlobalContextAction(id: string): Promise<void> {
   const state = globalContextMenu.value
   if (!state) return
   const details = state.details
+  const revision = ++contextActionRevision
+  const originDialog = details.anchor.target.closest<HTMLDialogElement>('dialog[open]')
+  let succeeded = false
   if (id === 'copy-selection') {
-    await copyText(details.selectionText)
-    return
-  }
-  if (id === 'open-link' && details.link) {
+    succeeded = await copyText(details.selectionText)
+  } else if (id === 'open-link' && details.link) {
     window.open(details.link.href, '_blank', 'noopener,noreferrer')
     return
-  }
-  if (id === 'copy-link' && details.link) {
-    await copyText(details.link.href)
-    return
-  }
-  if (id === 'copy-path' && details.link?.filePath) {
-    await copyText(details.link.filePath)
-    return
-  }
-  if (id === 'copy-image' && details.image?.canCopy) {
-    await copyImage(details.image.source)
-    return
-  }
-  if (id === 'download-image' && details.image?.canDownload) {
+  } else if (id === 'copy-link' && details.link) {
+    succeeded = await copyText(details.link.href)
+  } else if (id === 'copy-path' && details.link?.filePath) {
+    succeeded = await copyText(details.link.filePath)
+  } else if (id === 'copy-image' && details.image?.canCopy) {
+    succeeded = await copyImage(details.image.source)
+  } else if (id === 'download-image' && details.image?.canDownload) {
     triggerDownload(details.image.source, details.image.name)
     return
+  } else if (details.editable) {
+    succeeded = await runGlobalEditableContextAction(details.editable, id)
   }
-  const editable = details.editable
-  if (editable) await runGlobalEditableContextAction(editable, id)
+  if (!succeeded && revision === contextActionRevision) {
+    contextActionErrorDialog.value = originDialog?.isConnected && originDialog.open ? originDialog : null
+    contextActionError.value = id === 'paste'
+      ? 'Could not paste. Use the keyboard shortcut to paste into the focused field.'
+      : id === 'cut' || id.startsWith('copy-')
+        ? 'Could not access the clipboard. Try the keyboard shortcut.'
+        : 'This editing action is no longer available.'
+  }
+}
+
+function clearContextActionError(): void {
+  contextActionRevision++
+  contextActionError.value = ''
+  contextActionErrorDialog.value = null
 }
 
 function shouldInterruptSelectedTurnFromEscape(event: KeyboardEvent): boolean {
@@ -3418,6 +3440,14 @@ async function loadWorktreeBranches(sourceCwd: string): Promise<void> {
 .conversation-action-toast button:hover {
   background: var(--codex-control-hover);
 }
+
+.conversation-action-toast-modal {
+  position: absolute;
+  bottom: 16px;
+  width: max-content;
+  max-width: calc(100% - 32px);
+}
+.conversation-action-toast-modal button { flex-shrink: 0; }
 
 .content-grid {
   @apply flex-1 min-h-0 flex flex-col gap-3;

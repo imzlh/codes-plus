@@ -12,6 +12,7 @@ export type LoadedThreadSectionGroup = {
 export function loadedThreadSectionGroups(
   state: ThreadSectionState,
   threads: readonly UiThread[],
+  excludedThreadIds?: ReadonlySet<string>,
 ): LoadedThreadSectionGroup[] {
   const byId = new Map<string, UiThread>()
   for (const thread of threads) {
@@ -21,7 +22,10 @@ export function loadedThreadSectionGroups(
     if (!group.section) return []
     return [{
       section: group.section,
-      threads: group.threadIds.map(id => byId.get(id)).filter((thread): thread is UiThread => !!thread),
+      threads: group.threadIds
+        .filter(id => !excludedThreadIds?.has(id))
+        .map(id => byId.get(id))
+        .filter((thread): thread is UiThread => !!thread),
     }]
   })
 }

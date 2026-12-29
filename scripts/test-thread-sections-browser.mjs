@@ -17,6 +17,7 @@ const sections = [
   { id: 'section-work', name: 'Work', appearance: null },
   { id: 'section-empty', name: 'Empty section', appearance: null },
 ]
+let pinnedThreadIds = ['thread-a']
 const notifications = new Set()
 let browser
 let wss
@@ -33,8 +34,12 @@ await build({
   },
 })
 const app = express()
-app.get('/codex-api/thread-pins', (_request, response) => response.json({ data: { threadIds: [] } }))
-app.put('/codex-api/thread-pins', (_request, response) => response.json({ ok: true }))
+app.use(express.json())
+app.get('/codex-api/thread-pins', (_request, response) => response.json({ data: { threadIds: pinnedThreadIds } }))
+app.put('/codex-api/thread-pins', (request, response) => {
+  pinnedThreadIds = Array.isArray(request.body?.threadIds) ? request.body.threadIds : []
+  response.json({ ok: true })
+})
 app.get('/codex-api/events', (_request, response) => {
   response.status(200).set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' })
   response.write(': connected\n\n')
@@ -120,10 +125,22 @@ try {
   })
   await page.waitForSelector('#app .thread-tree-root', { timeout: 120_000 })
   await page.getByText('Work', { exact: true }).waitFor({ timeout: 120_000 })
-  assert.equal(await page.getByText('Alpha conversation', { exact: true }).count(), 1, 'snapshot-assigned thread is rendered once, under its section')
-  assert.equal(await page.getByText('Alpha conversation', { exact: true }).count(), 1, 'snapshot assignment is not duplicated in Projects/Recents')
+  const alphaTitle = page.locator('.thread-row-title', { hasText: 'Alpha conversation' })
+  assert.equal(await page.locator('.pinned-section .thread-row-title', { hasText: 'Alpha conversation' }).count(), 1, 'initially pinned section thread appears in Pinned')
+  assert.equal(await page.locator('.thread-section-list .thread-row-title', { hasText: 'Alpha conversation' }).count(), 0, 'initially pinned section thread is omitted from its section rows')
+  assert.equal(await alphaTitle.count(), 1, 'initially pinned section thread is rendered exactly once')
   assert.equal(await page.locator('.thread-section-group').count(), 2, 'empty server section remains visible')
-  assert.equal(await page.locator('.thread-section-group').nth(1).locator('.thread-section-empty-row').innerText(), 'No conversations in this section.')
+  assert.equal(await page.locator('.thread-section-group').first().locator('.thread-section-empty-row').innerText(), 'No conversations in this section.')
+
+  const pinnedAlphaRow = page.locator('.pinned-section .thread-row-item')
+  await pinnedAlphaRow.hover()
+  const unpinResponse = page.waitForResponse(response => response.url().endsWith('/codex-api/thread-pins') && response.request().method() === 'PUT')
+  await pinnedAlphaRow.getByRole('button', { name: 'Unpin thread' }).click()
+  await unpinResponse
+  assert.deepEqual(pinnedThreadIds, [], 'pin state is persisted by the isolated endpoint')
+  await page.waitForFunction(() => document.querySelectorAll('.thread-section-list .thread-row-title').length > 0)
+  assert.equal(await page.locator('.pinned-section .thread-row-title', { hasText: 'Alpha conversation' }).count(), 0, 'unpinned section thread leaves Pinned')
+  assert.equal(await page.locator('.thread-section-list .thread-row-title', { hasText: 'Alpha conversation' }).count(), 1, 'unpinned section thread returns to its original section')
 
   await page.getByRole('button', { name: 'Create section' }).click()
   await page.getByRole('textbox', { name: 'Section name' }).fill('Created section')
@@ -131,7 +148,10 @@ try {
   await page.getByText('Created section', { exact: true }).waitFor()
   assert.ok(rpcCalls.some(call => call.method === 'threadSection/create' && call.params.name === 'Created section'))
 
-  await page.getByRole('button', { name: 'Section actions for Work' }).click()
+  const workSectionRow = page.locator('.thread-section-row').filter({ has: page.getByRole('button', { name: 'Section actions for Work' }) })
+  const workExpandedBeforeMenu = await workSectionRow.locator('.thread-section-toggle').getAttribute('aria-expanded')
+  await workSectionRow.click({ button: 'right' })
+  assert.equal(await workSectionRow.locator('.thread-section-toggle').getAttribute('aria-expanded'), workExpandedBeforeMenu, 'right-clicking a section opens its menu without toggling its disclosure')
   await page.getByRole('menuitem', { name: 'Rename section' }).click()
   await page.getByRole('textbox', { name: 'Section name' }).fill('Renamed Work')
   await page.getByRole('button', { name: 'Save', exact: true }).click()
@@ -139,13 +159,34 @@ try {
   assert.ok(rpcCalls.some(call => call.method === 'threadSection/update' && call.params.sectionId === 'section-work' && call.params.name === 'Renamed Work'))
 
   await page.getByRole('button', { name: /Beta conversation/ }).click({ button: 'right' })
-  await page.getByRole('menuitem', { name: 'Move to Renamed Work' }).click()
-  await page.getByText('Beta conversation', { exact: true }).waitFor()
-  assert.equal(await page.getByText('Beta conversation', { exact: true }).count(), 1, 'section change notification groups the moved thread exactly once')
+  await page.locator('.context-action-menu [data-action="move-to-section"]').click()
+  const noSectionItem = page.locator('.context-action-menu [data-action="remove-from-section"]')
+  assert.equal(await noSectionItem.getAttribute('aria-checked'), 'true', 'unassigned thread marks No section as the current location')
+  assert.equal(await noSectionItem.isDisabled(), true, 'the current location cannot send a redundant move')
+  const movesBeforeAssign = rpcCalls.filter(call => call.method === 'thread/section/move').length
+  await page.locator('.context-action-menu [data-action="move-to-section:section-work"]').click()
+  await page.locator('.thread-section-list .thread-row-title', { hasText: 'Beta conversation' }).waitFor()
+  assert.equal(await page.locator('.thread-row-title', { hasText: 'Beta conversation' }).count(), 1, 'section change notification groups the moved thread exactly once')
   const moveCall = rpcCalls.find(call => call.method === 'thread/section/move' && call.params.threadId === 'thread-b')
   assert.ok(moveCall)
   assert.equal(moveCall.params.sectionId, 'section-work')
-  await page.waitForFunction(() => document.querySelector('[aria-label="Rename Work actions for renamed section?"]') || document.body.textContent?.includes('Beta conversation'))
+  assert.equal(rpcCalls.filter(call => call.method === 'thread/section/move').length, movesBeforeAssign + 1, 'a submenu leaf issues one move RPC')
+
+  await page.getByRole('button', { name: /Beta conversation/ }).click({ button: 'right' })
+  await page.locator('.context-action-menu [data-action="move-to-section"]').click()
+  const currentSectionItem = page.locator('.context-action-menu [data-action="move-to-section:section-work"]')
+  assert.equal(await currentSectionItem.getAttribute('aria-checked'), 'true', 'the submenu reflects the server-notified section assignment')
+  assert.equal(await currentSectionItem.isDisabled(), true)
+  assert.equal(await noSectionItem.getAttribute('aria-checked'), 'false')
+  await noSectionItem.click()
+  await page.waitForFunction(() => {
+    const title = [...document.querySelectorAll('.thread-row-title')].find(element => element.textContent === 'Beta conversation')
+    return title && !title.closest('.thread-section-list')
+  })
+  assert.equal(await page.locator('.thread-row-title', { hasText: 'Beta conversation' }).count(), 1, 'removing a thread from its section does not duplicate it')
+  const threadMoves = rpcCalls.filter(call => call.method === 'thread/section/move')
+  assert.equal(threadMoves.length, movesBeforeAssign + 2)
+  assert.deepEqual(threadMoves.at(-1).params, { threadId: 'thread-b', sectionId: null }, 'No section moves the clicked thread back to unassigned')
 
   await page.getByRole('button', { name: 'Section actions for Created section' }).click()
   await page.getByRole('menuitem', { name: 'Delete section' }).click()
@@ -165,9 +206,11 @@ try {
   assert.deepEqual(browserErrors, [])
   console.log(JSON.stringify({
     websocketRpcMethods: rpcCalls.map(call => call.method),
-    initialThreadSectionCount: 1,
+    pinnedSectionDedupRegression: 'passed',
+    unpinRestoresSectionMember: true,
     emptySectionVisible: true,
     createRenameMoveDelete: 'passed',
+    checkedSectionSubmenuAndRemove: 'passed',
     canceledDeleteDoesNotCallRpc: true,
     browserErrors,
   }, null, 2))
