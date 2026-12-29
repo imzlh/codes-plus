@@ -1,5 +1,5 @@
 import type { UiLiveOverlay, UiMessage } from '../../types/codex'
-import { activityTurnKey, findFinalAnswerIndex, isGroupableActivity, isImageGeneration, isProcessTranscript, isViewedImage, transcriptItemKey } from '../../utils/turnActivity'
+import { activityTurnKey, findFinalAnswerIndex, isFinalAnswer, isGroupableActivity, isImageGeneration, isProcessTranscript, isTurnActivity, isViewedImage, transcriptItemKey } from '../../utils/turnActivity'
 import { showMessageInThread } from './threadPlanUtils'
 
 export type WorkedActivityGroup = {
@@ -132,9 +132,7 @@ function appendWorkedSegments(entries: ConversationEntry[], groups: WorkedActivi
   }
 }
 
-/** Group before pagination: a long run is one selectable row, even without a Worked marker. */
-export function buildConversationEntries(messages: readonly UiMessage[], live?: UiLiveOverlay | null): ConversationEntry[] {
-  const entries: ConversationEntry[] = []
+function visibleConversationMessages(messages: readonly UiMessage[], live?: UiLiveOverlay | null): UiMessage[] {
   // A replayed completion updates the original call in place. Moving it to
   // the end would group it with calls after a later message or steer. Items
   // without an app-server id cannot be safely de-duplicated: the empty id is
@@ -175,50 +173,158 @@ export function buildConversationEntries(messages: readonly UiMessage[], live?: 
       }
     }
   }
+  return source
+}
+
+function buildTurnEntries(turn: readonly UiMessage[], key: string, streaming: boolean): ConversationEntry[] {
+  const entries: ConversationEntry[] = []
+  const marker = turn.find((message) => message.messageType === 'worked')
+  const items = turn.filter((message) => message.messageType !== 'worked')
+  if (marker?.text.trim() === 'You stopped' || marker?.text.trim().startsWith('You stopped after ') === true) {
+    // A stopped turn can have no final answer. Preserve every tool/card
+    // entry as ordinary transcript content, then append the stop marker as
+    // its own terminal status row instead of folding the work under it.
+    for (const group of groupActivities(items)) entries.push({ id: group.id, groups: [group] })
+    const statusGroup: WorkedActivityGroup = {
+      id: 'message:' + marker.id,
+      kind: 'message',
+      messages: [marker],
+      sourceIndex: items.length,
+      collapsible: false,
+    }
+    entries.push({ id: 'stopped:' + marker.id, stopped: marker, groups: [statusGroup] })
+    return entries
+  }
+  const answer = findFinalAnswerIndex(items)
+  // Lack of a marker in a completed snapshot can mean cancellation. Only a
+  // confirmed live final may synthesize one before turn/completed arrives.
+  const groups = groupActivities(items)
+  const canFold = !!key && answer > 0 && (!!marker || (streaming && items[answer].phase === 'final_answer'))
+  if (!canFold) {
+    for (const group of groups) entries.push({ id: group.id, groups: [group] })
+    return entries
+  }
+  for (const group of groups) {
+    group.collapsible = group.sourceIndex < answer && isProcessTranscript(group.messages[0])
+  }
+  appendWorkedSegments(entries, groups, marker ?? {
+    id: 'turn-summary:' + (turn[0].turnId || key),
+    role: 'system' as const, text: 'Worked', messageType: 'worked', turnId: turn[0].turnId, turnIndex: turn[0].turnIndex,
+  }, streaming)
+  return entries
+}
+
+type TurnProjector = (source: readonly UiMessage[], start: number, end: number, key: string, streaming: boolean) => ConversationEntry[]
+
+function projectConversationTurns(source: readonly UiMessage[], liveTurnId: string | undefined, project: TurnProjector): ConversationEntry[] {
+  const entries: ConversationEntry[] = []
   for (let start = 0; start < source.length;) {
     const key = activityTurnKey(source[start])
     let end = start + 1
     while (end < source.length && activityTurnKey(source[end]) === key) end++
-    const turn = source.slice(start, end)
-    start = end
-    const marker = turn.find((message) => message.messageType === 'worked')
-    const items = turn.filter((message) => message.messageType !== 'worked')
-    if (marker?.text.trim() === 'You stopped' || marker?.text.trim().startsWith('You stopped after ') === true) {
-      // A stopped turn can have no final answer. Preserve every tool/card
-      // entry as ordinary transcript content, then append the stop marker as
-      // its own terminal status row instead of folding the work under it.
-      for (const group of groupActivities(items)) entries.push({ id: group.id, groups: [group] })
-      const statusGroup: WorkedActivityGroup = {
-        id: 'message:' + marker.id,
-        kind: 'message',
-        messages: [marker],
-        sourceIndex: items.length,
-        collapsible: false,
-      }
-      entries.push({ id: 'stopped:' + marker.id, stopped: marker, groups: [statusGroup] })
-      continue
-    }
     // An active thread may still only have the *previous* turn in its history.
     // A missing turn ID must not make that history live or unfold older work.
-    const streaming = !!liveTurnId && liveTurnId === turn[0].turnId?.trim() && end === source.length
-    const answer = findFinalAnswerIndex(items)
-    // Lack of a marker in a completed snapshot can mean cancellation. Only a
-    // confirmed live final may synthesize one before turn/completed arrives.
-    const groups = groupActivities(items)
-    const canFold = !!key && answer > 0 && (!!marker || (streaming && items[answer].phase === 'final_answer'))
-    if (!canFold) {
-      for (const group of groups) entries.push({ id: group.id, groups: [group] })
-      continue
-    }
-    for (const group of groups) {
-      group.collapsible = group.sourceIndex < answer && isProcessTranscript(group.messages[0])
-    }
-    appendWorkedSegments(entries, groups, marker ?? {
-      id: 'turn-summary:' + (turn[0].turnId || key),
-      role: 'system' as const, text: 'Worked', messageType: 'worked', turnId: turn[0].turnId, turnIndex: turn[0].turnIndex,
-    }, streaming)
+    const streaming = !!liveTurnId && liveTurnId === source[start].turnId?.trim() && end === source.length
+    for (const entry of project(source, start, end, key, streaming)) entries.push(entry)
+    start = end
   }
   return entries
+}
+
+/** Group before pagination: a long run is one selectable row, even without a Worked marker. */
+export function buildConversationEntries(messages: readonly UiMessage[], live?: UiLiveOverlay | null): ConversationEntry[] {
+  return projectConversationTurns(visibleConversationMessages(messages, live), liveTranscriptTurnId(live),
+    (source, start, end, key, streaming) => buildTurnEntries(source.slice(start, end), key, streaming))
+}
+
+type TurnProjectionInput = {
+  message: UiMessage
+  id: string
+  turnId: string | undefined
+  turnIndex: number | undefined
+  shape: number
+}
+
+type CachedTurnProjection = {
+  inputs: TurnProjectionInput[]
+  streaming: boolean
+  entries: ConversationEntry[]
+}
+
+/** Only grouping decisions belong in this shape; tool output and reply bodies
+ * stay on their original reactive message. Reading these decisions on cache
+ * hits also retains Vue's dependencies when a caller edits a row in place. */
+function turnProjectionShape(message: UiMessage): number {
+  const worked = message.messageType === 'worked'
+  const text = worked ? message.text.trim() : ''
+  return (isViewedImage(message) ? 1 : isGroupableActivity(message) ? 2 : 0)
+    | (message.role === 'user' ? 4 : 0)
+    | (worked ? 8 : 0)
+    | (worked && (text === 'You stopped' || text.startsWith('You stopped after ')) ? 16 : 0)
+    | (isFinalAnswer(message) ? 32 : 0)
+    | (message.phase === 'final_answer' ? 64 : 0)
+    | (isTurnActivity(message) ? 128 : 0)
+    | (isProcessTranscript(message) ? 256 : 0)
+}
+
+function sameTurnProjection(previous: CachedTurnProjection, source: readonly UiMessage[], start: number, end: number, streaming: boolean): boolean {
+  let same = previous.streaming === streaming && previous.inputs.length === end - start
+  for (let index = start; index < end; index++) {
+    const message = source[index]
+    const input = previous.inputs[index - start]
+    const shape = turnProjectionShape(message)
+    // Do not short circuit the loop: every row's structural properties must
+    // remain dependencies even after an earlier row invalidates the segment.
+    if (!input || input.message !== message || input.id !== message.id || input.turnId !== message.turnId
+      || input.turnIndex !== message.turnIndex || input.shape !== shape) same = false
+  }
+  return same
+}
+
+function cacheTurnProjection(source: readonly UiMessage[], start: number, end: number, key: string, streaming: boolean): CachedTurnProjection {
+  const messages = source.slice(start, end)
+  return {
+    inputs: messages.map(message => ({
+      message, id: message.id, turnId: message.turnId, turnIndex: message.turnIndex, shape: turnProjectionShape(message),
+    })),
+    streaming,
+    entries: buildTurnEntries(messages, key, streaming),
+  }
+}
+
+/** A projector belongs to one mounted transcript. Cache only the current
+ * thread's visible contiguous segments, releasing rolled-back/paged-out rows.
+ * Ordinary updates replace UiMessage objects; the saved structural decisions
+ * additionally handle an optimistic row acquiring its turn ID in place. */
+export function createConversationEntriesProjector(): (messages: readonly UiMessage[], live?: UiLiveOverlay | null, threadId?: string) => ConversationEntry[] {
+  let scope: string | undefined
+  let previousTurns = new Map<string, CachedTurnProjection[]>()
+  let previousEntries: ConversationEntry[] = []
+  return (messages, live, threadId) => {
+    if (scope !== threadId) {
+      scope = threadId
+      previousTurns = new Map()
+      previousEntries = []
+    }
+    const nextTurns = new Map<string, CachedTurnProjection[]>()
+    const entries = projectConversationTurns(visibleConversationMessages(messages, live), liveTranscriptTurnId(live),
+      (source, start, end, key, streaming) => {
+        // A turn can recur after another segment. Its occurrence is part of
+        // the lookup so disjoint runs never share one cached projection.
+        const segments = nextTurns.get(key) ?? []
+        const previous = previousTurns.get(key)?.[segments.length]
+        const projection = previous && sameTurnProjection(previous, source, start, end, streaming)
+          ? previous
+          : cacheTurnProjection(source, start, end, key, streaming)
+        segments.push(projection)
+        nextTurns.set(key, segments)
+        return projection.entries
+      })
+    previousTurns = nextTurns
+    if (entries.length === previousEntries.length && entries.every((entry, index) => entry === previousEntries[index])) return previousEntries
+    previousEntries = entries
+    return entries
+  }
 }
 
 /** Exactly one heading owns the live indicator; never shimmer an older turn. */

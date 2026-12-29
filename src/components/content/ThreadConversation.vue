@@ -501,7 +501,7 @@ import GoalAutoRetryStatus, { type GoalAutoRetryView } from './GoalAutoRetryStat
 import ThreadWorkedTurn from './ThreadWorkedTurn.vue'
 import ThreadStoppedTurnStatus from './ThreadStoppedTurnStatus.vue'
 import ThreadActivityGroup from './ThreadActivityGroup.vue'
-import { activityGroupNeedsDisclosure, buildConversationEntries, groupOwnsLiveActivity, isActivityInProgress, liveActivityState, liveTranscriptTurnId, liveTurnErrorEntryIndex } from './threadWorkedGrouping'
+import { activityGroupNeedsDisclosure, createConversationEntriesProjector, groupOwnsLiveActivity, isActivityInProgress, liveActivityState, liveTranscriptTurnId, liveTurnErrorEntryIndex } from './threadWorkedGrouping'
 import type { ConversationEntry, WorkedActivityGroup } from './threadWorkedGrouping'
 import { useThreadDisclosures } from './threadDisclosureState'
 import { useConversationScroll } from './useConversationScroll'
@@ -787,8 +787,9 @@ const parentAgentActivityMessage = computed(() => {
   return null
 })
 
-const transcript = computed(() => buildConversationEntries(
-  displayMessages.value.filter((message) => !isParentAgentActivity(message)), props.liveOverlay,
+const projectConversationEntries = createConversationEntriesProjector()
+const transcript = computed(() => projectConversationEntries(
+  displayMessages.value.filter((message) => !isParentAgentActivity(message)), props.liveOverlay, props.activeThreadId,
 ))
 const liveErrorEntry = computed(() => {
   const streamError = props.liveOverlay?.error

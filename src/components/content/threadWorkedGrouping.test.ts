@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
+import { computed, reactive } from 'vue'
 import type { UiLiveOverlay, UiMessage } from '../../types/codex'
 import {
   activityGroupNeedsDisclosure,
   buildConversationEntries,
+  createConversationEntriesProjector,
   groupOwnsLiveActivity,
   liveTurnErrorEntryIndex,
   liveActivityState,
@@ -687,6 +689,186 @@ describe('buildConversationEntries', () => {
     expect(state).toEqual({ groupId: 'activity:same-id', label: '' })
     expect(groupOwnsLiveActivity(entries[0].groups[0], state, live)).toBe(false)
     expect(groupOwnsLiveActivity(entries[1].groups[0], state, live)).toBe(true)
+  })
+})
+
+describe('createConversationEntriesProjector', () => {
+  function flatten(entries: ReturnType<typeof buildConversationEntries>): UiMessage[] {
+    return entries.flatMap(entry => entry.groups.flatMap(group => group.messages))
+  }
+
+  it('preserves every unchanged historical entry, group array and group during live text and tool updates', () => {
+    const project = createConversationEntriesProjector()
+    const history = Array.from({ length: 100 }, (_, index) => [
+      userMessage('prompt-' + index, 'history-' + index, 'Question ' + index),
+      assistantMessage('reply-' + index, 'Answer ' + index, { turnId: 'history-' + index, phase: 'final_answer' }),
+    ]).flat()
+    const command = commandMessage('live-command', 'live', 'inProgress')
+    const reply = assistantMessage('live-reply', 'First', { turnId: 'live', phase: 'commentary' })
+    const live = overlay({ turnId: 'live' })
+    const before = project([...history, command, reply], live, 'thread')
+    const updated = [
+      { ...command, commandExecution: { ...command.commandExecution!, aggregatedOutput: 'new output' } },
+      { ...reply, text: 'First update' },
+    ]
+    const after = project([...history, ...updated], live, 'thread')
+
+    expect(after).toEqual(buildConversationEntries([...history, ...updated], live))
+    for (let index = 0; index < 200; index++) {
+      expect(after[index]).toBe(before[index])
+      expect(after[index].groups).toBe(before[index].groups)
+      expect(after[index].groups[0]).toBe(before[index].groups[0])
+      expect(after[index].groups[0].messages).toBe(before[index].groups[0].messages)
+    }
+    expect(after.at(-1)).not.toBe(before.at(-1))
+    expect(project([...history, ...updated], { ...live, activityLabel: 'Checking output', activityDetails: ['A new label'] }, 'thread')).toBe(after)
+  })
+
+  it('updates a replayed completion in an older steered turn while retaining the untouched newer turn', () => {
+    const project = createConversationEntriesProjector()
+    const first = [
+      userMessage('ask', 'turn-1', 'Inspect'), commandMessage('read', 'turn-1', 'inProgress'),
+      userMessage('steer', 'turn-1', 'Check tests'), commandMessage('test'),
+      workedMessage(), assistantMessage('answer', 'Done', { phase: 'final_answer' }),
+    ]
+    const second = [userMessage('newer', 'turn-2', 'Next'), commandMessage('newer-read', 'turn-2', 'inProgress')]
+    const live = overlay({ turnId: 'turn-2' })
+    const before = project([...first, ...second], live)
+    const completion = commandMessage('read')
+    const messages = [...first, ...second, completion]
+    const after = project(messages, live)
+
+    expect(after).toEqual(buildConversationEntries(messages, live))
+    expect(flatten(after).filter(message => message.id === 'read')).toEqual([completion])
+    expect(flatten(after).findIndex(message => message.id === 'read')).toBe(1)
+    expect(after.slice(-2).every((entry, index) => entry === before[before.length - 2 + index])).toBe(true)
+    expect(after[1]).not.toBe(before[1])
+  })
+
+  it('repartitions an optimistic prompt when it gains its turn ID in place', () => {
+    const project = createConversationEntriesProjector()
+    const prompt = userMessage('pending', '', 'Continue')
+    const command = commandMessage('read')
+    const answer = assistantMessage('answer', 'Done', { phase: 'final_answer' })
+    const messages = [prompt, command, workedMessage(), answer]
+    const before = project(messages, overlay())
+    prompt.turnId = 'turn-1'
+    const after = project(messages, overlay())
+    expect(after).toEqual(buildConversationEntries(messages, overlay()))
+    expect(after[0]).not.toBe(before[0])
+    expect(flatten(after)).toEqual([prompt, command, answer])
+    expect(project([{ ...prompt }, ...messages.slice(1)], overlay())).toEqual(after)
+  })
+
+  it('tracks in-place visibility and folding changes through consecutive Vue cache hits', () => {
+    const project = createConversationEntriesProjector()
+    const state = reactive({
+      live: overlay(),
+      messages: [commandMessage('read'), assistantMessage('reply', 'Checking', { phase: 'commentary' })],
+    })
+    const entries = computed(() => project(state.messages, state.live, 'thread'))
+    expect(entries.value.some(entry => entry.worked)).toBe(false)
+    // A status-only label is not a grouping dependency. Replace the array
+    // to force actual recomputations with unchanged message references.
+    state.messages = state.messages.slice()
+    const cached = entries.value
+    state.messages = state.messages.slice()
+    expect(entries.value).toBe(cached)
+    state.messages[1].phase = 'final_answer'
+    expect(entries.value).toEqual(buildConversationEntries(state.messages, state.live))
+    expect(entries.value.some(entry => entry.worked)).toBe(true)
+    state.messages[1].text = ''
+    expect(flatten(entries.value).map(message => message.id)).toEqual(['read'])
+    state.messages[1].text = 'Done'
+    expect(entries.value.some(entry => entry.worked)).toBe(true)
+
+    const edit: UiMessage = { id: 'edit', role: 'system', text: '', messageType: 'fileChange', turnId: 'turn-1', fileChangeStatus: 'inProgress' }
+    state.messages.splice(0, state.messages.length, edit)
+    expect(flatten(entries.value).map(message => message.id)).toEqual(['edit'])
+    state.messages = state.messages.slice()
+    void entries.value
+    state.messages[0].fileChangeStatus = 'completed'
+    expect(entries.value).toEqual([])
+    state.messages[0].fileChangeStatus = 'failed'
+    expect(flatten(entries.value).map(message => message.id)).toEqual(['edit'])
+  })
+
+  it('changes a live tail into history and handles retry filtering, interruption and real Worked replacement', () => {
+    const project = createConversationEntriesProjector()
+    const command = commandMessage('read')
+    const answer = assistantMessage('answer', 'Done', { phase: 'final_answer' })
+    const base = [command, answer]
+    const active = project(base, overlay())
+    expect(active[0].streaming).toBe(true)
+    const retryError = { turnId: 'turn-1', message: 'Reconnecting', additionalDetails: 'HTTP 503', willRetry: true }
+    const attempt: UiMessage = { id: 'retry', role: 'system', text: retryError.message, messageType: 'turnError', turnId: 'turn-1', turnError: retryError }
+    const retryLive = overlay({ errorText: retryError.message, error: retryError })
+    expect(project([...base, attempt], retryLive)).toBe(active)
+    const changedRetry = { ...retryError, additionalDetails: 'Different attempt' }
+    const changedLive = overlay({ errorText: changedRetry.message, error: changedRetry })
+    expect(project([...base, attempt], changedLive)).toEqual(buildConversationEntries([...base, attempt], changedLive))
+    expect(project(base, overlay({ errorText: 'Failed' })).some(entry => entry.worked)).toBe(false)
+    const settledMessages = [command, workedMessage(), answer]
+    const settled = project(settledMessages, null)
+    expect(settled).toEqual(buildConversationEntries(settledMessages))
+    expect(settled[0].worked).toBe(settledMessages[1])
+    expect(settled[0].streaming).toBe(false)
+    const liveAgain = project(base, overlay())
+    const extended = [...base, userMessage('later', 'turn-2', 'Next')]
+    const after = project(extended, overlay())
+    expect(after).toEqual(buildConversationEntries(extended, overlay()))
+    expect(after[0]).not.toBe(liveAgain[0])
+    expect(after.some(entry => entry.worked)).toBe(false)
+  })
+
+  it('preserves partial work on stop and persistent plan, generated-image and subagent rows', () => {
+    const project = createConversationEntriesProjector()
+    const partial = assistantMessage('partial', 'First pass', { phase: 'partial_answer' })
+    const command = commandMessage('read')
+    project([command, partial], overlay())
+    const stopped = { ...workedMessage(), text: 'You stopped after 8s' }
+    const stoppedMessages = [command, partial, stopped]
+    const stoppedEntries = project(stoppedMessages)
+    expect(stoppedEntries).toEqual(buildConversationEntries(stoppedMessages))
+    expect(flatten(stoppedEntries)).toEqual(stoppedMessages)
+    expect(stoppedEntries.at(-1)?.stopped).toBe(stopped)
+
+    const plan: UiMessage = { id: 'plan', role: 'assistant', text: 'Plan', messageType: 'plan', turnId: 'turn-1', plan: { steps: [{ step: 'Inspect', status: 'completed' }] } }
+    const image: UiMessage = { id: 'image', role: 'assistant', text: '', images: ['/result.webp'], generatedImage: true, messageType: 'imageView', turnId: 'turn-1' }
+    const agent: UiMessage = { ...toolMessage('agent', 'collab'), toolCall: { kind: 'collab', name: 'Worker', status: 'completed', subAgentActivity: { agentThreadId: 'child' } } }
+    const messages = [command, plan, image, agent, commandMessage('test'), workedMessage(), assistantMessage('answer', 'Done', { phase: 'final_answer' })]
+    const entries = project(messages)
+    expect(entries).toEqual(buildConversationEntries(messages))
+    const groups = entries.flatMap(entry => entry.groups)
+    expect(groups.filter(group => !group.collapsible).flatMap(group => group.messages.map(message => message.id))).toEqual(['plan', 'image', 'agent', 'answer'])
+    expect(project(messages)).toBe(entries)
+  })
+
+  it('keeps repeated contiguous segments and no-ID rows distinct across pagination and rollback', () => {
+    const project = createConversationEntriesProjector()
+    const first = commandMessage('same', 'repeat')
+    const anonymousA = assistantMessage('', 'Unknown A', { turnId: 'middle' })
+    const anonymousB = assistantMessage('', 'Unknown B', { turnId: 'middle' })
+    const last = commandMessage('other', 'repeat')
+    const indexed = { ...assistantMessage('indexed', 'Indexed'), turnId: undefined, turnIndex: 7 }
+    const messages = [first, anonymousA, anonymousB, last, indexed]
+    const before = project(messages)
+    expect(project(messages)).toBe(before)
+    expect(flatten(before)).toEqual(messages)
+    const earlier = userMessage('earlier', 'earlier-turn', 'Earlier')
+    const prepended = project([earlier, ...messages])
+    expect(prepended.slice(1).every((entry, index) => entry === before[index])).toBe(true)
+    expect(prepended).toEqual(buildConversationEntries([earlier, ...messages]))
+    const rolledBack = project([earlier, first])
+    expect(rolledBack[1]).toBe(before[0])
+    const restored = project([earlier, ...messages])
+    expect(restored).toEqual(prepended)
+    expect(restored[1]).toBe(before[0])
+    expect(restored[2]).not.toBe(before[1])
+    const switched = project([earlier, ...messages], null, 'different-thread')
+    expect(switched).toEqual(restored)
+    expect(switched[1]).not.toBe(restored[1])
+    expect(project([earlier, ...messages], null, 'different-thread')).toBe(switched)
   })
 })
 
