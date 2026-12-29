@@ -33,7 +33,10 @@
           <IconCodexChevronRight v-if="details" class="turn-error-details-chevron" />
         </component>
         <ThreadDisclosure v-if="details" :id="detailsId" :expanded="expanded" class="turn-error-details">
-          <p class="turn-error-details-content">{{ details }}</p>
+          <ol v-if="Array.isArray(details)" class="turn-error-details-content">
+            <li v-for="(attempt, index) in details" :key="index">{{ attempt }}</li>
+          </ol>
+          <p v-else class="turn-error-details-content">{{ details }}</p>
         </ThreadDisclosure>
       </div>
       <slot name="action" />
@@ -117,6 +120,11 @@ function toggleDetails() {
   @apply size-[18px] shrink-0;
 }
 
+.turn-error-content:has(.turn-error-details-toggle) .system-error-icon {
+  @apply self-start;
+  margin-top: calc(.5lh - 9px);
+}
+
 .stream-error-icon {
   @apply size-4 shrink-0;
   margin-top: calc(.5lh - 8px);
@@ -150,6 +158,14 @@ function toggleDetails() {
 .turn-error-details-content {
   @apply mt-1 select-text;
   color: var(--codex-muted-text);
+}
+
+ol.turn-error-details-content {
+  @apply list-decimal ps-6 tabular-nums;
+}
+
+ol.turn-error-details-content li + li {
+  @apply mt-1;
 }
 
 .turn-error-details-toggle {

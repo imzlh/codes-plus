@@ -53,6 +53,7 @@ const error = computed<UiTurnError>(() => {
   return {
     message: title + ' · ' + attempt + '/' + maxAttempts,
     willRetry: true,
+    previousAttempts: failure?.previousAttempts,
     additionalDetails: failure
       ? [failure.message, missingHttpStatus(failure), failure.additionalDetails].filter(Boolean).join('\n')
       : undefined,

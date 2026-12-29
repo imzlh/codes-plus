@@ -256,6 +256,8 @@
 
 ## Codex Desktop 设置与工作区入口
 
+先运行 `bun run build`，再用 `bun run test:goal-retry` 检查目标重试。隔离的 Chromium 从设置页启用 2 次重试。模拟服务连续返回三次 429，等待时侧栏转圈，对话中只有一条倒计时；次数耗尽和整页刷新后都只显示一条中文错误，展开可按顺序核对三次诊断。测试只使用本地模拟 RPC 和 SSE。
+
 ### 步骤
 
 1. 打开侧栏 Settings，检查分组导航、搜索及返回应用。在 General 中切换应用语言、选择启动界面，在 Appearance 中更改主题，在 Personalization 中更改发送方式。

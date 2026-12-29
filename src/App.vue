@@ -15,7 +15,7 @@
         v-model:telegram-bot-token-draft="telegramBotTokenDraft"
         v-model:telegram-allowed-user-ids-draft="telegramAllowedUserIdsDraft"
         :is-sidebar-collapsed="isSidebarCollapsed"
-        :groups="projectGroups"
+        :groups="sidebarGroups"
         :configured-project-roots="configuredProjectRoots"
         :project-root-real-paths="projectRootRealPaths"
         :thread-sort-mode="threadSortMode"
@@ -782,6 +782,7 @@ const SETTINGS_HELP = computed(() => buildSettingsHelp(t))
 
 const {
   projectGroups,
+  sidebarGroups,
   configuredProjectRoots,
   projectRootRealPaths,
   loadWorkspaceRootOptionsState,
@@ -1238,7 +1239,7 @@ const isAccountSwitchBlocked = computed(() =>
 )
 const homeLiveOverlayDisplayLabel = computed(() => t(homeLiveOverlay.value?.activityLabel?.trim() || 'Thinking'))
 const accountState = useAccounts(isAccountSwitchBlocked, () => {
-  stopRealtimeSync()
+  stopRealtimeSync({ accountChanged: true })
   startRealtimeSync()
   void refreshAll({
     includeSelectedThreadMessages: true,

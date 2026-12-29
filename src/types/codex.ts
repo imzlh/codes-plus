@@ -417,6 +417,8 @@ export type UiTurnError = {
   willRetry: boolean
   codexErrorInfo?: string | Record<string, unknown>
   additionalDetails?: string
+  /** Earlier automatic Goal attempts, oldest first. For display only. */
+  previousAttempts?: string[]
 }
 
 export type UiPersistentTurnStatus = {

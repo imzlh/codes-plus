@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { normalizeTurnError } from '../../api/threadErrors'
+import { setUiLanguage } from '../../composables/useUiLanguage'
 import type { UiTurnError } from '../../types/codex'
 import ThreadErrorRow from './ThreadErrorRow.vue'
 import { threadErrorDisplay } from './threadErrorPresentation'
@@ -19,6 +20,49 @@ async function render(error: UiTurnError, live: boolean): Promise<string> {
 }
 
 describe('ThreadErrorRow upstream diagnostics', () => {
+  it('collapses the Codex 429 deadline and earlier diagnostics under one localized heading', async ({ onTestFinished }) => {
+    const message = 'exceeded retry limit, last status: 429 Too Many Requests. Try again at 2026-12-29 02:45:51 UTC.'
+    const previousAttempts = ['HTTP 503\nrequest id: previous', 'HTTP 429\nrequest id: retry']
+    const additionalDetails = 'request id: last'
+    const error = { message, previousAttempts, additionalDetails, willRetry: false, codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 429 } } }
+    expect(await render(error, false)).toContain('Too many requests. Try again later.')
+    onTestFinished(() => setUiLanguage('auto'))
+    setUiLanguage('zh-CN')
+    const html = await render(error, false)
+    expect(html).toContain('请求过于频繁，请稍后重试。')
+    expect(html).toContain('aria-expanded="false"')
+    expect(html).not.toContain('exceeded retry limit')
+    expect(html).not.toContain('previous')
+    expect(threadErrorDisplay(error, false).details).toEqual([...previousAttempts, message + '\n' + additionalDetails])
+    expect(threadErrorDisplay({ message: 'Upstream refused', willRetry: false, codexErrorInfo: error.codexErrorInfo }, false).details)
+      .toBe('Upstream refused\nHTTP 429')
+  })
+
+  it('keeps repeated attempts distinct and omits countdown copy from the diagnostic list', () => {
+    const previousAttempts = ['Busy\nHTTP 429', 'Busy\nHTTP 429']
+    const pending = { message: 'Retrying goal · 3/3', willRetry: true, additionalDetails: 'Network timeout', previousAttempts }
+    expect(threadErrorDisplay(pending, true).details).toEqual([...previousAttempts, 'Network timeout'])
+  })
+
+  it('retains the last failure even when the heading is already the provider message', () => {
+    const error = { message: 'Gateway unavailable', willRetry: false, previousAttempts: ['HTTP 429'],
+      codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 503 } } }
+    expect(threadErrorDisplay(error, false)).toEqual({ key: error.message, suffix: '',
+      details: ['HTTP 429', 'Gateway unavailable\nHTTP 503'] })
+    expect(threadErrorDisplay({ ...error, additionalDetails: 'HTTP 503\nrequest id: last' }, false).details)
+      .toEqual(['HTTP 429', 'Gateway unavailable\nHTTP 503\nrequest id: last'])
+    expect(threadErrorDisplay({ ...error, codexErrorInfo: undefined }, false).details)
+      .toEqual(['HTTP 429', 'Gateway unavailable'])
+  })
+
+  it.each([
+    { message: 'HTTP 429', codexErrorInfo: 'usageLimitExceeded' },
+    { message: 'Too many requests', additionalDetails: 'insufficient_quota', codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } } },
+    { message: 'Request failed', additionalDetails: 'Earlier attempt: HTTP 429' },
+  ])('preserves a hard limit or an unrelated failure: $message', value => {
+    expect(threadErrorDisplay({ ...value, willRetry: false }, false).key).toBe(value.message)
+  })
+
   it.each(['httpConnectionFailed', 'responseStreamConnectionFailed', 'responseStreamDisconnected', 'responseTooManyFailedAttempts'])(
     'renders an HTTP status supplied only in %s beside the failure', async key => {
       const html = await render({ message: 'Stream closed', willRetry: false, codexErrorInfo: { [key]: { httpStatusCode: 503 } } }, false)

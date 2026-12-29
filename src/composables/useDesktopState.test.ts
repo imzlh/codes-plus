@@ -11106,6 +11106,11 @@ describe('goal automatic retry', () => {
     hasMoreOlder: false, turnIndexByTurnId: {},
   }
 
+  beforeEach(() => {
+    // Keep the SSE fixture authoritative during backoff; there is no saved history in these tests.
+    gatewayMocks.getThreadDetail.mockReset().mockRejectedValue(new Error('No saved history'))
+  })
+
   function openGoal(options: Parameters<typeof useDesktopState>[0] = {}) {
     const { emit } = installRealtimeWindow()
     const threadId = 'goal-auto-retry'
@@ -11143,7 +11148,8 @@ describe('goal automatic retry', () => {
       emit('turn/started', { threadId, turn: { id: turnId, status: 'inProgress' } })
     }
     const fail = (turnId: string, blockedLast = false) => {
-      const error = { message: 'Too many requests', codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 429 } } }
+      const error = { message: 'Too many requests', additionalDetails: 'request id ' + turnId,
+        codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 429 } } }
       const block = () => emit('thread/goal/updated', { threadId, turnId, goal: blocked })
       if (!blockedLast) block()
       emit('thread/status/changed', { threadId, status: { type: 'systemError' } })
@@ -11169,6 +11175,72 @@ describe('goal automatic retry', () => {
     state.stopRealtimeSync()
   })
 
+  it.each(['cancellation', 'exhaustion'])('keeps a retrying Goal active only in the sidebar across thread switches until %s', async outcome => {
+    const { state, threadId, fail, start } = await startNativeGoal()
+    state.insertThreadSummaries([thread(threadId, '/tmp/project'), thread('other', '/tmp/project')])
+    const row = () => state.sidebarGroups.value.flatMap(group => group.threads).find(entry => entry.id === threadId)
+    fail('initial')
+    expect(state.selectedThreadInProgress.value).toBe(false)
+    expect(state.selectedThread.value?.runtimeStatus).toBe('error')
+    expect(row()).toMatchObject({ runtimeStatus: 'working', inProgress: true, unread: false })
+    state.primeSelectedThread('other')
+    await vi.advanceTimersByTimeAsync(750)
+    expect(state.getGoalAutoRetryState(threadId).status).toBe('running')
+    expect(row()?.runtimeStatus).toBe('working')
+    start('second')
+    fail('second')
+    expect(row()).toMatchObject({ runtimeStatus: 'working', unread: false })
+    if (outcome === 'cancellation') state.cancelGoalAutoRetry(threadId)
+    else {
+      await vi.advanceTimersByTimeAsync(1500)
+      start('third')
+      fail('third')
+    }
+    expect(row()).toMatchObject({ runtimeStatus: 'error', inProgress: false })
+    state.stopRealtimeSync()
+  })
+
+  it.each(['declined switch', 'steer', 'queue'] as const)('keeps the native Goal retry limit after %s', async action => {
+    const { state, threadId, fail, start } = await startNativeGoal()
+    fail('initial')
+    await vi.advanceTimersByTimeAsync(750)
+    start('second')
+    if (action === 'declined switch') {
+      state.setSelectedModelId('new-model')
+      gatewayMocks.isStepModelSwitchingEnabled.mockResolvedValueOnce(false)
+      await expect(state.sendMessageToThread(threadId, 'Follow up')).resolves.toBe(false)
+      expect(state.selectedSteerConflict.value?.turnId).toBe('second')
+      state.dismissSteerConflict()
+      expect(gatewayMocks.steerThreadTurn).not.toHaveBeenCalled()
+    } else {
+      await expect(state.sendMessageToThread(threadId, 'Follow up', [], [], [], { mode: action })).resolves.toBe(true)
+    }
+    fail('second')
+    expect(state.getGoalAutoRetryState(threadId)).toMatchObject({ status: 'scheduled', attempt: 2 })
+    await vi.advanceTimersByTimeAsync(1500)
+    start('third')
+    fail('third')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(goalMocks.setThreadGoal).toHaveBeenCalledTimes(3)
+    expect(state.getGoalAutoRetryState(threadId).status).toBe('idle')
+    state.stopRealtimeSync()
+  })
+
+  it('replaces a scheduled Goal retry only when a valid new turn is submitted', async () => {
+    const { state, threadId, emit } = openGoal()
+    await state.sendMessageToThread(threadId, 'Original')
+    emit('turn/completed', { threadId, turn: { id: 'goal-turn-1', status: 'failed', error: { message: 'HTTP 429' } } })
+    await expect(state.sendMessageToThread(threadId, '   ')).resolves.toBe(false)
+    expect(state.getGoalAutoRetryState(threadId).status).toBe('scheduled')
+    gatewayMocks.startThreadTurn.mockResolvedValueOnce('manual')
+    await expect(state.sendMessageToThread(threadId, 'New request')).resolves.toBe(true)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(gatewayMocks.startThreadTurn.mock.calls.map(call => call[1])).toEqual(['Original', 'New request'])
+    expect(gatewayMocks.revertThread).not.toHaveBeenCalled()
+    expect(state.getGoalAutoRetryState(threadId).status).toBe('idle')
+    state.stopRealtimeSync()
+  })
+
   it('rechecks for a final answer received while verifying the blocked goal', async () => {
     const { state, threadId, fail, blocked, emit } = await startNativeGoal()
     let resolve!: (value: typeof blocked) => void
@@ -11182,6 +11254,80 @@ describe('goal automatic retry', () => {
     expect(goalMocks.setThreadGoal).toHaveBeenCalledOnce()
     expect(state.getGoalAutoRetryState(threadId).status).toBe('idle')
     state.stopRealtimeSync()
+  })
+
+  it.each(['cancel', 'exhaust', 'recover'])('projects only the latest native Goal failure after %s', async outcome => {
+    const { state, threadId, start, fail, emit } = await startNativeGoal()
+    const errors = () => state.messages.value.flatMap(row => row.turnError ? [row.turnError] : [])
+    fail('initial')
+    await vi.advanceTimersByTimeAsync(750)
+    start('second')
+    expect(errors()).toEqual([])
+    fail('second')
+    const retry = state.getGoalAutoRetryState(threadId)
+    const diagnostic = (id: string) => 'Too many requests\nHTTP 429\nrequest id ' + id
+    expect(retry.failure?.previousAttempts).toEqual([diagnostic('initial')])
+    expect(retry.failure?.additionalDetails).toBe('request id second')
+    if (outcome === 'cancel') state.cancelGoalAutoRetry(threadId)
+    else {
+      await vi.advanceTimersByTimeAsync(1500)
+      start('third')
+      if (outcome === 'exhaust') fail('third')
+      else emit('turn/completed', { threadId, turn: { id: 'third', status: 'completed' } })
+    }
+    expect(state.getGoalAutoRetryState(threadId).status).toBe('idle')
+    if (outcome === 'recover') expect(errors()).toEqual([])
+    else {
+      const last = outcome === 'cancel' ? 'second' : 'third'
+      expect(errors()).toMatchObject([{ turnId: last }])
+      expect(errors()[0].previousAttempts).toEqual(outcome === 'cancel'
+        ? [diagnostic('initial')] : [diagnostic('initial'), diagnostic('second')])
+      expect(errors()[0].additionalDetails).toBe('request id ' + last)
+    }
+    state.stopRealtimeSync()
+  })
+
+  it('restores only confirmed automatic retry links on reload, without resuming the goal', async () => {
+    const { state, threadId, start, fail } = await startNativeGoal()
+    const tab = new Map<string, string>()
+    vi.stubGlobal('window', { ...window, sessionStorage: {
+      getItem: (key: string) => tab.get(key) ?? null,
+      setItem: (key: string, value: string) => tab.set(key, value),
+      removeItem: (key: string) => tab.delete(key),
+    } })
+    fail('initial')
+    await vi.advanceTimersByTimeAsync(750)
+    start('second')
+    fail('second')
+    await vi.advanceTimersByTimeAsync(1500)
+    start('third')
+    fail('third')
+    state.stopRealtimeSync()
+    expect([...tab.values()].join('')).not.toMatch(/request id|Too many requests|Keep testing/u)
+
+    const turns = ['initial', 'second', 'third', 'unrelated']
+    gatewayMocks.getThreadDetail.mockResolvedValue({ ...idle, runtimeStatus: 'error',
+      turnIndexByTurnId: Object.fromEntries(turns.map((id, index) => [id, index])),
+      messages: turns.map((turnId, turnIndex) => ({ id: 'error:' + turnId, role: 'system', text: '', turnId, turnIndex,
+        messageType: 'turnError', turnError: { turnId, message: 'HTTP 429', additionalDetails: 'saved ' + turnId, willRetry: false } })),
+    })
+    const reload = async () => {
+      const reopened = useDesktopState({ goalAutoRetryEnabled: true, goalAutoRetryMaxAttempts: 2 })
+      reopened.primeSelectedThread(threadId)
+      await reopened.loadMessages(threadId)
+      return reopened
+    }
+    const reopened = await reload()
+    const errors = reopened.messages.value.flatMap(row => row.turnError ? [row.turnError] : [])
+    expect(errors.map(error => error.turnId)).toEqual(['third', 'unrelated'])
+    expect(errors[0].previousAttempts).toEqual(['HTTP 429\nsaved initial', 'HTTP 429\nsaved second'])
+    expect(errors[1].previousAttempts).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(reopened.getGoalAutoRetryState(threadId).status).toBe('idle')
+    expect(goalMocks.setThreadGoal).toHaveBeenCalledTimes(3)
+    expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
+    reopened.stopRealtimeSync({ accountChanged: true })
+    expect((await reload()).messages.value.filter(row => row.turnError)).toHaveLength(4)
   })
 
   it('keeps the next native retry if the failed attempt’s acknowledgement arrives late', async () => {

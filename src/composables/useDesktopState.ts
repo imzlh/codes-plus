@@ -63,6 +63,7 @@ import { lastThreadReply } from '../api/threadPreview'
 import { projectSubagentProgress, subagentRuntimeStatus, subagentTargets, subagentTurnOutcome, type SubagentProgress } from '../components/content/subagentStatus'
 import { appendMcpToolProgress } from './mcpToolProgress'
 import { createNotificationBatch } from './notificationBatch'
+import { createGoalRetryHistory } from './goalRetryHistory'
 import { t } from './useUiLanguage'
 import { readTurnDiffUpdate, toTurnDiffMessage, type TurnDiffUpdate } from './turnDiff'
 import { findFinalAnswerIndex, findWorkedAnswerIndex, isFinalAnswer, normalizeCommandActions, publicReasoningSummary, transcriptItemKey } from '../utils/turnActivity'
@@ -2069,6 +2070,7 @@ export function useDesktopState(options: {
   const goalContinuationResumeInFlight = new Set<string>()
   const goalResumeByThreadId = new Map<string, Promise<void>>()
   const goalAutoRetryByThreadId = shallowReactive(new Map<string, GoalAutoRetryState>())
+  const goalRetryHistory = createGoalRetryHistory()
   // A native Goal is eligible only after this tab explicitly activated it or
   // submitted its first Goal turn. Receiving an active Goal over SSE alone is
   // not ownership and must never start work in the background.
@@ -2130,6 +2132,7 @@ export function useDesktopState(options: {
     failure: UiTurnError
     retryAtMs: number
     accepted: boolean
+    awaitingNativeTurn?: boolean
     retries: number
     epoch: number
     timer: ReturnType<typeof setTimeout> | null
@@ -2343,6 +2346,19 @@ export function useDesktopState(options: {
   const unconfirmedImages = new Map<string, { turnId: string; ids: Set<string> }>()
 
 
+  // Backoff and a pending native wake-up are work in the sidebar, but do
+  // not give the composer a running turn to steer or interrupt.
+  const sidebarGroups = computed<UiProjectGroup[]>(() => {
+    if (!goalAutoRetryByThreadId.size) return projectGroups.value
+    return projectGroups.value.map(group => {
+      if (!group.threads.some(thread => goalAutoRetryByThreadId.has(thread.id))) return group
+      return { ...group, threads: group.threads.map(thread => {
+        const retry = goalAutoRetryByThreadId.get(thread.id)
+        if (!retry || retry.cancelAfterStart || thread.pendingRequestState || isThreadRunning(thread.runtimeStatus)) return thread
+        return { ...thread, runtimeStatus: 'working' as const, inProgress: true, systemError: undefined, unread: false }
+      }) }
+    })
+  })
   const allThreads = computed(() => flattenThreads(projectGroups.value))
   const selectedThread = computed(() =>
     allThreads.value.find((thread) => thread.id === selectedThreadId.value) ?? null,
@@ -2716,7 +2732,7 @@ export function useDesktopState(options: {
     const liveMessages = liveMessagesForThread(threadId)
     const combined = mergeLiveMessagesIntoTranscript(
       threadId,
-      persisted,
+      goalRetryHistory.messages(threadId, persisted, turnIndexByTurnIdByThreadId.value[threadId]),
       optimisticUser.filter((message) => !message.clientId),
       liveMessages,
     )
@@ -3281,6 +3297,7 @@ export function useDesktopState(options: {
           cancelGoalAutoRetry(threadId)
           return
         }
+        state.awaitingNativeTurn = true
         const resumed = await setThreadGoal(threadId, { status: 'active' }, 'automatic')
         // SSE can already have started, even failed, the next attempt. Its
         // timer belongs to that turn and must survive an earlier RPC receipt.
@@ -4746,6 +4763,7 @@ export function useDesktopState(options: {
     for (const threadId of ids) {
       cancelGoalAutoRetry(threadId)
       localGoalRuns.delete(threadId)
+      goalRetryHistory.forget(threadId)
       // Invalidate a read that may finish after archive/delete.
       bumpThreadGoalRevision(threadId)
       rememberLocalGoal(threadId, null)
@@ -7012,6 +7030,7 @@ export function useDesktopState(options: {
       const turnId = readString(asRecord(notification.params)?.turnId)
       if (!turnId || compactions.value[lifecycleThreadId]?.turnId === turnId) delete compactions.value[lifecycleThreadId]
       if (notification.method === 'thread/reverted') {
+        goalRetryHistory.forget(lifecycleThreadId)
         setManualStop(lifecycleThreadId)
         setThreadTokenUsage(lifecycleThreadId, null)
         pendingThreadReplacementRefresh.add(lifecycleThreadId)
@@ -7281,6 +7300,10 @@ export function useDesktopState(options: {
           // Another actor started a new turn while this attempt was waiting.
           cancelGoalAutoRetry(startedTurn.threadId)
         } else {
+          if (goalRetry.awaitingNativeTurn && !startedTurn.turnId.endsWith(':unknown')) {
+            goalRetry.awaitingNativeTurn = false
+            goalRetryHistory.record(startedTurn.threadId, goalRetry.failedTurnId, startedTurn.turnId)
+          }
           goalRetry.accepted = true
           settleGoalAutoRetryStart(startedTurn.threadId, goalRetry.requestId, true)
         }
@@ -9574,7 +9597,6 @@ export function useDesktopState(options: {
     if (options.useCurrentTurnSettings && (selectedSteerConflict.value?.threadId !== targetThreadId
       || selectedSteerConflict.value.queueId !== undefined || options.mode === 'queue'
       || pendingServerRequestsByThreadId.value[targetThreadId]?.length)) return false
-    cancelGoalAutoRetry(targetThreadId)
     const imageFiles = options.imageFiles?.length
       ? options.imageFiles.map(({ index, fileId }) => ({ index, fileId })).sort((a, b) => a.index - b.index)
       : undefined
@@ -9639,6 +9661,9 @@ export function useDesktopState(options: {
       }
     }
 
+    // A steer or queue addition leaves the current Goal attempt in charge
+    // of its retry count. Only a new turn supersedes a scheduled retry.
+    cancelGoalAutoRetry(targetThreadId)
     return submitTurn(targetThreadId, nextText, imageUrls, skills, fileAttachments, runConfig, false, imageFiles)
   }
 
@@ -10050,6 +10075,7 @@ export function useDesktopState(options: {
     const indices = turnIndexByTurnIdByThreadId.value[threadId] ?? {}
     const cut = indices[turnId] ?? messages.find((message) => message.turnId === turnId)?.turnIndex
     const prefix = historyBeforeTurn(messages, turnId)
+    if (cut !== undefined) goalRetryHistory.retainBefore(threadId, turnId, indices)
     setPersistedMessagesForThread(threadId, prefix)
     if (cut !== undefined) {
       replaceTurnIndexLookupForThread(threadId, Object.fromEntries(Object.entries(indices).filter(([, index]) => index < cut)))
@@ -10544,7 +10570,7 @@ export function useDesktopState(options: {
     goalResumeByThreadId.clear()
   }
 
-  function stopRealtimeSync(): void {
+  function stopRealtimeSync(options: { accountChanged?: boolean } = {}): void {
     realtimeBatch.discard()
     if (stopNotificationStream) {
       stopNotificationStream()
@@ -10552,6 +10578,7 @@ export function useDesktopState(options: {
     }
 
     clearBridgeRuntimeState({ clearQueuedMessages: true })
+    if (options.accountChanged) goalRetryHistory.clear()
     hasMoreOlderMessagesByThreadId.value = {}
     persistedMessagesByThreadId.value = {}
     turnIndexByTurnIdByThreadId.value = {}
@@ -10675,12 +10702,14 @@ export function useDesktopState(options: {
       failedTurnId: state.failedTurnId,
       pending: !state.accepted && !state.cancelAfterStart,
       retryAtMs: state.timer === null ? null : state.retryAtMs,
-      failure: state.failure,
+      failure: goalRetryHistory.failure(threadId.trim(), persistedMessagesByThreadId.value[threadId.trim()] ?? [],
+        turnIndexByTurnIdByThreadId.value[threadId.trim()], state),
     }
   }
 
   return {
     projectGroups,
+    sidebarGroups,
     configuredProjectRoots,
     projectRootRealPaths,
     loadWorkspaceRootOptionsState,

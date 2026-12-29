@@ -289,6 +289,7 @@ const zhCN: Record<string, string> = {
   'Reconnecting': '正在重新连接',
   'Server is busy, reconnecting': '服务器繁忙，正在重新连接',
   'Server is busy. Please try again.': '服务器繁忙，请重试。',
+  'Too many requests. Try again later.': '请求过于频繁，请稍后重试。',
   'This model isn’t available': '此模型不可用',
   'Choose another model': '选择其他模型',
   'Error details': '错误详情',
