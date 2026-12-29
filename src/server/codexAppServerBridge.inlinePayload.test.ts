@@ -507,14 +507,15 @@ describe('thread session skill recovery', () => {
 })
 
 describe('backend queue scheduling', () => {
-  it('reschedules a pending drain when a run-now request needs an earlier drain', async () => {
+  it('reschedules a pending drain when a run-now request needs an earlier drain', async ({ onTestFinished }) => {
     vi.useFakeTimers()
+    // Startup recovery reads the user's saved queues and schedules unrelated drains.
+    vi.spyOn(BackendQueueProcessor.prototype, 'scheduleAllQueuedThreads').mockResolvedValue(undefined)
     const processor = new BackendQueueProcessor({
       onNotification: () => () => undefined,
     } as never)
-    const processThreadQueue = vi
-      .spyOn(processor as unknown as { processThreadQueue: (threadId: string) => Promise<void> }, 'processThreadQueue')
-      .mockResolvedValue(undefined)
+    onTestFinished(() => processor.dispose())
+    const processThreadQueue = vi.spyOn(processor, 'processThreadQueue').mockResolvedValue(undefined)
 
     processor.scheduleThreadQueueDrain('thread-1', 5000)
     processor.scheduleThreadQueueDrain('thread-1', 0)
@@ -525,7 +526,5 @@ describe('backend queue scheduling', () => {
 
     await vi.advanceTimersByTimeAsync(5000)
     expect(processThreadQueue).toHaveBeenCalledTimes(1)
-
-    processor.dispose()
   })
 })
