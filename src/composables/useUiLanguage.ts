@@ -120,7 +120,7 @@ const zhCN: Record<string, string> = {
   'Select all': '全选',
   'Goal': '目标',
   'Goal auto retry': '目标自动重试',
-  'Only for Goal requests submitted in the conversation. Retry temporary send or turn errors before a final answer. Resume a native Goal manually if Codex marks it blocked.': '仅对在对话中提交的目标请求生效。正式答复前遇到发送或回合可恢复错误时自动重试。Codex 将原生目标标记为阻塞时，需手动恢复。',
+  'Retry goal requests that hit temporary errors before a final answer. Only goals started or resumed in this tab can continue automatically if blocked.': '正式答复前遇到临时错误时重试目标请求。目标受阻后，只有在此标签页启动或恢复的目标才能自动继续。',
   'Maximum retry attempts': '最大重试次数',
   'Retries are counted per Goal request. The first attempt does not count. Choose 0 to turn off retries.': '每次目标请求单独计数，首次尝试不计入。选 0 关闭自动重试。',
   '0 (off)': '0 次（关闭）',

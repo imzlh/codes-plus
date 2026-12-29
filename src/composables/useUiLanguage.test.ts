@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { setUiLanguage, t } from './useUiLanguage'
 
-const goalRetryHelp = 'Only for Goal requests submitted in the conversation. Retry temporary send or turn errors before a final answer. Resume a native Goal manually if Codex marks it blocked.'
+const goalRetryHelp = 'Retry goal requests that hit temporary errors before a final answer. Only goals started or resumed in this tab can continue automatically if blocked.'
 const goalRetryLimit = 'Retries are counted per Goal request. The first attempt does not count. Choose 0 to turn off retries.'
 const sidebarResizeHelp = 'Use arrow keys to resize the sidebar. Home and End set the limits; Enter resets the width.'
 
@@ -14,7 +14,7 @@ describe('Goal auto retry settings copy', () => {
 
     setUiLanguage('zh-CN')
     expect(t(goalRetryHelp)).toContain('正式答复前')
-    expect(t(goalRetryHelp)).toContain('需手动恢复')
+    expect(t(goalRetryHelp)).toContain('此标签页启动或恢复')
     expect(t(goalRetryLimit)).toContain('首次尝试不计入')
     expect(t('0 (off)')).toBe('0 次（关闭）')
     expect(t('1 retry')).toBe('1 次')

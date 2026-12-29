@@ -3156,7 +3156,7 @@ export function useDesktopState(options: {
       || (pending.awaitingReceipt && activeTurnIdByThreadId.value[threadId] === turnId))
     if (goal?.status === 'blocked' && turnId && previous?.status === 'active'
       && sameGoal(previous, { ...goal, status: 'active' }) && localGoalStatus(previous) !== 'stopped'
-      && (threadGoalMutationRevisionById.has(threadId) || pending?.goalRun === true || sameGoal(run?.goal, previous))) {
+      && (threadGoalMutationRevisionById.has(threadId) || (matchingRequest && pending.goalRun) || sameGoal(run?.goal, previous))) {
       localGoalRuns.set(threadId, { goal, blockedTurnId: turnId })
       return
     }
@@ -3183,7 +3183,15 @@ export function useDesktopState(options: {
     if (current?.cancelAfterStart || (goal && localGoalStatus(goal) === 'stopped')) return false
     const config = readGoalAutoRetryConfig()
     const retries = current?.retries ?? 0
-    if (turnId && current?.failedTurnId === turnId && !startFailure) return true
+    if (turnId && current?.failedTurnId === turnId && !startFailure) {
+      // The first /goal turn can fail before its blocked update arrives. Keep
+      // the existing delay and attempt, but let Codex resume it without revert.
+      if (native && current.pending && current.timer !== null) {
+        current.pending = undefined
+        current.goal = goal
+      }
+      return true
+    }
     if (!config.enabled || !failure || !isGoalAutoRetryableError(failure) || !canRetryGoal(threadId, turnId)
       || retries >= config.maxAttempts) {
       if (!turnId && current && failure) failGoalAutoRetryStart(threadId, current.requestId, new Error(failure.message))
@@ -3236,13 +3244,15 @@ export function useDesktopState(options: {
 
   async function runGoalAutoRetry(threadId: string, state: GoalAutoRetryState): Promise<void> {
     if (goalAutoRetryByThreadId.get(threadId) !== state) return
-    const config = readGoalAutoRetryConfig()
     const goal = threadGoalById.value[threadId]
     const ownsRetry = () => goalAutoRetryByThreadId.get(threadId) === state && runtimeStateEpoch === state.epoch
       && (pendingTurnRequestByThreadId.value[threadId]?.requestId ?? state.requestId) === state.requestId
-    if (!config.enabled || state.retries > config.maxAttempts || !canRetryGoal(threadId, state.failedTurnId)
-      || (goal ? !sameGoal(goal, state.goal) : !state.pending?.goalRun)
-      || (goal && localGoalStatus(goal) === 'stopped') || !ownsRetry() || activeTurnIdByThreadId.value[threadId]) {
+    const canStart = () => {
+      const config = readGoalAutoRetryConfig()
+      return config.enabled && state.retries <= config.maxAttempts && canRetryGoal(threadId, state.failedTurnId)
+        && !activeTurnIdByThreadId.value[threadId] && (!goal || localGoalStatus(goal) !== 'stopped')
+    }
+    if (!ownsRetry() || !canStart() || (goal ? !sameGoal(goal, state.goal) : !state.pending?.goalRun)) {
       cancelGoalAutoRetry(threadId)
       return
     }
@@ -3253,15 +3263,18 @@ export function useDesktopState(options: {
       }
       try {
         const latest = await getThreadGoal(threadId)
-        if (!ownsRetry() || !latest || !sameGoal(latest, goal)
+        if (!ownsRetry()) return
+        if (!canStart() || !sameGoal(latest, goal)
           || !sameGoal(threadGoalById.value[threadId], goal)
-          || localGoalRuns.get(threadId)?.blockedTurnId !== state.failedTurnId
-          || activeTurnIdByThreadId.value[threadId]) {
+          || localGoalRuns.get(threadId)?.blockedTurnId !== state.failedTurnId) {
           cancelGoalAutoRetry(threadId)
           return
         }
         const resumed = await setThreadGoal(threadId, { status: 'active' }, 'automatic')
-        if (!ownsRetry() || !sameGoal(resumed, { ...goal, status: 'active' })) {
+        // SSE can already have started, even failed, the next attempt. Its
+        // timer belongs to that turn and must survive an earlier RPC receipt.
+        if (!ownsRetry()) return
+        if (!sameGoal(resumed, { ...goal, status: 'active' })) {
           cancelGoalAutoRetry(threadId)
           return
         }
@@ -3271,10 +3284,13 @@ export function useDesktopState(options: {
         rememberLocalGoal(threadId, resumed)
         return
       } catch (cause) {
-        if (ownsRetry()) {
-          cancelGoalAutoRetry(threadId)
-          handleTurnStartFailure(threadId, cause, 'error')
-        }
+        if (!ownsRetry() || state.accepted) return
+        const failure = startFailureForGoalAutoRetry(cause)
+        if (failure && canStart() && sameGoal(threadGoalById.value[threadId], goal)
+          && localGoalRuns.get(threadId)?.blockedTurnId === state.failedTurnId
+          && scheduleGoalAutoRetry(threadId, state.failedTurnId, failure, true)) return
+        cancelGoalAutoRetry(threadId)
+        handleTurnStartFailure(threadId, cause, 'error')
         return
       }
     }
@@ -6830,12 +6846,20 @@ export function useDesktopState(options: {
 
     const goalNotification = parseThreadGoalNotification(notification)
     if (goalNotification) {
+      const { threadId, turnId, goal } = goalNotification
+      if (goal?.status === 'blocked' && turnId && isSupersededOutcome(threadId, turnId)) return
       observeGoalRun(goalNotification.threadId, goalNotification.goal, goalNotification.turnId)
       if (goalNotification.goal?.status !== 'active') rememberLocalGoal(goalNotification.threadId, null)
       if (!goalNotification.goal) setThreadGoalBinding(goalNotification.threadId, null)
       bumpThreadGoalRevision(goalNotification.threadId)
       threadGoalReadPromiseById.delete(goalNotification.threadId)
       threadGoalById.value = { ...threadGoalById.value, [goalNotification.threadId]: goalNotification.goal }
+      // The terminal error and blocked status travel independently. Match the
+      // same locally owned turn even when its terminal events arrived first.
+      if (goal?.status === 'blocked' && turnId && localGoalRuns.get(threadId)?.blockedTurnId === turnId) {
+        const terminal = turnErrorByThreadId.value[threadId]
+        if (terminal?.turnId === turnId && !terminal.transient) scheduleGoalAutoRetry(threadId, turnId, terminal)
+      }
       if (goalNotification.goal) {
         const binding = threadGoalBindings.value[goalNotification.threadId]
         if (binding && binding.objective === goalNotification.goal.objective

@@ -259,11 +259,13 @@
 ### 步骤
 
 1. 打开侧栏 Settings，检查分组导航、搜索及返回应用。在 General 中切换应用语言、选择启动界面，在 Appearance 中更改主题，在 Personalization 中更改发送方式。
-2. 在常规 → 目标确认“目标自动重试”默认关闭、次数选择器置灰。启用后默认 3 次，可选 0–10 次；改为 1 或 10，关闭再开启应保留次数；选 0 后开关关闭，再开启恢复 3 次。确认说明写明首次尝试不计入，且只对 AI 正式回复前的对话 Goal 请求可恢复发送/回合错误生效；Codex 标记原生 Goal 为 blocked 时不自动唤醒。刷新或切换同一浏览器的标签页后确认设置一致，桌面端仍显示居中的浮窗。
-3. 对已有活动 Goal 的显式消息和新会话首条 `/goal` 模拟 `turn/start` 429/503 或网络启动失败，验证相同原始消息重试且不重复；连续失败只消耗设定次数，成功回执后清空未改动草稿，耗尽或取消时原草稿仍在。提供 `Retry-After: 2` 与未来 HTTP-date，确认均不会提前重试；出现非空 `final_answer` 后不得再重试。另模拟 Codex 发出 `thread/goal/updated: blocked → error → turn/completed`，确认不发送 `origin: automatic`、不调用 `thread/revert`、不重启轮次，并保留手动恢复入口。普通会话、权限拒绝、参数错误、writer lock 和预算耗尽都不应触发自动重试。
-4. 在 Apps and Telegram 和 MCP 中刷新列表，在 General 中读取权限，在 Configuration 中读取和保存 Web search 模式。
-5. 在项目或线程菜单打开 Automations。
-6. 在移动视口重复设置、Apps 和 MCP 操作。
+2. 在「常规 → 目标」确认「目标自动重试」默认关闭、次数选择器置灰。启用后默认 3 次，可选 0–10 次；改为 1 或 10，关闭再开启应保留次数；选 0 后开关关闭，再开启恢复 3 次。确认说明写明首次尝试不计入、仅在正式答复前重试临时错误，以及自动恢复受阻目标的范围。刷新或切换同一浏览器的标签页后确认设置一致，桌面端仍显示居中的浮窗。
+3. 对已有活动 Goal 的显式消息和新会话首条 `/goal` 模拟 `turn/start` 429/503 或网络启动失败，验证相同原始消息重试且不重复；连续失败只消耗设定次数，成功回执后清空未改动草稿，耗尽或取消时原草稿仍在。提供 `Retry-After: 2` 与未来 HTTP-date，确认均不会提前重试。
+4. 在本页启动或恢复目标，模拟同一回合的 `thread/goal/updated: blocked → error (429) → turn/completed`，再将阻塞通知改到最后送达。两种顺序均应在等待后复核目标，仅调用一次 `thread/goal/set`（`origin: 'automatic'`、`status: 'active'`），不调用 `thread/revert` 或补发 `turn/start`。延迟恢复回执，期间让下一轮再次失败，旧回执不应取消已安排的下一次重试。
+5. 仅打开其他标签页或 TUI 启动的目标，模拟同样的阻塞，确认本页不自动恢复且保留手动恢复入口。另在等待重试或复核目标时送达非空 `final_answer`，确认不会重试。普通对话、手动停止、权限拒绝、参数错误、写锁冲突、预算或账户额度耗尽均不触发重试。
+6. 在 Apps and Telegram 和 MCP 中刷新列表，在 General 中读取权限，在 Configuration 中读取和保存 Web search 模式。
+7. 在项目或线程菜单打开 Automations。
+8. 在移动视口重复设置、Apps 和 MCP 操作。
 
 ### 期望
 

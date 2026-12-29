@@ -10917,7 +10917,112 @@ describe('goal automatic retry', () => {
     return { state, emit, threadId, goal }
   }
 
-  it('does not locally restart a Goal after Codex marks its native turn blocked', async () => {
+  async function startNativeGoal(home = false) {
+    const { emit } = installRealtimeWindow()
+    const threadId = 'native-goal-retry'
+    const goal = goalSnapshot(threadId, 'Keep testing')
+    const blocked = { ...goal, status: 'blocked' as const }
+    const state = useDesktopState({ goalAutoRetryEnabled: true, goalAutoRetryMaxAttempts: 2 })
+    state.primeSelectedThread(threadId)
+    state.startRealtimeSync()
+    goalMocks.getThreadGoal.mockReset().mockResolvedValueOnce(null).mockResolvedValue(blocked)
+    goalMocks.setThreadGoal.mockReset().mockResolvedValue(goal)
+    if (home) {
+      setupRefreshMocks([])
+      gatewayMocks.startThread.mockResolvedValueOnce({ threadId, model: 'gpt-5.4' })
+      gatewayMocks.startThreadTurn.mockReset().mockResolvedValueOnce('initial')
+      await state.sendMessageToNewThread(goal.objective, '/tmp/project', [], [], [], { goalObjective: goal.objective })
+    } else {
+      gatewayMocks.listLoadedThreads.mockResolvedValueOnce([threadId])
+      await state.submitGoalCommand(threadId, goal.objective, { expected: null, appendTranscriptItem: true })
+    }
+    const start = (turnId: string) => {
+      emit('thread/goal/updated', { threadId, turnId: null, goal })
+      emit('turn/started', { threadId, turn: { id: turnId, status: 'inProgress' } })
+    }
+    const fail = (turnId: string, blockedLast = false) => {
+      const error = { message: 'Too many requests', codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 429 } } }
+      const block = () => emit('thread/goal/updated', { threadId, turnId, goal: blocked })
+      if (!blockedLast) block()
+      emit('thread/status/changed', { threadId, status: { type: 'systemError' } })
+      emit('error', { threadId, turnId, willRetry: false, error })
+      emit('turn/completed', { threadId, turn: { id: turnId, status: 'failed', error } })
+      if (blockedLast) block()
+    }
+    start('initial')
+    return { state, threadId, goal, blocked, start, fail, emit }
+  }
+
+  it.each([false, true])('resumes a local native Goal once even if blocked arrives last (home: %s)', async home => {
+    const { state, threadId, fail, emit, blocked } = await startNativeGoal(home)
+    fail('initial', true)
+    emit('thread/goal/updated', { threadId, turnId: 'initial', goal: blocked })
+    await vi.advanceTimersByTimeAsync(749)
+    expect(goalMocks.setThreadGoal).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(goalMocks.setThreadGoal).toHaveBeenCalledTimes(2)
+    expect(goalMocks.setThreadGoal).toHaveBeenLastCalledWith(threadId, { status: 'active' }, 'automatic')
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(home ? 1 : 0)
+    expect(gatewayMocks.revertThread).not.toHaveBeenCalled()
+    state.stopRealtimeSync()
+  })
+
+  it('rechecks for a final answer received while verifying the blocked goal', async () => {
+    const { state, threadId, fail, blocked, emit } = await startNativeGoal()
+    let resolve!: (value: typeof blocked) => void
+    goalMocks.getThreadGoal.mockReturnValueOnce(new Promise(done => { resolve = done }))
+    fail('initial')
+    await vi.advanceTimersByTimeAsync(750)
+    expect(state.getGoalAutoRetryState(threadId).status).toBe('running')
+    emit('item/completed', { threadId, turnId: 'initial', item: { id: 'late', type: 'agentMessage', phase: 'final_answer', text: 'Done' } })
+    resolve(blocked)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(goalMocks.setThreadGoal).toHaveBeenCalledOnce()
+    expect(state.getGoalAutoRetryState(threadId).status).toBe('idle')
+    state.stopRealtimeSync()
+  })
+
+  it('keeps the next native retry if the failed attempt’s acknowledgement arrives late', async () => {
+    const { state, threadId, fail, goal, start } = await startNativeGoal()
+    let resolve!: (value: typeof goal) => void
+    goalMocks.setThreadGoal.mockReturnValueOnce(new Promise(done => { resolve = done }))
+    fail('initial')
+    await vi.advanceTimersByTimeAsync(750)
+    start('second')
+    fail('second')
+    resolve(goal)
+    await vi.advanceTimersByTimeAsync(1499)
+    expect(state.getGoalAutoRetryState(threadId)).toMatchObject({ status: 'scheduled', attempt: 2 })
+    await vi.advanceTimersByTimeAsync(1)
+    expect(goalMocks.setThreadGoal).toHaveBeenCalledTimes(3)
+    start('third')
+    fail('third')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(goalMocks.setThreadGoal).toHaveBeenCalledTimes(3)
+    expect(state.getGoalAutoRetryState(threadId).status).toBe('idle')
+    state.stopRealtimeSync()
+  })
+
+  it.each([false, true])('counts a 503 on native resume without duplicating an accepted turn (accepted: %s)', async accepted => {
+    const { state, threadId, start, fail } = await startNativeGoal()
+    goalMocks.setThreadGoal.mockImplementationOnce(async () => {
+      if (accepted) start('second')
+      throw new Error('HTTP 503')
+    })
+    fail('initial')
+    await vi.advanceTimersByTimeAsync(2250)
+    expect(goalMocks.setThreadGoal).toHaveBeenCalledTimes(accepted ? 2 : 3)
+    if (!accepted) start('second')
+    fail('second')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(goalMocks.setThreadGoal).toHaveBeenCalledTimes(3)
+    expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
+    expect(gatewayMocks.revertThread).not.toHaveBeenCalled()
+    expect(state.getGoalAutoRetryState(threadId).attempt).toBe(accepted ? 2 : 0)
+    state.stopRealtimeSync()
+  })
+
+  it('does not locally restart a native Goal activated only by another client', async () => {
     const { state, emit, threadId, goal } = openGoal()
     await state.sendMessageToThread(threadId, 'Continue')
     const blocked = { ...goal, status: 'blocked' as const }

@@ -690,7 +690,7 @@ const isModelCatalogOpen = ref(false)
 const activeSettingsSection = ref('settings-general-section')
 
 const settingsQuery = ref('')
-const goalRetryHelp = 'Only for Goal requests submitted in the conversation. Retry temporary send or turn errors before a final answer. Resume a native Goal manually if Codex marks it blocked.'
+const goalRetryHelp = 'Retry goal requests that hit temporary errors before a final answer. Only goals started or resumed in this tab can continue automatically if blocked.'
 const goalRetryKeywords = ['Goal auto retry', 'Maximum retry attempts', 'recoverable error', goalRetryHelp]
 const settingsSections = [
   { id: 'settings-general-section', group: 'Application', label: 'General', icon: IconCodexSettingsCog, keywords: ['UI language', 'App language', 'Startup screen', 'Last opened chat', 'Show context usage', 'Keep screen awake while running', 'Permissions', 'Approval policy', 'Sandbox mode', ...goalRetryKeywords] },
