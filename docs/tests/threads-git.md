@@ -163,9 +163,12 @@
 2. 默认对 A/B 各预热 30 秒、测量 60 秒，按 ABBA 顺序重复三组（每种条件 6 次）；固定视口 1440×980，浏览器网络模拟为 40 ms 延迟、上下行各 1 Mbps。默认读取 `dist/`；设置 `CODES_SSE_LONG_HISTORY_DIST=/tmp/your-clean-build` 可指定独立、测试期间不变的构建，避免与静态发布混用。报告在每轮前后及最终核对构建目录、HTML 和入口资源 SHA-256，记录 Chromium 版本，写入 `output/playwright/sse-long-history-*.json`。
 3. 两边每秒尝试用 `composer.fill()` 替换整份草稿，使其多一个字符，再等待两帧。`wholeFieldFillAndTwoFramesMs` 是这段端到端操作的 p50/p95，包含 Playwright 调度、元素等待和整字段替换；它不是单键延迟或 INP。`inputLatencyMs` 仅保留为同一指标的旧字段别名。报告同时列出已完成、成功、计划、遗漏探针数，逐项记录起止时间和是否越过测量截止点；少量探针不能代表稳定分布，零个成功探针会使输入性能基线无效；缺失的百分位保留为 null。公开 DOM 场景检查及 Playwright 通信也发生在固定推送期间，会引入观察开销。B 的事件数固定，输入阻塞不会延长既定事件总数；另行记录源定时器迟到、SSE 实际写出和 CDP 接收间隔，避免把集中追赶的事件数误当成实际 10 Hz 节奏。源／发送时间以模拟推送开始为原点，CDP 接收时间以首个助手 delta 为原点，不能相减当成跨进程延迟。
 4. 对照长任务与测量窗口的重叠耗时、50/100 ms 以上 rAF 调度间隔、整字段探针和 SSE 应用字节。窗口重叠可小于 50 ms，rAF 间隔不是已确认的丢帧数。冷加载使用未压缩的临时静态服务，与生产 Brotli/gzip 不同；Network SSE 字节不包含 HTTP/TLS/TCP 开销。浏览器限速不能证明主机链路整形、服务器背压能力或多客户端容量。
-5. 测量期间不要并发构建或测试。报告记录每轮前后的主机负载和 CPU 数量；负载高于 CPU 数量时，或使用短时配置、完整性未通过时，`performanceBaselineValid` 为 false。等待主机空闲后再作正式对比；对比只适用于报告中的浏览器、场景、构建和限速参数。fixture 不连接真实 Codex，不包含模型耗时，也不单独证明产品在 1 Mbps 下已全面流畅。
+5. 测量期间不要并发构建或测试。最终报告的 `correctnessPassed` 要求完整的 ABBA 轮次序列、全部轮次通过、构建身份不变且执行和清理无错误。正式基线还要求每轮至少有一个成功输入探针、不少于默认的预热／测量时长及至少三组 ABBA；每轮前后的主机一分钟负载也不能高于逻辑 CPU 数量。不满足时，`performanceBaselineValid` 为 false；退出码为 0 本身不代表基线有效。等待主机空闲后再作正式对比；对比只适用于报告中的浏览器、场景、构建和限速参数。fixture 不连接真实 Codex，不包含模型耗时，也不单独证明产品在 1 Mbps 下已全面流畅。
+6. 脚本在启动、每轮前后及清理后原子更新同目录的 `sse-long-history-*.checkpoint.json`，保留已完成轮次、当前轮次标识和失败记录。测量期间意外断流、重连或异步写入失败会保留首个原因、停止推送，使该轮失败；清理并等待该轮工作结束后，不再继续后续 ABBA。检查点中的 `correctnessPassed` 和 `performanceBaselineValid` 始终为 false，`finished: true` 也不表示验收通过。请查看最终不带 `.checkpoint` 的 JSON 报告；若进程未能写出最终报告，检查点只用于排错，不能替代完整结果。
 
 短时检查可以设置 `CODES_SSE_LONG_HISTORY_BLOCKS=1 CODES_SSE_LONG_HISTORY_WARMUP_MS=1000 CODES_SSE_LONG_HISTORY_DURATION_MS=5000`。正式对比保留默认参数；单独记录 trace 时另跑，不要把 trace 数据混入这份 A/B。
+
+验证脚本自身的生命周期回归可单独运行 `bun test scripts/profile-sse-long-history.lifecycle.test.cjs`，该文件不在 `test:unit` 的 Vitest 范围内。测试使用合成页面和真实回环 RPC／SSE，检查清理前迟到的异常仍使该轮失败。主动清理的控制台错误仅排除完整文本为 `Failed to load resource: net::ERR_INCOMPLETE_CHUNKED_ENCODING` 的提示；无关控制台错误、页面异常和清理失败仍保留，返回结果不再被迟到回调修改。另以新进程核对默认 900 ticks、30 秒预热、60 秒测量和三组 ABBA。这里的短时合成测试不启动浏览器，不替代正式性能验收。
 
 ### 消息渲染与交互回归
 

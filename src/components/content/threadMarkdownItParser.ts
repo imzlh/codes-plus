@@ -24,6 +24,14 @@ const markdownIt = new MarkdownIt({
   .use(taskLists, { enabled: true })
   .use(markdownMathPlugin)
 
+// Block extraction keeps raw inline content; task lists need the complete parser.
+const blockMarkdownIt = new MarkdownIt({
+  html: false,
+  linkify: true,
+  typographer: false,
+}).use(markdownMathPlugin)
+blockMarkdownIt.core.ruler.enableOnly(['normalize', 'block'])
+
 function findClosingToken(tokens: MarkdownToken[], start: number, openType: string, closeType: string): number {
   let depth = 0
   for (let index = start; index < tokens.length; index += 1) {
@@ -286,7 +294,8 @@ function parseTokens(tokens: MarkdownToken[], start = 0, end = tokens.length): {
 }
 
 export function parseMessageBlocksWithMarkdownIt(text: string): MessageBlock[] {
-  const tokens = markdownIt.parse(text.replace(/\r\n/gu, '\n'), {}) as unknown as MarkdownToken[]
+  const parser = /\[[ xX]\]/u.test(text) ? markdownIt : blockMarkdownIt
+  const tokens = parser.parse(text.replace(/\r\n/gu, '\n'), {}) as unknown as MarkdownToken[]
   const blocks = parseTokens(tokens).blocks
   return blocks.length > 0 ? blocks : [{ kind: 'paragraph', value: text }]
 }

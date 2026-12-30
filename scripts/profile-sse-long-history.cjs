@@ -3,7 +3,7 @@
 // credentials, model calls, saved conversations, or production service is used.
 const { chromium } = require('playwright')
 const { createHash } = require('node:crypto')
-const { existsSync, mkdirSync, readdirSync, readFileSync } = require('node:fs')
+const { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } = require('node:fs')
 const { cpus, loadavg } = require('node:os')
 const { join, relative, resolve } = require('node:path')
 const { createSseNotificationBatch } = require('../src/server/sseNotificationBatch.ts')
@@ -140,6 +140,7 @@ function fixture(condition) {
     workload: { assistantDeltas: 0, toolOutputDeltas: 0, suppressedToolOutputDeltas: 0, deferredToolOutputDeltas: 0, deferredToolCompletions: 0, toolsStarted: 0, toolsCompleted: 0, byPhase: {} },
     rpc: {},
     errors: [],
+    streamLifecycle: [],
   }
   let stream
   let phase = 'setup'
@@ -150,6 +151,10 @@ function fixture(condition) {
   let assistantBody = ''
   let toolBody = ''
   let closed = false
+  let cleanupStarted = false
+  let failure
+  let resolveFailure
+  const failed = new Promise(resolve => { resolveFailure = resolve })
   let workloadBegan = false
   const completedTools = []
   const makeTool = index => ({ id: `live-tool-${index}`, type: 'commandExecution', command: 'bun run test:unit', cwd: '/fixture', status: 'inProgress' })
@@ -162,9 +167,39 @@ function fixture(condition) {
   const measuredTicks = Math.ceil(durationMs / 100)
   const totalTicks = warmupTicks + measuredTicks
 
+  function recordLifecycle(event, reason) {
+    counters.streamLifecycle.push({ event, atIso: new Date().toISOString(), phase, workTick,
+      ...(reason === undefined ? {} : { reason: String(reason) }) })
+  }
+
+  function stopTimers() {
+    endWorkload()
+    if (heartbeatTimer) clearInterval(heartbeatTimer)
+    heartbeatTimer = undefined
+    batch.close()
+  }
+
+  function fail(error, stage) {
+    if (cleanupStarted || failure) return
+    const cause = error instanceof Error ? error : new Error(String(error))
+    failure = { stage, message: cause.message, stack: cause.stack ?? null, phase, workTick, atIso: new Date().toISOString() }
+    counters.errors.push('Fixture ' + stage + ' failed: ' + String(cause))
+    recordLifecycle('failure:' + stage, cause)
+    closed = true
+    stopTimers()
+    resolveFailure(cause)
+  }
+
   function noteFrame(frame, method) {
+    if (closed) return
     const bytes = Buffer.from(frame)
-    if (stream && !closed) stream.enqueue(bytes)
+    try {
+      if (!stream) throw new Error('SSE stream is unavailable')
+      stream.enqueue(bytes)
+    } catch (error) {
+      fail(error, 'stream.enqueue')
+      return
+    }
     counters.frames++
     counters.sentBytes += bytes.length
     const entry = counters.byPhase[phase] ??= { frames: 0, bytes: 0 }
@@ -174,13 +209,18 @@ function fixture(condition) {
   }
 
   const batch = createSseNotificationBatch(event => {
-    if (event.method === 'item/agentMessage/delta') counters.sentAssistantTicks.push({
-      observedMs: performance.now() - workloadStartedAt, atIso: event.atIso,
-    })
-    noteFrame(`data: ${JSON.stringify(event)}\n\n`, event.method)
+    try {
+      if (event.method === 'item/agentMessage/delta') counters.sentAssistantTicks.push({
+        observedMs: performance.now() - workloadStartedAt, atIso: event.atIso,
+      })
+      noteFrame(`data: ${JSON.stringify(event)}\n\n`, event.method)
+    } catch (error) {
+      fail(error, 'batch.send')
+    }
   })
 
   function emit(method, data) {
+    if (closed) return
     const projected = preview.project({ method, params: { threadId, turnId: liveTurn.id, ...data } }, threadId)
     if (method === 'item/agentMessage/delta' || method === 'item/commandExecution/outputDelta') {
       const counts = counters.workload.byPhase[phase] ??= { assistantDeltas: 0, toolOutputDeltas: 0 }
@@ -209,19 +249,31 @@ function fixture(condition) {
   }
 
   function beginWorkload() {
-    if (workloadBegan) return
+    if (workloadBegan || closed) return
     workloadBegan = true
     workloadStartedAt = performance.now()
     heartbeatTimer = setInterval(() => {
-      const elapsed = performance.now() - workloadStartedAt
-      phase = elapsed < warmupMs ? 'warmup' : elapsed < warmupMs + durationMs ? 'measure' : 'finalize'
-      noteFrame('event: heartbeat\ndata: {}\n\n', 'heartbeat')
+      try {
+        const elapsed = performance.now() - workloadStartedAt
+        phase = elapsed < warmupMs ? 'warmup' : elapsed < warmupMs + durationMs ? 'measure' : 'finalize'
+        noteFrame('event: heartbeat\ndata: {}\n\n', 'heartbeat')
+      } catch (error) {
+        fail(error, 'heartbeat')
+      }
     }, heartbeatMs)
     if (condition !== 'B') return
     emit('turn/started', { turn: { ...liveTurn, startedAt: Date.now() } })
     emit('item/started', { item: tool })
     emit('item/started', { item: answer })
     function tickWorkload() {
+      if (closed) return
+      try {
+        emitWorkloadTick()
+      } catch (error) {
+        fail(error, 'tickWorkload')
+      }
+    }
+    function emitWorkloadTick() {
       const tick = workTick++
       phase = tick < warmupTicks ? 'warmup' : 'measure'
       const observedMs = performance.now() - workloadStartedAt
@@ -246,6 +298,7 @@ function fixture(condition) {
           diff: `--- a/fixture.ts\n+++ b/fixture.ts\n@@ -1 +1 @@\n-old fixture\n+fixture revision ${tick}\n`,
         })
       }
+      if (closed) return
       if (workTick < totalTicks) {
         workTimer = setTimeout(tickWorkload, Math.max(0, workloadStartedAt + workTick * 100 - performance.now()))
       } else {
@@ -253,7 +306,7 @@ function fixture(condition) {
         batch.flush()
       }
     }
-    workTimer = setTimeout(tickWorkload, 0)
+    if (!closed) workTimer = setTimeout(tickWorkload, 0)
   }
 
   function endWorkload() {
@@ -300,11 +353,26 @@ function fixture(condition) {
       }
       if (pathname === '/codex-api/events') {
         counters.requests++
+        if (counters.requests !== 1 || closed) {
+          fail(new Error('Unexpected additional SSE stream request'), 'stream.reconnect')
+          return new Response('Fixture SSE stream is unavailable', { status: 409 })
+        }
         serverInstance.timeout(request, 0)
-        const body = new ReadableStream({ start(controller) {
-          stream = controller
-          noteFrame('event: ready\ndata: {"ok":true,"runtimeId":"long-history-fixture"}\n\n', 'ready')
-        } })
+        request.signal.addEventListener('abort', () => {
+          recordLifecycle('request.abort', request.signal.reason)
+          fail(new Error('Active SSE request aborted: ' + String(request.signal.reason)), 'request.abort')
+        }, { once: true })
+        const body = new ReadableStream({
+          start(controller) {
+            stream = controller
+            recordLifecycle('stream.start')
+            noteFrame('event: ready\ndata: {"ok":true,"runtimeId":"long-history-fixture"}\n\n', 'ready')
+          },
+          cancel(reason) {
+            recordLifecycle('stream.cancel', reason)
+            fail(new Error('Active SSE stream cancelled: ' + String(reason)), 'stream.cancel')
+          },
+        })
         return new Response(body, { headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' } })
       }
       if (pathname === '/codex-api/thread-permissions') {
@@ -335,6 +403,19 @@ function fixture(condition) {
   return {
     url: `${server.url.href}#/thread/${threadId}`,
     counters,
+    failed,
+    failure() { return failure ?? null },
+    throwIfFailed() { if (failure) throw new Error('Fixture ' + failure.stage + ' failed: ' + failure.message) },
+    async wait(ms) {
+      this.throwIfFailed()
+      let timer
+      try {
+        await Promise.race([new Promise(resolve => { timer = setTimeout(resolve, ms) }), failed.then(error => { throw error })])
+      } finally {
+        clearTimeout(timer)
+      }
+      this.throwIfFailed()
+    },
     setPhase(value) { phase = value },
     ticks() { return { actual: workTick, warmup: warmupTicks, measured: measuredTicks, total: totalTicks } },
     beginWorkload,
@@ -351,10 +432,11 @@ function fixture(condition) {
     },
     body() { return assistantBody },
     close() {
+      if (cleanupStarted) return
+      cleanupStarted = true
       closed = true
-      endWorkload()
-      if (heartbeatTimer) clearInterval(heartbeatTimer)
-      batch.close()
+      recordLifecycle('fixture.close')
+      stopTimers()
       server.stop(true)
     },
   }
@@ -539,14 +621,23 @@ async function runTrial(browser, condition, blockIndex, position, identity) {
     startedAt: new Date().toISOString(),
     loadAverageBefore: loadavg(),
     errors: [],
+    checkpoints: [],
   }
   let api
   let context
+  let trialWork
+  let stopBrowserObservation
+  function checkpoint(stage) {
+    result.lastCheckpoint = stage
+    result.checkpoints.push({ stage, atIso: new Date().toISOString() })
+  }
 
   try {
+    checkpoint('fixture-setup')
     verifyBuildIdentity(identity)
     api = fixture(condition)
     context = await browser.newContext({ viewport, serviceWorkers: 'block' })
+    trialWork = (async () => {
     const page = await context.newPage()
     const cdp = await context.newCDPSession(page)
     const eventSourceRequests = new Set()
@@ -578,16 +669,35 @@ async function runTrial(browser, condition, blockIndex, position, identity) {
         }
       } catch {}
     })
-    page.on('pageerror', error => result.errors.push(error.message))
-    page.on('console', message => { if (message.type() === 'error') result.errors.push(message.text()) })
+    let observingBrowser = true
+    const browserListeners = {
+      pageerror(error) { if (observingBrowser) result.errors.push(error.message) },
+      console(message) {
+        if (!observingBrowser || message.type() !== 'error') return
+        const text = message.text()
+        // Stopping the fixture intentionally terminates its still-open SSE.
+        // Keep every other console error, including all errors before teardown.
+        if (result.cleanupStartedAt && text === 'Failed to load resource: net::ERR_INCOMPLETE_CHUNKED_ENCODING') return
+        result.errors.push(text)
+      },
+      crash() { if (observingBrowser && !result.cleanupStartedAt) result.errors.push('Browser page crashed during ' + result.lastCheckpoint) },
+      close() { if (observingBrowser && !result.cleanupStartedAt) result.errors.push('Browser page closed during ' + result.lastCheckpoint) },
+    }
+    for (const [event, listener] of Object.entries(browserListeners)) page.on(event, listener)
+    stopBrowserObservation = () => {
+      observingBrowser = false
+      for (const [event, listener] of Object.entries(browserListeners)) page.off(event, listener)
+    }
     await cdp.send('Network.emulateNetworkConditions', throttle)
     const navigationStarted = Date.now()
+    checkpoint('navigation')
     await page.goto(api.url, { waitUntil: 'domcontentloaded', timeout: 90_000 })
     result.coldLoadMs = Date.now() - navigationStarted
     result.seededRows = await exposeFullHistory(page, api.counters)
     result.historyBefore = await readHistoryCompleteness(page)
     if (!result.historyBefore.complete) throw new Error('Seeded history did not render completely in order')
     result.scenarioStates = [await recordScenarioState(page, 'setup', condition)]
+    checkpoint('history-ready')
     const historyRpcCount = api.counters.rpc['thread/turn-page']
     const threadReadCount = api.counters.rpc['thread/read'] ?? 0
     await startBrowserMetrics(page)
@@ -600,6 +710,7 @@ async function runTrial(browser, condition, blockIndex, position, identity) {
       profile.measured = true
     }, { warmup: warmupMs, measurementDuration: durationMs })
     const workloadStarted = Date.now()
+    checkpoint('warmup')
     api.setPhase('warmup')
     api.beginWorkload()
     if (condition === 'B') {
@@ -611,9 +722,10 @@ async function runTrial(browser, condition, blockIndex, position, identity) {
       }, liveTurnId, { timeout: 10_000 })
       result.scenarioStates.push(await recordScenarioState(page, 'started-live-turn', condition, { requireLive: true, requireEmptyStop: true }))
     }
-    await Bun.sleep(Math.max(0, workloadStarted + warmupMs - Date.now()))
+    await api.wait(Math.max(0, workloadStarted + warmupMs - Date.now()))
     api.setPhase('measure')
     result.scenarioStates.push(await recordScenarioState(page, 'warmup-complete', condition, { requireLive: condition === 'B' }))
+    checkpoint('measurement')
 
     const composer = page.locator('textarea.thread-composer-input')
     const inputDurations = []
@@ -624,6 +736,7 @@ async function runTrial(browser, condition, blockIndex, position, identity) {
     const deadline = measurementStarted + durationMs
     let nextProbe = measurementStarted
     while (true) {
+      api.throwIfFailed()
       const probeStarted = Date.now()
       if (probeStarted >= deadline) break
       if (probeStarted >= nextProbe) {
@@ -634,6 +747,7 @@ async function runTrial(browser, condition, blockIndex, position, identity) {
           await composer.fill(draft, { timeout: 15_000 })
           await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
         } catch (error) {
+          api.throwIfFailed()
           inputProbeErrors.push(String(error))
           probe.error = String(error)
         }
@@ -644,11 +758,12 @@ async function runTrial(browser, condition, blockIndex, position, identity) {
         inputProbes.push(probe)
         inputDurations.push(probe.durationMs)
       }
-      await Bun.sleep(Math.min(200, Math.max(0, deadline - Date.now())))
+      await api.wait(Math.min(200, Math.max(0, deadline - Date.now())))
     }
     result.measuredMs = durationMs
     result.measurementDrainMs = Date.now() - measurementStarted - durationMs
     result.scenarioStates.push(await recordScenarioState(page, 'before-turn-completed', condition, { requireLive: condition === 'B' }))
+    checkpoint('finalize')
     api.setPhase('finalize')
     api.finish()
     if (condition === 'B') {
@@ -737,26 +852,42 @@ async function runTrial(browser, condition, blockIndex, position, identity) {
       || result.sse.receivedBytes !== api.counters.sentBytes) {
       throw new Error('Incomplete fixture history, composer draft, SSE body, stream count, or browser output')
     }
+    checkpoint('verified')
+    })()
+    await Promise.race([trialWork, api.failed.then(error => { throw error })])
   } catch (error) {
     result.errors.push(String(error))
     result.failed = true
   } finally {
-    result.finishedAt = new Date().toISOString()
-    result.loadAverageAfter = loadavg()
+    result.cleanupStartedAt = new Date().toISOString()
     try { result.buildIdentityAfter = verifyBuildIdentity(identity) } catch (error) {
       result.failed = true
       result.errors.push(String(error))
-    }
-    try { await context?.close() } catch (error) {
-      result.failed = true
-      result.errors.push('Browser context cleanup failed: ' + String(error))
     }
     try { api?.close() } catch (error) {
       result.failed = true
       result.errors.push('Fixture cleanup failed: ' + String(error))
     }
+    try { await context?.close() } catch (error) {
+      result.failed = true
+      result.errors.push('Browser context cleanup failed: ' + String(error))
+    }
+    await trialWork?.catch(() => {})
+    stopBrowserObservation?.()
+    if (api) {
+      result.fixtureFailure = api.failure()
+      result.fixtureDiagnostics = { streamLifecycle: [...api.counters.streamLifecycle], errors: [...api.counters.errors],
+        requests: api.counters.requests, frames: api.counters.frames, sentBytes: api.counters.sentBytes,
+        byPhase: api.counters.byPhase, rpc: api.counters.rpc, workloadTicks: api.ticks(), workload: api.counters.workload }
+      if (result.fixtureFailure) result.failed = true
+      for (const error of api.counters.errors) if (!result.errors.includes(error)) result.errors.push(error)
+    }
+    if (result.errors.length) result.failed = true
+    result.finishedAt = new Date().toISOString()
+    result.loadAverageAfter = loadavg()
   }
-  return result
+  // Delayed transport callbacks must not mutate a completed trial receipt.
+  return structuredClone(result)
 }
 
 function conditionSummary(trials) {
@@ -778,6 +909,19 @@ function conditionSummary(trials) {
   }
 }
 
+function writeTrialCheckpoint(path, { identity, trials, runErrors, activeTrial = null, finished = false }) {
+  const value = {
+    kind: 'codes-sse-long-history-checkpoint', updatedAt: new Date().toISOString(), finished,
+    dist, buildIdentity: identity, procedureSha256: createHash('sha256').update(readFileSync(__filename)).digest('hex'),
+    warmupMs, durationMs, blocks, requestedSequence: 'ABBA'.repeat(blocks),
+    sequence: trials.map(trial => trial.condition).join(''),
+    activeTrial, trials, runErrors, correctnessPassed: false, performanceBaselineValid: false,
+    performanceBaselineInvalidReasons: ['Incremental checkpoint is not a completed formal baseline; inspect the final report.'],
+  }
+  writeFileSync(path + '.tmp', JSON.stringify(value, null, 2) + '\n')
+  renameSync(path + '.tmp', path)
+}
+
 async function main() {
   if (![warmupMs, durationMs, blocks].every(Number.isSafeInteger) || warmupMs < 0 || durationMs < 1000 || blocks < 1) {
     throw new Error('Warmup must be an integer >= 0; duration must be an integer >= 1000; blocks must be an integer >= 1')
@@ -787,6 +931,12 @@ async function main() {
   const buildHash = identity.directorySha256
   const trials = []
   const runErrors = []
+  const outputDirectory = resolve(__dirname, '../output/playwright')
+  mkdirSync(outputDirectory, { recursive: true })
+  const outputPath = resolve(outputDirectory, `sse-long-history-${Date.now()}.json`)
+  const checkpointPath = outputPath.replace(/\.json$/u, '.checkpoint.json')
+  writeTrialCheckpoint(checkpointPath, { identity, trials, runErrors })
+  console.log(JSON.stringify({ checkpoint: checkpointPath }))
   let browser
   let browserVersion = null
   try {
@@ -796,8 +946,10 @@ async function main() {
     browserVersion = browser.version()
     for (let block = 0; block < blocks; block++) {
       for (const [index, condition] of [...'ABBA'].entries()) {
+        writeTrialCheckpoint(checkpointPath, { identity, trials, runErrors, activeTrial: { block: block + 1, position: index + 1, condition } })
         const trial = await runTrial(browser, condition, block, index + 1, identity)
         trials.push(trial)
+        writeTrialCheckpoint(checkpointPath, { identity, trials, runErrors })
         console.log(JSON.stringify({ trial: trial.block + ':' + trial.position + condition, wholeFieldFillAndTwoFramesP95Ms: trial.wholeFieldFillAndTwoFramesMs?.p95,
           completedInputProbes: trial.wholeFieldFillAndTwoFramesMs?.count, skippedInputProbes: trial.skippedInputProbes,
           longTasks: trial.browser?.longTaskCount, frameStallsOver50: trial.browser?.frameStallsOver50,
@@ -812,6 +964,7 @@ async function main() {
     try { await browser?.close() } catch (error) {
       runErrors.push('Browser cleanup failed: ' + String(error))
     }
+    writeTrialCheckpoint(checkpointPath, { identity, trials, runErrors, finished: true })
   }
 
   let finalBuildIdentity
@@ -819,6 +972,7 @@ async function main() {
   try { finalBuildIdentity = verifyBuildIdentity(identity) } catch (error) { finalBuildIdentityError = String(error) }
   const report = {
     kind: 'codes-sse-long-history-abba',
+    checkpointPath,
     seed: 'fixture-v3-live-turn-rotating-tools',
     scenario,
     dist,
@@ -871,9 +1025,6 @@ async function main() {
     ...(report.hostLoadExceededCpuCount ? ['Host one-minute load average exceeded the logical CPU count.'] : []),
     ...(warmupMs < 30_000 || durationMs < 60_000 || blocks < 3 ? ['Short smoke configuration; fewer or shorter trials than the default baseline.'] : []),
   ]
-  const outputDirectory = resolve(__dirname, '../output/playwright')
-  mkdirSync(outputDirectory, { recursive: true })
-  const outputPath = resolve(outputDirectory, `sse-long-history-${Date.now()}.json`)
   await Bun.write(outputPath, JSON.stringify(report, null, 2))
   console.log(JSON.stringify({ report: outputPath, buildHash, chromium: report.chromium, historyMessages: historyMessageCount,
     sequence: report.sequence, correctnessPassed: report.correctnessPassed, performanceBaselineValid: report.performanceBaselineValid,
@@ -881,7 +1032,9 @@ async function main() {
   if (!report.correctnessPassed) process.exitCode = 1
 }
 
-main().catch(error => {
+module.exports = { fixture, runTrial, buildIdentity, writeTrialCheckpoint }
+
+if (require.main === module) main().catch(error => {
   console.error(error)
   process.exitCode = 1
 })

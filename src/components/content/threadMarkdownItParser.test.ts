@@ -1,0 +1,96 @@
+import { describe, expect, it } from 'vitest'
+import { parseInlineSegments } from './threadInlineSegments'
+import { parseMessageBlocksWithMarkdownIt } from './threadMarkdownItParser'
+
+const backtick = String.fromCharCode(96)
+
+describe('markdown-it message block extraction', () => {
+  it('keeps authored inline Markdown in extracted paragraphs and headings', () => {
+    const paragraph = 'Read [file](src/App.vue:10) and ' + backtick + '<unsafe>' + backtick + ' with ~~formatting~~.'
+    expect(parseMessageBlocksWithMarkdownIt([
+      '# **Title** with $x^2$',
+      '',
+      paragraph,
+    ].join('\n'))).toEqual([
+      { kind: 'heading', level: 1, value: '**Title** with $x^2$' },
+      { kind: 'paragraph', value: paragraph },
+    ])
+  })
+
+  it('normalizes CRLF, lone carriage returns, and NUL before converting blocks', () => {
+    expect(parseMessageBlocksWithMarkdownIt('# Title\r\n\r\nFirst\0value\rSecond\r\r- Item')).toEqual([
+      { kind: 'heading', level: 1, value: 'Title' },
+      { kind: 'paragraph', value: 'First\uFFFDvalue\nSecond' },
+      { kind: 'unorderedList', items: [{ paragraphs: ['Item'] }] },
+    ])
+  })
+
+  it('keeps reference definitions out of displayed content', () => {
+    expect(parseMessageBlocksWithMarkdownIt('[reference][r]\n\n[r]: https://example.com/ "Title"')).toEqual([
+      { kind: 'paragraph', value: '[reference][r]' },
+    ])
+  })
+
+  it('preserves checkbox text and state across ordinary and nested task lists', () => {
+    expect(parseMessageBlocksWithMarkdownIt([
+      '- [x] Parent',
+      '  - [ ] Child',
+      '- Regular',
+      '- [X] Done',
+    ].join('\n'))).toEqual([
+      {
+        kind: 'unorderedList',
+        items: [
+          {
+            paragraphs: ['[x] Parent'],
+            children: [{ kind: 'taskList', items: [{ checked: false, text: 'Child' }] }],
+          },
+          { paragraphs: ['Regular'] },
+        ],
+      },
+      { kind: 'taskList', items: [{ checked: true, text: 'Done' }] },
+    ])
+  })
+
+  it('keeps partial task markers literal until the streamed item is complete', () => {
+    expect(parseMessageBlocksWithMarkdownIt('- [x]')).toEqual([
+      { kind: 'unorderedList', items: [{ paragraphs: ['[x]'] }] },
+    ])
+    expect(parseMessageBlocksWithMarkdownIt('- [x] Done')).toEqual([
+      { kind: 'taskList', items: [{ checked: true, text: 'Done' }] },
+    ])
+    expect(parseMessageBlocksWithMarkdownIt('- [ ] Later')).toEqual([
+      { kind: 'taskList', items: [{ checked: false, text: 'Later' }] },
+    ])
+  })
+
+  it('preserves display math blocks without changing inline math rendering', () => {
+    expect(parseMessageBlocksWithMarkdownIt('$$\nE = mc^2\n$$\n\nEnergy $x^2$.')).toEqual([
+      { kind: 'mathBlock', value: 'E = mc^2' },
+      { kind: 'paragraph', value: 'Energy $x^2$.' },
+    ])
+    expect(parseInlineSegments('Energy $x^2$.')).toEqual([
+      { kind: 'text', value: 'Energy ' },
+      { kind: 'math', value: 'x^2', displayMode: false },
+      { kind: 'text', value: '.' },
+    ])
+  })
+
+  it('keeps complete inline parsing after extracting ordinary and task-bearing blocks', () => {
+    parseMessageBlocksWithMarkdownIt('Ordinary **paragraph** at https://example.com/.')
+    parseMessageBlocksWithMarkdownIt('- [x] Finished')
+
+    expect(parseInlineSegments('**Bold** [docs](https://example.com/ "Read") and ' + backtick + 'code' + backtick)).toEqual([
+      { kind: 'bold', value: 'Bold' },
+      { kind: 'text', value: ' ' },
+      { kind: 'url', value: 'docs', href: 'https://example.com/', title: 'Read' },
+      { kind: 'text', value: ' and ' },
+      { kind: 'code', value: 'code' },
+    ])
+  })
+
+  it('keeps empty source as the existing fallback paragraph', () => {
+    expect(parseMessageBlocksWithMarkdownIt('')).toEqual([{ kind: 'paragraph', value: '' }])
+    expect(parseMessageBlocksWithMarkdownIt(' \r\n')).toEqual([{ kind: 'paragraph', value: ' \r\n' }])
+  })
+})

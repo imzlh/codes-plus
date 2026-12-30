@@ -269,6 +269,7 @@ import ThreadErrorRow from './ThreadErrorRow.vue'
 import GoalAutoRetryStatus, { type GoalAutoRetryView } from './GoalAutoRetryStatus.vue'
 import { activityGroupNeedsDisclosure, createConversationEntriesProjector, groupOwnsLiveActivity, isActivityInProgress, liveActivityState, liveTranscriptTurnId, liveTurnErrorEntryIndex } from './threadWorkedGrouping'
 import type { ConversationEntry } from './threadWorkedGrouping'
+import { createConversationEntryKey } from './threadConversationEntryKey'
 import { useThreadDisclosures } from './threadDisclosureState'
 import { useConversationScroll } from './useConversationScroll'
 import { activityTurnKey, isImageGeneration, transcriptItemKey } from '../../utils/turnActivity'
@@ -363,10 +364,7 @@ function messageStateKey(message: UiMessage): string {
   return interactionStateKey(message.id, activityTurnKey(message))
 }
 
-function entryStateKey(entry: ConversationEntry): string {
-  const first = entry.worked ?? entry.groups[0]?.messages[0]
-  return interactionStateKey(entry.id, first ? activityTurnKey(first) : '')
-}
+const entryStateKey = createConversationEntryKey(() => props.activeThreadId)
 
 function isPlanCollapsed(message: UiMessage): boolean {
   return collapsedPlanIds.value.has(messageStateKey(message))

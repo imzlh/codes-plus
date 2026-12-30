@@ -53,7 +53,7 @@ bun src/cli/index.ts
 - **增量更新**：页面共用一条 SSE 连接接收更新，通过 WebSocket 发送 JSON-RPC 请求。流式答复结束时，优先复用已传输的正文。若最终答复有改动且只传差异更省流量，就只发送改动部分。历史会话分页加载，图片附件和大段工具输出按需读取。打开由终端等其他客户端运行的会话时，可以跟随其进度；已有写入方时界面会切换为只读。
 - **流量诊断**：需要排查应用层流量时，可设置 `CODES_API_PERF_LOGGING=1`。SSE 每 60 秒和连接关闭时记录窗口字节数、单秒峰值，并按已知通知类别统计；WebSocket JSON-RPC 按方法分类，本地图片按 MIME 类型分类，并报告完成/中止情况。长工具结果及文件补丁按需读取。日志写入 `$CODEX_HOME/codes-api-perf.log`（权限 `0600`，最多保留当前文件和一个 1 MiB 备份），不包含消息正文、图片、RPC 参数/结果、会话 ID、文件路径、IP 或其他 payload。默认关闭。统计的是代理、TLS、TCP 前的应用字节，并不等于网卡或反向代理的计数；要核对网络总流量仍须查主机或代理指标。
 - **低带宽验收**：先 `bun run build`，再用 `bun run profile:sse-low-bandwidth` 运行本机 Chromium 限速测试。临时服务向构建好的界面推送 3 分钟模拟消息，核对正文、草稿和 SSE 流量。无需启动 Codex 或调用模型。详见[验收步骤](docs/tests/threads-git.md#限速与重连)。
-- **长对话 SSE 性能**：先构建前端，再运行 `bun run profile:sse-long-history`。脚本比较 100 轮、200 条历史全部挂载、脱离底部跟随且工具输出折叠时的空闲心跳与计划 10 Hz 流式更新，核对标准运行生命周期和消息完整性。默认 ABBA 三组、约 18 分钟，记录构建身份、整字段输入操作、长任务窗口耗时、rAF 间隔、SSE 字节和实际发送／接收节奏；整字段操作不等于单键延迟。可用 `CODES_SSE_LONG_HISTORY_DIST` 指定独立构建目录，使用 `CODES_SSE_LONG_HISTORY_BLOCKS=1 CODES_SSE_LONG_HISTORY_WARMUP_MS=1000 CODES_SSE_LONG_HISTORY_DURATION_MS=5000` 做短时完整性冒烟。仅连接回环模拟服务，短测不能当作正式性能验收。详见[长历史 A/B 验收](docs/tests/threads-git.md#长历史-sse-ab)。
+- **长对话 SSE 性能**：先构建前端，再运行 `bun run profile:sse-long-history`。脚本比较 100 轮、200 条历史全部挂载、脱离底部跟随且工具输出折叠时的空闲心跳与计划 10 Hz 流式更新，核对标准运行生命周期和消息完整性。默认 ABBA 三组、约 18 分钟，记录构建身份、整字段输入操作、长任务窗口耗时、rAF 间隔、SSE 字节和实际发送／接收节奏；整字段操作不等于单键延迟。可用 `CODES_SSE_LONG_HISTORY_DIST` 指定独立且测试期间不变的构建目录，使用 `CODES_SSE_LONG_HISTORY_BLOCKS=1 CODES_SSE_LONG_HISTORY_WARMUP_MS=1000 CODES_SSE_LONG_HISTORY_DURATION_MS=5000` 做短时完整性冒烟。测量期间意外断流或重连会使当前轮失败，并保留已完成结果与失败原因；`*.checkpoint.json` 只是进度和排错记录，验收须看最终报告。仅连接回环模拟服务，短测不能当作正式性能验收。详见[长历史 A/B 验收](docs/tests/threads-git.md#长历史-sse-ab)。
 
 ## 界面预览
 
@@ -152,6 +152,7 @@ CODES_VITE_DEV_HOST=127.0.0.1 bun run dev
 
 bun run typecheck  # 检查前端、服务端和构建配置
 bun run test:unit  # 运行 Vitest 单元测试
+bun test scripts/profile-sse-long-history.lifecycle.test.cjs # 用合成页面检查性能脚本的错误判定、清理和结果稳定性
 bun run test:settings-context-menu # 隔离检查真实设置与账户组件的右键操作
 bun scripts/test-settings-navigation-browser.mjs # 检查未保存设置、离开确认和迟到回执
 bun scripts/test-pending-request-browser.mjs # 检查明暗主题下的审批、提问与 MCP 表单
