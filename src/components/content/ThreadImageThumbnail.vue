@@ -7,6 +7,7 @@
     :data-state="status"
     :aria-label="placeholder ? alt : status === 'failed' ? t('Image failed to load') + ' · ' + t('Retry') : t('Open image preview')"
     :aria-busy="status === 'loading'"
+    :aria-describedby="copyError ? copyErrorId : undefined"
     :disabled="placeholder"
     :aria-haspopup="placeholder || status === 'failed' ? undefined : 'dialog'"
     @click="status === 'failed' ? retry() : emit('open')"
@@ -33,6 +34,7 @@
         @error="settle"
       />
     </template>
+    <span v-if="copyError" :id="copyErrorId" class="message-image-copy-error" role="alert">{{ t('Could not copy to clipboard') }}</span>
   </button>
   <ContextActionMenu
     v-if="contextMenu"
@@ -44,7 +46,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, shallowRef } from 'vue'
+import { computed, ref, shallowRef, useId, watch } from 'vue'
 import { IconLoader2 } from '@tabler/icons-vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import type { UiMessageImage } from '../../types/codex'
@@ -53,6 +55,7 @@ import type { ContextMenuAnchor, ContextMenuItem } from '../common/contextAction
 import { IconCodexArrowRotateCcw, IconCodexCopy, IconCodexDownload, IconCodexDocumentSearch, IconCodexImageSquare } from '../icons/codex'
 import { attachmentContextAnchor, copyImage, hasTextSelectionWithin, imageSourceName, isDownloadableImageSource, triggerDownload } from './attachmentContext'
 import { useThreadImageSource, type ThreadImageOwner } from './useThreadImageSource'
+import { useAttachmentCopy } from './useAttachmentCopy'
 
 const props = defineProps<{
   src: UiMessageImage
@@ -66,6 +69,12 @@ const button = ref<HTMLButtonElement | null>(null)
 const placeholder = computed(() => !props.owner && typeof props.src !== 'string')
 const { source, status, retry, settle } = useThreadImageSource(() => props.src, () => props.owner, button)
 const contextMenu = shallowRef<{ anchor: ContextMenuAnchor; items: ContextMenuItem[] } | null>(null)
+const copyErrorId = useId()
+const attachmentIdentity = computed(() => [
+  props.src, source.value, props.owner?.threadId, props.owner?.turnId, props.owner?.itemId, props.owner?.kind,
+])
+const { copyError, runCopy } = useAttachmentCopy(() => attachmentIdentity.value)
+watch(attachmentIdentity, () => { contextMenu.value = null }, { flush: 'sync' })
 const imageName = computed(() => imageSourceName(source.value, props.alt || t('Image preview')))
 const contextItems = computed<ContextMenuItem[]>(() => [
   { id: 'open', label: t('Open image preview'), icon: IconCodexDocumentSearch, disabled: status.value !== 'ready' },
@@ -94,7 +103,7 @@ function onContextKeydown(event: KeyboardEvent): void {
 
 async function selectContextAction(id: string): Promise<void> {
   if (id === 'open' && status.value === 'ready') emit('open')
-  if (id === 'copy' && status.value === 'ready') await copyImage(source.value)
+  if (id === 'copy' && status.value === 'ready') await runCopy(signal => copyImage(source.value, signal))
   if (id === 'download' && isDownloadableImageSource(source.value)) triggerDownload(source.value, imageName.value)
 }
 </script>
@@ -121,6 +130,11 @@ async function selectContextAction(id: string): Promise<void> {
 .message-image-loader { @apply absolute inset-0 m-auto size-4 motion-safe:animate-spin; }
 .message-image-failed { @apply flex cursor-pointer flex-col items-center justify-center gap-1 text-xs; }
 .message-image-failed svg { @apply size-4; }
+.message-image-copy-error {
+  @apply absolute inset-x-0 bottom-0 p-1 text-center text-xs;
+  background: var(--codex-surface);
+  color: var(--codex-change-removed);
+}
 .message-image-preview { @apply block h-auto max-h-20 w-auto max-w-[min(10rem,100%)] object-contain; }
 .attachment-image { @apply size-20; border-radius: var(--codex-radius-lg); }
 .attachment-image.single-attachment { @apply h-36 w-54; }

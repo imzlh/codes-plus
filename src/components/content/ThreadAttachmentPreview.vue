@@ -65,7 +65,7 @@
             :class="{ invisible: status === 'loading' }"
             referrerpolicy="no-referrer"
             draggable="false"
-            @load="onImageLoad"
+            @load="settle"
             @error="settle"
             @click="toggleZoom"
           />
@@ -88,6 +88,7 @@
         </a>
       </footer>
     </template>
+    <p v-if="copyError" class="attachment-copy-error" role="alert">{{ t('Could not copy to clipboard') }}</p>
     <ContextActionMenu
       v-if="contextMenu"
       :anchor="contextMenu.anchor"
@@ -100,7 +101,7 @@
 
 <script setup lang="ts">
 import { IconLoader2, IconZoomIn, IconZoomOut } from '@tabler/icons-vue'
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import { getPathLeafName } from '../../pathUtils'
 import type { UiFileAttachment, UiMessageImage } from '../../types/codex'
@@ -110,11 +111,12 @@ import type { ContextMenuAnchor, ContextMenuItem } from '../common/contextAction
 import { IconCodexArrowRotateCcw, IconCodexChevronRight, IconCodexCopy, IconCodexDownload, IconCodexX } from '../icons/codex'
 import FloatingDetailDialog from './FloatingDetailDialog.vue'
 import ThreadAttachmentFile from './ThreadAttachmentFile.vue'
-import { attachmentContextAnchor, clipboardImageBlob, copyImage, hasTextSelectionWithin, imageSourceName, isDownloadableImageSource, triggerDownload } from './attachmentContext'
+import { attachmentContextAnchor, copyImage, hasTextSelectionWithin, imageSourceName, isDownloadableImageSource, triggerDownload } from './attachmentContext'
 import { attachmentFileUrl } from './attachmentFileUrl'
 import { copyText } from './threadConversationContext'
 import { attachmentFileName } from './threadFileLinks'
 import { useThreadImageSource, type ThreadImageOwner } from './useThreadImageSource'
+import { useAttachmentCopy } from './useAttachmentCopy'
 
 const props = defineProps<{
   images: UiMessageImage[]
@@ -134,8 +136,12 @@ const file = computed(() => props.files[index.value - props.images.length])
 const { source, status, retry, settle } = useThreadImageSource(() => props.images[index.value], () => props.owner)
 const zoomWidth = ref(0)
 const contextMenu = ref<{ anchor: ContextMenuAnchor; items: ContextMenuItem[] } | null>(null)
-let clipboardImageSource = ''
-let clipboardImagePromise: Promise<Blob> | undefined
+const attachmentIdentity = computed(() => [
+  index.value, props.images[index.value], source.value, file.value?.path,
+  props.owner?.threadId, props.owner?.turnId, props.owner?.itemId, props.owner?.kind,
+])
+const { copyError, runCopy } = useAttachmentCopy(() => attachmentIdentity.value)
+watch(attachmentIdentity, () => { contextMenu.value = null }, { flush: 'sync' })
 const zoomLabel = computed(() => t(zoomWidth.value ? 'Zoom out' : 'Zoom in'))
 const downloadable = computed(() => isDownloadableImageSource(source.value))
 const name = computed(() => {
@@ -169,11 +175,10 @@ function onContextMenu(event: MouseEvent): void {
 }
 
 async function selectContextAction(id: string): Promise<void> {
-  if (id === 'copy-name' && file.value) await copyText(name.value)
+  if (id === 'copy-name' && file.value) await runCopy(() => copyText(name.value))
   if (id === 'download-file' && file.value) triggerDownload(attachmentFileUrl(file.value.path, props.cwd), name.value)
-  if (id === 'copy-image' && !file.value) {
-    const prepared = clipboardImageSource === source.value ? clipboardImagePromise : undefined
-    await copyImage(source.value, prepared)
+  if (id === 'copy-image' && !file.value && status.value === 'ready') {
+    await runCopy(signal => copyImage(source.value, signal))
   }
   if (id === 'download-image' && !file.value && downloadable.value) {
     triggerDownload(source.value, imageSourceName(source.value, name.value))
@@ -247,13 +252,6 @@ async function toggleZoom(event?: MouseEvent): Promise<void> {
   container.scrollLeft = target.width * horizontal - container.clientWidth / 2
   container.scrollTop = target.height * vertical - container.clientHeight / 2
 }
-
-function onImageLoad(event: Event): void {
-  settle(event)
-  if (event.type !== 'load' || !source.value) return
-  clipboardImageSource = source.value
-  clipboardImagePromise = clipboardImageBlob(source.value)
-}
 </script>
 
 <style scoped>
@@ -295,6 +293,10 @@ function onImageLoad(event: Event): void {
 .attachment-loader { @apply absolute inset-0 m-auto size-6 motion-safe:animate-spin; }
 .attachment-error { @apply m-auto flex flex-col items-center gap-2 text-sm; }
 .attachment-error button { @apply w-auto gap-1.5 px-3; color: var(--codex-text); }
+.attachment-copy-error {
+  @apply m-0 shrink-0 px-4 py-2 text-xs;
+  color: var(--codex-change-removed);
+}
 
 @media (pointer: coarse) {
   .attachment-header button, .attachment-tools button, .attachment-tools a { @apply size-10; }

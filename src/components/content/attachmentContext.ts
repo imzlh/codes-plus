@@ -3,14 +3,16 @@ import type { ContextMenuAnchor } from '../common/contextActionMenu'
 import { normalizeFileUrlToPath } from '../../utils/imageUrls'
 import { isGlobalContextMenuKey } from '../common/globalContextMenu'
 
-export function clipboardImageBlob(source: string): Promise<Blob> {
-  return fetch(source, { credentials: 'same-origin' }).then(async response => {
+export function clipboardImageBlob(source: string, signal?: AbortSignal): Promise<Blob> {
+  return fetch(source, { credentials: 'same-origin', signal }).then(async response => {
     if (!response.ok) throw new Error('Could not load image.')
     const sourceBlob = await response.blob()
+    signal?.throwIfAborted()
     if (sourceBlob.type === 'image/png') return sourceBlob
     if (!sourceBlob.type.startsWith('image/')) throw new Error('Unsupported clipboard image.')
     const bitmap = await createImageBitmap(sourceBlob)
     try {
+      signal?.throwIfAborted()
       const canvas = document.createElement('canvas')
       canvas.width = bitmap.width
       canvas.height = bitmap.height
@@ -18,6 +20,7 @@ export function clipboardImageBlob(source: string): Promise<Blob> {
       if (!context) throw new Error('Could not copy image.')
       context.drawImage(bitmap, 0, 0)
       const converted = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/png'))
+      signal?.throwIfAborted()
       if (!converted || converted.type !== 'image/png') throw new Error('Could not convert image.')
       return converted
     } finally {
@@ -26,14 +29,27 @@ export function clipboardImageBlob(source: string): Promise<Blob> {
   })
 }
 
-export async function copyImage(source: string, prepared?: Promise<Blob>): Promise<boolean> {
-  if (!source || typeof navigator === 'undefined' || !navigator.clipboard?.write || typeof ClipboardItem === 'undefined') return false
+export async function copyImage(source: string, signal?: AbortSignal): Promise<boolean> {
+  if (!source || signal?.aborted || typeof navigator === 'undefined' || !navigator.clipboard?.write || typeof ClipboardItem === 'undefined') return false
+  const preparation = new AbortController()
+  const cancel = () => preparation.abort()
+  signal?.addEventListener('abort', cancel, { once: true })
   try {
-    const png = prepared ?? clipboardImageBlob(source)
+    const png = clipboardImageBlob(source, preparation.signal)
+    // Clipboard construction or writing can fail before the browser consumes
+    // the blob. Still observe a later fetch/conversion rejection.
+    void png.catch(() => {})
+    // Start the write during the explicit menu activation. ClipboardItem
+    // accepts the pending blob, so image bytes need not be prefetched.
     await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })])
-    return true
+    return !signal?.aborted
   } catch {
     return false
+  } finally {
+    // A direct caller can also encounter an immediate permission denial.
+    // Do not keep downloading bytes after the clipboard has stopped waiting.
+    preparation.abort()
+    signal?.removeEventListener('abort', cancel)
   }
 }
 

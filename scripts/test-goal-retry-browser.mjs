@@ -267,11 +267,14 @@ function createFixture() {
     completeTurn(turn, { message, codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 429 } } })
   }
 
-  function emitRetry(turn, progress, cause, atIso) {
-    const error = { message: `Reconnecting ${progress}`, additionalDetails: cause }
+  function emitTransientError(turn, error, atIso) {
     const emittedAt = emit('error', { error, turnId: turn.id, willRetry: true }, atIso)
     if (!atIso) (turn.codesRetryAttempts ??= []).push({ atIso: emittedAt, error })
     return emittedAt
+  }
+
+  function emitRetry(turn, progress, cause, atIso) {
+    return emitTransientError(turn, { message: `Reconnecting ${progress}`, additionalDetails: cause }, atIso)
   }
 
   function checkpoint(name) {
@@ -279,7 +282,7 @@ function createFixture() {
     emit('thread/name/updated', { threadName: name })
   }
 
-  return { api, requests, emit, emitItem, emitRetry, startTurn, startGoalRetryTurn, confirmGoalRetry,
+  return { api, requests, emit, emitItem, emitRetry, emitTransientError, startTurn, startGoalRetryTurn, confirmGoalRetry,
     setGoalRetryActivity, emitCommandOutput, completeTurn, failGoalAttempt, checkpoint,
     failedTurnIds: () => thread.turns.filter(turn => turn.status === 'failed').map(turn => turn.id),
     retryLinkCount: () => goalRetryLinks.length,
@@ -722,13 +725,20 @@ async function providerRetryLifecycle(page, fixture, capture) {
   await expect(retries).toHaveCount(1)
   await expect(retries).toContainText('1/5')
   await expect(failures).toHaveCount(0)
+  await expect(status).toHaveAttribute('data-state', 'working')
+
+  const supersedingCause = 'provider diagnostic replacing retry 1'
+  const supersedingAt = fixture.emitRetry(turn, '2/5', supersedingCause)
+  await expect(retries).toHaveCount(1)
+  await expect(retries).toContainText('2/5')
+  await expect(retries.locator('.stream-error-heading')).toHaveAttribute('aria-label', /2\/5$/)
 
   const commentary = { id: 'provider-commentary', type: 'agentMessage', text: '', phase: 'commentary' }
   fixture.emitItem('started', turn, commentary)
   fixture.emit('item/commandExecution/outputDelta', { turnId: turn.id, itemId: command.id, delta: 'background command output' })
   await commandRow.click()
   await expect(root.locator('.thread-tool-output-text')).toHaveText('background command output')
-  await expect(retries).toContainText('1/5')
+  await expect(retries).toContainText('2/5')
   await capture('retrying')
 
   commentary.text = 'Output resumed after the first reconnect.'
@@ -740,13 +750,14 @@ async function providerRetryLifecycle(page, fixture, capture) {
   // Wait for an unrelated name notification received after the replay. A
   // negative assertion alone could run before the error frame was processed.
   fixture.emitRetry(turn, '1/5', firstCause, firstAt)
+  fixture.emitRetry(turn, '2/5', supersedingCause, supersedingAt)
   fixture.checkpoint('Earlier retry replay delivered')
   await expect(title).toHaveText('Earlier retry replay delivered')
   await expect(retries, 'replaying a superseded notification must not restart a cleared retry indicator').toHaveCount(0)
 
   const secondCause = 'provider diagnostic for retry 2'
-  fixture.emitRetry(turn, '2/5', secondCause)
-  await expect(retries).toContainText('2/5')
+  fixture.emitRetry(turn, '3/5', secondCause)
+  await expect(retries).toContainText('3/5')
   fixture.emitItem('completed', turn, commentary)
   fixture.emitItem('completed', turn, { ...command, status: 'completed', aggregatedOutput: 'background command output', exitCode: 0 })
   const answer = 'The native Codex retry recovered.'
@@ -755,12 +766,14 @@ async function providerRetryLifecycle(page, fixture, capture) {
   await expect(root.getByText(answer, { exact: true })).toBeVisible()
   await expect(retries).toHaveCount(0)
   await expect(failures).toHaveCount(0)
+  await expect(status).toHaveAttribute('data-state', 'ready')
   await capture('recovered')
 
   await page.reload()
   await expect(root.getByText(answer, { exact: true })).toBeVisible()
   await expect(retries).toHaveCount(0)
   await expect(failures).toHaveCount(0)
+  await expect(status).toHaveAttribute('data-state', 'ready')
   await capture('recovered-reload')
 
   const failed = fixture.startTurn('Verify a separate terminal failure.')
@@ -779,7 +792,90 @@ async function providerRetryLifecycle(page, fixture, capture) {
     await expect(retries).toHaveCount(0)
     await expect(root).not.toContainText(firstCause)
     await expect(root).not.toContainText(secondCause)
+    await expect(root).not.toContainText(supersedingCause)
     await capture(phase)
+  }
+  expect(fixture.requests).toEqual([])
+}
+
+async function providerUnnumberedRetryLifecycle(page, fixture, capture) {
+  const { root, retries, failures, status, title } = screen(page)
+  const retainedWork = []
+  for (const [httpStatusCode, initialMessage, currentMessage] of [
+    [429, 'HTTP 429 Too Many Requests', 'HTTP 429 transient limit, retrying'],
+    [503, 'HTTP 503 Service Unavailable', 'HTTP 503 upstream temporarily unavailable'],
+  ]) {
+    const turn = fixture.startTurn(`Verify unnumbered ${httpStatusCode} recovery.`)
+    const commentary = `Public commentary before ${httpStatusCode} recovery.`
+    const command = `bun run fixture-recovered-${httpStatusCode}`
+    const output = `Tool output after ${httpStatusCode} recovery.`
+    const answer = `The unnumbered ${httpStatusCode} retry recovered.`
+    const diagnostic = suffix => ({
+      additionalDetails: `request id unnumbered-${httpStatusCode}-${suffix}`,
+      codexErrorInfo: { responseStreamDisconnected: { httpStatusCode } },
+    })
+    fixture.emitItem('completed', turn, { id: `unnumbered-commentary-${httpStatusCode}`,
+      type: 'agentMessage', phase: 'commentary', text: commentary })
+    const first = { message: initialMessage, ...diagnostic('first') }
+    const current = { message: currentMessage, ...diagnostic('current') }
+    const retrySummary = message => httpStatusCode === 429 ? '服务器繁忙，正在重新连接' : message
+    const retryDetails = error => httpStatusCode === 429
+      ? error.message + '\n' + error.additionalDetails : error.additionalDetails
+    const firstAt = fixture.emitTransientError(turn, first)
+    await expect(retries).toHaveCount(1)
+    await expect(retries.locator('.turn-error-summary')).toHaveText(retrySummary(initialMessage))
+    await retries.locator('.turn-error-details-toggle').click()
+    await expect(retries.locator('.turn-error-details-content')).toHaveText(retryDetails(first))
+    const currentAt = fixture.emitTransientError(turn, current)
+    await expect(retries).toHaveCount(1)
+    await expect(retries.locator('.turn-error-summary')).toHaveText(retrySummary(currentMessage))
+    await expect(failures).toHaveCount(0)
+    await expect(status).toHaveAttribute('data-state', 'working')
+    await expect(retries.locator('.turn-error-details-content')).toHaveText(retryDetails(current))
+    await expect(root).not.toContainText(first.additionalDetails)
+    await capture(`${httpStatusCode}-retrying`)
+
+    // A newly accepted tool is real model progress even before another prose
+    // delta. It must clear the temporary error without losing earlier prose.
+    const item = { id: `unnumbered-command-${httpStatusCode}`, type: 'commandExecution',
+      command, cwd: '/fixture', status: 'inProgress' }
+    fixture.emitItem('started', turn, item)
+    const row = root.locator('.command-execution-row').filter({ hasText: command })
+    await expect(row).toBeVisible()
+    await expect(retries).toHaveCount(0)
+    await expect(failures).toHaveCount(0)
+    await expect(root).toContainText(commentary)
+    await expect(status).toHaveAttribute('data-state', 'working')
+    fixture.emitTransientError(turn, first, firstAt)
+    fixture.emitTransientError(turn, current, currentAt)
+    fixture.checkpoint(`Unnumbered ${httpStatusCode} replay delivered`)
+    await expect(title).toHaveText(`Unnumbered ${httpStatusCode} replay delivered`)
+    await expect(retries).toHaveCount(0)
+    await expect(failures).toHaveCount(0)
+    await expect(root).not.toContainText(current.additionalDetails)
+
+    fixture.emitCommandOutput(turn, item, output)
+    fixture.emitItem('completed', turn, { ...item, status: 'completed', aggregatedOutput: output, exitCode: 0 })
+    fixture.emitItem('completed', turn, { id: `unnumbered-answer-${httpStatusCode}`, type: 'agentMessage',
+      phase: 'final_answer', text: answer })
+    fixture.completeTurn(turn)
+    retainedWork.push({ commentary, command, output })
+    await expect(root.getByText(answer, { exact: true })).toBeVisible()
+    await expect(retries).toHaveCount(0)
+    await expect(failures).toHaveCount(0)
+    await expect(status).toHaveAttribute('data-state', 'ready')
+    await expectAttemptHistory(page, retainedWork)
+    await capture(`${httpStatusCode}-recovered`)
+
+    await page.reload()
+    await expect(root.getByText(answer, { exact: true })).toBeVisible()
+    await expect(retries).toHaveCount(0)
+    await expect(failures).toHaveCount(0)
+    await expect(status).toHaveAttribute('data-state', 'ready')
+    await expectAttemptHistory(page, retainedWork)
+    await expect(root).not.toContainText(first.additionalDetails)
+    await expect(root).not.toContainText(current.additionalDetails)
+    await capture(`${httpStatusCode}-recovered-reload`)
   }
   expect(fixture.requests).toEqual([])
 }
@@ -792,7 +888,7 @@ if (artifacts) mkdirSync(artifacts, { recursive: true })
 try {
   browser = await chromium.launch({ executablePath: existsSync(chromium.executablePath()) ? undefined : Bun.which('chromium') })
   for (const [name, exercise] of Object.entries({ goalRetriesExhausted, goalRetryRecovered, goalRetryLiveActivity,
-    goalRetryActivityCleared, providerRetryLifecycle })) {
+    goalRetryActivityCleared, providerRetryLifecycle, providerUnnumberedRetryLifecycle })) {
     const fixture = createFixture()
     const { api } = fixture
     const result = { name, passed: false, screenshots: [] }

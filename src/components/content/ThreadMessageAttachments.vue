@@ -39,6 +39,7 @@
         </li>
       </ul>
     </div>
+    <p v-if="copyError" class="attachment-copy-error" role="alert">{{ t('Could not copy to clipboard') }}</p>
     <ContextActionMenu
       v-if="contextMenu"
       :anchor="contextMenu.anchor"
@@ -50,7 +51,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, shallowRef } from 'vue'
+import { computed, shallowRef, watch } from 'vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import type { UiFileAttachment, UiMessageImage } from '../../types/codex'
 import ContextActionMenu from '../common/ContextActionMenu.vue'
@@ -62,6 +63,7 @@ import { copyText } from './threadConversationContext'
 import { attachmentFileName } from './threadFileLinks'
 import ThreadImageThumbnail from './ThreadImageThumbnail.vue'
 import type { ThreadImageOwner } from './useThreadImageSource'
+import { useAttachmentCopy } from './useAttachmentCopy'
 
 const props = defineProps<{
   images: UiMessageImage[]
@@ -72,6 +74,11 @@ const props = defineProps<{
 const emit = defineEmits<{ open: [index: number] }>()
 const { t } = useUiLanguage()
 const contextMenu = shallowRef<{ anchor: ContextMenuAnchor; items: ContextMenuItem[]; index: number } | null>(null)
+const attachmentIdentity = computed(() => [
+  props.files, props.cwd, props.owner?.threadId, props.owner?.turnId, props.owner?.itemId,
+])
+const { copyError, runCopy } = useAttachmentCopy(() => attachmentIdentity.value)
+watch(attachmentIdentity, () => { contextMenu.value = null }, { flush: 'sync' })
 
 function revealAttachment(event: FocusEvent): void {
   const button = event.target
@@ -127,7 +134,7 @@ async function selectContextAction(id: string): Promise<void> {
   const file = props.files[menu.index]
   if (!file) return
   if (id === 'open') emit('open', props.images.length + menu.index)
-  if (id === 'copy') await copyText(fileCards.value[menu.index]?.name ?? '')
+  if (id === 'copy') await runCopy(() => copyText(fileCards.value[menu.index]?.name ?? ''))
   if (id === 'download') triggerDownload(attachmentFileUrl(file.path, props.cwd), fileCards.value[menu.index]?.name ?? '')
 }
 </script>
@@ -146,6 +153,7 @@ async function selectContextAction(id: string): Promise<void> {
 .attachment-images li { @apply min-w-0; }
 .attachment-files { @apply p-px; }
 .attachment-files li { @apply w-[200px] flex-none; }
+.attachment-copy-error { @apply m-0 text-xs; color: var(--codex-change-removed); }
 .attachment-file-button {
   @apply flex w-full cursor-pointer items-center gap-2.5 border-0 px-3 py-2.5 text-start motion-safe:transition-colors;
   border-radius: var(--codex-radius-2xl);

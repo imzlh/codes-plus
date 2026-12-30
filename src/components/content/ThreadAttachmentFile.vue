@@ -55,6 +55,7 @@
         <IconCodexDownload /> {{ t('Download file') }}
       </a>
     </footer>
+    <p v-if="copyError" class="file-copy-error" role="alert">{{ t('Could not copy to clipboard') }}</p>
     <ContextActionMenu
       v-if="contextMenu"
       :anchor="contextMenu.anchor"
@@ -77,6 +78,7 @@ import { attachmentContextAnchor, hasTextSelectionWithin, triggerDownload } from
 import { attachmentFileUrl, loadAttachmentFile, type AttachmentFilePreview } from './attachmentFile'
 import { copyText } from './threadConversationContext'
 import { attachmentFileName } from './threadFileLinks'
+import { useAttachmentCopy } from './useAttachmentCopy'
 
 const props = defineProps<{ file: UiFileAttachment; cwd: string }>()
 const { t } = useUiLanguage()
@@ -86,6 +88,7 @@ const retryCount = ref(0)
 const media = ref<HTMLMediaElement | null>(null)
 const preview = shallowRef<AttachmentFilePreview | { kind: 'loading' | 'error' }>({ kind: 'loading' })
 const contextMenu = shallowRef<{ anchor: ContextMenuAnchor; items: ContextMenuItem[] } | null>(null)
+const { copyError, runCopy } = useAttachmentCopy(() => [props.file.path, props.file.label, props.cwd])
 
 const contextItems = computed<ContextMenuItem[]>(() => [
   { id: 'copy-name', label: t('Copy file name'), icon: IconCodexCopy },
@@ -114,12 +117,13 @@ function onContextKeydown(event: KeyboardEvent): void {
 }
 
 async function selectContextAction(id: string): Promise<void> {
-  if (id === 'copy-name') await copyText(filename.value)
+  if (id === 'copy-name') await runCopy(() => copyText(filename.value))
   if (id === 'download' && url.value) triggerDownload(url.value, filename.value)
 }
 
 watch([url, retryCount], async ([path], _, onCleanup) => {
   const controller = new AbortController()
+  contextMenu.value = null
   const { signal } = controller
   onCleanup(() => {
     controller.abort()
@@ -173,6 +177,7 @@ function onMediaError(event: Event): void {
   color: var(--codex-text);
 }
 .file-footer .file-action { @apply ms-auto; }
+.file-copy-error { @apply m-0 shrink-0 px-4 py-2 text-xs; color: var(--codex-change-removed); }
 .file-action svg { @apply size-4; }
 .file-action:hover { background: var(--codex-control-hover); }
 .file-action:active { background: var(--codex-control-bg); }
