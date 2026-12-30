@@ -1,7 +1,11 @@
 <template>
   <div v-if="shown" class="thread-message-rail-layer">
     <nav ref="rail" class="thread-message-rail" :aria-label="t('User messages')" @pointerleave="onPointerLeave" @keydown="onRailKeydown">
-      <div ref="ticks" class="thread-message-rail-ticks">
+      <div
+        ref="ticks"
+        v-memo="[prompts, visibleIndices, tabIndex, activePosition, previewIndex, uiLanguage]"
+        class="thread-message-rail-ticks"
+      >
         <button
           v-for="item in prompts"
           :key="item.key"
@@ -50,7 +54,7 @@ const props = defineProps<{
   readOnly?: boolean
 }>()
 const emit = defineEmits<{ jump: [index: number, instant?: boolean] }>()
-const { t } = useUiLanguage()
+const { t, uiLanguage } = useUiLanguage()
 const rail = ref<HTMLElement | null>(null)
 const ticks = ref<HTMLDivElement | null>(null)
 const visibleKeys = ref(new Set<string>())
@@ -69,8 +73,8 @@ let highlightedCard: HTMLElement | undefined
 let pointerStart: { id: number; y: number; moved: boolean; index: number } | undefined
 let suppressClickUntil = 0
 
-const transcript = computed(() => buildThreadMessageRailIndex(
-  props.readOnly || props.isLoading || !props.isComplete ? [] : props.entries, props.activeThreadId,
+const transcript = computed<ReturnType<typeof buildThreadMessageRailIndex>>(previous => buildThreadMessageRailIndex(
+  props.readOnly || props.isLoading || !props.isComplete ? [] : props.entries, props.activeThreadId, previous,
 ))
 const prompts = computed(() => transcript.value.prompts)
 const visibleIndices = computed(() => {
@@ -306,16 +310,20 @@ watch([() => props.container, () => prompts.value.length >= 4, () => props.activ
     resize?.observe(container)
     for (const child of container.children) observe(child)
     const changes = new MutationObserver(records => {
+      let removedRow = false
       for (const record of records) {
         for (const row of record.removedNodes) {
           if (!(row instanceof HTMLElement)) continue
+          removedRow = true
           resize?.unobserve(row)
           visibility?.unobserve(row)
           if (row.dataset.entryKey) visibleKeys.value.delete(row.dataset.entryKey)
         }
         for (const row of record.addedNodes) observe(row)
       }
-      updateGeometry()
+      // ResizeObserver already measures newly mounted rows after layout.
+      // Removal alone can end overflow without resizing any remaining row.
+      if (!resize || removedRow) updateGeometry()
     })
     changes.observe(container, { childList: true })
     updateGeometry()

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { computed, reactive } from 'vue'
 import type { UiMessage } from '../../types/codex'
 import { transcriptItemKey } from '../../utils/turnActivity'
 import {
@@ -6,6 +7,7 @@ import {
   buildCopyableMessageContentByAnchorId,
   buildCopyableResponseContentByAnchorId,
   buildForkableTurnIndexByAnchorId,
+  copyableMessageKeys,
 } from './threadMessageActions'
 
 function message(options: Partial<UiMessage> = {}): UiMessage {
@@ -22,6 +24,23 @@ function actionKey(options: Partial<UiMessage> = {}): string {
 }
 
 describe('thread message action utilities', () => {
+  it('moves the copy action when a late attachment makes an empty reply copyable', () => {
+    const messages = reactive([
+      message({ id: 'user', role: 'user', turnId: 'a', text: '  ', images: ['/image.png'] }),
+      message({ id: 'answer', turnId: 'a', text: 'First' }),
+      message({ id: 'final', turnId: 'a', text: ' ', images: [] }),
+      message({ id: 'answer', turnId: 'b', messageType: 'plan', plan: { steps: [{ step: 'Test', status: 'pending' }] } }),
+    ])
+    const keys = computed(() => copyableMessageKeys(messages, row => row.role === 'assistant'))
+    const [user, first, last, plan] = messages.map(transcriptItemKey)
+    expect(keys.value).toEqual(new Set([first, plan]))
+    messages[2].images!.push('/late.png')
+    messages[0].text = 'New prompt'
+    expect(keys.value).toEqual(new Set([user, last, plan]))
+    messages[2].images!.pop()
+    expect(keys.value).toEqual(new Set([user, first, plan]))
+  })
+
   it('builds copyable text from plain text, plan fallback, files, and images', () => {
     expect(buildCopyableMessageContent(message({
       text: '  Hello  ',

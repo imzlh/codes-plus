@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { computed, reactive } from 'vue'
 import type { UiFileChange, UiMessage } from '../../types/codex'
 import { transcriptItemKey } from '../../utils/turnActivity'
 import {
@@ -51,6 +52,20 @@ function message(options: Partial<UiMessage> = {}): UiMessage {
 }
 
 describe('thread file change utilities', () => {
+  it('anchors a late patch to an earlier answer and removes it on an empty snapshot', () => {
+    const rows = reactive<UiMessage[]>([
+      { id: 'answer', turnId: 'a', role: 'assistant', text: 'Done' },
+      { id: 'answer', turnId: 'b', role: 'assistant', text: 'Other work' },
+      { id: 'diff', turnId: 'a', role: 'system', messageType: 'turnDiff', text: '', fileChanges: [] },
+    ])
+    const answers = computed(() => summarizeTurnChanges(rows).byAnswer)
+    expect(answers.value).toEqual({})
+    rows[2].fileChanges!.push(fileChange({ diff: '+saved', addedLineCount: 1 }))
+    expect(Object.keys(answers.value)).toEqual([transcriptItemKey(rows[0])])
+    rows[2].fileChanges!.pop()
+    expect(answers.value).toEqual({})
+  })
+
   it('keeps interrupted edits anchored to visible work after a trailing retry is hidden', () => {
     const edit = message({
       id: 'edit', turnId: 'stopped', fileChanges: [fileChange({ diff: '+saved', addedLineCount: 1 })],

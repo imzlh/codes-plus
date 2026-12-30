@@ -134,6 +134,18 @@ export function aggregateFileChanges(changes: UiFileChange[]): UiFileChange[] {
 /** The turn-level patch is a snapshot, never an additional edit. Historical
  * turns without a snapshot can still be reviewed from their file calls. */
 export function summarizeTurnChanges(messages: readonly UiMessage[], liveTurnId?: string) {
+  const byAnswer: Record<string, TurnFileChangeSummary> = {}
+  const byLastItem = new Map<string, TurnFileChangeSummary>()
+  const byTurnId = new Map<string, TurnFileChangeSummary>()
+  let live: TurnFileChangeSummary | null = null
+  // An edit can arrive after its answer. Find the affected turns first so
+  // plain history needs neither per-turn maps nor repeated visibility checks.
+  const changedTurns = new Set<string>()
+  for (const message of messages) {
+    if (message.fileChanges?.length) changedTurns.add(activityTurnKey(message))
+  }
+  if (!changedTurns.size) return { byAnswer, byLastItem, byTurnId, live }
+
   const turns = new Map<string, {
     answer?: UiMessage
     snapshot?: UiMessage
@@ -142,7 +154,7 @@ export function summarizeTurnChanges(messages: readonly UiMessage[], liveTurnId?
   }>()
   for (const message of messages) {
     const key = activityTurnKey(message)
-    if (!key) continue
+    if (!key || !changedTurns.has(key)) continue
     if (!turns.has(key)) turns.set(key, { edits: new Map() })
     const turn = turns.get(key)!
     if (message.messageType === 'turnDiff') {
@@ -157,10 +169,6 @@ export function summarizeTurnChanges(messages: readonly UiMessage[], liveTurnId?
     if (message.messageType !== 'worked' && showMessageInThread(message)) turn.lastMessage = message
   }
 
-  const byAnswer: Record<string, TurnFileChangeSummary> = {}
-  const byLastItem = new Map<string, TurnFileChangeSummary>()
-  const byTurnId = new Map<string, TurnFileChangeSummary>()
-  let live: TurnFileChangeSummary | null = null
   for (const [key, turn] of turns) {
     const rows = turn.snapshot ? [turn.snapshot] : Array.from(turn.edits.values()).filter(isFileChangeMessage)
     const changes = turn.snapshot || turn.edits.size ? rows.flatMap((message) => message.fileChanges ?? []) : turn.answer?.fileChanges

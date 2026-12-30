@@ -218,9 +218,77 @@ export async function checkConversationRenderTransitions(page, { menu, rightClic
   assert.equal(await stopCommand.getAttribute('aria-expanded'), 'true')
   report.steeringFocusAndStoppedPartials = true
   await screenshot('render-state-transitions.png')
+  report.messageRail = await checkMessageRail(page)
   report.scrollIntent = await checkConversationScrollIntent(page)
   report.streamTail = await checkStreamTail(page, selectAction, copiedText)
   return report
+}
+
+async function checkMessageRail(page) {
+  await page.evaluate(() => {
+    Object.assign(window.__contextControls, {
+      activeThreadId: 'rail-fixture', turnRunning: true,
+      liveOverlay: { turnId: 'rail-5', activityLabel: 'Working', errorText: '' },
+      messages: Array.from({ length: 5 }, (_, turnIndex) => {
+        const n = turnIndex + 1
+        const turn = { turnIndex, turnId: 'rail-' + n }
+        return [
+          { ...turn, id: 'prompt-' + n, role: 'user', messageType: 'userMessage', text: 'Question ' + n },
+          { ...turn, id: 'answer-' + n, role: 'assistant', phase: 'final_answer', messageType: n === 5 ? 'agentMessage.live' : 'agentMessage',
+            text: n === 5 ? 'Answer 5' : Array.from({ length: 16 }, (_, line) => 'Answer ' + n + ' line ' + line).join('\n\n') },
+        ]
+      }).flat(),
+    })
+  })
+  const rail = page.locator('.thread-message-rail')
+  const ticks = rail.locator('.thread-message-tick')
+  const latest = ticks.last()
+  const preview = rail.locator('.thread-message-preview')
+  await rail.locator('[data-position="5"][aria-current="location"]').waitFor()
+  assert.equal(await ticks.count(), 5)
+  await latest.hover()
+  await preview.getByText('Question 5', { exact: true }).waitFor()
+  assert.equal(await preview.locator('.thread-message-preview-answer').innerText(), 'Answer 5')
+  await page.evaluate(() => {
+    const messages = window.__contextControls.messages
+    messages[messages.length - 1] = { ...messages.at(-1), text: 'Answer 5 continues' }
+  })
+  await preview.getByText('Answer 5 continues', { exact: true }).waitFor()
+  await latest.focus()
+  const focused = await latest.elementHandle()
+  await page.evaluate(() => { window.__contextControls.messages.at(-1).text += ' streaming' })
+  await preview.getByText('Answer 5 continues streaming', { exact: true }).waitFor()
+  assert.equal(await focused.evaluate(button => button === document.activeElement && button.tabIndex === 0
+    && button.getAttribute('aria-current') === 'location'), true, 'streaming preserves the focused current tick')
+  await focused.dispose()
+
+  // Confirm a historical turn in place while the last prompt still has focus.
+  await page.evaluate(() => {
+    for (const message of window.__contextControls.messages) {
+      if (message.turnId === 'rail-3') message.turnId = 'confirmed-3'
+    }
+  })
+  await page.keyboard.press('ArrowUp')
+  await page.keyboard.press('ArrowUp')
+  await preview.getByText('Question 3', { exact: true }).waitFor()
+  assert.match(await preview.locator('.thread-message-preview-answer').innerText(), /^Answer 3 line 0/)
+  const third = ticks.nth(2)
+  assert.equal(await third.evaluate(button => button === document.activeElement), true)
+  const row = page.locator('.conversation-item[data-role="user"][data-turn-key="id:confirmed-3"]')
+  assert.equal(await third.getAttribute('data-entry-key'), await row.getAttribute('data-entry-key'))
+  const offset = () => row.evaluate(element => {
+    const list = element.closest('.conversation-list')
+    const box = element.getBoundingClientRect()
+    return box.top + box.height / 2 - list.getBoundingClientRect().top - list.clientHeight / 2
+  })
+  const before = await offset()
+  assert.ok(before < -540, 'the rekeyed prompt starts offscreen above the reader')
+  await page.keyboard.press('Enter')
+  await rail.locator('[data-position="3"][aria-current="location"]').waitFor()
+  await preview.waitFor({ state: 'hidden' })
+  const after = await offset()
+  assert.ok(Math.abs(after) <= 1, 'keyboard jump centers the rekeyed user prompt')
+  return { hoverUpdated: true, focusedTickRetained: true, rekeyedPromptOffsetBefore: before, rekeyedPromptOffsetAfter: after }
 }
 
 async function checkStreamTail(page, selectAction, copiedText) {
@@ -275,7 +343,55 @@ async function checkStreamTail(page, selectAction, copiedText) {
   await page.waitForFunction(() => document.querySelector('.message-text-flow')?.textContent.endsWith('已提交'))
   assert.equal(await paragraphs.last().innerText(), marker + '已提交')
   assert.equal(await first.innerText(), initial + continuation, 'the withdrawn suffix must not reappear')
-  return { selectionCopied: true, prefixPreserved: true, correctionPreserved: true }
+
+  // Rewrite a suffix that has already reached the DOM. Keep one endpoint in
+  // the first chunk and the other in the unchanged part of the edited chunk.
+  const last = paragraphs.last()
+  const originalStart = await last.evaluateHandle(element => {
+    const span = element.querySelector('span')
+    const start = span.firstChild
+    const end = span.lastChild
+    document.getSelection().setBaseAndExtent(end, 2, start, 1)
+    const controls = window.__contextControls
+    const message = controls.messages[0]
+    controls.messages = [{ ...message, text: message.text.replace('已提交', '已确认') }]
+    return start
+  })
+  await page.waitForFunction(() => document.querySelector('.message-text-flow')?.textContent.endsWith('已确认'))
+  assert.equal(await last.innerText(), marker + '已确认')
+  const endpoints = await last.evaluate((element, start) => {
+    const selection = document.getSelection()
+    return [selection.anchorNode === element.querySelector('span').lastChild, selection.anchorOffset,
+      selection.focusNode === start && element.contains(start), selection.focusOffset, selection.toString()]
+  }, originalStart)
+  await originalStart.dispose()
+  assert.deepEqual(endpoints, [true, 2, true, 1, marker.slice(1)], 'visible tail edits preserve the backward selection across chunks')
+
+  // Shrink a displayed chunk through the middle of its selection.
+  await last.evaluate(element => {
+    const tail = element.querySelector('span').lastChild
+    document.getSelection().setBaseAndExtent(tail, tail.length, tail, 1)
+    const controls = window.__contextControls
+    const message = controls.messages[0]
+    controls.messages = [{ ...message, text: message.text.replace('已确认', '') }]
+  })
+  await page.waitForFunction(() => document.querySelector('.message-text-flow')?.textContent.endsWith('进度'))
+  assert.equal(await last.innerText(), marker)
+  assert.equal(await page.evaluate(() => document.getSelection().toString()), '度', 'deletion keeps the surviving selected text')
+
+  // Replace the ZWJ emoji that straddles the nominal 1024-unit boundary.
+  await first.evaluate(element => {
+    const span = element.querySelector('span')
+    const astronaut = [...span.childNodes].find(node => node.data.endsWith('🧑‍🚀'))
+    document.getSelection().setBaseAndExtent(astronaut, astronaut.length, astronaut, 1022)
+    const controls = window.__contextControls
+    const message = controls.messages[0]
+    controls.messages = [{ ...message, text: message.text.replace('🧑‍🚀继续', '🧑‍🔬更新') }]
+  })
+  await page.waitForFunction(() => document.querySelector('.message-text-flow .message-text')?.textContent.endsWith('更新'))
+  assert.equal(await first.innerText(), initial + continuation.replace('🧑‍🚀继续', '🧑‍🔬更新'))
+  assert.equal(await page.evaluate(() => document.getSelection().toString()), '续', 'a replaced grapheme must not leave a partial emoji selected')
+  return { selectionCopied: true, prefixPreserved: true, correctionPreserved: true, visibleCorrectionSelection: true, truncatedSelection: true, graphemeCorrection: true }
 }
 
 /** An explicit away gesture remains authoritative when a new tail item arrives. */
@@ -407,7 +523,14 @@ async function checkConversationScrollIntent(page) {
   const jumpToLatest = page.locator('.jump-to-latest-button')
   await jumpToLatest.waitFor({ state: 'visible' })
   await jumpToLatest.click()
-  await page.waitForFunction(() => document.querySelector('.conversation-list')?.getAttribute('data-following') === 'true')
+  // The output is visible before the disclosure finishes growing. A following
+  // transcript still moves on resize, independent of the nested wheel below.
+  await page.waitForFunction(() => {
+    const list = document.querySelector('.conversation-list')
+    return list?.dataset.following === 'true'
+      && !list.querySelector('.command-execution-output-wrap .transcript-disclosure-enter-active')
+      && Math.abs(list.scrollHeight - list.clientHeight - list.scrollTop) <= 1
+  })
   await output.evaluate(element => { element.scrollTop = 500 })
   await settle()
   const nestedBefore = await output.evaluate(element => ({ inner: element.scrollTop, outer: element.closest('.conversation-list').scrollTop }))

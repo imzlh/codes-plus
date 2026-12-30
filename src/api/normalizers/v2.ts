@@ -501,6 +501,10 @@ function splitsCollaborationScope(message: UiMessage): boolean {
  * are expanded first so applying the projection again is safe.
  */
 export function groupCollaborationMessages(messages: UiMessage[], parentThreadId?: string | null): UiMessage[] {
+  // Normalization appends terminal rows to this projection, even when no
+  // collaboration needs grouping. Give it its own array in either case.
+  if (!messages.some(message => message.toolCall?.kind === 'collab')) return messages.slice()
+
   const scopes = new Map<string, CollaborationEvent[]>()
   const scopeStateByTurn = new Map<string, {
     boundary: number

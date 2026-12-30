@@ -1,3 +1,4 @@
+import { computed, reactive } from 'vue'
 import { describe, expect, it } from 'vitest'
 import {
   buildThreadMessageRailIndex,
@@ -29,6 +30,37 @@ function answer(id: string, turnId: string, text: string, phase = 'final_answer'
 }
 
 describe('thread message rail previews and navigation', () => {
+  it('keeps the ticks stable during streaming without freezing previews or losing reactive ownership', () => {
+    const state = reactive({ thread: 'chat', entries: [
+      entry('prompt', [user('u', 'turn', 'Inspect')]),
+      entry('answer', [answer('a', 'turn', 'Part')]),
+    ] })
+    const rail = computed<ReturnType<typeof buildThreadMessageRailIndex>>(previous =>
+      buildThreadMessageRailIndex(state.entries, state.thread, previous))
+    const preview = computed(() => buildThreadMessageRailPrompt(state.entries, 0, 1, state.thread, key => key))
+    const first = rail.value
+    for (const text of ['Part one', 'Part one and two']) {
+      state.entries[1] = entry('answer', [answer('a', 'turn', text)])
+      expect(rail.value).toBe(first)
+      expect(preview.value?.answer).toBe(text)
+    }
+    state.entries[1].id = 'saved'
+    const saved = JSON.stringify(['chat', 'id:turn', 'saved'])
+    expect(rail.value.ownerByKey.get(saved)).toBe(0)
+    expect(rail.value.prompts).toBe(first.prompts)
+    expect(first.ownerByKey.has(saved)).toBe(false)
+    state.entries[1].groups[0].messages[0].turnId = 'other'
+    expect(rail.value.ownerByKey.has(saved)).toBe(false)
+    expect(preview.value?.answer).toBe('')
+    state.entries[0].groups[0].messages[0].turnId = 'other'
+    state.thread = 'new chat'
+    expect(rail.value.ownerByKey.get(JSON.stringify(['new chat', 'id:other', 'saved']))).toBe(0)
+    expect(rail.value.prompts[0].key).toBe(JSON.stringify(['new chat', 'id:other', 'prompt']))
+    state.entries[0].groups[0].messages[0].isUnhandled = true
+    expect(rail.value.prompts).toEqual([])
+    expect(rail.value.ownerByKey.size).toBe(0)
+  })
+
   it('keeps long answers and folded steps with the right prompt even when only an answer is mounted', () => {
     const entries = [
       entry('prompt', [user('u1', 'first', 'Inspect the sidebar.')]),

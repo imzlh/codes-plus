@@ -70,7 +70,38 @@ function isSelectedTail(tail: Text): boolean {
   return false
 }
 
-function appendText(span: HTMLSpanElement, text: string, tail: Text | null = null): void {
+function replaceCorrectedChunk(node: Text, value: string): void {
+  const selection = node.ownerDocument.getSelection()
+  const span = node.parentNode
+  // Removing later chunks moves their endpoints to the end of this span.
+  // Clip those and offsets in the changed text to the surviving prefix.
+  const touches = (point: Node | null, offset: number) => point === node
+    || (span && point === span && offset === span.childNodes.length)
+  if (selection?.rangeCount === 1 && selection.anchorNode && selection.focusNode
+    && (touches(selection.anchorNode, selection.anchorOffset) || touches(selection.focusNode, selection.focusOffset))) {
+    let prefix = 0
+    const old = node.data
+    while (prefix < value.length && old[prefix] === value[prefix]) prefix++
+    // A common UTF-16 prefix can end halfway through a replaced emoji.
+    if (prefix && typeof Intl.Segmenter === 'function') {
+      const segmenter = new Intl.Segmenter()
+      prefix = Math.min(segmenter.segment(old).containing(prefix)?.index ?? prefix,
+        segmenter.segment(value).containing(prefix)?.index ?? prefix)
+    }
+    const endpoint = (point: Node, offset: number): [Node, number] => {
+      if (point === node) return [node, Math.min(prefix, offset)]
+      return touches(point, offset) ? [node, prefix] : [point, offset]
+    }
+    const anchor = endpoint(selection.anchorNode, selection.anchorOffset)
+    const focus = endpoint(selection.focusNode, selection.focusOffset)
+    node.data = value
+    selection.setBaseAndExtent(...anchor, ...focus)
+  } else {
+    node.data = value
+  }
+}
+
+function appendText(span: HTMLSpanElement, text: string, tail: Text | null = null, correcting = false): void {
   if (!text) return
 
   // Only segment the unfinished suffix when it crosses a chunk boundary.
@@ -82,7 +113,8 @@ function appendText(span: HTMLSpanElement, text: string, tail: Text | null = nul
     if (tail) {
       // Replace only the unfinished chunk. Partial CharacterData edits can
       // crash Blink's incremental text layout on long streaming paragraphs.
-      if (end > tail.length) tail.data = text.slice(0, end)
+      if (correcting) replaceCorrectedChunk(tail, text.slice(0, end))
+      else if (end > tail.length) tail.data = text.slice(0, end)
       tail = null
     } else {
       span.append(text.slice(start, end))
@@ -100,8 +132,27 @@ function renderText(span: HTMLSpanElement, value: string, oldValue: string): voi
     // untouched and start a new sibling with just the incoming suffix.
     if (!isSelectedTail(span.lastChild)) tail = span.lastChild
     text = value.slice(oldValue.length - (tail?.length ?? 0))
-  } else {
-    span.replaceChildren()
+  } else if (oldValue) {
+    // Keep matching chunks mounted when an already displayed suffix changes.
+    let offset = 0
+    let chunk = span.firstChild
+    while (chunk instanceof Text && value.startsWith(chunk.data, offset)) {
+      offset += chunk.length
+      chunk = chunk.nextSibling
+    }
+    // A replacement can join the last matching chunk with a combining mark.
+    const previous = chunk?.previousSibling
+    if (offset && offset < value.length && previous instanceof Text
+      && typeof Intl.Segmenter === 'function' && new Intl.Segmenter().segment(value).containing(offset)?.index !== offset) {
+      chunk = previous
+      offset -= previous.length
+    }
+    text = value.slice(offset)
+    while (chunk?.nextSibling) chunk.nextSibling.remove()
+    if (text && chunk instanceof Text) tail = chunk
+    else chunk?.remove()
+    appendText(span, text, tail, true)
+    return
   }
   appendText(span, text, tail)
 }

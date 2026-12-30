@@ -81,6 +81,8 @@ export function buildThreadMarkdown(thread: Pick<UiThread, 'id' | 'title'>, mess
   lines.push('')
 
   for (const message of messages) {
+    // Temporary diagnostics belong to the live retry indicator, not the transcript.
+    if (message.messageType === 'turnError' && message.turnError?.willRetry === true) continue
     const roleLabel = message.role ? message.role.toUpperCase() : 'MESSAGE'
     lines.push(`## ${roleLabel}`)
     lines.push('')

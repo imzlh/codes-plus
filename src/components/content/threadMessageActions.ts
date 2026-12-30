@@ -85,6 +85,29 @@ export function buildCopyableUserMessageText(message: UiMessage): string {
   return message.text.trim()
 }
 
+/** Toolbars need the last nonempty response in each turn, not the combined
+ * clipboard text. Keep the full formatter as the fallback for a textless
+ * assistant message that can still contain a plan, file or image. */
+export function copyableMessageKeys(
+  messages: readonly UiMessage[],
+  isCopyableAssistantMessage: CopyableAssistantMessagePredicate,
+): Set<string> {
+  const keys = new Set<string>()
+  const responses = new Set<string>()
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
+    if (message.role === 'user') {
+      if (buildCopyableUserMessageText(message)) keys.add(transcriptItemKey(message))
+    } else if (isCopyableAssistantMessage(message)) {
+      const group = responseGroupKey(message)
+      if (responses.has(group) || (!message.text.trim() && !buildCopyableMessageContent(message))) continue
+      responses.add(group)
+      keys.add(transcriptItemKey(message))
+    }
+  }
+  return keys
+}
+
 export function buildCopyableMessageContentByAnchorId(
   messages: UiMessage[],
   responseContentByAnchorId: Record<string, string>,

@@ -305,11 +305,12 @@ import {
   summarizeTurnChanges,
   readFileChangeMessageSummary,
 } from './threadFileChanges'
-import type { TurnFileChangeSummary } from './threadFileChanges'
+import type { AnswerTurnDiffRow, TurnFileChangeSummary } from './threadFileChanges'
 import {
   buildCopyableMessageContentByAnchorId,
   buildCopyableResponseContentByAnchorId,
   buildForkableTurnIndexByAnchorId,
+  copyableMessageKeys,
 } from './threadMessageActions'
 
 import {
@@ -620,8 +621,16 @@ watch([() => props.activeThreadId, () => props.isLoading, transcript], ([id, loa
 const liveState = computed(() => liveActivityState(
   transcript.value, props.liveOverlay, props.pendingRequests.length > 0 || props.sleepCountdownVisible === true,
 ))
-const workedProcessIds = computed(() => new Set(transcript.value.flatMap((entry) =>
-  entry.groups.flatMap((group) => group.collapsible ? group.messages.map(transcriptItemKey) : []))))
+const workedProcessIds = computed(() => {
+  const keys = new Set<string>()
+  for (const entry of transcript.value) {
+    if (!entry.worked) continue
+    for (const group of entry.groups) {
+      if (group.collapsible) for (const message of group.messages) keys.add(transcriptItemKey(message))
+    }
+  }
+  return keys
+})
 
 function entryRole(entry: ConversationEntry): UiMessage['role'] {
   return entry.worked || entry.groups[0].kind !== 'message' ? 'system' : entry.groups[0].messages[0].role
@@ -673,6 +682,16 @@ type McpElicitationField = {
   defaultValue: string | number | boolean | string[]
 }
 
+const copyAnchors = computed(() => {
+  const keys = copyableMessageKeys(displayMessages.value, isCopyableAssistantMessage)
+  for (const [key, summary] of Object.entries(turnChanges.value.byAnswer)) {
+    if (summary.source === 'metadata' && summary.changes.length) keys.add(key)
+  }
+  return keys
+})
+
+// Only the copy action reads this computed. Resolve paths, attachments and
+// response parts from the latest transcript, including any late corrections.
 const copyableResponseContentByAnchorId = computed<Record<string, string>>(() => {
   const fileChangeCopyByAnchorId: Record<string, string> = {}
   for (const [anchorMessageId, summary] of Object.entries(turnChanges.value.byAnswer)) {
@@ -706,7 +725,7 @@ function isGoalAnswer(message: UiMessage): boolean {
 }
 
 function showCopyResponseButton(message: UiMessage): boolean {
-  return typeof copyableMessageContentByAnchorId.value[transcriptItemKey(message)] === 'string'
+  return copyAnchors.value.has(transcriptItemKey(message))
 }
 
 function showForkResponseButton(message: UiMessage): boolean {
@@ -738,15 +757,18 @@ const showLiveChangesDock = computed(() => Boolean(
 ))
 
 function unansweredChanges(entry: ConversationEntry): TurnFileChangeSummary | null {
+  const { byLastItem } = turnChanges.value
+  if (!byLastItem.size) return null
   const last = entry.groups.at(-1)?.messages.at(-1)
-  return last ? turnChanges.value.byLastItem.get(transcriptItemKey(last)) ?? null : null
+  return last ? byLastItem.get(transcriptItemKey(last)) ?? null : null
 }
 
-function answerChangeRows(entry: ConversationEntry): Array<{ message: UiMessage; summary: TurnFileChangeSummary }> {
-  return answerTurnDiffRows(
-    entry.groups.flatMap(group => group.messages),
-    turnChanges.value.byAnswer,
-  )
+const hasAnswerChanges = computed(() => Object.keys(turnChanges.value.byAnswer).length > 0)
+const noAnswerChanges: readonly AnswerTurnDiffRow[] = []
+function answerChangeRows(entry: ConversationEntry): readonly AnswerTurnDiffRow[] {
+  if (!hasAnswerChanges.value) return noAnswerChanges
+  const messages = entry.groups.length === 1 ? entry.groups[0].messages : entry.groups.flatMap(group => group.messages)
+  return answerTurnDiffRows(messages, turnChanges.value.byAnswer)
 }
 
 type TurnFileChangeAction = 'undo' | 'reapply'

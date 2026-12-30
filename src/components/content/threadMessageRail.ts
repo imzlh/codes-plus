@@ -22,25 +22,50 @@ function promptMessage(entry: ConversationEntry): UiMessage | undefined {
     ? message : undefined
 }
 
-/** A long reply or tool row can fill the viewport without its prompt being mounted. */
-export function buildThreadMessageRailIndex(entries: readonly ConversationEntry[], activeThreadId: string) {
-  const prompts: RailAnchor[] = []
-  const ownerByKey = new Map<string, number>()
+type RailRow = { id: string; turn: string; owner: number; key: string }
+type RailIndex = {
+  activeThreadId: string
+  rows: (RailRow | undefined)[]
+  prompts: RailAnchor[]
+  ownerByKey: Map<string, number>
+}
+
+/** A long reply or tool row can fill the viewport without its prompt being mounted.
+ * Read structure even on hits: a turn can be rekeyed in place. Text is read
+ * separately by the preview, so streaming needn't rebuild the tick list. */
+export function buildThreadMessageRailIndex(
+  entries: readonly ConversationEntry[], activeThreadId: string, previous?: RailIndex,
+): RailIndex {
+  const prior = previous?.activeThreadId === activeThreadId ? previous : undefined
+  let rows = prior?.rows ?? []
   let owner = -1
   let turn = ''
-  entries.forEach((entry, index) => {
+  for (const [index, entry] of entries.entries()) {
     const first = entry.worked ?? entry.groups[0]?.messages[0]
     const turnKey = first ? activityTurnKey(first) : ''
     if (turn !== turnKey || first?.role === 'user') owner = -1
     turn = turnKey
-    const key = JSON.stringify([activeThreadId, turnKey, entry.id])
-    if (promptMessage(entry)) {
-      prompts.push({ index, position: prompts.length + 1, key })
-      owner = index
+    if (promptMessage(entry)) owner = index
+    const old = rows[index]
+    if (owner < 0 ? !old : old && old.owner === owner && old.turn === turn && old.id === entry.id) continue
+    if (rows === prior?.rows) rows = rows.slice()
+    rows[index] = owner < 0 ? undefined : {
+      id: entry.id, turn, owner, key: JSON.stringify([activeThreadId, turn, entry.id]),
     }
-    if (owner >= 0) ownerByKey.set(key, owner)
+  }
+  if (rows.length > entries.length) rows = rows.slice(0, entries.length)
+  if (prior && rows === prior.rows) return prior
+
+  const prompts: RailAnchor[] = []
+  const ownerByKey = new Map<string, number>()
+  rows.forEach((row, index) => {
+    if (!row) return
+    ownerByKey.set(row.key, row.owner)
+    if (row.owner === index) prompts.push({ index, position: prompts.length + 1, key: row.key })
   })
-  return { prompts, ownerByKey }
+  const samePrompts = prior && prompts.length === prior.prompts.length
+    && prompts.every((item, i) => item.index === prior.prompts[i].index && item.key === prior.prompts[i].key)
+  return { activeThreadId, rows, prompts: samePrompts ? prior.prompts : prompts, ownerByKey }
 }
 
 function cleanPreview(value: string, limit: number): string {

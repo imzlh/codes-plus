@@ -4256,23 +4256,41 @@ describe('live transcript continuity', () => {
     state.stopRealtimeSync()
   })
 
-  it('distinguishes new grouped agent actions from late status updates during a retry', async () => {
+  it.each(['history', 'SSE'])('distinguishes new grouped agent actions from late %s status updates during a retry', async source => {
     const { state, emit, snapshot } = startThreadStream()
     const spawn = { type: 'collabAgentToolCall', id: 'spawn', tool: 'spawnAgent', status: 'completed', receiverThreadIds: ['child'] }
     const status = { type: 'subAgentActivity', id: 'status', kind: 'completed', agentThreadId: 'child', agentPath: '/root/child' }
     const resume = { ...spawn, id: 'resume', tool: 'resumeAgent' }
-    const read = async (items: object[]) => {
+    const receive = async (items: object[]) => {
+      if (source === 'SSE') {
+        emit('item/completed', { item: items.at(-1) })
+        return
+      }
       gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot(activePageRows(items)))
       await state.loadMessages('thread-stream', { force: true })
     }
     emit('item/completed', { item: spawn })
     emit('error', { willRetry: true, error: { message: 'HTTP 429' } })
-    await read([spawn, status])
+    await receive([spawn, status])
     expect(state.selectedLiveOverlay.value?.errorText).toBe('HTTP 429')
-    await read([spawn, status, resume])
+    await receive([spawn, status, resume])
     expect(state.selectedLiveOverlay.value?.errorText).toBe('')
     expect(state.messages.value.find(row => row.id === spawn.id)?.toolCall?.collabEvents?.map(event => event.id))
       .toEqual([spawn.id, status.id, resume.id])
+    state.stopRealtimeSync()
+  })
+
+  it('ignores a replay of a nested action but accepts new visible activity from another agent', async () => {
+    const { state, emit, snapshot } = startThreadStream()
+    const spawn = { type: 'collabAgentToolCall', id: 'spawn', tool: 'spawnAgent', status: 'completed', receiverThreadIds: ['child'] }
+    const wait = { ...spawn, id: 'wait', tool: 'wait' }
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot(activePageRows([spawn, wait])))
+    await state.loadMessages('thread-stream', { force: true })
+    emit('error', { willRetry: true, error: { message: 'HTTP 429' } })
+    emit('item/completed', { item: wait })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('HTTP 429')
+    emit('item/started', { item: { type: 'subAgentActivity', id: 'other', kind: 'started', agentThreadId: 'other', agentPath: '/root/other' } })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
     state.stopRealtimeSync()
   })
 

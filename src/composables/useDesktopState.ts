@@ -1161,8 +1161,8 @@ function appendStreamDelta(current: string, delta: string, snapshot?: string): s
 }
 
 // A local optimistic ID precedes the server turn ID and stays stable until acknowledged.
-function messageOrderKey(message: UiMessage): string {
-  return message.messageType === OPTIMISTIC_USER_MESSAGE_TYPE ? message.id : transcriptItemKey(message)
+function messageOrderKey(message: UiMessage, itemKey?: string): string {
+  return message.messageType === OPTIMISTIC_USER_MESSAGE_TYPE ? message.id : itemKey ?? transcriptItemKey(message)
 }
 
 function preserveCollabEvent(previous: UiToolCallData, incoming: UiToolCallData): UiToolCallData {
@@ -2664,6 +2664,10 @@ export function useDesktopState(options: {
     if (!live.length) return rows
     const order = liveMessageOrderByThreadId.value[threadId] ?? {}
     const liveIds = messageKeys(live)
+    // Restoring missing user prompts from history needs the full sequence:
+    // even an adjacent action in another turn can mark a prompt boundary.
+    const liveTurns = live.some(item => item.role === 'user')
+      ? null : new Set(live.map(item => item.turnId?.trim() || ''))
     const anchors: UiMessage[] = []
     const indexById = new Map<string, number>()
     const boundaryByTurn = new Map<string, number>()
@@ -2671,10 +2675,16 @@ export function useDesktopState(options: {
     const startByTurn = new Map<string, number>()
     const endByTurn = new Map<string, number>()
     rows.forEach((row, index) => {
+      // Only an ordered user receipt can anchor work from a different turn.
+      // Keep those anchors, but skip indexing the rest of the old history.
+      const inLiveTurn = !liveTurns || liveTurns.has(row.turnId?.trim() || '')
+      if (!inLiveTurn && row.role !== 'user') return
       const key = transcriptItemKey(row)
+      const isAnchor = typeof order[messageOrderKey(row, key)] === 'number' && !liveIds.has(key)
+      if (!inLiveTurn && !isAnchor) return
       indexById.set(key, index)
       if (row.messageType === 'plan' && row.turnId) indexById.set(transcriptItemKey({ turnId: row.turnId, id: row.turnId + ':plan' }), index)
-      if (typeof order[messageOrderKey(row)] === 'number' && !liveIds.has(key)) anchors.push(row)
+      if (isAnchor) anchors.push(row)
       if (!row.turnId) return
       if (!startByTurn.has(row.turnId)) startByTurn.set(row.turnId, index)
       endByTurn.set(row.turnId, index + 1)
@@ -2728,6 +2738,13 @@ export function useDesktopState(options: {
       const pending = before.get(destination) ?? []
       pending.push(item)
       before.set(destination, pending)
+    }
+
+    if (!before.size) return rows
+    const tail = before.get(rows.length)
+    if (before.size === 1 && tail) {
+      rows.push(...tail.reverse())
+      return rows
     }
 
     const merged: UiMessage[] = []
@@ -5167,6 +5184,17 @@ export function useDesktopState(options: {
     const text = readString(item?.text)
     if (!itemId) return false
     const target = { id: itemId, turnId }
+    if (itemType === 'collabAgentToolCall' || itemType === 'subAgentActivity') {
+      // A fresh SSE id can be a hidden lifecycle update to an existing
+      // disclosure. Apply the same visibility rules as a restored turn.
+      const candidate = readRichItemNotification(notification)
+      if (candidate?.toolCall?.kind !== 'collab') return false
+      const parent = parentOfThread(threadId) || (agentThreadId.value === threadId ? selectedThreadId.value : '')
+      const current = messagesForThread(threadId, parent).filter(row => row.turnId === turnId)
+      if (messageKeys(current).has(transcriptItemKey(target))) return false
+      return groupCollaborationMessages([...current, candidate], parent).some(row =>
+        row.toolCall?.collabEvents?.some(event => event.id === itemId && !event.hidden))
+    }
     const previous = liveMessagesForThread(threadId).find(message => sameTranscriptItem(message, target))
       ?? persistedMessagesByThreadId.value[threadId]?.find(message => sameTranscriptItem(message, target))
     // New accepted work is substantive progress even before an assistant

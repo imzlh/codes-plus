@@ -1,6 +1,23 @@
 import { describe, expect, it, vi } from 'vitest'
+import { turnErrorAttemptMessage, turnErrorMessage } from '../api/threadErrors'
 import type { UiMessage } from '../types/codex'
 import { buildThreadMarkdown, resolveExportMessages } from './threadExport'
+
+it('omits recovered retry diagnostics without losing public output or independent terminal errors', () => {
+  const retry = turnErrorAttemptMessage({ turnId: 'one', message: 'HTTP 429', willRetry: true }, '2026-12-30T12:00:00Z')
+  const terminal = turnErrorMessage({ turnId: 'two', message: 'HTTP 429', willRetry: false })
+  const markdown = buildThreadMarkdown({ id: 'thread', title: 'Export' }, [
+    { id: 'prompt', turnId: 'one', role: 'user', text: 'HTTP 429' },
+    { id: 'progress', turnId: 'one', role: 'assistant', text: 'Checking' },
+    retry,
+    { id: 'tool', turnId: 'one', role: 'system', text: 'Search',
+      toolCall: { name: 'Search', kind: 'generic', status: 'completed', output: 'HTTP 429' } },
+    { id: 'reply', turnId: 'one', role: 'assistant', text: 'Resolved' },
+    terminal,
+  ])
+  expect(markdown.match(/^## .+$/gm)).toEqual(['## USER', '## ASSISTANT', '## SYSTEM', '## ASSISTANT', '## SYSTEM'])
+  expect(markdown).toMatch(/HTTP 429[\s\S]*Checking[\s\S]*Search[\s\S]*HTTP 429[\s\S]*Resolved[\s\S]*HTTP 429/)
+})
 
 describe('exported tool results', () => {
   const thread = { id: 'thread', title: 'Export' }

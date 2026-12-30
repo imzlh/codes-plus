@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import { text as readText } from 'node:stream/consumers'
 
 const dist = resolve(process.argv[2] ?? 'dist')
 if (!existsSync(dist + '/index.html')) throw new Error(`No compiled app at ${dist}; pass a Bun/Vite build directory`)
@@ -723,6 +724,21 @@ async function goalRetryActivityCleared(page, fixture, capture, openFreshPage) {
 
 async function providerRetryLifecycle(page, fixture, capture) {
   const { root, retries, failures, status, title } = screen(page)
+  async function checkExport(...expected) {
+    // Right-click the list padding: a message has its own contextual actions.
+    await root.locator('.conversation-list').click({ button: 'right', position: { x: 16, y: 60 } })
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page.locator('[role="menuitem"][data-action="export-conversation"]').click(),
+    ])
+    const markdown = await readText(await download.createReadStream())
+    expect(markdown).not.toMatch(/provider diagnostic|Reconnecting \d+\/5/)
+    let remainder = markdown
+    for (const text of expected) {
+      expect(remainder).toContain(text)
+      remainder = remainder.slice(remainder.indexOf(text) + text.length)
+    }
+  }
   const turn = fixture.startTurn('Verify one native Codex retry.')
   const command = { id: 'already-running-command', type: 'commandExecution', command: 'bun run fixture', cwd: '/fixture', status: 'inProgress' }
   fixture.emitItem('started', turn, command)
@@ -776,6 +792,8 @@ async function providerRetryLifecycle(page, fixture, capture) {
   await expect(failures).toHaveCount(0)
   await expect(status).toHaveAttribute('data-state', 'ready')
   await capture('recovered')
+  const retained = [command.command, 'background command output', commentary.text, answer]
+  await checkExport(...retained)
 
   await page.reload()
   await expect(root.getByText(answer, { exact: true })).toBeVisible()
@@ -802,6 +820,7 @@ async function providerRetryLifecycle(page, fixture, capture) {
     await expect(root).not.toContainText(secondCause)
     await expect(root).not.toContainText(supersedingCause)
     await capture(phase)
+    if (phase === 'terminal') await checkExport(...retained, partial, fatal)
   }
   expect(fixture.requests).toEqual([])
 }
@@ -844,6 +863,63 @@ async function providerRetryHistoryRecovery(page, fixture, capture) {
   await expectAttemptHistory(page, [{ commentary, command, output }])
   expect(fixture.requests).toEqual([])
   await capture('resumed-without-prose')
+}
+
+async function providerRetryGroupedAgents(page, fixture, capture) {
+  const { root, retries, failures, status } = screen(page)
+  const turn = fixture.startTurn('Keep retrying while an existing child finishes.')
+  addAttemptHistory(fixture, turn, 0)
+  const spawn = { id: 'spawn', type: 'collabAgentToolCall', tool: 'spawnAgent', status: 'completed', receiverThreadIds: ['child'] }
+  const wait = { ...spawn, id: 'wait', tool: 'wait' }
+  fixture.emitItem('completed', turn, spawn)
+  fixture.emitItem('completed', turn, wait)
+
+  // Load the grouped history first: the wait ID is only a nested action in
+  // the restored transcript, not a standalone row available for deduplication.
+  const group = root.locator('.tool-call-collab-group-toggle')
+  const actions = root.locator('.tool-call-collab-event .tool-call-name')
+  const child = root.locator('.tool-call-collab-overview-row')
+  await expect(group).toBeVisible()
+  await page.reload()
+  await expect(group).toBeVisible()
+  await expect.poll(() => fixture.streamReady()).toBe(true)
+  if (await group.getAttribute('aria-expanded') === 'false') await group.click()
+  await expect(actions).toHaveText(['已创建', '已等待'])
+  await expect(child).toHaveAttribute('data-agent-status', 'working')
+  const cause = 'HTTP 429 while waiting for model capacity'
+  const retryAt = fixture.emitRetry(turn, '1/5', cause)
+  await expect(retries).toContainText('1/5')
+  fixture.emitItem('completed', turn, wait)
+  await retryActivityBarrier(fixture, 'Nested wait replay delivered', page)
+  await expect(retries, 'Replaying an earlier action is not recovery').toContainText('1/5')
+
+  fixture.emitItem('completed', turn, { id: 'child-done', type: 'subAgentActivity', kind: 'completed',
+    agentThreadId: 'child', agentPath: '/root/child' })
+  await expect(child).toHaveAttribute('data-agent-status', 'done')
+  await expect(root.locator('.tool-call-collab-event')).toHaveCount(2)
+  await expect(retries, 'A hidden child update is not parent progress').toContainText('1/5')
+  await capture('child-finished-still-retrying')
+
+  fixture.emitItem('completed', turn, { ...spawn, id: 'resume', tool: 'resumeAgent' })
+  await expect(actions).toHaveText(['已创建', '已等待', '已恢复'])
+  await expect(retries, 'A visible resume clears the retry before any new prose').toHaveCount(0)
+  fixture.emitRetry(turn, '1/5', cause, retryAt)
+  await retryActivityBarrier(fixture, 'Earlier retry replay after agent resume', page)
+  await expect(retries).toHaveCount(0)
+  await expect(failures).toHaveCount(0)
+  await expect(status).toHaveAttribute('data-state', 'working')
+  await expectAttemptHistory(page, [historyPartials[0]])
+  await capture('agent-resumed')
+
+  const answer = 'The parent finished after resuming the child.'
+  fixture.emitItem('completed', turn, { id: 'parent-answer', type: 'agentMessage', text: answer, phase: 'final_answer' })
+  fixture.completeTurn(turn)
+  await expect(root.getByText(answer, { exact: true })).toBeVisible()
+  await expect(status).toHaveAttribute('data-state', 'ready')
+  await expectAttemptHistory(page, [historyPartials[0]])
+  await expect(retries).toHaveCount(0)
+  await expect(failures).toHaveCount(0)
+  expect(fixture.requests).toEqual([])
 }
 
 async function providerUnnumberedRetryLifecycle(page, fixture, capture) {
@@ -936,7 +1012,8 @@ if (artifacts) mkdirSync(artifacts, { recursive: true })
 try {
   browser = await chromium.launch({ executablePath: existsSync(chromium.executablePath()) ? undefined : Bun.which('chromium') })
   for (const [name, exercise] of Object.entries({ goalRetriesExhausted, goalRetryRecovered, goalRetryLiveActivity,
-    goalRetryActivityCleared, providerRetryLifecycle, providerUnnumberedRetryLifecycle, providerRetryHistoryRecovery })) {
+    goalRetryActivityCleared, providerRetryLifecycle, providerUnnumberedRetryLifecycle, providerRetryHistoryRecovery,
+    providerRetryGroupedAgents })) {
     const fixture = createFixture()
     const { api } = fixture
     const result = { name, passed: false, screenshots: [] }
