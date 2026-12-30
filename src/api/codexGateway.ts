@@ -83,7 +83,7 @@ import { DEFAULT_MODEL_REASONING_EFFORTS, normalizeReasoningEffort, resolveDefau
 import type { ThreadPermissionOverrides } from './threadPermissions'
 import { normalizeQueuedPermissionOverrides } from '../queuedPermissions.js'
 import type { ThreadSortMode } from '../utils/threadOrder'
-import { normalizeGoalRetryLinks, type GoalRetryLink } from '../types/goalRetryLinks'
+import { normalizeGoalRetryLink, normalizeGoalRetryLinks, type GoalRetryLink } from '../types/goalRetryLinks'
 
 type CurrentModelConfig = {
   model: string
@@ -609,6 +609,7 @@ export type ThreadTurnPage = {
   startTurnIndex: number
   turnIndexByTurnId: ThreadTurnIndexById
   goalRetryLinks?: GoalRetryLink[]
+  goalRetryActivity?: GoalRetryLink | null
   turnTimingById?: Record<string, { startedAt: number | null; completedAt: number | null; status: string }>
 }
 
@@ -653,6 +654,8 @@ async function readThreadTurnPage(
 function normalizeThreadTurnPage(payload: ThreadTurnPageResponse): ThreadTurnPage {
   const startTurnIndex = payload.threadTurnStartIndex
   const goalRetryLinks = normalizeGoalRetryLinks(payload.codesGoalRetryLinks)
+  const goalRetryActivity = payload.codesGoalRetryActivity === null
+    ? null : normalizeGoalRetryLink(payload.codesGoalRetryActivity)
   const turnTimingById: NonNullable<ThreadTurnPage['turnTimingById']> = {}
   for (const turn of payload.thread.turns) {
     if (!turn?.id) continue
@@ -673,6 +676,7 @@ function normalizeThreadTurnPage(payload: ThreadTurnPageResponse): ThreadTurnPag
     startTurnIndex,
     turnIndexByTurnId: buildTurnIndexByTurnId(payload, startTurnIndex),
     ...(goalRetryLinks === undefined ? {} : { goalRetryLinks }),
+    ...(goalRetryActivity === undefined ? {} : { goalRetryActivity }),
     turnTimingById,
   }
 }

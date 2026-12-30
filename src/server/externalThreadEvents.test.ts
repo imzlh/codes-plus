@@ -14,6 +14,7 @@ let rollout: string
 let stop: () => void
 const emit = vi.fn()
 const changed = vi.fn()
+const inputReceived = vi.fn()
 const threadId = '018d2fa2-1e57-7116-8f71-fe5c54d43ffd'
 const event = 'codes/thread/activity'
 
@@ -35,6 +36,7 @@ beforeEach(() => {
   rollout = join(directory, 'rollout-2026-12-23T12-00-00-' + threadId + '.jsonl')
   emit.mockClear()
   changed.mockClear()
+  inputReceived.mockClear()
 })
 
 afterEach(() => {
@@ -145,6 +147,148 @@ it('ignores locally owned turns through completion and releases all pending work
   await delay(250)
   expect(emit).toHaveBeenCalledTimes(1)
   expect(changed).not.toHaveBeenCalled()
+})
+
+it('signals native mail from the existing local tail once without replaying its transcript', async () => {
+  mkdirSync(directory, { recursive: true })
+  const local = vi.fn(() => true)
+  stop = watchExternalThreadEvents(home, emit, local, changed, inputReceived)
+  writeFileSync(rollout, lifecycle('task_started', 'retry-B') + row('response_item', {
+    type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Synthetic Goal context.' }],
+    internal_chat_message_metadata_passthrough: { turn_id: 'retry-B', content_item_kinds: ['goal.internal_context'] },
+  }))
+  await vi.waitFor(() => expect(local).toHaveBeenCalledWith(threadId, 'retry-B'))
+  expect(inputReceived).not.toHaveBeenCalled()
+
+  appendFileSync(rollout, row('inter_agent_communication_metadata', { trigger_turn: false })
+    + row('response_item', { type: 'agent_message', author: 'child', recipient: 'root', content: [] }))
+  await vi.waitFor(() => expect(inputReceived.mock.calls).toEqual([[threadId, 'retry-B']]))
+  appendFileSync(rollout, row('inter_agent_communication_metadata', { trigger_turn: false })
+    + row('response_item', { type: 'agent_message', content: 'Synthetic second delivery.' })
+    + row('event_msg', { type: 'agent_message', message: 'Normal assistant output.' }))
+  await delay(250)
+  expect(inputReceived).toHaveBeenCalledOnce()
+  expect(emit).not.toHaveBeenCalled()
+  expect(changed).not.toHaveBeenCalled()
+  expect(JSON.stringify(inputReceived.mock.calls)).not.toContain('Synthetic')
+})
+
+it.each([
+  ['native metadata', 'inter_agent_communication_metadata', { trigger_turn: true }],
+  ['legacy communication', 'inter_agent_communication', { sender: 'child', message: 'Synthetic mail.' }],
+  ['standalone mail', 'response_item', { type: 'agent_message', content: [] }],
+  ['classified mail', 'response_item', { type: 'message', role: 'assistant', content: [],
+    internal_chat_message_metadata_passthrough: { turn_id: 'turn-1', content_item_kinds: ['multi_agent.inter_agent_message'] } }],
+  ['ordinary input', 'response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Synthetic steer.' }] }],
+  ['native user event', 'event_msg', { type: 'user_message', message: 'Synthetic steer.' }],
+])('signals fresh %s with exact active ownership even without public activity changes', async (_name, type, payload) => {
+  mkdirSync(directory, { recursive: true })
+  const local = vi.fn(() => true)
+  stop = watchExternalThreadEvents(home, emit, local, undefined, inputReceived)
+  writeFileSync(rollout, lifecycle('task_started'))
+  // The existing tail must have consumed the start before an undated append
+  // can be distinguished from old prefill in an existing file.
+  await vi.waitFor(() => expect(local).toHaveBeenCalledWith(threadId, 'turn-1'))
+  appendFileSync(rollout, row(type, payload))
+  await vi.waitFor(() => expect(inputReceived.mock.calls).toEqual([[threadId, 'turn-1']]))
+  expect(emit).not.toHaveBeenCalled()
+})
+
+it('does not mistake Goal setup, assistant output, hidden records or foreign input for fresh mail', async () => {
+  mkdirSync(directory, { recursive: true })
+  const local = vi.fn(() => true)
+  stop = watchExternalThreadEvents(home, emit, local, changed, inputReceived)
+  writeFileSync(rollout, lifecycle('task_started'))
+  await vi.waitFor(() => expect(local).toHaveBeenCalled())
+  const classified = (kind: string) => row('response_item', { type: 'message', role: 'user',
+    content: [{ type: 'input_text', text: 'Synthetic setup.' }],
+    internal_chat_message_metadata_passthrough: { turn_id: 'turn-1', content_item_kinds: [kind] },
+  })
+  appendFileSync(rollout, ['goal.internal_context', 'agents_md.instructions', 'environments.environment_context'].map(classified).join('')
+    + row('event_msg', { type: 'agent_message', message: 'Normal assistant output.' })
+    + row('response_item', { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Normal output.' }] })
+    + row('inter_agent_communication_metadata', { trigger_turn: false, hidden: true })
+    + row('inter_agent_communication_metadata', { trigger_turn: false, ephemeral: true })
+    + row('inter_agent_communication_metadata', { trigger_turn: false, thread_id: 'other' })
+    + row('inter_agent_communication_metadata', { trigger_turn: false, turn_id: 'other' })
+    + row('response_item', { type: 'agent_message', hidden: true, content: [] })
+    + row('response_item', { type: 'agent_message', content: [], internal_chat_message_metadata_passthrough: { turn_id: 'other' } })
+    + row('inter_agent_communication_metadata', { trigger_turn: 'malformed' })
+    + row('inter_agent_communication_metadata', null)
+    + '{malformed input}\n')
+  await delay(250)
+  expect(inputReceived).not.toHaveBeenCalled()
+  appendFileSync(rollout, row('inter_agent_communication_metadata', { trigger_turn: false }))
+  await vi.waitFor(() => expect(inputReceived).toHaveBeenCalledExactlyOnceWith(threadId, 'turn-1'))
+  expect(emit).not.toHaveBeenCalled()
+  expect(changed).not.toHaveBeenCalled()
+})
+
+it('does not replay initial historical mail and ignores input without a running turn', async () => {
+  mkdirSync(directory, { recursive: true })
+  const oldTimestamp = new Date(Date.now() - 60_000).toISOString()
+  writeFileSync(rollout, lifecycle('task_started')
+    + JSON.stringify({ type: 'inter_agent_communication_metadata', timestamp: oldTimestamp, payload: { trigger_turn: false } }) + '\n'
+    + row('response_item', { type: 'agent_message', content: [] }))
+  const local = vi.fn(() => true)
+  stop = watchExternalThreadEvents(home, emit, local, changed, inputReceived)
+  appendFileSync(rollout, JSON.stringify({ type: 'event_msg', timestamp: new Date().toISOString(),
+    payload: { type: 'agent_message', message: 'Current public output settles the existing tail.' },
+  }) + '\n')
+  await vi.waitFor(() => expect(local).toHaveBeenCalled())
+  expect(inputReceived).not.toHaveBeenCalled()
+  appendFileSync(rollout, lifecycle('task_complete')
+    + row('inter_agent_communication_metadata', { trigger_turn: false })
+    + row('response_item', { type: 'agent_message', content: [] }))
+  await delay(250)
+  expect(inputReceived).not.toHaveBeenCalled()
+  appendFileSync(rollout, lifecycle('task_started', 'next')
+    + JSON.stringify({ type: 'inter_agent_communication_metadata', timestamp: oldTimestamp, payload: { trigger_turn: false } }) + '\n')
+  await vi.waitFor(() => expect(local).toHaveBeenCalledWith(threadId, 'next'))
+  expect(inputReceived).not.toHaveBeenCalled()
+  appendFileSync(rollout, row('inter_agent_communication_metadata', { trigger_turn: false }))
+  await vi.waitFor(() => expect(inputReceived).toHaveBeenCalledExactlyOnceWith(threadId, 'next'))
+})
+
+it('keeps competing input IDs for each owning turn in a single append and cancels queued delivery on stop', async () => {
+  mkdirSync(directory, { recursive: true })
+  const local = vi.fn(() => true)
+  stop = watchExternalThreadEvents(home, emit, local, undefined, inputReceived)
+  writeFileSync(rollout, lifecycle('task_started', 'B'))
+  await vi.waitFor(() => expect(local).toHaveBeenCalledWith(threadId, 'B'))
+  appendFileSync(rollout, row('inter_agent_communication_metadata', { trigger_turn: false })
+    + lifecycle('task_complete', 'B') + lifecycle('task_started', 'C')
+    + row('response_item', { type: 'agent_message', content: [] }))
+  await vi.waitFor(() => expect(inputReceived.mock.calls).toEqual([[threadId, 'B'], [threadId, 'C']]))
+  appendFileSync(rollout, lifecycle('task_started', 'after-stop')
+    + row('inter_agent_communication_metadata', { trigger_turn: false }))
+  stop()
+  await delay(250)
+  expect(inputReceived).toHaveBeenCalledTimes(2)
+  expect(emit).not.toHaveBeenCalled()
+})
+
+it('reuses the one append read for mail notification without retaining or rereading message bodies', async () => {
+  mkdirSync(directory, { recursive: true })
+  const local = vi.fn(() => true)
+  stop = watchExternalThreadEvents(home, emit, local, changed, inputReceived)
+  writeFileSync(rollout, lifecycle('task_started'))
+  await vi.waitFor(() => expect(local).toHaveBeenCalled())
+  const file = await open(rollout, 'r')
+  const read = vi.spyOn(file, 'read')
+  const close = vi.spyOn(file, 'close')
+  vi.mocked(open).mockResolvedValueOnce(file)
+  const mail = row('inter_agent_communication_metadata', { trigger_turn: false })
+    + row('response_item', { type: 'agent_message', content: 'Synthetic private mail body.' })
+  appendFileSync(rollout, mail + row('event_msg', { type: 'agent_message_delta', delta: 'Synthetic output.' }).repeat(100))
+  await vi.waitFor(() => expect(inputReceived).toHaveBeenCalledExactlyOnceWith(threadId, 'turn-1'))
+  expect(read).toHaveBeenCalledOnce()
+  expect(close).toHaveBeenCalledOnce()
+  await delay(200)
+  expect(read).toHaveBeenCalledOnce()
+  expect(emit).not.toHaveBeenCalled()
+  expect(changed).not.toHaveBeenCalled()
+  expect(inputReceived.mock.calls[0]).toEqual([threadId, 'turn-1'])
 })
 
 it('signals committed public rows once per active batch, separately from lifecycle status', async () => {
@@ -564,14 +708,16 @@ it('stops after the in-flight block, closes the file and suppresses pending noti
   })
   const close = vi.spyOn(file, 'close')
   vi.mocked(open).mockResolvedValueOnce(file)
-  stop = watchExternalThreadEvents(home, emit, undefined, changed)
+  stop = watchExternalThreadEvents(home, emit, undefined, changed, inputReceived)
   appendFileSync(rollout, row('event_msg', { type: 'task_started', turn_id: 'running' })
+    + row('inter_agent_communication_metadata', { trigger_turn: false })
     + row('event_msg', { type: 'agent_message', message: 'ready' })
     + row('response_item', { type: 'reasoning', content: 'x'.repeat(2_000_000) }))
   await vi.waitFor(() => expect(close).toHaveBeenCalledOnce())
   expect(read).toHaveBeenCalledOnce()
   expect(emit).not.toHaveBeenCalled()
   expect(changed).not.toHaveBeenCalled()
+  expect(inputReceived).not.toHaveBeenCalled()
 })
 
 it('ignores historical completions when unrelated metadata changes, then publishes the next external turn', async () => {

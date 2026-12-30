@@ -11448,6 +11448,237 @@ describe('persisted Goal retry display metadata', () => {
   })
 })
 
+describe('temporary confirmed Goal retry presentation', () => {
+  const threadId = 'goal-live-presentation'
+  const link = { failedTurnId: 'A', resumedTurnId: 'B' }
+  const source = turnErrorMessage({ turnId: 'A', message: 'HTTP 429', additionalDetails: 'source request A', willRetry: false })
+  const unrelated = turnErrorMessage({ turnId: 'earlier', message: 'Independent failure', willRetry: false })
+  const publicSource = uiMessage({ id: 'source-commentary', role: 'assistant', text: 'A public partial reply', phase: 'commentary', turnId: 'A', turnIndex: 1 })
+  const publicRetry = uiMessage({ id: 'retry-commentary', role: 'assistant', text: 'B running commentary', phase: 'commentary', turnId: 'B', turnIndex: 2 })
+  const command = uiMessage({ id: 'retry-command', role: 'assistant', text: 'bun test', turnId: 'B', turnIndex: 2, messageType: 'commandExecution',
+    commandExecution: { command: 'bun test', status: 'inProgress', aggregatedOutput: 'B tool output' } })
+  const page = (extra: Record<string, unknown> = {}) => ({
+    model: 'gpt-5.4', reasoningEffort: 'medium', messages: [unrelated, source, publicSource, publicRetry, command],
+    runtimeStatus: 'working', inProgress: true, activeTurnId: 'B', hasMoreOlder: false,
+    startTurnIndex: 0, turnIndexByTurnId: { earlier: 0, A: 1, B: 2 }, ...extra,
+  })
+  function open() {
+    const { emit } = installRealtimeWindow()
+    const state = useDesktopState()
+    state.primeSelectedThread(threadId)
+    state.startRealtimeSync()
+    const errors = () => state.messages.value.filter(message => message.messageType === 'turnError').map(message => message.turnId)
+    return { state, emit, errors }
+  }
+  function noWork() {
+    expect(goalMocks.setThreadGoal).not.toHaveBeenCalled()
+    expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
+    expect(gatewayMocks.resumeThread).not.toHaveBeenCalled()
+  }
+
+  it('hydrates an empty observer from its existing latest page without retry work or lost output', async () => {
+    const { state, errors } = open()
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(page({ goalRetryActivity: link }))
+    await state.loadMessages(threadId)
+    expect(errors()).toEqual(['earlier'])
+    expect(state.messages.value).toEqual(expect.arrayContaining([publicSource, publicRetry, command]))
+    expect(state.selectedThreadInProgress.value).toBe(true)
+    expect(state.getGoalAutoRetryState(threadId).pending).toBe(false)
+    expect(gatewayMocks.getThreadDetail).toHaveBeenCalledOnce()
+    noWork()
+    state.stopRealtimeSync()
+  })
+
+  it('covers only its exact source during B and keeps it covered through final durable takeover', async () => {
+    const { state, emit, errors } = open()
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(page())
+    await state.loadMessages(threadId)
+    expect(errors()).toEqual(['earlier', 'A'])
+    const reads = gatewayMocks.getThreadDetail.mock.calls.length
+    emit('codes/thread/goalRetryActivity', { threadId, ...link, active: true })
+    expect(errors()).toEqual(['earlier'])
+    expect(state.messages.value).toEqual(expect.arrayContaining([publicSource, publicRetry, command]))
+    expect(state.getGoalAutoRetryState(threadId).pending).toBe(false)
+    emit('turn/completed', { threadId, turn: { id: 'B', status: 'completed' } })
+    expect(errors()).toEqual(['earlier'])
+    emit('codes/thread/goalRetryLink', { threadId, ...link })
+    emit('codes/thread/goalRetryActivity', { threadId, ...link, active: false })
+    expect(errors()).toEqual(['earlier'])
+    expect(gatewayMocks.getThreadDetail).toHaveBeenCalledTimes(reads)
+    noWork()
+    state.stopRealtimeSync()
+  })
+
+  it.each(['cancel', 'unrelated owner', 'writer lock', 'revert', 'interruption', 'goal change', 'late true'])(
+    'restores the source on %s and rejects a stale activity replay', async cause => {
+      const { state, emit, errors } = open()
+      gatewayMocks.getThreadDetail.mockResolvedValueOnce(page({ goalRetryActivity: link }))
+      await state.loadMessages(threadId)
+      expect(errors()).toEqual(['earlier'])
+      if (cause === 'cancel') state.cancelGoalAutoRetry(threadId)
+      if (cause === 'unrelated owner') emit('codes/thread/activity', { threadId, turnId: 'C', status: { type: 'active', activeFlags: [] } })
+      if (cause === 'writer lock') state.lockThreadForActiveWriter(threadId, new Error('thread already has an active writer'))
+      if (cause === 'revert') emit('thread/reverted', { threadId })
+      if (cause === 'interruption') emit('turn/completed', { threadId, turn: { id: 'B', status: 'interrupted' } })
+      if (cause === 'goal change') emit('thread/goal/updated', { threadId, goal: { ...goalSnapshot(threadId, 'Different goal'), status: 'paused' } })
+      if (cause === 'late true') emit('codes/thread/goalRetryActivity', { threadId, ...link, active: false })
+      expect(errors()).toContain('A')
+      emit('codes/thread/goalRetryActivity', { threadId, ...link, active: true })
+      expect(errors()).toContain('A')
+      expect(state.messages.value).toContainEqual(publicSource)
+      expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
+      state.stopRealtimeSync()
+    },
+  )
+
+  it('keeps an SSE revocation newer than an already in-flight page', async () => {
+    const { state, emit, errors } = open()
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(page({ goalRetryActivity: link }))
+    await state.loadMessages(threadId)
+    let finish!: (value: ReturnType<typeof page>) => void
+    gatewayMocks.getThreadDetail.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const loading = state.reloadThreadMessages(threadId)
+    emit('codes/thread/goalRetryActivity', { threadId, ...link, active: false })
+    finish(page({ goalRetryActivity: link }))
+    await loading
+    expect(errors()).toEqual(['earlier', 'A'])
+    noWork()
+    state.stopRealtimeSync()
+  })
+
+  it('keeps a newer SSE activity when an already in-flight page says null', async () => {
+    const { state, emit, errors } = open()
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(page())
+    await state.loadMessages(threadId)
+    let finish!: (value: ReturnType<typeof page>) => void
+    gatewayMocks.getThreadDetail.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const loading = state.reloadThreadMessages(threadId)
+    emit('codes/thread/goalRetryActivity', { threadId, ...link, active: true })
+    finish(page({ goalRetryActivity: null }))
+    await loading
+    expect(errors()).toEqual(['earlier'])
+    noWork()
+    state.stopRealtimeSync()
+  })
+
+  it('keeps B covered across same-Goal natural completion before the final link', async () => {
+    const { state, emit, errors } = open()
+    const goal = goalSnapshot(threadId, 'Keep working')
+    emit('thread/goal/updated', { threadId, goal })
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(page({ goalRetryActivity: link }))
+    await state.loadMessages(threadId)
+    emit('thread/goal/updated', { threadId, turnId: 'B', goal: { ...goal, status: 'complete' } })
+    expect(errors()).toEqual(['earlier'])
+    emit('turn/completed', { threadId, turn: { id: 'B', status: 'completed' } })
+    expect(errors()).toEqual(['earlier'])
+    emit('codes/thread/goalRetryActivity', { threadId, ...link, active: false })
+    expect(errors()).toEqual(['earlier', 'A'])
+    state.stopRealtimeSync()
+  })
+
+  it.each(['user input reply', 'queue SSE acknowledgement', 'native user message', 'manual stop'])(
+    'revokes a running cover on %s without losing public work', async action => {
+      const { state, emit, errors } = open()
+      gatewayMocks.getThreadDetail.mockResolvedValueOnce(page({ goalRetryActivity: link }))
+      await state.loadMessages(threadId)
+      expect(errors()).toEqual(['earlier'])
+      if (action === 'user input reply') {
+        emit('server/request', { id: 47, method: 'item/tool/requestUserInput', params: {
+          threadId, turnId: 'B', itemId: 'question', questions: [{ id: 'answer' }],
+        } })
+        await expect(state.sendMessageToThread(threadId, 'User answer')).resolves.toBe(true)
+        expect(gatewayMocks.replyToServerRequest).toHaveBeenCalledOnce()
+        expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
+      } else if (action === 'queue SSE acknowledgement') {
+        gatewayMocks.addQueuedThreadMessage.mockImplementationOnce(async (id, message) => {
+          emit('thread/queue/changed', { threadId: id, queue: [message] })
+          expect(errors()).toEqual(['earlier', 'A'])
+          throw new Error('ACK lost after accepted SSE')
+        })
+        await expect(state.sendMessageToThread(threadId, 'Queued intervention', [], [], [], { mode: 'queue' })).resolves.toBe(true)
+      } else if (action === 'native user message') {
+        emit('item/completed', { threadId, turnId: 'B', item: { id: 'native-steer', type: 'userMessage', content: [
+          { type: 'text', text: 'Native explicit intervention', text_elements: [] },
+        ] } })
+      } else {
+        gatewayMocks.interruptThreadTurn.mockResolvedValueOnce(undefined)
+        await state.interruptSelectedThreadTurn()
+        expect(gatewayMocks.interruptThreadTurn).toHaveBeenCalledExactlyOnceWith(threadId, 'B')
+      }
+      expect(errors()).toEqual(['earlier', 'A'])
+      emit('codes/thread/goalRetryActivity', { threadId, ...link, active: true })
+      expect(errors()).toEqual(['earlier', 'A'])
+      expect(state.messages.value).toContainEqual(publicSource)
+      expect(state.messages.value).toContainEqual(publicRetry)
+      state.stopRealtimeSync()
+    },
+  )
+
+  it.each(['steer', 'user input reply', 'queue ACK', 'queue SSE before lost ACK'] as const)(
+    'keeps the newer B to C cover when the old B %s is accepted late', async action => {
+      const { state, emit, errors } = open()
+      gatewayMocks.getThreadDetail.mockResolvedValueOnce(page({ goalRetryActivity: link }))
+      await state.loadMessages(threadId)
+      expect(errors()).toEqual(['earlier'])
+      let accept!: () => void
+      let queued: Parameters<typeof gatewayMocks.addQueuedThreadMessage>[1] | undefined
+      if (action === 'steer') {
+        gatewayMocks.steerThreadTurn.mockImplementationOnce(() => new Promise(resolve => { accept = () => resolve('B') }))
+      } else if (action === 'user input reply') {
+        emit('server/request', { id: 48, method: 'item/tool/requestUserInput', params: {
+          threadId, turnId: 'B', itemId: 'old-question', questions: [{ id: 'answer' }],
+        } })
+        gatewayMocks.replyToServerRequest.mockImplementationOnce(() => new Promise(resolve => { accept = () => resolve(undefined) }))
+      } else {
+        gatewayMocks.addQueuedThreadMessage.mockImplementationOnce((_threadId, message) => {
+          queued = message
+          return new Promise((resolve, reject) => {
+            accept = action === 'queue ACK' ? () => resolve(undefined) : () => reject(new Error('ACK lost after accepted SSE'))
+          })
+        })
+      }
+      const sending = state.sendMessageToThread(threadId, 'Input for B', [], [], [],
+        action.startsWith('queue') ? { mode: 'queue' } : {})
+      await vi.advanceTimersByTimeAsync(0)
+      expect(accept).toEqual(expect.any(Function))
+      emit('turn/completed', { threadId, turn: { id: 'B', status: 'failed', error: { message: 'HTTP 429' } } })
+      emit('turn/started', { threadId, turn: { id: 'C', status: 'inProgress' } })
+      emit('codes/thread/goalRetryActivity', { threadId, failedTurnId: 'B', resumedTurnId: 'C', active: true })
+      const failures = errors()
+      expect(failures).toEqual(['earlier', 'A'])
+      if (action === 'queue SSE before lost ACK') {
+        expect(queued).toBeDefined()
+        emit('thread/queue/changed', { threadId, queue: [queued] })
+        expect(errors()).toEqual(failures)
+      }
+      accept()
+      await expect(sending).resolves.toBe(true)
+      expect(errors()).toEqual(failures)
+      emit('codes/thread/goalRetryActivity', { threadId, ...link, active: true })
+      expect(errors()).toEqual(failures)
+      expect(state.selectedThreadInProgress.value).toBe(true)
+      expect(state.messages.value).toContainEqual(publicSource)
+      expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
+      state.stopRealtimeSync()
+    },
+  )
+
+  it('does not import old page activity after a bridge runtime reset', async () => {
+    const { state, emit, errors } = open()
+    let finish!: (value: ReturnType<typeof page>) => void
+    gatewayMocks.getThreadDetail.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const loading = state.loadMessages(threadId)
+    state.stopRealtimeSync()
+    finish(page({ goalRetryActivity: link }))
+    await loading
+    expect(errors()).toEqual([])
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(page())
+    await state.loadMessages(threadId)
+    expect(errors()).toEqual(['earlier', 'A'])
+    noWork()
+  })
+})
+
 describe('goal automatic retry', () => {
   const idle = {
     model: 'gpt-5.4', reasoningEffort: 'medium', messages: [], runtimeStatus: 'idle', inProgress: false,
@@ -11553,10 +11784,14 @@ describe('goal automatic retry', () => {
   })
 
   it.each(['declined switch', 'steer', 'queue'] as const)('keeps the native Goal retry limit after %s', async action => {
-    const { state, threadId, fail, start } = await startNativeGoal()
+    const { state, threadId, fail, start, emit } = await startNativeGoal()
     fail('initial')
     await vi.advanceTimersByTimeAsync(750)
     start('second')
+    const activity = { threadId, failedTurnId: 'initial', resumedTurnId: 'second', active: true }
+    const failures = () => state.messages.value.filter(message => message.messageType === 'turnError').map(message => message.turnId)
+    emit('codes/thread/goalRetryActivity', activity)
+    expect(failures()).not.toContain('initial')
     if (action === 'declined switch') {
       state.setSelectedModelId('new-model')
       gatewayMocks.isStepModelSwitchingEnabled.mockResolvedValueOnce(false)
@@ -11564,13 +11799,21 @@ describe('goal automatic retry', () => {
       expect(state.selectedSteerConflict.value?.turnId).toBe('second')
       state.dismissSteerConflict()
       expect(gatewayMocks.steerThreadTurn).not.toHaveBeenCalled()
+      expect(failures()).not.toContain('initial')
     } else {
       await expect(state.sendMessageToThread(threadId, 'Follow up', [], [], [], { mode: action })).resolves.toBe(true)
+      expect(failures()).toContain('initial')
+      emit('codes/thread/goalRetryActivity', activity)
+      expect(failures()).toContain('initial')
     }
+    expect(state.getGoalAutoRetryState(threadId)).toMatchObject({ status: 'running', attempt: 1 })
     fail('second')
     expect(state.getGoalAutoRetryState(threadId)).toMatchObject({ status: 'scheduled', attempt: 2 })
     await vi.advanceTimersByTimeAsync(1500)
     start('third')
+    emit('codes/thread/goalRetryActivity', { threadId, failedTurnId: 'second', resumedTurnId: 'third', active: true })
+    expect(failures()).not.toContain('second')
+    if (action !== 'declined switch') expect(failures()).toContain('initial')
     fail('third')
     await vi.advanceTimersByTimeAsync(5000)
     expect(goalMocks.setThreadGoal).toHaveBeenCalledTimes(3)

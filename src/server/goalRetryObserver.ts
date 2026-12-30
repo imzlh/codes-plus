@@ -6,7 +6,8 @@ type Row = Record<string, unknown>
 type GoalIdentity = { createdAt: number; objective: string; tokenBudget: number | null }
 type Goal = GoalIdentity & { status: string; updatedAt: number }
 type FailedTurn = { id: string; goal: GoalIdentity }
-type Candidate = { id: string; complete: boolean }
+type Candidate = { id: string; complete: boolean; workObserved?: boolean; goalInputObserved?: boolean; activityAttempt?: number; activityInFlight?: boolean }
+export type GoalRetryStartWatch = (onStarted: (turnId: string) => void) => () => void
 type Intent = {
   source: FailedTurn
   accepted: boolean
@@ -14,8 +15,15 @@ type Intent = {
   associatedTurnId?: string
   createdAt: number
   verifyNativeTurn: (turnId: string) => Promise<boolean>
+  verifyNativeStart?: (turnId: string) => Promise<boolean>
+  watchingNativeStart?: boolean
+  nativeStartTurnId?: string
+  stopNativeStartWatch?: () => void
+  nativeStartWatchStopped?: boolean
+  activityCancelled?: boolean
 }
 type ThreadState = {
+  threadId: string
   owned: boolean
   goal?: Goal
   blockedTurnId?: string
@@ -27,6 +35,8 @@ type ThreadState = {
   attachRevision: number
   evidenceRevision: number
   answeredIds: Set<string>
+  activity?: { link: Readonly<GoalRetryLink>; intent: Intent }
+  activityRevision: number
 }
 
 export type GoalRetryPersistence = {
@@ -40,7 +50,9 @@ const observedMethods = new Set([
   'turn/started', 'turn/completed', 'item/started', 'item/completed',
   'thread/goal/updated', 'thread/goal/cleared', 'thread/status/changed',
   'thread/closed', 'thread/deleted', 'thread/reverted',
+  'error', 'rawResponseItem/completed',
 ])
+const activityInputMethods = new Set(['codes/queue/add', 'codes/queue/steer', 'thread/queue/add', 'thread/queue/start'])
 const competingMethods = new Set([
   'turn/start', 'turn/steer', 'turn/interrupt', 'review/start', 'thread/shellCommand',
   'thread/realtime/start', 'thread/realtime/appendText', 'thread/realtime/appendAudio',
@@ -54,6 +66,11 @@ const inputFreeItems = new Set([
   'agentMessage', 'reasoning', 'plan', 'commandExecution', 'fileChange', 'mcpToolCall',
   'dynamicToolCall', 'webSearch', 'imageView', 'imageGeneration', 'contextCompaction',
   'enteredReviewMode', 'exitedReviewMode', 'collabAgentToolCall', 'subAgentActivity', 'sleep',
+])
+const nativeOutputItems = new Set([
+  'reasoning', 'local_shell_call', 'function_call', 'tool_search_call', 'function_call_output',
+  'tool_search_output', 'custom_tool_call', 'custom_tool_call_output', 'web_search_call',
+  'image_generation_call', 'configuration_update', 'additional_tools',
 ])
 
 function row(value: unknown): Row | undefined {
@@ -86,6 +103,43 @@ function inputItem(value: unknown): boolean {
 }
 function noCompetingItems(items: unknown[]): boolean {
   return !items.some(inputItem)
+}
+function nativeInputKind(value: unknown, turnId: string): 'goal' | 'context' | 'output' | undefined {
+  const item = row(value)
+  if (!item || hidden(item)) return
+  const metadata = row(item.internal_chat_message_metadata_passthrough)
+  const kinds = metadata?.content_item_kinds
+  if (metadata?.turn_id != null && metadata.turn_id !== turnId
+    || Array.isArray(kinds) && kinds.some(kind => typeof kind === 'string' && kind.startsWith('multi_agent.'))) return
+  // Native agent mail also has its own ResponseItem variant. It is input,
+  // even when it carries no legacy message classifications.
+  if (item.type !== 'message') return nativeOutputItems.has(String(item.type)) ? 'output' : undefined
+  if (item.role === 'assistant') return 'output'
+  const content = item.content
+  const sources = metadata?.content_item_metadata
+  if (!['user', 'developer'].includes(String(item.role)) || metadata?.turn_id !== turnId
+    || !Array.isArray(content) || !content.length || content.some(part => row(part)?.type !== 'input_text')
+    || !Array.isArray(kinds) || kinds.length !== content.length
+    || !Array.isArray(sources) || sources.length !== content.length) return
+  let goal = true
+  for (let index = 0; index < content.length; index += 1) {
+    const kind = kinds[index]
+    const provenance = row(row(sources[index])?.provenance)
+    const harness = provenance?.type === 'harness' && provenance.hook === false
+    if (item.role === 'user' && kind === 'goal.internal_context' && harness) continue
+    goal = false
+    if (item.role === 'user') {
+      if (kind === 'agents_md.instructions' && provenance?.type === 'agents_md') continue
+      if (kind === 'environments.environment_context' && harness) continue
+      return
+    }
+    if (typeof kind !== 'string' || !/^[a-z][a-z0-9_.-]{0,127}$/u.test(kind)
+      || kind.startsWith('user.') || kind.startsWith('goal.') || kind.startsWith('multi_agent.')
+      || !provenance || !['developer_instructions', 'skills', 'agents_md', 'harness'].includes(String(provenance.type))
+      || provenance.type === 'harness' && !harness) return
+  }
+  if (kinds.includes('goal.internal_context') && !goal) return
+  return goal ? 'goal' : 'context'
 }
 function visibleItems(turn: Row): unknown[] | undefined {
   // Current native notifications contain notLoaded/summary snapshots. The raw
@@ -122,12 +176,13 @@ export class GoalRetryObserver {
     private readonly store: GoalRetryPersistence,
     private readonly publish: (threadId: string, link: GoalRetryLink) => void,
     private readonly verifyNativeTurn?: GoalRetryTurnVerifier,
+    private readonly publishActivity?: (threadId: string, link: GoalRetryLink, active: boolean) => void,
   ) {}
 
   private state(threadId: string): ThreadState {
     let state = this.threads.get(threadId)
     if (!state) {
-      state = { owned: false, seen: new Set(), answeredIds: new Set(), completedIntents: new Map(), attachRevision: 0, evidenceRevision: 0 }
+      state = { threadId, owned: false, seen: new Set(), answeredIds: new Set(), completedIntents: new Map(), attachRevision: 0, evidenceRevision: 0, activityRevision: 0 }
       this.threads.set(threadId, state)
       if (this.threads.size > maximumThreads) {
         const oldest = this.threads.keys().next().value!
@@ -135,16 +190,22 @@ export class GoalRetryObserver {
         this.threads.delete(oldest)
       }
     }
-    if (state.intent && Date.now() - state.intent.createdAt > intentLifetimeMs) state.intent = undefined
+    if (state.intent && Date.now() - state.intent.createdAt > intentLifetimeMs) this.cancel(state)
     for (const intent of state.completedIntents.keys()) {
-      if (Date.now() - intent.createdAt > intentLifetimeMs) state.completedIntents.delete(intent)
+      if (Date.now() - intent.createdAt > intentLifetimeMs) {
+        this.clearActivity(state, intent)
+        state.completedIntents.delete(intent)
+      }
     }
     return state
   }
 
   private cancel(state: ThreadState, release = false, invalidateCompleted = false): void {
+    if (state.intent) this.stopStartWatch(state.intent)
+    this.clearActivity(state)
     state.intent = undefined
     if (release || invalidateCompleted) {
+      for (const intent of state.completedIntents.keys()) this.stopStartWatch(intent)
       state.completedIntents.clear()
       state.evidenceRevision += 1
     }
@@ -156,6 +217,115 @@ export class GoalRetryObserver {
     }
   }
 
+  private clearActivity(state: ThreadState, intent?: Intent): void {
+    if (intent && state.activity?.intent !== intent) return
+    state.activityRevision += 1
+    const activity = state.activity
+    state.activity = undefined
+    if (activity) this.publishActivity?.(state.threadId, activity.link, false)
+  }
+
+  private endActivity(state: ThreadState): void {
+    if (state.activity) {
+      state.activity.intent.activityCancelled = true
+      this.stopStartWatch(state.activity.intent)
+    }
+    this.clearActivity(state)
+  }
+
+  /** Input changes display ownership without retry accounting. Native tail
+   * signals are scoped so a late old-turn append cannot revoke a newer retry. */
+  invalidateActivity(threadId: string, turnId?: string): void {
+    const state = this.threads.get(threadId)
+    if (!state) return
+    if (turnId !== undefined && !id(turnId)) return
+    const intent = state.intent
+    const matchesIntent = !!intent && (turnId === undefined
+      || intent.candidate?.id === turnId || intent.nativeStartTurnId === turnId)
+    const matchesActivity = !!state.activity && (turnId === undefined || state.activity.link.resumedTurnId === turnId)
+    if (!matchesIntent && !matchesActivity) return
+    if (matchesIntent) {
+      intent.activityCancelled = true
+      this.stopStartWatch(intent)
+    }
+    if (matchesActivity) this.endActivity(state)
+    else state.activityRevision += 1
+  }
+
+  activity(threadId: string): GoalRetryLink | null {
+    const state = this.threads.get(threadId)
+    if (state?.activity && Date.now() - state.activity.intent.createdAt > intentLifetimeMs) this.endActivity(state)
+    return state?.activity?.link ?? null
+  }
+
+  private stopStartWatch(intent: Intent): void {
+    intent.nativeStartWatchStopped = true
+    const stop = intent.stopNativeStartWatch
+    intent.stopNativeStartWatch = undefined
+    try { stop?.() } catch { /* Source observation cannot change execution. */ }
+  }
+
+  private startWatch(state: ThreadState, intent: Intent, watchStart: GoalRetryStartWatch): void {
+    intent.watchingNativeStart = true
+    const generation = this.generation
+    try {
+      const stop = watchStart(turnId => {
+        if (generation !== this.generation || this.threads.get(state.threadId) !== state
+          || state.intent !== intent || intent.activityCancelled || intent.nativeStartWatchStopped
+          || !state.owned || !state.goal || !sameGoal(state.goal, intent.source.goal)
+          || !['active', 'blocked', 'complete'].includes(state.goal.status)) return
+        if (!id(turnId) || turnId === intent.source.id
+          || intent.candidate && intent.candidate.id !== turnId
+          || state.activeId && state.activeId !== turnId
+          || !intent.candidate && state.seen.has(turnId)) {
+          this.invalidateActivity(state.threadId)
+          return
+        }
+        intent.nativeStartTurnId = turnId
+        if (intent.candidate) intent.candidate.goalInputObserved = true
+        this.stopStartWatch(intent)
+        this.observeActivity(state, intent)
+      })
+      // A test source or an already-complete local append may notify while
+      // installing. Its cleanup must still run exactly once.
+      if (intent.nativeStartWatchStopped) { try { stop() } catch { /* Fail closed. */ } }
+      else intent.stopNativeStartWatch = stop
+    } catch {
+      this.stopStartWatch(intent)
+    }
+  }
+
+  private observeActivity(state: ThreadState, intent = state.intent): void {
+    const candidate = intent?.candidate
+    const attempts = intent?.watchingNativeStart
+      ? Number(intent.nativeStartTurnId === candidate?.id)
+      : candidate?.goalInputObserved ? 3 : candidate?.workObserved ? 2 : 1
+    if (!intent || !candidate || !intent.verifyNativeStart || intent.activityCancelled || candidate.complete
+      || !intent.accepted || !state.owned || !state.goal || !sameGoal(state.goal, intent.source.goal)
+      || !['active', 'blocked', 'complete'].includes(state.goal.status)
+      || state.intent !== intent || state.activeId !== candidate.id || state.activity?.intent === intent
+      || candidate.activityInFlight || (candidate.activityAttempt ?? 0) >= attempts) return
+    const attempt = attempts
+    candidate.activityAttempt = attempt
+    candidate.activityInFlight = true
+    const generation = this.generation
+    const revision = state.activityRevision
+    void intent.verifyNativeStart(candidate.id).catch(() => false).then(confirmed => {
+      candidate.activityInFlight = false
+      if (generation !== this.generation || this.threads.get(state.threadId) !== state
+        || revision !== state.activityRevision || state.intent !== intent || intent.activityCancelled
+        || candidate.complete || state.activeId !== candidate.id || !state.owned || !state.goal
+        || !sameGoal(state.goal, intent.source.goal)
+        || !['active', 'blocked', 'complete'].includes(state.goal.status)) return
+      if (confirmed) {
+        this.stopStartWatch(intent)
+        const link = Object.freeze({ failedTurnId: intent.source.id, resumedTurnId: candidate.id })
+        state.activity = { link, intent }
+        this.publishActivity?.(state.threadId, link, true)
+      } else this.observeActivity(state, intent)
+    })
+  }
+
   /** The bridge calls this for watcher activity that bypasses native events. */
   external(threadId: string): void {
     const state = this.threads.get(threadId)
@@ -163,7 +333,9 @@ export class GoalRetryObserver {
   }
 
   /** Arm before writing upstream: native events can beat the RPC receipt. */
-  beforeRpc(method: string, params: unknown, preparedVerifier?: (turnId: string) => Promise<boolean>): ((result: unknown, failed?: boolean) => void) | undefined {
+  beforeRpc(method: string, params: unknown, preparedVerifier?: (turnId: string) => Promise<boolean>,
+    preparedStartVerifier?: (turnId: string) => Promise<boolean>,
+    preparedStartWatch?: GoalRetryStartWatch): ((result: unknown, failed?: boolean) => void) | undefined {
     const request = row(params)
     const threadId = id(request?.threadId)
     const acquisition = method === 'thread/start' || method === 'thread/resume' || method === 'thread/fork'
@@ -193,6 +365,7 @@ export class GoalRetryObserver {
     }
     if (!threadId) return
     const state = this.state(threadId)
+    if (activityInputMethods.has(method)) this.invalidateActivity(threadId)
     if (method === 'thread/goal/set') {
       const source = state.failed
       const previous = state.goal
@@ -214,20 +387,21 @@ export class GoalRetryObserver {
       }
       const verifyNativeTurn = preparedVerifier
         ?? ((turnId: string) => this.verifyNativeTurn?.(threadId, turnId) ?? Promise.resolve(false))
-      const intent: Intent = { source, accepted: false, createdAt: Date.now(), verifyNativeTurn }
+      const intent: Intent = { source, accepted: false, createdAt: Date.now(), verifyNativeTurn, verifyNativeStart: preparedStartVerifier }
       state.intent = intent
+      if (preparedStartWatch && preparedStartVerifier) this.startWatch(state, intent, preparedStartWatch)
       return (result, failed) => {
         const live = state.intent === intent
         if (this.threads.get(threadId) !== state || (!live && !state.completedIntents.has(intent))) return
         if (Date.now() - intent.createdAt > intentLifetimeMs) {
           if (live) this.cancel(state)
-          else state.completedIntents.delete(intent)
+          else { this.clearActivity(state, intent); state.completedIntents.delete(intent) }
           return
         }
         const received = !failed && goal(row(result)?.goal, threadId)
         if (!received || received.status !== 'active' || !sameGoal(received, intent.source.goal)) {
           if (live) this.cancel(state)
-          else state.completedIntents.delete(intent)
+          else { this.clearActivity(state, intent); state.completedIntents.delete(intent) }
           return
         }
         intent.accepted = true
@@ -235,6 +409,7 @@ export class GoalRetryObserver {
         // notification emitted by a successor that already finished.
         if (live && (!state.goal || received.updatedAt > state.goal.updatedAt)) state.goal = received
         this.confirm(threadId, state, intent)
+        this.observeActivity(state, intent)
       }
     }
     if (method === 'thread/goal/clear') {
@@ -250,10 +425,21 @@ export class GoalRetryObserver {
     }
     if (method === 'thread/goal/get') {
       const generation = this.generation
+      const previous = state.goal
       return (result, failed) => {
-        if (failed || generation !== this.generation) return
-        const received = goal(row(result)?.goal, threadId)
-        if (received && (!state.goal || received.updatedAt > state.goal.updatedAt)) state.goal = received
+        if (failed || generation !== this.generation || this.threads.get(threadId) !== state) return
+        const response = row(result)
+        const received = goal(response?.goal, threadId)
+        if (received && (!state.goal || received.updatedAt > state.goal.updatedAt)) {
+          const source = state.intent?.source.goal ?? state.activity?.intent.source.goal
+          if (source && (!sameGoal(received, source) || !['active', 'blocked', 'complete'].includes(received.status))) {
+            this.invalidateActivity(threadId)
+          }
+          state.goal = received
+        } else if (response?.goal === null && state.goal === previous) {
+          this.invalidateActivity(threadId)
+          state.goal = undefined
+        }
       }
     }
     return
@@ -284,6 +470,12 @@ export class GoalRetryObserver {
       const received = goal(event.goal, threadId)
       if (!received) { this.cancel(state); return }
       const turnId = id(event.turnId)
+      const activity = state.activity
+      if (activity && (!sameGoal(received, activity.intent.source.goal)
+        || !['active', 'blocked', 'complete'].includes(received.status)
+        || turnId != null && turnId !== activity.link.resumedTurnId && turnId !== activity.link.failedTurnId)) {
+        this.endActivity(state)
+      }
       // A completed successor can outpace its activation receipt and the
       // Goal usage update. Later native turns cannot change that snapshot.
       for (const [completed, link] of state.completedIntents) {
@@ -311,10 +503,37 @@ export class GoalRetryObserver {
       state.goal = received
       state.blockedTurnId = received.status === 'blocked' ? turnId : undefined
       this.confirm(threadId, state)
+      this.observeActivity(state)
       return
     }
     const turn = row(event.turn)
     const turnId = id(turn?.id ?? event.turnId)
+    if (method === 'rawResponseItem/completed') {
+      if (!turnId) return
+      const kind = nativeInputKind(event.item, turnId)
+      const completedInput = this.pendingVerifications.get(threadId)?.has(turnId) === true
+        || [...state.completedIntents.values()].some(link => link.resumedTurnId === turnId)
+      if (kind === undefined) {
+        if (state.intent || completedInput) this.cancel(state, false, completedInput)
+        else if (state.activity?.link.resumedTurnId === turnId) this.endActivity(state)
+      } else if (kind === 'goal' && state.intent?.candidate?.id === turnId) {
+        // Native emits this only after recording and flushing the queued Goal
+        // fragment. Earlier start/preparation checks must not consume its one
+        // independent attempt. Retain only this barrier flag, never its body.
+        state.intent.candidate.goalInputObserved = true
+        this.observeActivity(state)
+      }
+      return
+    }
+    if (method === 'error') {
+      const owner = state.intent?.candidate?.id ?? state.activity?.link.resumedTurnId
+      if (!turnId || owner && owner !== turnId) this.invalidateActivity(threadId)
+      if (turnId && state.intent?.candidate?.id === turnId) {
+        state.intent.candidate.workObserved = true
+        this.observeActivity(state)
+      }
+      return
+    }
     if (!turnId) return
     if (method === 'item/started' || method === 'item/completed') {
       const completedInput = this.pendingVerifications.get(threadId)?.has(turnId) === true
@@ -323,6 +542,11 @@ export class GoalRetryObserver {
         this.cancel(state, false, completedInput)
       }
       const item = row(event.item)
+      if (state.intent?.candidate?.id === turnId && item && id(item.id) && noCompetingItems([item]) && item.type !== 'reasoning') {
+        state.intent.candidate.workObserved = true
+        this.observeActivity(state)
+      }
+      if (state.activity && state.activity.link.resumedTurnId !== turnId && !noCompetingItems([event.item])) this.invalidateActivity(threadId)
       if (item?.type === 'agentMessage' && item.phase !== 'commentary'
         && typeof item.text === 'string' && item.text.trim()) {
         state.answeredIds.add(turnId)
@@ -334,6 +558,7 @@ export class GoalRetryObserver {
     const intent = state.intent
     if (method === 'turn/started') {
       if (state.seen.has(turnId)) return
+      if (state.activity && state.activity.link.resumedTurnId !== turnId) this.endActivity(state)
       state.seen.add(turnId)
       if (state.seen.size > maximumSeenTurns) state.seen.delete(state.seen.values().next().value!)
       if (intent) {
@@ -342,17 +567,20 @@ export class GoalRetryObserver {
         if (!state.owned || state.activeId || turnId === intent.source.id || intent.candidate
           || turn.clientTurnId != null || !items || !noCompetingItems(items)
           || (rootId && rootId !== turnId)
+          || (intent.nativeStartTurnId && intent.nativeStartTurnId !== turnId)
           || (intent.associatedTurnId && intent.associatedTurnId !== turnId)) this.cancel(state)
-        else intent.candidate = { id: turnId, complete: false }
+        else intent.candidate = { id: turnId, complete: false, goalInputObserved: intent.nativeStartTurnId === turnId }
       }
       state.activeId = turnId
       state.failed = undefined
+      this.observeActivity(state)
       return
     }
     if (method !== 'turn/completed' || state.activeId !== turnId) return
     state.activeId = undefined
     const items = visibleItems(turn)
     if (intent?.candidate?.id === turnId) {
+      this.stopStartWatch(intent)
       const rootId = id(turn.rootTurnId)
       if (!state.owned || turn.clientTurnId != null || !items || !noCompetingItems(items)
         || (rootId && rootId !== turnId)
@@ -379,7 +607,14 @@ export class GoalRetryObserver {
         state.completedIntents.delete(state.completedIntents.keys().next().value!)
       }
     }
-    if (!link || !intent.accepted || intent.associatedTurnId !== link.resumedTurnId) return
+    if (!link) return
+    if (!intent.accepted || intent.associatedTurnId !== link.resumedTurnId) {
+      // An unconfirmed terminal cannot leave a temporary cover indefinitely.
+      // Keep its immutable completed snapshot for a late receipt/Goal update;
+      // only display ownership is released at this uncertain boundary.
+      this.clearActivity(state, intent)
+      return
+    }
     state.completedIntents.delete(intent)
     const revision = this.revisions.get(threadId)
     const generation = this.generation
@@ -390,11 +625,15 @@ export class GoalRetryObserver {
     pending.add(link.resumedTurnId)
     this.pendingVerifications.set(threadId, pending)
     void this.enqueue(threadId, async () => {
-      if (!current()) return
-      const confirmed = await intent.verifyNativeTurn(link.resumedTurnId).catch(() => false)
-      if (!confirmed || !current()) return
-      const stored = await this.store.record(threadId, link.failedTurnId, link.resumedTurnId).catch(() => false)
-      if (stored && current()) this.publish(threadId, link)
+      try {
+        if (!current()) return
+        const confirmed = await intent.verifyNativeTurn(link.resumedTurnId).catch(() => false)
+        if (!confirmed || !current()) return
+        const stored = await this.store.record(threadId, link.failedTurnId, link.resumedTurnId).catch(() => false)
+        if (stored && current()) this.publish(threadId, link)
+      } finally {
+        this.clearActivity(state, intent)
+      }
     }).finally(() => {
       pending.delete(link.resumedTurnId)
       if (pending.size === 0 && this.pendingVerifications.get(threadId) === pending) this.pendingVerifications.delete(threadId)
@@ -427,6 +666,7 @@ export class GoalRetryObserver {
 
   reset(): void {
     this.generation += 1
+    for (const state of this.threads.values()) this.cancel(state, true)
     this.threads.clear()
     this.pendingVerifications.clear()
     for (const threadId of this.writes.keys()) this.revisions.set(threadId, (this.revisions.get(threadId) ?? 0) + 1)

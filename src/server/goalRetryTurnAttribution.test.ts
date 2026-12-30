@@ -2,7 +2,7 @@ import { appendFile, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/pro
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { captureNativeGoalRetryCheckpoint, isNativeGoalRetryTurn } from './goalRetryTurnAttribution'
+import { captureNativeGoalRetryCheckpoint, hasNativeGoalRetryStarted, isNativeGoalRetryTurn } from './goalRetryTurnAttribution'
 
 type Row = Record<string, any>
 const homes: string[] = []
@@ -213,5 +213,89 @@ describe('native Goal turn provenance', () => {
     expect(await isNativeGoalRetryTurn(path, threadId, turnId, checkpoint)).toBe(false)
     await writeFile(path, encoded([header()]))
     expect(await isNativeGoalRetryTurn(path, threadId, turnId, checkpoint)).toBe(false)
+  })
+})
+
+describe('temporary native Goal startup evidence', () => {
+  async function activeFixture(records: Row[]) {
+    const path = await fixture([])
+    const checkpoint = await captureNativeGoalRetryCheckpoint(path, threadId)
+    await appendFile(path, encoded(records))
+    return { path, checkpoint }
+  }
+
+  it('confirms exact in-progress native startup without claiming final recovery', async () => {
+    const { path, checkpoint } = await activeFixture([start(), goal()])
+    expect(await hasNativeGoalRetryStarted(path, threadId, turnId, checkpoint)).toBe(true)
+    expect(await isNativeGoalRetryTurn(path, threadId, turnId, checkpoint)).toBe(false)
+    expect(await hasNativeGoalRetryStarted(path, threadId, turnId, undefined)).toBe(false)
+  })
+
+  it('does not require model output for immediate provider failure', async () => {
+    const { path, checkpoint } = await activeFixture([start(), goal(), { type: 'event_msg', payload: {
+      type: 'error', message: 'Synthetic provider capacity error.',
+    } }])
+    expect(await hasNativeGoalRetryStarted(path, threadId, turnId, checkpoint)).toBe(true)
+    expect(await isNativeGoalRetryTurn(path, threadId, turnId, checkpoint)).toBe(false)
+  })
+
+  it('waits for the Goal input and safely ignores only an unfinished trailing append', async () => {
+    const { path, checkpoint } = await activeFixture([start()])
+    expect(await hasNativeGoalRetryStarted(path, threadId, turnId, checkpoint)).toBe(false)
+    const text = JSON.stringify(goal())
+    await appendFile(path, text.slice(0, -1))
+    expect(await hasNativeGoalRetryStarted(path, threadId, turnId, checkpoint)).toBe(false)
+    await appendFile(path, '}\n')
+    expect(await hasNativeGoalRetryStarted(path, threadId, turnId, checkpoint)).toBe(true)
+    await appendFile(path, '{unfinished')
+    expect(await hasNativeGoalRetryStarted(path, threadId, turnId, checkpoint)).toBe(true)
+    expect(await isNativeGoalRetryTurn(path, threadId, turnId, checkpoint)).toBe(false)
+    await appendFile(path, '}\n')
+    expect(await hasNativeGoalRetryStarted(path, threadId, turnId, checkpoint)).toBe(false)
+  })
+
+  it('permits only explicitly sourced startup context before native Goal input', async () => {
+    const environment = goal()
+    environment.payload.internal_chat_message_metadata_passthrough.content_item_kinds = ['environments.environment_context']
+    const { path, checkpoint } = await activeFixture([
+      start(), { type: 'turn_context', payload: { turn_id: turnId } }, environment, goal(),
+    ])
+    expect(await hasNativeGoalRetryStarted(path, threadId, turnId, checkpoint)).toBe(true)
+  })
+
+  it.each([
+    ['ordinary user input', (records: Row[]) => { records.push({ type: 'event_msg', payload: { type: 'user_message', message: 'Synthetic steer' } }) }],
+    ['mail inheriting goal trigger', (records: Row[]) => { records[1]!.payload.role = 'assistant'; records[1]!.payload.internal_chat_message_metadata_passthrough.content_item_kinds = ['multi_agent.inter_agent_message'] }],
+    ['mail record after startup', (records: Row[]) => { records.push({ type: 'inter_agent_communication', payload: { synthetic: true } }) }],
+    ['inherited root', (records: Row[]) => { records[0]!.payload.turn_attribution.root_turn_id = 'A' }],
+    ['parent lineage', (records: Row[]) => { records[0]!.payload.turn_attribution.parent_turn_id = 'A' }],
+    ['initiating agent', (records: Row[]) => { records[0]!.payload.turn_attribution.initiating_agent_path = ['child'] }],
+    ['wrong input turn', (records: Row[]) => { records[1]!.payload.internal_chat_message_metadata_passthrough.turn_id = 'A' }],
+    ['user-provided Goal wrapper', (records: Row[]) => { records[1]!.payload.internal_chat_message_metadata_passthrough.content_item_metadata[0].provenance.type = 'user' }],
+    ['competing earlier turn', (records: Row[]) => { records.unshift({ type: 'event_msg', payload: { type: 'task_started', turn_id: 'C' } }) }],
+  ] as const)('refuses temporary coverage for %s', async (_name, mutate) => {
+    const records = [start(), goal()]
+    mutate(records)
+    const { path, checkpoint } = await activeFixture(records)
+    expect(await hasNativeGoalRetryStarted(path, threadId, turnId, checkpoint)).toBe(false)
+  })
+
+  it('rejects mismatched checkpoint/session/file identity and truncation', async () => {
+    const { path, checkpoint } = await activeFixture([start(), goal()])
+    expect(checkpoint).toBeDefined()
+    expect(await hasNativeGoalRetryStarted(path, 'another-thread', turnId, checkpoint)).toBe(false)
+    expect(await hasNativeGoalRetryStarted(path, threadId, turnId, { ...checkpoint!, offset: 2 })).toBe(false)
+    await rename(path, path + '.old')
+    await writeFile(path, encoded([header(), start(), goal()]))
+    expect(await hasNativeGoalRetryStarted(path, threadId, turnId, checkpoint)).toBe(false)
+    await writeFile(path, encoded([header()]))
+    expect(await hasNativeGoalRetryStarted(path, threadId, turnId, checkpoint)).toBe(false)
+  })
+
+  it('bounds initial provenance reading without accepting an incomplete oversized input', async () => {
+    const largeGoal = goal()
+    largeGoal.payload.content[0].text = 'x'.repeat(2 * 1024 * 1024)
+    const { path, checkpoint } = await activeFixture([start(), largeGoal])
+    expect(await hasNativeGoalRetryStarted(path, threadId, turnId, checkpoint)).toBe(false)
   })
 })

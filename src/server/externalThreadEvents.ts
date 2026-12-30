@@ -35,6 +35,7 @@ type Rollout = {
   tailTurn?: TranscriptTurn
   localTurnId?: string
   lastSent?: string
+  lastInputTurnId?: string
 }
 
 const rolloutName = /^rollout-(?:\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-)?([\w-]{1,128})\.jsonl$/u
@@ -42,6 +43,8 @@ const dateParts = [/^sessions$/u, /^\d{4}$/u, /^(?:0[1-9]|1[0-2])$/u, /^(?:0[1-9
 const readLimit = 512 * 1024
 const initialTailLimit = 4 * 1024 * 1024
 const debounceMs = 120
+const inputTurnLimit = 128
+const contextInputKinds = new Set(['goal.internal_context', 'agents_md.instructions', 'environments.environment_context'])
 const publicEvents = new Set([
   'user_message', 'agent_message', 'exec_command_begin', 'exec_command_end',
   'agent_message_delta', 'exec_command_output_delta', 'mcp_tool_call_progress',
@@ -89,6 +92,23 @@ function publicDelta(payload: Record<string, unknown>, threadId: string, turnId:
   }
 }
 
+/** Classify only input metadata already present in the incremental read.
+ * Native standalone agent_message is mail; event_msg agent_message is output. */
+function isCompetingInput(type: string, payload: Record<string, any>): boolean {
+  if (type === 'inter_agent_communication_metadata') return typeof payload.trigger_turn === 'boolean'
+  if (type === 'inter_agent_communication') return true
+  if (type === 'event_msg') {
+    return payload.type === 'user_message'
+      || (payload.type === 'item_started' || payload.type === 'item_completed') && payload.item?.type === 'UserMessage'
+  }
+  if (type !== 'response_item') return false
+  const kinds = payload.internal_chat_message_metadata_passthrough?.content_item_kinds
+  if (payload.type === 'agent_message'
+    || Array.isArray(kinds) && kinds.some(kind => typeof kind === 'string' && kind.startsWith('multi_agent.'))) return true
+  return payload.type === 'message' && payload.role === 'user'
+    && (!Array.isArray(kinds) || !kinds.length || kinds.some(kind => !contextInputKinds.has(kind)))
+}
+
 function applyLines(
   raw: string,
   threadId: string,
@@ -96,11 +116,13 @@ function applyLines(
   historyBefore: number,
   atEnd: boolean,
   changed?: TranscriptChanges,
+  inputTurns?: Set<string>,
+  subscribedAt = 0,
 ): TranscriptChanges | undefined {
   const changes = changed ?? []
   const lines = raw.split('\n')
   for (const [index, line] of lines.entries()) {
-    if (!/"(?:event_msg|turn_context|session_meta|response_item)"/u.test(line)) continue
+    if (!/"(?:event_msg|turn_context|session_meta|response_item|inter_agent_communication(?:_metadata)?)"/u.test(line)) continue
     let row
     try { row = JSON.parse(line) } catch { continue }
     const payload = row?.payload
@@ -128,6 +150,24 @@ function applyLines(
     const turnId = payload?.turn_id ?? responseTurnId ?? state.activity?.turnId ?? state.tailTurn?.turnId
     if (typeof turnId !== 'string' || !/^[\w-]{1,128}$/u.test(turnId)) continue
     const lastLine = atEnd && index === lines.length - 1
+    if (inputTurns && state.lastInputTurnId !== turnId) {
+      const running = state.activity?.status.type === 'active' ? state.activity : state.tailTurn
+      const timestamp = startedAt(row.timestamp)
+      // An initial read can contain an old running turn. Undated prefill is
+      // not evidence of new input; later appends and new rollouts are fresh.
+      const fresh = timestamp === undefined ? !historyBefore : timestamp >= subscribedAt
+      const display = payload?.moderation?.display ?? payload?.display
+      const item = payload?.item
+      if (running?.turnId === turnId && fresh && !row.hidden && !row.ephemeral
+        && payload && typeof payload === 'object' && !Array.isArray(payload) && !payload.hidden && !payload.ephemeral
+        && !item?.hidden && !item?.ephemeral && (display == null || display.mode === 'show')
+        && (item?.thread_id == null || item.thread_id === threadId)
+        && (item?.turn_id == null || item.turn_id === turnId) && isCompetingInput(row.type, payload)) {
+        state.lastInputTurnId = turnId
+        inputTurns.add(turnId)
+        if (inputTurns.size > inputTurnLimit) inputTurns.delete(inputTurns.values().next().value!)
+      }
+    }
     if (row?.type === 'turn_context') {
       if (state.tailTurn && state.tailTurn.turnId !== turnId) state.tailTurn = { turnId }
       const effort = payload?.effort ?? payload?.collaboration_mode?.settings?.reasoning_effort
@@ -232,7 +272,7 @@ function oversizedImagePrefix(buffer: Buffer, previous = ''): string | undefined
   return prefix
 }
 
-async function readChange(path: string, threadId: string, state: Rollout, subscribedAt: number): Promise<TranscriptChanges | undefined> {
+async function readChange(path: string, threadId: string, state: Rollout, subscribedAt: number, inputTurns?: Set<string>): Promise<TranscriptChanges | undefined> {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const info = await file.stat()
@@ -241,6 +281,7 @@ async function readChange(path: string, threadId: string, state: Rollout, subscr
       state.activity = undefined
       state.tailTurn = undefined
       state.lastSent = undefined
+      state.lastInputTurnId = undefined
       state.skippingLine = false
       state.imagePrefix = undefined
       state.offset = 0
@@ -284,7 +325,7 @@ async function readChange(path: string, threadId: string, state: Rollout, subscr
       state.skippingLine = false
       state.offset += buffered + end + 1
       const raw = (state.imagePrefix ?? '') + buffer.toString('utf8', first, buffered + end)
-      changed = applyLines(raw, threadId, state, history ? subscribedAt : 0, state.offset === info.size, changed)
+      changed = applyLines(raw, threadId, state, history ? subscribedAt : 0, state.offset === info.size, changed, inputTurns, subscribedAt)
       state.imagePrefix = undefined
       buffered = chunk.copy(buffer, 0, end + 1)
     }
@@ -299,6 +340,7 @@ export function watchExternalThreadEvents(
   emit: (method: 'codes/thread/activity', params: Activity) => void,
   isLocalTurn?: (threadId: string, turnId: string) => boolean,
   onTranscriptChanged?: (threadId: string, turnId: string, entries: TranscriptEntry[]) => void,
+  onInputReceived?: (threadId: string, turnId: string) => void,
 ): () => void {
   const watchers = new Map<string, FSWatcher>()
   const rollouts = new Map<string, Rollout>()
@@ -308,7 +350,15 @@ export function watchExternalThreadEvents(
   async function processChange(path: string, threadId: string, state: Rollout): Promise<void> {
     state.reading = true
     try {
-      const changed = await readChange(path, threadId, state, subscribedAt)
+      const inputTurns = onInputReceived ? new Set<string>() : undefined
+      const changed = await readChange(path, threadId, state, subscribedAt, inputTurns)
+      if (disposed || rollouts.get(path) !== state) return
+      // Local turns suppress public transcript replay, but native mail still
+      // changes their input ownership. Forward only IDs from this same read.
+      for (const inputTurnId of inputTurns ?? []) {
+        if (disposed) return
+        onInputReceived?.(threadId, inputTurnId)
+      }
       const activity = state.activity
       const current = activity ?? state.tailTurn
       if (disposed || !current || rollouts.get(path) !== state) return

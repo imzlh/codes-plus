@@ -51,6 +51,64 @@ describe('Goal automatic retry error classifier', () => {
     expect(isGoalAutoRetryableError({ ...error('HTTP 503'), willRetry: true })).toBe(false)
   })
 
+  it.each([
+    'HTTP 429 Too Many Requests, request id cancel-source-A',
+    'HTTP 429 Too Many Requests, request_id: req-budget-permission',
+    'HTTP 429 Too Many Requests; correlation-id = quota-cancelled',
+    'HTTP 429 Too Many Requests\nx-request-id: abort-budget-1',
+    'HTTP 429 Too Many Requests\nX-Correlation-ID: permission-denied',
+    'HTTP 429 Too Many Requests, requestId: "cancelled"',
+    "HTTP 429 Too Many Requests, correlation_id: 'budget'",
+    'HTTP 429 Too Many Requests, request-id: `permission`',
+    '{"message":"HTTP 429 Too Many Requests","request_id":"quota-cancelled"}',
+  ])('does not classify an opaque diagnostic ID as a hard failure: %s', message => {
+    const failure = error(message)
+    const original = structuredClone(failure)
+    expect(isGoalAutoRetryableError(failure)).toBe(true)
+    expect(failure).toEqual(original)
+  })
+
+  it('ignores normalized provider request IDs without discarding their diagnostics or typed status', () => {
+    const failure = normalizeTurnError({
+      message: JSON.stringify({ error: { message: 'Too many requests', type: 'rate_limit_error',
+        code: 'rate_limit_exceeded', request_id: 'req-cancel-budget-permission' } }),
+      httpStatusCode: 429,
+    })
+    const original = structuredClone(failure)
+    expect(failure?.additionalDetails).toContain('request id req-cancel-budget-permission')
+    expect(isGoalAutoRetryableError(failure)).toBe(true)
+    expect(failure).toEqual(original)
+    expect(isGoalAutoRetryableError({ ...failure!, codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 401 } } })).toBe(false)
+    expect(isGoalAutoRetryableError({ ...failure!, codexErrorInfo: 'usageLimitExceeded' })).toBe(false)
+  })
+
+  it.each([
+    'HTTP 429, request id cancel-source-A; account quota exceeded',
+    'HTTP 429, request_id: req-1; cancelled by user',
+    'HTTP 429, correlationId: timeout-503; authentication required',
+    'HTTP 429, x-request-id: req-network-503; permission denied',
+    'HTTP 429, request id cancelled',
+    'HTTP 429, request id cancelled.',
+    'HTTP 429, request id cancelled by user',
+    'HTTP 429, invalid request id req-1',
+    'HTTP 429, invalid request id: req-1',
+    'HTTP 429, request identifier: cancelled',
+    'HTTP 429, invalid_request_id: cancel-source-A',
+    'HTTP 429, request_id: "cancelled by user"',
+    'HTTP 429, request_id: "cancelled',
+    '{"message":"HTTP 429","request_id":"quota-1","code":"insufficient_quota"}',
+  ])('keeps semantic hard failures and ambiguous diagnostics: %s', message => {
+    expect(isGoalAutoRetryableError(error(message))).toBe(false)
+  })
+
+  it.each([
+    'Request rejected, request id network-timeout-503',
+    'Request rejected; correlation_id: rate_limit_exceeded',
+    'Request rejected\nx-request-id: HTTP-503',
+  ])('does not infer a recoverable error from identifier text alone: %s', message => {
+    expect(isGoalAutoRetryableError(error(message))).toBe(false)
+  })
+
   it('honors inline Retry-After when turn/start includes a flattened provider diagnostic', () => {
     const failure = startFailureForGoalAutoRetry(new Error('HTTP 429\nRetry-After: 5\nrequest id: req-1'))
     expect(goalAutoRetryDelayMs(failure, 0)).toBe(5000)

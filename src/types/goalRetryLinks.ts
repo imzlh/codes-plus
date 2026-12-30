@@ -6,15 +6,23 @@ export function isGoalRetryId(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9_.-]{1,128}$/u.test(value)
 }
 
+/** A single display association, without retaining unrelated notification fields. */
+export function normalizeGoalRetryLink(value: unknown): GoalRetryLink | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return
+  const { failedTurnId, resumedTurnId } = value as Record<string, unknown>
+  if (!isGoalRetryId(failedTurnId) || !isGoalRetryId(resumedTurnId) || failedTurnId === resumedTurnId) return
+  return { failedTurnId, resumedTurnId }
+}
+
 /** Display-only provenance. Missing or ambiguous metadata must keep errors visible. */
 export function normalizeGoalRetryLinks(value: unknown): GoalRetryLink[] | undefined {
   if (!Array.isArray(value) || value.length > MAX_GOAL_RETRY_LINKS) return
   const next = new Map<string, string>()
   const previous = new Map<string, string>()
   for (const row of value) {
-    if (!row || typeof row !== 'object' || Array.isArray(row)) return
-    const { failedTurnId, resumedTurnId } = row as Record<string, unknown>
-    if (!isGoalRetryId(failedTurnId) || !isGoalRetryId(resumedTurnId) || failedTurnId === resumedTurnId) return
+    const link = normalizeGoalRetryLink(row)
+    if (!link) return
+    const { failedTurnId, resumedTurnId } = link
     if ((next.has(failedTurnId) && next.get(failedTurnId) !== resumedTurnId)
       || (previous.has(resumedTurnId) && previous.get(resumedTurnId) !== failedTurnId)) return
     next.set(failedTurnId, resumedTurnId)

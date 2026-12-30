@@ -1,9 +1,20 @@
 import { describe, expect, it } from 'vitest'
-import { MAX_GOAL_RETRY_LINKS, normalizeGoalRetryLinks } from './goalRetryLinks'
+import { MAX_GOAL_RETRY_LINKS, normalizeGoalRetryLink, normalizeGoalRetryLinks } from './goalRetryLinks'
 
 const link = (failedTurnId: string, resumedTurnId: string) => ({ failedTurnId, resumedTurnId })
 
 describe('Goal retry provenance metadata', () => {
+  it('validates one activity pair and strips unrelated transport fields', () => {
+    const source = { ...link('failed', 'resumed'), threadId: 'thread', active: true, text: 'Do not retain this' }
+    expect(normalizeGoalRetryLink(source)).toEqual(link('failed', 'resumed'))
+    expect(normalizeGoalRetryLink(source)).not.toBe(source)
+    expect(source.text).toBe('Do not retain this')
+    for (const value of [undefined, null, [], [link('a', 'b')], {}, link('a', 'a'),
+      link('a ', 'b'), link('a', 'b/unsafe'), { failedTurnId: 'a', resumedTurnId: 3 }]) {
+      expect(normalizeGoalRetryLink(value)).toBeUndefined()
+    }
+  })
+
   it('orders unordered chains without retaining unrelated fields or mutating the payload', () => {
     const rows = [link('b', 'c'), { ...link('x', 'y'), prompt: 'Do not retain this' }, link('a', 'b'), link('a', 'b')]
     const original = structuredClone(rows)

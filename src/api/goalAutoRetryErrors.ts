@@ -37,9 +37,24 @@ function needsUserAction(text: string): boolean {
     || /model (?:is )?(?:not supported|not found|unsupported|does not exist)|(?:policy|hook) (?:violation|denied)|sandbox|abort(?:ed)?|cancel(?:l?ed)?/iu.test(text)
 }
 
+/** Diagnostic identifiers are opaque metadata, not retry reasons. Only omit
+ * complete labelled values; ambiguous prose and semantic error fields stay. */
+function withoutDiagnosticIds(text: string): string {
+  return text.replace(
+    /(^|[^a-z0-9_-])(["']?)((?:x[-_])?(?:request|correlation)(?:[ \t]+|[_-])?id)\2([ \t]*[:=][ \t]*|[ \t]+)(?:(["'`])([a-z0-9][a-z0-9_.:-]{0,127})\5|([a-z0-9][a-z0-9_.:-]{0,127}))(?=[ \t]*(?:$|[,;)}\]\r\n]))/gimu,
+    (match, prefix, labelQuote, label, separator, valueQuote, _quotedValue, plainValue) => {
+      // Whitespace prose such as “request id cancelled” is ambiguous unless
+      // the value has machine structure. Quoted or key/value fields are clear.
+      if (!/[:=]/u.test(separator) && !valueQuote
+        && !/[0-9]|[a-z0-9][_.:-][a-z0-9]/iu.test(plainValue)) return match
+      return prefix + labelQuote + label + labelQuote + separator
+    },
+  )
+}
+
 export function isGoalAutoRetryableError(failure: UiTurnError | null): boolean {
   if (!failure || failure.willRetry || failure.itemId || !failure.message.trim()) return false
-  const text = failure.message + '\n' + (failure.additionalDetails ?? '')
+  const text = withoutDiagnosticIds(failure.message + '\n' + (failure.additionalDetails ?? ''))
   if (needsUserAction(text)) return false
 
   // A known app-server error takes precedence over arbitrary words in its details.

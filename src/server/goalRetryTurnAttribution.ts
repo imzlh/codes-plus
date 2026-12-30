@@ -61,6 +61,16 @@ async function openRollout(path: string): Promise<FileHandle | undefined> {
   return handle
 }
 
+async function checkpointMatches(
+  handle: FileHandle, path: string, threadId: string, size: number, device: number, inode: number,
+  checkpoint: NativeGoalRetryCheckpoint,
+): Promise<boolean> {
+  return checkpoint.path === path && checkpoint.threadId === threadId
+    && checkpoint.device === device && checkpoint.inode === inode
+    && Number.isSafeInteger(checkpoint.offset) && checkpoint.offset >= 1 && checkpoint.offset < size
+    && (await readBytes(handle, checkpoint.offset - 1, 1))?.[0] === 10
+}
+
 /** Capture once, before sending the native automatic GoalSet. No recurring I/O. */
 export async function captureNativeGoalRetryCheckpoint(path: string, threadId: string): Promise<NativeGoalRetryCheckpoint | undefined> {
   if (!pathIsValid(path, threadId)) return
@@ -208,12 +218,93 @@ function inspect(lines: string[], state: CandidateState, threadId: string, turnI
   return true
 }
 
+/** Incremental startup-only use of the completed verifier's source grammar.
+ * This parser retains classifications and an ID, never message contents. */
+export function createNativeGoalRetryStartParser(threadId: string) {
+  const state: CandidateState = { started: false, goal: false, output: false, completed: false }
+  let turnId: string | undefined
+  let invalid = !isGoalRetryId(threadId)
+  return {
+    append(lines: string[]): 'pending' | 'proven' | 'invalid' {
+      if (invalid) return 'invalid'
+      for (const line of lines) {
+        if (!line) continue
+        if (!turnId) {
+          const entry = json(line)
+          const payload = row(entry?.payload)
+          if (!entry || !payload || !sameThread(entry, threadId) || !sameThread(payload, threadId)) {
+            invalid = true; break
+          }
+          if (entry.type === 'event_msg' && (payload.type === 'task_started' || payload.type === 'turn_started')) {
+            if (!isGoalRetryId(payload.turn_id)) { invalid = true; break }
+            turnId = payload.turn_id
+          } else {
+            // Goal activation can append settings/accounting before its new
+            // task, but ordinary input/mail cannot become that task's source.
+            if (!metadataRows.has(String(entry.type))
+              && !(entry.type === 'event_msg' && contextEvents.has(String(payload.type)))) invalid = true
+            if (invalid) break
+            continue
+          }
+        }
+        if (!inspect([line], state, threadId, turnId, true) || state.completed) { invalid = true; break }
+      }
+      return invalid ? 'invalid' : state.goal ? 'proven' : 'pending'
+    },
+    turnId: () => turnId,
+  }
+}
+
+/** Open once for an event-driven startup observer, including an empty append. */
+export async function openNativeGoalRetryStartCheckpoint(checkpoint: NativeGoalRetryCheckpoint): Promise<FileHandle | undefined> {
+  if (!checkpoint || !pathIsValid(checkpoint.path, checkpoint.threadId)
+    || !Number.isSafeInteger(checkpoint.offset) || checkpoint.offset < 1) return
+  let handle: FileHandle | undefined
+  try {
+    handle = await openRollout(checkpoint.path)
+    if (!handle) return
+    const stat = await handle.stat()
+    if (stat.dev !== checkpoint.device || stat.ino !== checkpoint.inode || stat.size < checkpoint.offset
+      || !await sessionMatches(handle, stat.size, checkpoint.threadId)
+      || (await readBytes(handle, checkpoint.offset - 1, 1))?.[0] !== 10) {
+      await handle.close(); return
+    }
+    return handle
+  } catch { await handle?.close().catch(() => {}); return }
+}
+
 function completeLines(buffer: Buffer, discardFirst: boolean, discardLast: boolean): string[] | undefined {
   const lines = buffer.toString('utf8').split('\n')
   if (discardFirst) lines.shift()
   if (discardLast) lines.pop()
   else if (lines.pop() !== '') return
   return lines
+}
+
+/**
+ * Temporary display evidence only. The caller supplies the pre-activation
+ * checkpoint and separately verifies completion before storing a recovery link.
+ * Ignore only an unfinished append; all complete startup rows use the same
+ * source checks as the final verifier.
+ */
+export async function hasNativeGoalRetryStarted(
+  path: string, threadId: string, turnId: string, checkpoint: NativeGoalRetryCheckpoint | undefined,
+): Promise<boolean> {
+  if (!checkpoint || !pathIsValid(path, threadId) || !isGoalRetryId(turnId)) return false
+  let handle: FileHandle | undefined
+  try {
+    handle = await openRollout(path)
+    if (!handle) return false
+    const stat = await handle.stat()
+    if (!await sessionMatches(handle, stat.size, threadId)
+      || !await checkpointMatches(handle, path, threadId, stat.size, stat.dev, stat.ino, checkpoint)) return false
+    const bytes = await readBytes(handle, checkpoint.offset, Math.min(windowBytes, stat.size - checkpoint.offset))
+    const lines = bytes && completeLines(bytes, false, true)
+    const state: CandidateState = { started: false, goal: false, output: false, completed: false }
+    if (!lines || !inspect(lines, state, threadId, turnId, true)) return false
+    const after = await handle.stat()
+    return state.goal && after.ino === stat.ino && after.dev === stat.dev && after.size >= stat.size
+  } catch { return false } finally { await handle?.close().catch(() => {}) }
 }
 
 /**
@@ -232,10 +323,7 @@ export async function isNativeGoalRetryTurn(
     if (!handle) return false
     const stat = await handle.stat()
     if (!await sessionMatches(handle, stat.size, threadId)) return false
-    if (checkpoint && (checkpoint.path !== path || checkpoint.threadId !== threadId
-      || checkpoint.device !== stat.dev || checkpoint.inode !== stat.ino
-      || !Number.isSafeInteger(checkpoint.offset) || checkpoint.offset < 1 || checkpoint.offset >= stat.size
-      || (await readBytes(handle, checkpoint.offset - 1, 1))?.[0] !== 10)) return false
+    if (checkpoint && !await checkpointMatches(handle, path, threadId, stat.size, stat.dev, stat.ino, checkpoint)) return false
     const start = checkpoint?.offset ?? Math.max(0, stat.size - windowBytes)
     const length = stat.size - start
     const state: CandidateState = { started: false, goal: false, output: false, completed: false }

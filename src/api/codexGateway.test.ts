@@ -561,10 +561,44 @@ describe('thread history RPC', () => {
     expect(rpc).toHaveBeenCalledTimes(5)
   })
 
+  it('normalizes a current activity snapshot without extra history requests or retained transport fields', async () => {
+    const activity = { failedTurnId: 'retry-a', resumedTurnId: 'retry-b' }
+    rpc.mockResolvedValueOnce({
+      thread: { id: 'chat', turns: [{ id: 'retry-b', status: 'inProgress', items: [] }] },
+      threadTurnStartIndex: 1, hasMoreOlder: true,
+      codesGoalRetryActivity: { ...activity, threadId: 'chat', active: true, text: 'Do not retain this' },
+    })
+    const detail = await getThreadDetail('chat')
+    expect(detail.goalRetryActivity).toEqual(activity)
+    expect(detail.goalRetryActivity).not.toHaveProperty('text')
+    expect(detail.turnIndexByTurnId).toEqual({ 'retry-b': 1 })
+    expect(rpcRequests()).toEqual([{
+      method: 'thread/turn-page', params: { threadId: 'chat', limit: 10, deferDiff: true },
+    }])
+  })
+
+  it('distinguishes an explicit activity clear from absent or malformed snapshots', async () => {
+    const page = {
+      thread: { id: 'chat', turns: [{ id: 'latest', status: 'completed', items: [] }] },
+      threadTurnStartIndex: 0, hasMoreOlder: false,
+    }
+    for (const codesGoalRetryActivity of [undefined, false, [], {},
+      { failedTurnId: 'a', resumedTurnId: 'a' }, { failedTurnId: 'a', resumedTurnId: 'b/unsafe' }]) {
+      rpc.mockResolvedValueOnce({ ...page, codesGoalRetryActivity })
+      const detail = await getThreadDetail('chat')
+      expect(detail).not.toHaveProperty('goalRetryActivity')
+      expect(detail.turnIndexByTurnId).toEqual({ latest: 0 })
+    }
+    rpc.mockResolvedValueOnce({ ...page, codesGoalRetryActivity: null })
+    await expect(getThreadDetail('chat')).resolves.toHaveProperty('goalRetryActivity', null)
+    expect(rpc).toHaveBeenCalledTimes(7)
+  })
+
   it('does not expose retry display metadata in a review result', async () => {
     rpc.mockResolvedValueOnce({
       thread: { id: 'chat', turns: [] }, threadTurnStartIndex: 0, hasMoreOlder: false,
       codesGoalRetryLinks: [{ failedTurnId: 'a', resumedTurnId: 'b' }],
+      codesGoalRetryActivity: { failedTurnId: 'a', resumedTurnId: 'b' },
     })
     await expect(getThreadReviewResult('chat')).resolves.toEqual({ enteredReviewLabel: null, result: null })
     expect(rpcRequests()).toEqual([{

@@ -28,8 +28,9 @@ import { projectDiffNotification, projectDiffPage } from './deferredDiffProjecti
 import { compactCommandActions, hasToolImages, projectHistoryToolItems, projectThreadToolItems, resolveToolImages, splitToolImages, ToolNotificationPreview } from './toolOutputProjection.js'
 import { ThreadHistoryReader } from './threadHistory.js'
 import { TurnRetryHistory } from './turnRetryHistory.js'
-import { GoalRetryObserver } from './goalRetryObserver.js'
-import { captureNativeGoalRetryCheckpoint, isNativeGoalRetryTurn } from './goalRetryTurnAttribution.js'
+import { GoalRetryObserver, type GoalRetryStartWatch } from './goalRetryObserver.js'
+import { captureNativeGoalRetryCheckpoint, hasNativeGoalRetryStarted, isNativeGoalRetryTurn } from './goalRetryTurnAttribution.js'
+import { watchNativeGoalRetryStart } from './goalRetryStartWatch.js'
 import { GoalRetryLinksStore } from './goalRetryLinksStore.js'
 import { hiddenTurnItem, withoutPrivateFields } from './publicItem.js'
 import { getWorkspaceRootRealPaths } from './workspaceRoots.js'
@@ -4794,6 +4795,8 @@ class AppServerProcess {
   private readonly goalRetryObserver = new GoalRetryObserver(
     new GoalRetryLinksStore(getCodexHomeDir()),
     (threadId, link) => this.emitNotification({ method: 'codes/thread/goalRetryLink', params: { threadId, ...link } }),
+    undefined,
+    (threadId, link, active) => this.emitNotification({ method: 'codes/thread/goalRetryActivity', params: { threadId, ...link, active } }),
   )
   private readonly capturedItemsByThreadId = new Map<string, CapturedTurn>()
   private readonly interruptedReplies = new Map<string, { threadId: string; sequence: CapturedItem[] }>()
@@ -4907,6 +4910,7 @@ class AppServerProcess {
         this.goalRetryObserver.external(threadId)
         for (const notify of this.externalThreadListeners) notify.itemsChanged?.(threadId, turnId, entries)
       },
+      (threadId, turnId) => this.goalRetryObserver.invalidateActivity(threadId, turnId),
     )
     return () => {
       this.externalThreadListeners.delete(listener)
@@ -5203,7 +5207,13 @@ class AppServerProcess {
     const withAttempts = this.retryHistory.attach(threadId, result, this.activeTurns.get(threadId))
     const codesGoalRetryLinks = await this.goalRetryObserver.list(threadId)
     const response = asRecord(withAttempts)
-    return response ? { ...response, codesGoalRetryLinks } : withAttempts
+    return response ? { ...response, codesGoalRetryLinks,
+      ...(!beforeTurnId && { codesGoalRetryActivity: this.goalRetryObserver.activity(threadId) }),
+    } : withAttempts
+  }
+
+  invalidateGoalRetryActivity(threadId: string): void {
+    this.goalRetryObserver.invalidateActivity(threadId)
   }
 
   clearGoalRetryLinks(threadId: string): Promise<void> {
@@ -5562,14 +5572,18 @@ class AppServerProcess {
     if (this.restarting) await this.restarting
     const request = asRecord(params)
     let verifyGoalRetry: ((turnId: string) => Promise<boolean>) | undefined
+    let verifyGoalRetryStart: ((turnId: string) => Promise<boolean>) | undefined
+    let watchGoalRetryStart: GoalRetryStartWatch | undefined
     if (method === 'thread/goal/set' && request?.origin === 'automatic' && request.status === 'active'
       && request.objective === undefined && request.tokenBudget === undefined) {
       const threadId = readNonEmptyString(request.threadId)
       const path = this.goalRetrySessionPaths.get(threadId)
       const checkpoint = path ? await captureNativeGoalRetryCheckpoint(path, threadId).catch(() => undefined) : undefined
       verifyGoalRetry = turnId => path ? isNativeGoalRetryTurn(path, threadId, turnId, checkpoint) : Promise.resolve(false)
+      verifyGoalRetryStart = turnId => path ? hasNativeGoalRetryStarted(path, threadId, turnId, checkpoint) : Promise.resolve(false)
+      if (checkpoint) watchGoalRetryStart = notify => watchNativeGoalRetryStart(checkpoint, notify)
     }
-    const receive = this.goalRetryObserver.beforeRpc(method, params, verifyGoalRetry)
+    const receive = this.goalRetryObserver.beforeRpc(method, params, verifyGoalRetry, verifyGoalRetryStart, watchGoalRetryStart)
     try {
       const result = await this.call(method, params)
       if (method === 'thread/start' || method === 'thread/resume' || method === 'thread/fork' || method === 'thread/read') {
@@ -6773,7 +6787,11 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
           throw error
         }
       case 'codes/queue/add':
-        return backendQueueProcessor.addQueuedMessage(params)
+        {
+          const result = await backendQueueProcessor.addQueuedMessage(params)
+          appServer.invalidateGoalRetryActivity(readNonEmptyString(asRecord(params)?.threadId))
+          return result
+        }
       case 'codes/queue/reorder':
         return backendQueueProcessor.reorderQueuedMessage(params)
       case 'codes/queue/remove':

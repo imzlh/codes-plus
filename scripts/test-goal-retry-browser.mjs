@@ -113,6 +113,7 @@ function createFixture() {
   const confirmGoalRetryOnCompletion = new Set()
   const eventStreams = new Set()
   let goal = null
+  let goalRetryActivity = null
   let activeTurn
   let pendingAutomaticRetry
   let eventClock = Date.now()
@@ -126,7 +127,8 @@ function createFixture() {
       case 'thread/loaded/list': return { data: [threadId], nextCursor: null }
       // Keep every native failure in history. Only the app may project a
       // confirmed association out of the visible transcript.
-      case 'thread/turn-page': return { thread, threadTurnStartIndex: 0, hasMoreOlder: false, codesGoalRetryLinks: goalRetryLinks }
+      case 'thread/turn-page': return { thread, threadTurnStartIndex: 0, hasMoreOlder: false,
+        codesGoalRetryLinks: goalRetryLinks, codesGoalRetryActivity: goalRetryActivity }
       case 'thread/goal/get': return { goal }
       case 'thread/goal/set':
         requests.push(params)
@@ -219,6 +221,20 @@ function createFixture() {
     emit('codes/thread/goalRetryLink', link)
   }
 
+  function setGoalRetryActivity(link, active) {
+    if (active) goalRetryActivity = { ...link }
+    else if (goalRetryActivity?.failedTurnId === link.failedTurnId
+      && goalRetryActivity.resumedTurnId === link.resumedTurnId) goalRetryActivity = null
+    emit('codes/thread/goalRetryActivity', { ...link, active })
+  }
+
+  function emitCommandOutput(turn, command, delta) {
+    const item = turn.items.find(row => row.id === command.id)
+    if (!item) throw new Error('Cannot emit output for an unknown command: ' + command.id)
+    item.aggregatedOutput = (item.aggregatedOutput ?? '') + delta
+    emit('item/commandExecution/outputDelta', { turnId: turn.id, itemId: command.id, delta })
+  }
+
   function startGoalRetryTurn({ deferLink = false } = {}) {
     const failedTurnId = pendingAutomaticRetry
     if (!failedTurnId) throw new Error('An automatic Goal wake must be acknowledged before its retry starts')
@@ -264,7 +280,7 @@ function createFixture() {
   }
 
   return { api, requests, emit, emitItem, emitRetry, startTurn, startGoalRetryTurn, confirmGoalRetry,
-    completeTurn, failGoalAttempt, checkpoint,
+    setGoalRetryActivity, emitCommandOutput, completeTurn, failGoalAttempt, checkpoint,
     failedTurnIds: () => thread.turns.filter(turn => turn.status === 'failed').map(turn => turn.id),
     retryLinkCount: () => goalRetryLinks.length,
     historyReadCount: contextId => rpcCalls.filter(call => (!contextId || call.contextId === contextId)
@@ -315,7 +331,7 @@ function addAttemptHistory(fixture, turn, attempt) {
     command, cwd: '/fixture', status: 'completed', aggregatedOutput: output, exitCode: 0 })
 }
 
-async function expectAttemptHistory(page) {
+async function expectAttemptHistory(page, partials = historyPartials) {
   const { root } = screen(page)
   // Native Desktop-style process groups may be collapsed after loading. Open
   // the real disclosures so commentary and command output are checked visibly.
@@ -327,7 +343,7 @@ async function expectAttemptHistory(page) {
       await expect(toggle).toHaveAttribute('aria-expanded', 'true')
     }
   }
-  for (const { commentary, command, output } of historyPartials) {
+  for (const { commentary, command, output } of partials) {
     await expect(root.getByText(commentary, { exact: true })).toBeVisible()
     await expect(root.locator('.command-text').filter({ hasText: command })).toHaveText(command)
     await expect(root.locator('.thread-tool-output-text').filter({ hasText: output })).toHaveText(output)
@@ -469,6 +485,231 @@ async function goalRetryRecovered(page, fixture, capture, openFreshPage) {
   expect(fixture.requests).toEqual(goalRequests(1))
 }
 
+async function retryActivityBarrier(fixture, label, ...pages) {
+  fixture.checkpoint(label)
+  for (const page of pages) {
+    await expect(screen(page).title).toHaveText(label)
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  }
+}
+
+async function expectRunningRetryWork(page, partial) {
+  const { root, pending } = screen(page)
+  await expect(root.getByText(partial.commentary, { exact: true })).toBeVisible()
+  const command = root.locator('.command-execution-row').filter({ hasText: partial.command })
+  await expect(command).toBeVisible()
+  if (await command.getAttribute('aria-expanded') === 'false') await command.click()
+  await expect(root.locator('.thread-tool-output-text').filter({ hasText: partial.output })).toHaveText(partial.output)
+  await expect(page.locator('.thread-composer-stop')).toBeVisible()
+  await expect(page.locator('.thread-composer-stop')).toBeEnabled()
+  await expect(pending, 'real retry work must use normal working controls, not the waiting overlay').toHaveCount(0)
+}
+
+async function watchRetryErrorFlashes(page, summary) {
+  await page.evaluate(summaryText => {
+    const root = document.querySelector('.content-thread > .conversation-root')
+    if (!root) throw new Error('No active transcript for retry error flash probe')
+    const flashes = []
+    const sample = () => {
+      const errors = [...root.querySelectorAll('article.system-error .turn-error-summary')].map(node => node.textContent)
+      if (errors.includes(summaryText)) flashes.push(errors)
+    }
+    const observer = new MutationObserver(sample)
+    observer.observe(root, { childList: true, subtree: true, characterData: true })
+    sample()
+    window.__codesRetryErrorFlashProbe = { observer, flashes }
+  }, summary)
+  return async () => {
+    const flashes = await page.evaluate(() => {
+      const probe = window.__codesRetryErrorFlashProbe
+      probe.observer.disconnect()
+      delete window.__codesRetryErrorFlashProbe
+      return probe.flashes
+    })
+    expect(flashes, 'source error must never reappear during completion and durable handoff').toEqual([])
+  }
+}
+
+async function goalRetryLiveActivity(page, fixture, capture, openFreshPage) {
+  const primary = screen(page)
+  const earlierFailure = 'Earlier independent error must stay visible during an active Goal retry.'
+  const rateLimitSummary = '请求过于频繁，请稍后重试。'
+  fixture.completeTurn(fixture.startTurn('An earlier independent invalid request.'), {
+    message: earlierFailure, codexErrorInfo: 'other',
+  })
+  await expect(primary.failures.locator('.turn-error-summary')).toHaveText([earlierFailure])
+  await enableRetry(page)
+  await expect(page.locator('.thread-goal-status')).toHaveText('进行中的目标')
+  await expect.poll(() => fixture.requests).toEqual(goalRequests(0))
+
+  const sourceHistory = { commentary: 'Partial source A output must survive recovery.',
+    command: 'bun run fixture-source-before-retry', output: 'Original source A tool output.' }
+  const source = fixture.startTurn()
+  fixture.emitItem('completed', source, { id: 'live-source-commentary', type: 'agentMessage',
+    phase: 'commentary', text: sourceHistory.commentary })
+  fixture.emitItem('completed', source, { id: 'live-source-command', type: 'commandExecution',
+    command: sourceHistory.command, cwd: '/fixture', status: 'completed', aggregatedOutput: sourceHistory.output, exitCode: 0 })
+  fixture.failGoalAttempt('HTTP 429 Too Many Requests, request id active-retry-source')
+  await expect(primary.pending).toContainText('1/2')
+  await expect.poll(() => fixture.requests).toEqual(goalRequests(1))
+  await expect(primary.failures.locator('.turn-error-summary')).toHaveText([earlierFailure])
+  await capture('acknowledged-before-start')
+
+  const retry = fixture.startGoalRetryTurn({ deferLink: true })
+  const link = { failedTurnId: source.id, resumedTurnId: retry.id }
+  await retryActivityBarrier(fixture, 'Bare B start is not retry provenance', page)
+  await expect(primary.failures.locator('.turn-error-summary')).toHaveText([earlierFailure, rateLimitSummary])
+  await expect(primary.pending).toHaveCount(0)
+  await expect(page.locator('.thread-composer-stop')).toBeEnabled()
+  await capture('unproven-start-keeps-source-error')
+
+  const live = { commentary: 'Retry B is working before durable confirmation.',
+    command: 'bun run fixture-delayed-retry', output: 'Live B command output before confirmation.' }
+  fixture.emitItem('completed', retry, { id: 'live-retry-commentary', type: 'agentMessage', phase: 'commentary', text: live.commentary })
+  const command = { id: 'live-retry-command', type: 'commandExecution', command: live.command, cwd: '/fixture', status: 'inProgress' }
+  fixture.emitItem('started', retry, command)
+  fixture.emitCommandOutput(retry, command, live.output)
+  await expectRunningRetryWork(page, live)
+  await retryActivityBarrier(fixture, 'Public B work also is not retry provenance', page)
+  await expect(primary.failures.locator('.turn-error-summary')).toHaveText([earlierFailure, rateLimitSummary])
+
+  const readsBeforeActivity = fixture.historyReadCount('primary')
+  fixture.setGoalRetryActivity(link, true)
+  await retryActivityBarrier(fixture, 'Exact verified B activity delivered', page)
+  await expect(primary.failures.locator('.turn-error-summary')).toHaveText([earlierFailure])
+  await expect(primary.status).toHaveAttribute('data-state', 'working')
+  await expectRunningRetryWork(page, live)
+  await page.waitForTimeout(350)
+  expect(fixture.historyReadCount('primary'), 'compact activity SSE must not request transcript history').toBe(readsBeforeActivity)
+  expect(fixture.retryLinkCount(), 'temporary activity must not become a durable association').toBe(0)
+  await capture('verified-active-retry')
+
+  const observer = await openFreshPage('active-retry-observer')
+  const observed = screen(observer)
+  await expect(observed.failures.locator('.turn-error-summary')).toHaveText([earlierFailure])
+  await expect(observed.status).toHaveAttribute('data-state', 'working')
+  await expectRunningRetryWork(observer, live)
+  expect(fixture.requests, 'a new observer may import activity but must not activate a Goal').toEqual(goalRequests(1))
+  await capture('fresh-observer-active-retry', observer)
+  const finishPrimaryFlashProbe = await watchRetryErrorFlashes(page, rateLimitSummary)
+  const finishObserverFlashProbe = await watchRetryErrorFlashes(observer, rateLimitSummary)
+
+  const answer = 'Retry B completed while final provenance persistence was still pending.'
+  fixture.emitItem('completed', retry, { ...command, status: 'completed', aggregatedOutput: live.output, exitCode: 0 })
+  fixture.emitItem('completed', retry, { id: 'live-retry-answer', type: 'agentMessage', phase: 'final_answer', text: answer })
+  fixture.completeTurn(retry)
+  await retryActivityBarrier(fixture, 'B complete with final link withheld', page, observer)
+  for (const target of [page, observer]) {
+    await expect(screen(target).failures.locator('.turn-error-summary')).toHaveText([earlierFailure])
+    await expect(screen(target).root.getByText(answer, { exact: true })).toBeVisible()
+    await expect(target.locator('.thread-composer-stop')).toHaveCount(0)
+  }
+  // Allow the ordinary idle reconciliation page before measuring the compact
+  // final handoff; that page also carries the still-active exact pair.
+  await page.waitForTimeout(650)
+  await expect(primary.failures.locator('.turn-error-summary')).toHaveText([earlierFailure])
+  await expect(observed.failures.locator('.turn-error-summary')).toHaveText([earlierFailure])
+  expect(fixture.retryLinkCount()).toBe(0)
+  await capture('completed-before-final-link')
+
+  const readsBeforeLink = { primary: fixture.historyReadCount('primary'), observer: fixture.historyReadCount('active-retry-observer') }
+  fixture.confirmGoalRetry(retry)
+  fixture.setGoalRetryActivity(link, false)
+  await retryActivityBarrier(fixture, 'Durable link precedes temporary activity clear', page, observer)
+  await page.waitForTimeout(350)
+  for (const target of [page, observer]) {
+    await expect(screen(target).failures.locator('.turn-error-summary')).toHaveText([earlierFailure])
+    await expect(screen(target).root.getByText(answer, { exact: true })).toBeVisible()
+  }
+  expect(fixture.historyReadCount('primary')).toBe(readsBeforeLink.primary)
+  expect(fixture.historyReadCount('active-retry-observer')).toBe(readsBeforeLink.observer)
+  await finishPrimaryFlashProbe()
+  await finishObserverFlashProbe()
+  await capture('confirmed-without-error-flash')
+  await page.reload()
+  await expect(primary.failures.locator('.turn-error-summary')).toHaveText([earlierFailure])
+  await expect(primary.root.getByText(answer, { exact: true })).toBeVisible()
+  await expectAttemptHistory(page, [sourceHistory, live])
+  await capture('reloaded-raw-work-preserved')
+  expect(fixture.failedTurnIds()).toHaveLength(2)
+  expect(fixture.retryLinkCount()).toBe(1)
+  expect(fixture.requests).toEqual(goalRequests(1))
+}
+
+async function goalRetryActivityCleared(page, fixture, capture, openFreshPage) {
+  const primary = screen(page)
+  const rateLimitSummary = '请求过于频繁，请稍后重试。'
+  await enableRetry(page)
+  await expect(page.locator('.thread-goal-status')).toHaveText('进行中的目标')
+  await expect.poll(() => fixture.requests).toEqual(goalRequests(0))
+  const source = fixture.startTurn()
+  fixture.failGoalAttempt('HTTP 429 Too Many Requests, request id revoke-source-A')
+  await expect(primary.pending).toContainText('1/2')
+  await expect.poll(() => fixture.requests).toEqual(goalRequests(1))
+  const retry = fixture.startGoalRetryTurn({ deferLink: true })
+  const first = { failedTurnId: source.id, resumedTurnId: retry.id }
+  fixture.setGoalRetryActivity(first, true)
+  await retryActivityBarrier(fixture, 'A covered only by exact temporary B activity', page)
+  await expect(primary.failures).toHaveCount(0)
+  await expect(page.locator('.thread-composer-stop')).toBeEnabled()
+  const readsBeforeClear = fixture.historyReadCount('primary')
+  fixture.setGoalRetryActivity(first, false)
+  await retryActivityBarrier(fixture, 'Revoked activity restores A without a final link', page)
+  await expect(primary.failures.locator('.turn-error-summary')).toHaveText([rateLimitSummary])
+  await page.waitForTimeout(350)
+  expect(fixture.historyReadCount('primary')).toBe(readsBeforeClear)
+  await capture('revoked-activity-restores-error')
+
+  fixture.failGoalAttempt('HTTP 429 Too Many Requests, request id revoke-source-B')
+  await expect(primary.pending).toContainText('2/2')
+  await expect.poll(() => fixture.requests).toEqual(goalRequests(2))
+  const secondRetry = fixture.startGoalRetryTurn({ deferLink: true })
+  const second = { failedTurnId: retry.id, resumedTurnId: secondRetry.id }
+  fixture.setGoalRetryActivity(second, true)
+  await retryActivityBarrier(fixture, 'Only B is covered by exact C activity', page)
+  await expect(primary.failures.locator('.turn-error-summary')).toHaveText([rateLimitSummary])
+  const sourceFailure = primary.failures.filter({ has: page.locator('.turn-error-details-toggle') })
+  const sourceDetails = sourceFailure.locator('.turn-error-details-toggle')
+  await sourceDetails.click()
+  await expect(sourceFailure.locator('.turn-error-details-content')).toContainText('request id revoke-source-A')
+  await expect(sourceFailure.locator('.turn-error-details-content')).not.toContainText('request id revoke-source-B')
+  fixture.setGoalRetryActivity(first, false)
+  await retryActivityBarrier(fixture, 'Stale A B clear must not revoke newer B C activity', page)
+  await expect(primary.failures.locator('.turn-error-summary')).toHaveText([rateLimitSummary])
+  await expect(sourceFailure.locator('.turn-error-details-content')).toContainText('request id revoke-source-A')
+  await expect(sourceFailure.locator('.turn-error-details-content')).not.toContainText('request id revoke-source-B')
+  await expect(page.locator('.thread-composer-stop')).toBeEnabled()
+  await capture('stale-clear-preserves-newer-activity')
+
+  const answer = 'C completed but its retry association was deliberately rejected.'
+  fixture.emitItem('completed', secondRetry, { id: 'cleared-retry-answer', type: 'agentMessage', phase: 'final_answer', text: answer })
+  fixture.completeTurn(secondRetry)
+  await retryActivityBarrier(fixture, 'C complete while temporary proof awaits final decision', page)
+  await expect(primary.failures.locator('.turn-error-summary')).toHaveText([rateLimitSummary])
+  fixture.setGoalRetryActivity(second, false)
+  await retryActivityBarrier(fixture, 'Rejected final provenance restores both source failures', page)
+  await expect(primary.failures.locator('.turn-error-summary')).toHaveText([rateLimitSummary, rateLimitSummary])
+  await expect(primary.root.getByText(answer, { exact: true })).toBeVisible()
+  await capture('unconfirmed-completion-restores-errors')
+
+  const independentPrompt = 'Run an unrelated manual request after retry cancellation.'
+  const independent = fixture.startTurn(independentPrompt)
+  await retryActivityBarrier(fixture, 'Unrelated manual turn must not cover A or B', page)
+  await expect(primary.failures.locator('.turn-error-summary')).toHaveText([rateLimitSummary, rateLimitSummary])
+  await expect(primary.root.getByText(independentPrompt, { exact: true })).toBeVisible()
+  const independentError = 'Independent manual turn failed permanently.'
+  fixture.completeTurn(independent, { message: independentError, codexErrorInfo: 'other' })
+  await expect(primary.failures.locator('.turn-error-summary')).toHaveText([rateLimitSummary, rateLimitSummary, independentError])
+  const fresh = await openFreshPage('cleared-activity-observer')
+  await expect(screen(fresh).failures.locator('.turn-error-summary')).toHaveText([rateLimitSummary, rateLimitSummary, independentError])
+  await expect(screen(fresh).root.getByText(answer, { exact: true })).toBeVisible()
+  await expect(screen(fresh).root.getByText(independentPrompt, { exact: true })).toBeVisible()
+  await capture('independent-failure-retained', fresh)
+  expect(fixture.retryLinkCount()).toBe(0)
+  expect(fixture.failedTurnIds()).toHaveLength(3)
+  expect(fixture.requests).toEqual(goalRequests(2))
+}
+
 async function providerRetryLifecycle(page, fixture, capture) {
   const { root, retries, failures, status, title } = screen(page)
   const turn = fixture.startTurn('Verify one native Codex retry.')
@@ -550,7 +791,8 @@ let candidateIdentityError
 if (artifacts) mkdirSync(artifacts, { recursive: true })
 try {
   browser = await chromium.launch({ executablePath: existsSync(chromium.executablePath()) ? undefined : Bun.which('chromium') })
-  for (const [name, exercise] of Object.entries({ goalRetriesExhausted, goalRetryRecovered, providerRetryLifecycle })) {
+  for (const [name, exercise] of Object.entries({ goalRetriesExhausted, goalRetryRecovered, goalRetryLiveActivity,
+    goalRetryActivityCleared, providerRetryLifecycle })) {
     const fixture = createFixture()
     const { api } = fixture
     const result = { name, passed: false, screenshots: [] }

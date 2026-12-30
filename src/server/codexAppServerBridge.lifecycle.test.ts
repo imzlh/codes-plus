@@ -3,11 +3,12 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { createSseNotificationDecoder } from '../api/sseNotificationProjection'
 import { createCodexBridgeMiddleware } from './codexAppServerBridge'
 import { RuntimeTurns } from './runtimeTurns'
 import { MAX_SSE_DELTA_BYTES } from './sseNotificationBatch'
+import type { NativeGoalRetryCheckpoint } from './goalRetryTurnAttribution'
 
 const keeperMode = vi.hoisted(() => ({ enabled: false }))
 const titleGenerationControls = vi.hoisted(() => ({ deferCompletion: false, rejectNameForThreadId: '' }))
@@ -22,7 +23,11 @@ const retryLinks = vi.hoisted(() => ({
   clear: vi.fn(async (_threadId: string) => {}),
 }))
 const retryTurnProvenance = vi.hoisted(() => vi.fn(async (_path: string, _threadId: string, _turnId: string) => true))
-vi.mock('./goalRetryTurnAttribution', () => ({ isNativeGoalRetryTurn: retryTurnProvenance, captureNativeGoalRetryCheckpoint: async () => undefined }))
+const retryStartProvenance = vi.hoisted(() => vi.fn(async (_path: string, _threadId: string, _turnId: string) => false))
+const retryStartCheckpoint = vi.hoisted(() => vi.fn(async (): Promise<NativeGoalRetryCheckpoint | undefined> => undefined))
+const retryStartWatch = vi.hoisted(() => vi.fn((_checkpoint: NativeGoalRetryCheckpoint, _notify: (turnId: string) => void) => () => {}))
+vi.mock('./goalRetryTurnAttribution', () => ({ isNativeGoalRetryTurn: retryTurnProvenance, hasNativeGoalRetryStarted: retryStartProvenance, captureNativeGoalRetryCheckpoint: retryStartCheckpoint }))
+vi.mock('./goalRetryStartWatch', () => ({ watchNativeGoalRetryStart: retryStartWatch }))
 vi.mock('./goalRetryLinksStore', () => ({
   GoalRetryLinksStore: class {
     async list(threadId: string) { return retryLinks.values.get(threadId) ?? [] }
@@ -351,6 +356,9 @@ afterEach(() => {
   retryLinks.clear.mockClear()
   retryLinks.values.clear()
   retryTurnProvenance.mockReset().mockResolvedValue(true)
+  retryStartProvenance.mockReset().mockResolvedValue(false)
+  retryStartCheckpoint.mockReset().mockResolvedValue(undefined)
+  retryStartWatch.mockReset().mockImplementation(() => () => {})
   files.clear()
   vi.useRealTimers()
   vi.unstubAllGlobals()
@@ -1007,12 +1015,13 @@ describe('durable Goal retry metadata on shared bridge', () => {
     id, status, rootTurnId: id, itemsView: 'notLoaded', items: [], ...(status === 'failed' ? { error } : {}),
   })
 
-  async function setup() {
+  async function setup(holdSuccessor = false) {
     const bridge = createBridge()
     const other = createBridge()
     await bridge.dispatchRpc({ method: 'thread/loaded/list' })
     const child = children[0]
     let rejectGoal = false
+    const onGoalSet = vi.fn()
     child.stdin.on('data', chunk => {
       const { id, method, params } = JSON.parse(chunk.toString())
       if (method === 'thread/resume') child.send({ id, result: { thread: {
@@ -1021,11 +1030,12 @@ describe('durable Goal retry metadata on shared bridge', () => {
       if (method === 'thread/fork') child.send({ id, result: { thread: { id: 'fork', turns: [] } } })
       if (method === 'thread/revert') child.send({ id, result: { thread: { id: threadId, turns: [] } } })
       if (method === 'thread/goal/set') {
+        onGoalSet()
         if (rejectGoal) { child.send({ id, error: { code: -32603, message: 'resume rejected' } }); return }
         // Native work can run synchronously before its activation receipt.
         child.send({ method: 'turn/started', params: { threadId, turn: turn('B', 'inProgress') } })
-        child.send({ method: 'thread/goal/updated', params: { threadId, goal: goal('complete', 4), turnId: 'B' } })
-        child.send({ method: 'turn/completed', params: { threadId, turn: turn('B', 'completed') } })
+        if (!holdSuccessor) child.send({ method: 'thread/goal/updated', params: { threadId, goal: goal('complete', 4), turnId: 'B' } })
+        if (!holdSuccessor) child.send({ method: 'turn/completed', params: { threadId, turn: turn('B', 'completed') } })
         child.send({ id, result: { goal: goal('active', 3) } })
       }
       if (method === 'thread/read') child.send({ id, result: { thread: { id: params.threadId, turns: [], historyMode: 'legacy' } } })
@@ -1048,7 +1058,7 @@ describe('durable Goal retry metadata on shared bridge', () => {
     const page = (mode = '', method = 'thread/turn-page', selected = threadId) => bridge.dispatchRpc({
       method, params: { threadId: selected, ...(mode ? { mode } : {}), ...(method === 'thread/read' ? { includeTurns: true } : {}) },
     })
-    return { bridge, other, child, source, activate, page, reject: () => { rejectGoal = true } }
+    return { bridge, other, child, source, activate, page, onGoalSet, reject: () => { rejectGoal = true } }
   }
 
   it('records once across clients, sends compact SSE after persistence, and decorates fresh pages', async () => {
@@ -1077,6 +1087,120 @@ describe('durable Goal retry metadata on shared bridge', () => {
       .toMatchObject({ status: 200, body: { result: { codesGoalRetryLinks: [{ failedTurnId: 'A', resumedTurnId: 'B' }] } } })
     expect(f.child.methods.slice(reads)).not.toContain('thread/goal/set')
     expect(f.child.methods.slice(reads)).not.toContain('turn/start')
+  })
+
+  it('shares proven active retry display and hands it to durability before clearing', async () => {
+    retryStartProvenance.mockResolvedValue(true).mockResolvedValueOnce(false)
+    const f = await setup(true)
+    const first = await request(f.bridge, 'events')
+    const second = await request(f.other, 'events?projection=1')
+    f.source()
+    expect(await f.activate()).toMatchObject({ status: 200 })
+    const activity = { failedTurnId: 'A', resumedTurnId: 'B' }
+    await vi.waitFor(() => expect(retryStartProvenance).toHaveBeenCalledOnce())
+    expect(eventNotifications(first.chunks).filter(event => event.method === 'codes/thread/goalRetryActivity')).toEqual([])
+    const rawInput = { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Synthetic private Goal fragment.' }],
+      internal_chat_message_metadata_passthrough: { turn_id: 'B', content_item_kinds: ['goal.internal_context'],
+        content_item_metadata: [{ provenance: { type: 'harness', hook: false } }] } }
+    f.child.send({ method: 'rawResponseItem/completed', params: { threadId, turnId: 'B', item: rawInput } })
+    await vi.waitFor(() => expect(eventNotifications(first.chunks).filter(event => event.method === 'codes/thread/goalRetryActivity'))
+      .toMatchObject([{ params: { threadId, ...activity, active: true } }]))
+    expect(retryStartProvenance).toHaveBeenCalledTimes(2)
+    expect(eventNotifications(second.chunks).some(event => event.method === 'rawResponseItem/completed')).toBe(false)
+    expect(second.chunks.join('')).not.toContain('Synthetic private Goal fragment.')
+    expect(await f.page()).toMatchObject({ body: { result: { codesGoalRetryActivity: activity, codesGoalRetryLinks: [] } } })
+    const fresh = createBridge()
+    expect(await fresh.dispatchRpc({ method: 'thread/turn-page', params: { threadId } }))
+      .toMatchObject({ body: { result: { codesGoalRetryActivity: activity } } })
+    const methods = [...f.child.methods]
+    f.child.send({ method: 'item/started', params: { threadId, turnId: 'B', item: { id: 'command', type: 'commandExecution' } } })
+    await Promise.resolve()
+    expect(f.child.methods).toEqual(methods)
+    f.child.send({ method: 'thread/goal/updated', params: { threadId, goal: goal('complete', 4), turnId: 'B' } })
+    f.child.send({ method: 'turn/completed', params: { threadId, turn: turn('B', 'completed') } })
+    await f.page()
+    for (const stream of [first, second]) {
+      const transitions = eventNotifications(stream.chunks).filter(event => ['codes/thread/goalRetryActivity', 'codes/thread/goalRetryLink'].includes(event.method))
+      expect(transitions.map(event => [event.method, (event.params as Record<string, unknown>).active])).toEqual([
+        ['codes/thread/goalRetryActivity', true], ['codes/thread/goalRetryLink', undefined], ['codes/thread/goalRetryActivity', false],
+      ])
+    }
+    expect(await f.page()).toMatchObject({ body: { result: { codesGoalRetryActivity: null, codesGoalRetryLinks: [activity] } } })
+  })
+
+  it('installs a scoped source watch before ordinary activation and confirms before any model output', async () => {
+    const f = await setup(true)
+    const path = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'sessions', 'retry.jsonl')
+    const checkpoint = { path, threadId, device: 1, inode: 2, offset: 300 }
+    retryStartCheckpoint.mockResolvedValueOnce(checkpoint)
+    retryStartProvenance.mockResolvedValueOnce(true)
+    let source!: (turnId: string) => void
+    const stop = vi.fn()
+    retryStartWatch.mockImplementationOnce((captured, notify) => {
+      expect(captured).toBe(checkpoint)
+      expect(f.onGoalSet).not.toHaveBeenCalled()
+      source = notify
+      return stop
+    })
+    const browser = await request(f.bridge, 'events?projection=1')
+    f.source()
+    expect(await f.activate()).toMatchObject({ status: 200 })
+    expect(retryStartWatch).toHaveBeenCalledExactlyOnceWith(checkpoint, expect.any(Function))
+    expect(retryStartProvenance).not.toHaveBeenCalled()
+    const pair = { failedTurnId: 'A', resumedTurnId: 'B' }
+    expect(await f.page()).toMatchObject({ body: { result: { codesGoalRetryActivity: null, codesGoalRetryLinks: [] } } })
+    source('B')
+    await vi.waitFor(() => expect(eventNotifications(browser.chunks).filter(event => event.method === 'codes/thread/goalRetryActivity'))
+      .toMatchObject([{ params: { threadId, ...pair, active: true } }]))
+    expect(retryStartProvenance).toHaveBeenCalledExactlyOnceWith(path, threadId, 'B', checkpoint)
+    expect(stop).toHaveBeenCalledOnce()
+    expect(await f.page()).toMatchObject({ body: { result: { codesGoalRetryActivity: pair, codesGoalRetryLinks: [] } } })
+    expect(f.child.methods).not.toContain('turn/start')
+    const beforeOutput = eventNotifications(browser.chunks)
+    expect(beforeOutput.some(event => event.method === 'rawResponseItem/completed')).toBe(false)
+    expect(beforeOutput.some(event => event.method.startsWith('item/'))).toBe(false)
+    f.child.send({ method: 'thread/goal/updated', params: { threadId, goal: goal('complete', 4), turnId: 'B' } })
+    f.child.send({ method: 'turn/completed', params: { threadId, turn: turn('B', 'completed') } })
+    await f.page()
+    const transitions = eventNotifications(browser.chunks).filter(event => ['codes/thread/goalRetryActivity', 'codes/thread/goalRetryLink'].includes(event.method))
+    expect(transitions.map(event => [event.method, (event.params as Record<string, unknown>).active])).toEqual([
+      ['codes/thread/goalRetryActivity', true], ['codes/thread/goalRetryLink', undefined], ['codes/thread/goalRetryActivity', false],
+    ])
+    expect(stop).toHaveBeenCalledOnce()
+  })
+
+  it('revokes a locally-owned active retry from existing tail mail without raw notifications or history RPC', async () => {
+    const tracked = vi.spyOn(RuntimeTurns.prototype, 'isTracked').mockReturnValue(true)
+    onTestFinished(() => tracked.mockRestore())
+    const f = await setup(true)
+    retryStartProvenance.mockResolvedValue(true)
+    const browser = await request(f.bridge, 'events?projection=1')
+    f.source()
+    expect(await f.activate()).toMatchObject({ status: 200 })
+    const pair = { failedTurnId: 'A', resumedTurnId: 'B' }
+    await vi.waitFor(() => expect(eventNotifications(browser.chunks).filter(event => event.method === 'codes/thread/goalRetryActivity'))
+      .toMatchObject([{ params: { threadId, ...pair, active: true } }]))
+    const [directory, , notify] = watchDirectory.mock.calls.at(-1)!
+    const file = 'rollout-' + threadId + '.jsonl'
+    const path = join(directory, file)
+    const start = JSON.stringify({ type: 'event_msg', payload: { type: 'task_started', turn_id: 'B' } }) + '\n'
+    files.set(path, start)
+    notify('rename', file)
+    await vi.advanceTimersByTimeAsync(160)
+    expect(await f.page()).toMatchObject({ body: { result: { codesGoalRetryActivity: pair } } })
+    const before = [...f.child.methods]
+    const mail = { type: 'response_item', payload: { type: 'agent_message',
+      internal_chat_message_metadata_passthrough: { turn_id: 'B' },
+      message: 'Synthetic private incoming Agent instruction.' } }
+    files.set(path, start + JSON.stringify(mail) + '\n')
+    notify('change', file)
+    await vi.advanceTimersByTimeAsync(160)
+    expect(f.child.methods).toEqual(before)
+    expect(eventNotifications(browser.chunks).filter(event => event.method === 'codes/thread/goalRetryActivity'))
+      .toMatchObject([{ params: { ...pair, active: true } }, { params: { ...pair, active: false } }])
+    expect(browser.chunks.join('')).not.toContain('Synthetic private incoming Agent instruction.')
+    expect(eventNotifications(browser.chunks).some(event => event.method === 'rawResponseItem/completed')).toBe(false)
+    expect(await f.page()).toMatchObject({ body: { result: { codesGoalRetryActivity: null, codesGoalRetryLinks: [] } } })
   })
 
   it('does not decorate review/read snapshots or inherit metadata through forks', async () => {

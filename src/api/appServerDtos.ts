@@ -19,6 +19,7 @@ export type ThreadTurnPageResponse = ThreadReadResponse & {
   hasMoreOlder: boolean
   tokenUsage?: ThreadTokenUsage | null
   codesGoalRetryLinks?: GoalRetryLink[]
+  codesGoalRetryActivity?: GoalRetryLink | null
 }
 export type ThreadItem = GeneratedThreadItem & { outputDeferred?: boolean; clientId?: string | null }
 export type TurnSteerParams = GeneratedTurnSteerParams & { clientUserMessageId?: string | null }

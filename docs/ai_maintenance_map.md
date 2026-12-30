@@ -16,6 +16,7 @@
 - 线程列表、项目分组、置顶、侧栏菜单：先看 `src/components/sidebar/SidebarThreadTree.vue` 和 `src/components/sidebar/pinnedThreadUtils.ts`。
 - 活动视图和附加入口：`src/components/sidebar/AppSidebar.vue` 保存视图状态，`sidebarActivity.ts` 按优先级与本地日期分组，`SidebarDestinations.vue` / `SidebarCustomization.vue` 管理「更多」及固定入口。
 - 全局线程状态、实时通知、消息合并、队列、workspace roots：先看 `src/composables/useDesktopState.ts`。
+- Goal 重试的错误显示：`src/composables/goalRetryActivity.ts` 管运行中的临时遮盖和失效，`goalRetryHistory.ts` 管已确认恢复的历史投影；两者都不调度重试。服务端顺查 `goalRetryObserver.ts`、`goalRetryStartWatch.ts`、`goalRetryTurnAttribution.ts` 和 `goalRetryLinksStore.ts`：有上限的启动前缀监听只确认临时状态，完成校验通过后才保存恢复关联；后续 Agent 输入由 `externalThreadEvents.ts` 已有增量读取传递回合标识撤销。同步复用现有 SSE 和历史分页，不向浏览器传原生上下文。
 - 引导丢工具或重复发送：查 `submitSteer`、`mergeLiveMessagesIntoTranscript`、`src/api/codexGateway.ts` 的 `steerThreadTurn` 和 `src/server/codexAppServerBridge.ts` 的 `BackendQueueProcessor`。队列引导与自动出队共用领取逻辑；引导的 RPC 回执和 SSE 用户消息可能不同时到达。
 - 多标签页队列不同步：`GET /codex-api/thread-queue-state` 只读快照。查 `codes/queue/add`、`codes/queue/reorder`、`codes/queue/remove`、`codes/queue/steer` 和 `thread/queue/changed` 通知，编辑须等移除成功再回填。
 - 通信：`src/api/codexRpcClient.ts` 复用按需 WebSocket RPC 和单条 SSE；服务端看 `src/server/rpcWs.ts`、`sseNotificationBatch.ts`、`sseNotificationProjection.ts`。投影解码在 `src/api/sseNotificationProjection.ts`，帧内合并在 `src/composables/notificationBatch.ts`。

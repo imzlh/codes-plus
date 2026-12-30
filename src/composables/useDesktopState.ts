@@ -64,6 +64,7 @@ import { projectSubagentProgress, subagentRuntimeStatus, subagentTargets, subage
 import { appendMcpToolProgress } from './mcpToolProgress'
 import { createNotificationBatch } from './notificationBatch'
 import { createGoalRetryHistory } from './goalRetryHistory'
+import { createGoalRetryActivity } from './goalRetryActivity'
 import { t } from './useUiLanguage'
 import { readTurnDiffUpdate, toTurnDiffMessage, type TurnDiffUpdate } from './turnDiff'
 import { findFinalAnswerIndex, findWorkedAnswerIndex, isFinalAnswer, normalizeCommandActions, publicReasoningSummary, transcriptItemKey } from '../utils/turnActivity'
@@ -2094,6 +2095,7 @@ export function useDesktopState(options: {
   const goalResumeByThreadId = new Map<string, Promise<void>>()
   const goalAutoRetryByThreadId = shallowReactive(new Map<string, GoalAutoRetryState>())
   const goalRetryHistory = createGoalRetryHistory()
+  const goalRetryActivity = createGoalRetryActivity()
   // A native Goal is eligible only after this tab explicitly activated it or
   // submitted its first Goal turn. Receiving an active Goal over SSE alone is
   // not ownership and must never start work in the background.
@@ -2165,7 +2167,7 @@ export function useDesktopState(options: {
   const queuedMessagesByThreadId = ref<Record<string, QueuedMessage[]>>({})
   const queueErrors = ref(new Map<string, string>())
   const queueMutations = ref(new Set<string>())
-  const pendingQueueAdds = new Map<string, string>()
+  const pendingQueueAdds = new Map<string, { threadId: string; ownerTurnId: string }>()
   let pendingQueueReadChanges: Map<string, QueuedMessage[]> | null = null
   let pendingQueueRefresh = false
   let hasLoadedPersistedQueueState = false
@@ -2759,7 +2761,9 @@ export function useDesktopState(options: {
     const liveMessages = liveMessagesForThread(threadId)
     const combined = mergeLiveMessagesIntoTranscript(
       threadId,
-      goalRetryHistory.messages(threadId, persisted, turnIndexByTurnIdByThreadId.value[threadId]),
+      goalRetryActivity.messages(threadId,
+        goalRetryHistory.messages(threadId, persisted, turnIndexByTurnIdByThreadId.value[threadId]),
+        turnIndexByTurnIdByThreadId.value[threadId], activeTurnIdByThreadId.value[threadId] ?? ''),
       optimisticUser.filter((message) => !message.clientId),
       liveMessages,
     )
@@ -3151,12 +3155,18 @@ export function useDesktopState(options: {
       || !!persistedMessagesByThreadId.value[threadId]?.some(final)
   }
 
+  function invalidateGoalRetryActivity(threadId: string, ownerTurnId?: string): void {
+    if (ownerTurnId !== undefined) goalRetryActivity.invalidateOwner(threadId, ownerTurnId.trim())
+    else goalRetryActivity.invalidate(threadId, [activeTurnIdByThreadId.value[threadId] ?? ''])
+  }
+
   function cancelGoalAutoRetry(
     threadId: string,
     clearPending = true,
     preserveAcceptedPrompt = false,
     acceptedTurnId = '',
   ): void {
+    if (!preserveAcceptedPrompt) invalidateGoalRetryActivity(threadId)
     const state = goalAutoRetryByThreadId.get(threadId)
     if (state?.timer !== null && state?.timer !== undefined) clearTimeout(state.timer)
     const pending = state ? pendingTurnRequestByThreadId.value[threadId] : undefined
@@ -3233,12 +3243,12 @@ export function useDesktopState(options: {
       if (run && sameGoal({ ...run.goal, status: 'active' }, goal)) {
         if (run.blockedTurnId) {
           if (retry && !retry.pending && retry.timer === null) retry.accepted = true
-          else cancelGoalAutoRetry(threadId)
+          else cancelGoalAutoRetry(threadId, true, true)
           localGoalRuns.set(threadId, { goal })
         }
       } else if (previous && !sameGoal(previous, goal)) {
         localGoalRuns.delete(threadId)
-        cancelGoalAutoRetry(threadId)
+        cancelGoalAutoRetry(threadId, true, sameGoal({ ...previous, status: goal.status }, goal))
       }
       if (threadGoalMutationRevisionById.has(threadId)) localGoalRuns.set(threadId, { goal })
       return
@@ -3253,7 +3263,9 @@ export function useDesktopState(options: {
       return
     }
     localGoalRuns.delete(threadId)
-    cancelGoalAutoRetry(threadId)
+    const naturalSettlement = !!goal && !!previous && sameGoal({ ...previous, status: goal.status }, goal)
+      && (goal.status === 'complete' || goal.status === 'blocked')
+    cancelGoalAutoRetry(threadId, true, naturalSettlement)
   }
 
   function scheduleGoalAutoRetry(
@@ -4523,6 +4535,7 @@ export function useDesktopState(options: {
       try {
         const goal = await getThreadGoal(normalized)
         if ((threadGoalRevisionById.get(normalized) ?? 0) !== revision) return
+        goalRetryActivity.goal(normalized, goal)
         threadGoalById.value = { ...threadGoalById.value, [normalized]: goal }
         if (threadGoalErrorById.value[normalized]) {
           const next = { ...threadGoalErrorById.value }; delete next[normalized]; threadGoalErrorById.value = next
@@ -6981,12 +6994,30 @@ export function useDesktopState(options: {
   }
 
   function applyRealtimeUpdates(notification: RpcNotification): void {
+    if (notification.method === 'codes/thread/goalRetryActivity') {
+      const params = asRecord(notification.params)
+      const threadId = readString(params?.threadId)
+      if (typeof params?.active === 'boolean') {
+        const resumedTurnId = readString(params.resumedTurnId)
+        const activeTurnId = activeTurnIdByThreadId.value[threadId]
+        // A replay cannot attach a cover to a different live owner, or
+        // invent activity after that successor has already settled.
+        if (params.active && isSettledTurn(threadId, resumedTurnId)) return
+        if (params.active && activeTurnId && !activeTurnId.endsWith(':unknown') && activeTurnId !== resumedTurnId) {
+          goalRetryActivity.receive(threadId, params, false)
+          return
+        }
+        goalRetryActivity.receive(threadId, params, params.active, threadGoalById.value[threadId])
+      }
+      return
+    }
     if (notification.method === 'codes/thread/goalRetryLink') {
       const params = asRecord(notification.params)
       const threadId = readString(params?.threadId)
       // The bridge confirmed and persisted this exact association. Importing
       // display metadata must not fetch history or schedule another Goal wake.
       goalRetryHistory.merge(threadId, [{ failedTurnId: params?.failedTurnId, resumedTurnId: params?.resumedTurnId }])
+      goalRetryActivity.receive(threadId, params, false)
       return
     }
     if (notification.method === 'codes/thread/itemsChanged') {
@@ -7029,6 +7060,7 @@ export function useDesktopState(options: {
     const goalNotification = parseThreadGoalNotification(notification)
     if (goalNotification) {
       const { threadId, turnId, goal } = goalNotification
+      goalRetryActivity.goal(threadId, goal)
       if (goal && turnId) observeNativeGoalTurnProgress(threadId, turnId, goal)
       if (goal?.status === 'blocked' && turnId && isSupersededOutcome(threadId, turnId)) return
       observeGoalRun(goalNotification.threadId, goalNotification.goal, goalNotification.turnId)
@@ -7111,6 +7143,7 @@ export function useDesktopState(options: {
       }
       setThreadRuntimeStatus(threadId, status, { preserveLive: true })
       if (inProgress && turnId) {
+        goalRetryActivity.turn(threadId, turnId)
         externalTurn(threadId, turnId).active = true
         const request = loadMessagePromiseByThreadId.get(threadId)
         if (request) externalTurnDuringRead.set(request, turnId)
@@ -7175,6 +7208,7 @@ export function useDesktopState(options: {
       const turnId = readString(asRecord(notification.params)?.turnId)
       if (!turnId || compactions.value[lifecycleThreadId]?.turnId === turnId) delete compactions.value[lifecycleThreadId]
       if (notification.method === 'thread/reverted') {
+        invalidateGoalRetryActivity(lifecycleThreadId)
         goalRetryHistory.forget(lifecycleThreadId)
         forgetRecoveredRetryAttempts(lifecycleThreadId)
         setManualStop(lifecycleThreadId)
@@ -7191,6 +7225,7 @@ export function useDesktopState(options: {
       const current = activeTurnIdByThreadId.value[threadId]
       if (isSettledTurn(threadId, turnId) || pendingIdleTurns.value.get(threadId)?.turnId === turnId) return
       if (current && !current.endsWith(':unknown') && turnId.endsWith(':unknown')) return
+      goalRetryActivity.turn(threadId, turnId)
       if (current === turnId && (pendingTurnStartsById.get(turnId)?.threadId === threadId
         || liveMessagesForThread(threadId).some((message) => message.turnId === turnId))) return
       const compact = compactions.value[threadId]
@@ -7340,6 +7375,10 @@ export function useDesktopState(options: {
         const previous = persistedMessagesByThreadId.value[threadId] ?? []
         const late = turnId && (settled || isSupersededTurn(threadId, turnId))
         if (late && turnIndex === undefined && !previous.some(row => row.turnId === turnId)) return
+        if (!late && turnId === activeTurnIdByThreadId.value[threadId]
+          && !previous.some(row => row.turnId === turnId && row.id === item.id)) {
+          invalidateGoalRetryActivity(threadId)
+        }
         const position = late ? latePromptPosition(previous, turnId, turnIndex) : previous.length
         let persisted = previous
         for (const [index, message] of messages.entries()) {
@@ -7381,6 +7420,9 @@ export function useDesktopState(options: {
 
     const notificationThreadId = extractThreadIdFromNotification(notification)
     const notificationErrorState = readNotificationErrorState(notification)
+    if (notificationErrorState && notificationThreadId) {
+      goalRetryActivity.error(notificationThreadId, notificationErrorState.turnId ?? '')
+    }
     if (notificationErrorState?.willRetry && isRecoveredRetryReplay(notificationThreadId, notificationErrorState, notification.atIso)) return
     if (notificationErrorState?.turnId && isSupersededOutcome(notificationThreadId, notificationErrorState.turnId)) {
       appendTurnErrorMessage(notificationThreadId, notificationErrorState, notification.atIso)
@@ -7515,6 +7557,7 @@ export function useDesktopState(options: {
       cancelGoalAutoRetry(completedThreadId)
     }
     if (completedTurn) {
+      goalRetryActivity.completed(completedThreadId, completedTurn.turnId, completedTurn.interrupted)
       const compact = compactions.value[completedTurn.threadId]
       if (compact?.turnId === completedTurn.turnId) delete compactions.value[completedTurn.threadId]
       if (completedTurn.interrupted) interruptPendingWork(completedTurn.threadId, completedTurn.turnId)
@@ -8615,6 +8658,7 @@ export function useDesktopState(options: {
     const requestEpoch = runtimeStateEpoch
     const liveOrderAtRequest = nextLiveMessageOrder
     const progressRevision = threadProgressRevisionById.get(threadId)
+    const retryActivityRevision = goalRetryActivity.revision(threadId)
     const runtimeAtRequest = threadRuntimeById.value[threadId]
     const activeTurnIdAtRequest = activeTurnIdByThreadId.value[threadId] ?? ''
     const idleTurnAtRequest = pendingIdleTurns.value.get(threadId)?.turnId
@@ -8803,6 +8847,9 @@ export function useDesktopState(options: {
       const retry = turnErrorByThreadId.value[threadId]
       const allowActiveRetryRecovery = retry?.willRetry === true
         && retry.retryObservedOrder !== undefined && retry.retryObservedOrder < liveOrderAtRequest
+      if (replace) invalidateGoalRetryActivity(threadId)
+      goalRetryActivity.page(threadId, detail.goalRetryActivity, retryActivityRevision,
+        keepActive ? liveTurnId : activeTurnId, threadGoalById.value[threadId])
       applyLatestThreadPage(threadId, detail, replace, keepActive, allowActiveRetryRecovery)
       pendingThreadReplacementRefresh.delete(threadId)
 
@@ -9749,6 +9796,7 @@ export function useDesktopState(options: {
       }
       optimistic ??= appendOptimisticUserMessage(threadId, input.text, input.imageUrls, input.skills, input.fileAttachments, input.imageFiles, requestTurnId)
       await steerThreadTurn(threadId, requestTurnId, { ...input, clientUserMessageId: optimistic.id }, queueId)
+      if (epoch === runtimeStateEpoch) invalidateGoalRetryActivity(threadId, requestTurnId)
       return epoch === runtimeStateEpoch
     }
 
@@ -9843,10 +9891,12 @@ export function useDesktopState(options: {
         permissionOverrides: runConfig.permissionOverrides,
       }
       queueErrors.value.delete(targetThreadId)
-      pendingQueueAdds.set(id, targetThreadId)
+      const ownerTurnId = activeTurnIdByThreadId.value[targetThreadId] ?? ''
+      pendingQueueAdds.set(id, { threadId: targetThreadId, ownerTurnId })
       try {
         await addQueuedThreadMessage(targetThreadId, message, options.queueInsertIndex)
         if (epoch !== runtimeStateEpoch) return false
+        invalidateGoalRetryActivity(targetThreadId, ownerTurnId)
         // SSE may have already echoed and then consumed this message before the ACK.
         if (pendingQueueAdds.has(id)) {
           const next = [...(queuedMessagesByThreadId.value[targetThreadId] ?? [])]
@@ -9856,7 +9906,10 @@ export function useDesktopState(options: {
         return true
       } catch (queueError) {
         if (epoch !== runtimeStateEpoch) return false
-        if (!pendingQueueAdds.has(id)) return true
+        if (!pendingQueueAdds.has(id)) {
+          invalidateGoalRetryActivity(targetThreadId, ownerTurnId)
+          return true
+        }
         reportQueueError(targetThreadId, queueError, 'add')
         throw queueError
       } finally {
@@ -10155,7 +10208,11 @@ export function useDesktopState(options: {
   function acknowledgeQueueAdds(threadId: string, queue: QueuedMessage[]): void {
     if (!pendingQueueAdds.size) return
     for (const { id } of queue) {
-      if (pendingQueueAdds.get(id) === threadId) pendingQueueAdds.delete(id)
+      const pending = pendingQueueAdds.get(id)
+      if (pending?.threadId === threadId) {
+        invalidateGoalRetryActivity(threadId, pending.ownerTurnId)
+        pendingQueueAdds.delete(id)
+      }
     }
   }
 
@@ -10271,6 +10328,7 @@ export function useDesktopState(options: {
   }
 
   function truncateThreadHistory(threadId: string, turnId: string): void {
+    invalidateGoalRetryActivity(threadId)
     setManualStop(threadId)
     threadProgressRevisionById.set(threadId, ++nextThreadProgressRevision)
     setThreadTokenUsage(threadId, null)
@@ -10650,6 +10708,8 @@ export function useDesktopState(options: {
     const pending = findPending()
     if (!pending || (reply.runtimeId && pending.runtimeId !== reply.runtimeId)) return false
     const scope = pending.threadId
+    const ownerTurnId = pending.turnId || activeTurnIdByThreadId.value[scope] || ''
+    const epoch = runtimeStateEpoch
     if (writerLocks.value[scope]) return false
     try {
       await replyToServerRequest(reply.id, {
@@ -10657,6 +10717,8 @@ export function useDesktopState(options: {
         error: reply.error,
         runtimeId: pending.runtimeId,
       })
+      if (epoch !== runtimeStateEpoch) return false
+      if (pending.method === 'item/tool/requestUserInput') invalidateGoalRetryActivity(scope, ownerTurnId)
       // An old HTTP acknowledgement can arrive after a replacement Codex has reused this ID.
       if (findPending()?.runtimeId === pending.runtimeId) removePendingServerRequestById(reply.id)
       return true
@@ -10670,6 +10732,7 @@ export function useDesktopState(options: {
   function clearBridgeRuntimeState(options: { clearQueuedMessages?: boolean; preserveWriterLocks?: boolean } = {}): void {
     realtimeBatch.flush()
     for (const threadId of goalAutoRetryByThreadId.keys()) cancelGoalAutoRetry(threadId)
+    goalRetryActivity.reset()
     localGoalRuns.clear()
     if (!options.clearQueuedMessages) clearAllTransientTurnErrors()
     runtimeStateEpoch += 1

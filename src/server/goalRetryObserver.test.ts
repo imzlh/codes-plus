@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { GoalRetryObserver } from './goalRetryObserver'
+import { GoalRetryObserver, type GoalRetryStartWatch } from './goalRetryObserver'
 import type { GoalRetryLink } from '../types/goalRetryLinks'
 
 const threadId = 'thread'
@@ -12,7 +12,7 @@ const turn = (id: string, status = 'inProgress', extras: Record<string, unknown>
   id, status, items: [], clientTurnId: null, rootTurnId: null, ...extras,
 })
 
-function fixture(sourceVerified: boolean | undefined = true) {
+function fixture(sourceVerified: boolean | undefined = true, observeActivity = false) {
   const links = new Map<string, GoalRetryLink[]>()
   const store = {
     list: vi.fn(async (thread: string) => links.get(thread) ?? []),
@@ -24,7 +24,9 @@ function fixture(sourceVerified: boolean | undefined = true) {
   }
   const publish = vi.fn()
   const verify = vi.fn(async (_thread: string, _turnId: string) => sourceVerified === true)
-  const observer = new GoalRetryObserver(store, publish, sourceVerified === undefined ? undefined : verify)
+  const publishActivity = vi.fn()
+  const early = vi.fn(async (_turnId: string) => true)
+  const observer = new GoalRetryObserver(store, publish, sourceVerified === undefined ? undefined : verify, observeActivity ? publishActivity : undefined)
   const event = (method: string, payload: Record<string, unknown>) => observer.notification(method, { threadId, ...payload })
   const attach = () => observer.beforeRpc('thread/resume', { threadId })?.({ thread: { id: threadId } })
   const source = (id = 'A') => {
@@ -33,13 +35,13 @@ function fixture(sourceVerified: boolean | undefined = true) {
     event('turn/completed', { turn: turn(id, 'failed', { error: failure }) })
     event('thread/goal/updated', { goal: goal('blocked', 2), turnId: id })
   }
-  const activate = () => observer.beforeRpc('thread/goal/set', { threadId, origin: 'automatic', status: 'active' })
+  const activate = (watchStart?: GoalRetryStartWatch) => observer.beforeRpc('thread/goal/set', { threadId, origin: 'automatic', status: 'active' }, undefined, observeActivity ? early : undefined, watchStart)
   const successor = (id = 'B', status = 'completed') => {
     event('turn/started', { turn: turn(id) })
     event('thread/goal/updated', { goal: goal(status === 'failed' ? 'blocked' : 'complete', 4), turnId: id })
     event('turn/completed', { turn: turn(id, status, status === 'failed' ? { error: failure } : {}) })
   }
-  return { observer, store, publish, verify, links, event, attach, source, activate, successor }
+  return { observer, store, publish, verify, early, publishActivity, links, event, attach, source, activate, successor }
 }
 
 describe('prospective native Goal retry display associations', () => {
@@ -447,5 +449,536 @@ describe('prospective native Goal retry display associations', () => {
     ])
     expect(verifiers[0]).toHaveBeenCalledExactlyOnceWith('B')
     expect(verifiers[1]).toHaveBeenCalledExactlyOnceWith('C')
+  })
+})
+
+describe('temporary proven Goal retry activity', () => {
+  const link = { failedTurnId: 'A', resumedTurnId: 'B' }
+  const rawGoal = () => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Synthetic fixture Goal input.' }],
+    internal_chat_message_metadata_passthrough: { turn_id: 'B', content_item_kinds: ['goal.internal_context'],
+      content_item_metadata: [{ provenance: { type: 'harness', hook: false } }] } })
+  function start(f: ReturnType<typeof fixture>, accepted = true) {
+    f.attach(); f.source()
+    const receipt = f.activate()
+    if (accepted) receipt?.({ goal: goal('active', 3) })
+    f.event('turn/started', { turn: turn('B') })
+    f.event('thread/goal/updated', { goal: goal('active', 4), turnId: 'B' })
+    return receipt
+  }
+
+  it('publishes an exact ephemeral pair only after activation and native startup are proved', async () => {
+    const f = fixture(true, true)
+    const receipt = start(f, false)
+    expect(f.observer.activity(threadId)).toBeNull()
+    expect(f.early).not.toHaveBeenCalled()
+    receipt?.({ goal: goal('active', 3) })
+    await vi.waitFor(() => expect(f.publishActivity).toHaveBeenCalledExactlyOnceWith(threadId, link, true))
+    expect(f.observer.activity(threadId)).toEqual(link)
+    expect(await f.observer.list(threadId)).toEqual([])
+    expect(f.store.record).not.toHaveBeenCalled()
+  })
+
+  it.each(['before', 'after'])('uses the flushed Goal barrier %s receipt without a turn-specific Goal update', async timing => {
+    const f = fixture(true, true)
+    f.attach(); f.source()
+    const receipt = f.activate()
+    if (timing === 'before') receipt?.({ goal: goal('active', 3) })
+    if (timing === 'before') f.early.mockResolvedValueOnce(false)
+    f.event('turn/started', { turn: turn('B') })
+    if (timing === 'before') await vi.waitFor(() => expect(f.early).toHaveBeenCalledOnce())
+    f.event('rawResponseItem/completed', { turnId: 'B', item: rawGoal() })
+    if (timing === 'after') receipt?.({ goal: goal('active', 3) })
+    await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual(link))
+    expect(f.early).toHaveBeenCalledTimes(timing === 'before' ? 2 : 1)
+    expect(f.verify).not.toHaveBeenCalled()
+    expect(f.store.record).not.toHaveBeenCalled()
+  })
+
+  it('remembers a flushed Goal barrier before the activation receipt', async () => {
+    const f = fixture(true, true)
+    f.attach(); f.source()
+    const receipt = f.activate()
+    f.event('turn/started', { turn: turn('B') })
+    f.event('rawResponseItem/completed', { turnId: 'B', item: rawGoal() })
+    expect(f.early).not.toHaveBeenCalled()
+    receipt?.({ goal: goal('active', 3) })
+    await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual(link))
+    expect(f.early).toHaveBeenCalledOnce()
+  })
+
+  it('does not spend the Goal barrier check on pre-input preparation or context', async () => {
+    const f = fixture(true, true)
+    f.early.mockResolvedValueOnce(false).mockResolvedValueOnce(false)
+    f.attach(); f.source(); f.activate()?.({ goal: goal('active', 3) })
+    f.event('turn/started', { turn: turn('B') })
+    await vi.waitFor(() => expect(f.early).toHaveBeenCalledTimes(1))
+    f.event('item/started', { turnId: 'B', item: { id: 'prepare', type: 'contextCompaction' } })
+    await vi.waitFor(() => expect(f.early).toHaveBeenCalledTimes(2))
+    const context = rawGoal()
+    context.internal_chat_message_metadata_passthrough.content_item_kinds = ['environments.environment_context']
+    f.event('rawResponseItem/completed', { turnId: 'B', item: context })
+    expect(f.early).toHaveBeenCalledTimes(2)
+    f.event('rawResponseItem/completed', { turnId: 'B', item: rawGoal() })
+    await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual(link))
+    for (let i = 0; i < 10; i++) {
+      f.event('rawResponseItem/completed', { turnId: 'B', item: rawGoal() })
+      f.event('item/agentMessage/delta', { turnId: 'B', delta: 'token' })
+    }
+    expect(f.early).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps a Goal barrier that arrives while a pre-input read is pending', async () => {
+    const f = fixture(true, true)
+    let finish!: (confirmed: boolean) => void
+    f.early.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    f.attach(); f.source(); f.activate()?.({ goal: goal('active', 3) })
+    f.event('turn/started', { turn: turn('B') })
+    f.event('rawResponseItem/completed', { turnId: 'B', item: rawGoal() })
+    finish(false)
+    await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual(link))
+    expect(f.early).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['mail', 'ordinary', 'mixed', 'wrong-turn', 'agent-item', 'foreign-output', 'unknown-item'])('revokes activity on competing raw %s input', async kind => {
+    const f = fixture(true, true)
+    start(f)
+    await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual(link))
+    const item: Record<string, any> = rawGoal()
+    if (kind === 'mail') { item.role = 'assistant'; item.internal_chat_message_metadata_passthrough.content_item_kinds = ['multi_agent.inter_agent_message'] }
+    if (kind === 'ordinary') item.internal_chat_message_metadata_passthrough.content_item_kinds = ['user.input']
+    if (kind === 'wrong-turn') item.internal_chat_message_metadata_passthrough.turn_id = 'C'
+    if (kind === 'agent-item') { item.type = 'agent_message'; delete item.internal_chat_message_metadata_passthrough }
+    if (kind === 'foreign-output') { item.type = 'function_call'; item.internal_chat_message_metadata_passthrough.turn_id = 'C' }
+    if (kind === 'unknown-item') { item.type = 'unknown'; delete item.internal_chat_message_metadata_passthrough }
+    if (kind === 'mixed') {
+      item.content.push({ type: 'input_text', text: 'Synthetic user input' })
+      item.internal_chat_message_metadata_passthrough.content_item_kinds.push('user.input')
+      item.internal_chat_message_metadata_passthrough.content_item_metadata.push({ provenance: { type: 'harness', hook: false } })
+    }
+    f.event('rawResponseItem/completed', { turnId: 'B', item })
+    expect(f.observer.activity(threadId)).toBeNull()
+    f.event('rawResponseItem/completed', { turnId: 'B', item: rawGoal() })
+    expect(f.publishActivity).toHaveBeenCalledTimes(2)
+    expect(f.publishActivity).toHaveBeenLastCalledWith(threadId, link, false)
+  })
+
+  it('revokes an in-flight proof when standalone native Agent mail arrives', async () => {
+    const f = fixture(true, true)
+    let finish!: (confirmed: boolean) => void
+    f.early.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    start(f)
+    f.event('rawResponseItem/completed', { turnId: 'B', item: { type: 'agent_message', message: 'Synthetic agent mail' } })
+    finish(true)
+    await Promise.resolve(); await Promise.resolve()
+    expect(f.observer.activity(threadId)).toBeNull()
+    expect(f.publishActivity).not.toHaveBeenCalled()
+  })
+
+  it('does not publish a pending source proof after an unrelated terminal error', async () => {
+    const f = fixture(true, true)
+    let finish!: (confirmed: boolean) => void
+    f.early.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    start(f)
+    f.event('error', { turnId: 'C', willRetry: false, error: failure })
+    finish(true)
+    await Promise.resolve(); await Promise.resolve()
+    expect(f.observer.activity(threadId)).toBeNull()
+    expect(f.publishActivity).not.toHaveBeenCalled()
+  })
+
+  it('releases terminal activity without a final association but accepts the later durable proof', async () => {
+    const f = fixture(true, true)
+    f.attach(); f.source(); f.activate()?.({ goal: goal('active', 3) })
+    f.event('turn/started', { turn: turn('B') })
+    f.event('rawResponseItem/completed', { turnId: 'B', item: rawGoal() })
+    await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual(link))
+    f.event('turn/completed', { turn: turn('B', 'completed') })
+    expect(f.observer.activity(threadId)).toBeNull()
+    expect(await f.observer.list(threadId)).toEqual([])
+    f.event('thread/goal/updated', { goal: goal('complete', 4), turnId: 'B' })
+    expect(await f.observer.list(threadId)).toEqual([link])
+    expect(f.publish).toHaveBeenCalledExactlyOnceWith(threadId, link)
+    expect(f.publishActivity).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['item', 'error'])('tries once more on the first %s when startup was not yet flushed', async following => {
+    const f = fixture(true, true)
+    f.early.mockResolvedValueOnce(false)
+    start(f)
+    await vi.waitFor(() => expect(f.early).toHaveBeenCalledTimes(1))
+    expect(f.observer.activity(threadId)).toBeNull()
+    if (following === 'item') f.event('item/started', { turnId: 'B', item: { id: 'command', type: 'commandExecution' } })
+    else f.event('error', { turnId: 'B', willRetry: true, error: failure })
+    await vi.waitFor(() => expect(f.publishActivity).toHaveBeenCalledWith(threadId, link, true))
+    for (let i = 0; i < 10; i++) {
+      f.event('item/completed', { turnId: 'B', item: { id: 'command-' + i, type: 'commandExecution' } })
+      f.event('error', { turnId: 'B', willRetry: true, error: failure })
+    }
+    await Promise.resolve()
+    expect(f.early).toHaveBeenCalledTimes(2)
+  })
+
+  it('retries at most once if work arrives while the first startup read is pending', async () => {
+    const f = fixture(true, true)
+    let finish!: (value: boolean) => void
+    f.early.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    start(f)
+    for (let i = 0; i < 5; i++) f.event('item/started', { turnId: 'B', item: { id: 'command-' + i, type: 'commandExecution' } })
+    expect(f.early).toHaveBeenCalledTimes(1)
+    finish(false)
+    await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual(link))
+    expect(f.early).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([false, true])('never publishes stale startup after completion or cancellation (cancel=%s)', async cancel => {
+    const f = fixture(true, true)
+    let finish!: (value: boolean) => void
+    f.early.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    start(f)
+    if (cancel) f.observer.beforeRpc('turn/interrupt', { threadId })
+    else f.event('turn/completed', { turn: turn('B', 'completed') })
+    finish(true)
+    await f.observer.list(threadId)
+    expect(f.publishActivity).not.toHaveBeenCalled()
+    expect(f.observer.activity(threadId)).toBeNull()
+  })
+
+  it('retains activity through final verification and publishes durability before clearing', async () => {
+    const f = fixture(true, true)
+    let finish!: (value: boolean) => void
+    f.verify.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    start(f)
+    await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual(link))
+    f.event('turn/completed', { turn: turn('B', 'completed') })
+    await vi.waitFor(() => expect(f.verify).toHaveBeenCalledOnce())
+    expect(f.observer.activity(threadId)).toEqual(link)
+    finish(true)
+    expect(await f.observer.list(threadId)).toEqual([link])
+    expect(f.observer.activity(threadId)).toBeNull()
+    expect(f.publishActivity).toHaveBeenLastCalledWith(threadId, link, false)
+    expect(f.publish.mock.invocationCallOrder[0]).toBeLessThan(f.publishActivity.mock.invocationCallOrder[1]!)
+  })
+
+  it.each(['verification', 'store'])('restores the source after final %s rejects', async rejected => {
+    const f = fixture(true, true)
+    start(f)
+    await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual(link))
+    if (rejected === 'verification') f.verify.mockResolvedValueOnce(false)
+    else f.store.record.mockResolvedValueOnce(false)
+    f.event('turn/completed', { turn: turn('B', 'completed') })
+    expect(await f.observer.list(threadId)).toEqual([])
+    expect(f.observer.activity(threadId)).toBeNull()
+    expect(f.publishActivity).toHaveBeenLastCalledWith(threadId, link, false)
+  })
+
+  it.each(['steer', 'queue', 'clear', 'reset', 'revert', 'external', 'new-turn', 'goal', 'unscoped-error'])(
+    'clears temporary activity immediately on %s', async action => {
+      const f = fixture(true, true)
+      start(f)
+      await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual(link))
+      if (action === 'steer') f.observer.beforeRpc('turn/steer', { threadId })
+      if (action === 'queue') f.observer.beforeRpc('codes/queue/add', { threadId })
+      if (action === 'clear') await f.observer.clear(threadId)
+      if (action === 'reset') f.observer.reset()
+      if (action === 'revert') f.observer.beforeRpc('thread/revert', { threadId })
+      if (action === 'external') f.observer.external(threadId)
+      if (action === 'new-turn') f.event('turn/started', { turn: turn('C') })
+      if (action === 'goal') f.event('thread/goal/updated', { goal: { ...goal('active', 5), objective: 'Different' }, turnId: 'B' })
+      if (action === 'unscoped-error') f.event('error', { error: failure, willRetry: false })
+      expect(f.observer.activity(threadId)).toBeNull()
+      expect(f.publishActivity).toHaveBeenLastCalledWith(threadId, link, false)
+      expect(f.early).toHaveBeenCalledOnce()
+    },
+  )
+
+  it('does not let a delayed old handoff clear a newer proven retry pair', async () => {
+    const f = fixture(true, true)
+    let finish!: (value: boolean) => void
+    f.verify.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    start(f)
+    await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual(link))
+    f.event('thread/goal/updated', { goal: goal('blocked', 5), turnId: 'B' })
+    f.event('turn/completed', { turn: turn('B', 'failed', { error: failure }) })
+    await vi.waitFor(() => expect(f.verify).toHaveBeenCalledOnce())
+    f.activate()?.({ goal: goal('active', 6) })
+    f.event('turn/started', { turn: turn('C') })
+    f.event('thread/goal/updated', { goal: goal('active', 7), turnId: 'C' })
+    const next = { failedTurnId: 'B', resumedTurnId: 'C' }
+    await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual(next))
+    finish(true)
+    expect(await f.observer.list(threadId)).toEqual([link])
+    expect(f.observer.activity(threadId)).toEqual(next)
+    expect(f.publishActivity.mock.calls.filter(call => call[2] === false)).toEqual([[threadId, link, false]])
+  })
+})
+
+describe('scoped native Goal startup observation', () => {
+  const link = { failedTurnId: 'A', resumedTurnId: 'B' }
+  function watched() {
+    const f = fixture(true, true)
+    let notify!: (turnId: string) => void
+    const stop = vi.fn()
+    const watch = vi.fn((onStarted: (turnId: string) => void) => { notify = onStarted; return stop })
+    f.attach(); f.source()
+    const receipt = f.activate(watch)
+    return { ...f, receipt, watch, stop, notify: (turnId = 'B') => notify(turnId) }
+  }
+
+  it.each(['source-start-receipt', 'source-receipt-start', 'start-source-receipt', 'receipt-start-source'])(
+    'accepts exact append source with %s order before any model work', async order => {
+      const f = watched()
+      expect(f.watch).toHaveBeenCalledOnce()
+      for (const phase of order.split('-')) {
+        if (phase === 'source') f.notify()
+        if (phase === 'start') f.event('turn/started', { turn: turn('B') })
+        if (phase === 'receipt') f.receipt?.({ goal: goal('active', 3) })
+      }
+      await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual(link))
+      expect(f.stop).toHaveBeenCalledOnce()
+      expect(f.early).toHaveBeenCalledExactlyOnceWith('B')
+      expect(f.publishActivity).toHaveBeenCalledExactlyOnceWith(threadId, link, true)
+      expect(await f.observer.list(threadId)).toEqual([])
+      expect(f.verify).not.toHaveBeenCalled()
+      for (let index = 0; index < 20; index++) {
+        f.event('item/started', { turnId: 'B', item: { id: 'command-' + index, type: 'commandExecution' } })
+        f.event('item/agentMessage/delta', { turnId: 'B', delta: 'token' })
+        f.notify()
+      }
+      expect(f.early).toHaveBeenCalledOnce()
+      expect(f.stop).toHaveBeenCalledOnce()
+    },
+  )
+
+  it('does not spend reads on public start or preparation while the source watch is pending', async () => {
+    const f = watched()
+    f.receipt?.({ goal: goal('active', 3) })
+    f.event('turn/started', { turn: turn('B') })
+    for (let index = 0; index < 10; index++) {
+      f.event('item/started', { turnId: 'B', item: { id: 'prepare-' + index, type: 'contextCompaction' } })
+      f.event('error', { turnId: 'B', error: failure, willRetry: true })
+    }
+    await Promise.resolve()
+    expect(f.early).not.toHaveBeenCalled()
+    expect(f.stop).not.toHaveBeenCalled()
+    f.notify()
+    await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual(link))
+    expect(f.early).toHaveBeenCalledOnce()
+  })
+
+  it('revokes a matching existing-tail native input while early source verification is pending', async () => {
+    const f = watched()
+    let finish!: (confirmed: boolean) => void
+    f.early.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    f.receipt?.({ goal: goal('active', 3) })
+    f.event('turn/started', { turn: turn('B') })
+    f.notify()
+    f.observer.invalidateActivity(threadId, 'B')
+    finish(true)
+    await Promise.resolve(); await Promise.resolve()
+    expect(f.stop).toHaveBeenCalledOnce()
+    expect(f.observer.activity(threadId)).toBeNull()
+    expect(f.publishActivity).not.toHaveBeenCalled()
+  })
+
+  it('revokes an exact source ID latched before public start without accepting its late receipt', async () => {
+    const f = watched()
+    f.notify()
+    f.observer.invalidateActivity(threadId, 'B')
+    f.event('turn/started', { turn: turn('B') })
+    f.receipt?.({ goal: goal('active', 3) })
+    await Promise.resolve()
+    expect(f.stop).toHaveBeenCalledOnce()
+    expect(f.early).not.toHaveBeenCalled()
+    expect(f.publishActivity).not.toHaveBeenCalled()
+  })
+
+  it('ignores stale input from A and invalid input scope while exact B activity is current', async () => {
+    const f = watched()
+    f.receipt?.({ goal: goal('active', 3) })
+    f.event('turn/started', { turn: turn('B') })
+    f.notify()
+    await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual(link))
+    f.observer.invalidateActivity(threadId, 'A')
+    f.observer.invalidateActivity(threadId, '')
+    f.observer.invalidateActivity(threadId, 'unknown input turn with spaces')
+    expect(f.observer.activity(threadId)).toEqual(link)
+    expect(f.publishActivity).toHaveBeenCalledOnce()
+    f.observer.invalidateActivity(threadId, 'B')
+    expect(f.observer.activity(threadId)).toBeNull()
+    expect(f.publishActivity).toHaveBeenLastCalledWith(threadId, link, false)
+  })
+
+  it('does not let a late B input cancel a newer exact B to C activity', async () => {
+    const f = fixture(true, true)
+    f.attach(); f.source()
+    f.activate()?.({ goal: goal('active', 3) })
+    f.event('turn/started', { turn: turn('B') })
+    f.event('thread/goal/updated', { goal: goal('active', 4), turnId: 'B' })
+    await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual(link))
+    f.event('thread/goal/updated', { goal: goal('blocked', 5), turnId: 'B' })
+    f.event('turn/completed', { turn: turn('B', 'failed', { error: failure }) })
+    await f.observer.list(threadId)
+    f.activate()?.({ goal: goal('active', 6) })
+    f.event('turn/started', { turn: turn('C') })
+    await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual({ failedTurnId: 'B', resumedTurnId: 'C' }))
+    const calls = f.publishActivity.mock.calls.length
+    f.observer.invalidateActivity(threadId, 'B')
+    expect(f.observer.activity(threadId)).toEqual({ failedTurnId: 'B', resumedTurnId: 'C' })
+    expect(f.publishActivity).toHaveBeenCalledTimes(calls)
+    f.observer.invalidateActivity(threadId, 'C')
+    expect(f.observer.activity(threadId)).toBeNull()
+    expect(await f.observer.list(threadId)).toEqual([link])
+  })
+
+  it('does not let an older completed handoff invalidate a newer startup watch', async () => {
+    const f = watched()
+    let finish!: (confirmed: boolean) => void
+    f.verify.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    f.receipt?.({ goal: goal('active', 3) })
+    f.event('turn/started', { turn: turn('B') })
+    f.notify()
+    await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual(link))
+    f.event('thread/goal/updated', { goal: goal('blocked', 5), turnId: 'B' })
+    f.event('turn/completed', { turn: turn('B', 'failed', { error: failure }) })
+    await vi.waitFor(() => expect(f.verify).toHaveBeenCalledOnce())
+    let nextSource!: (turnId: string) => void
+    const stop = vi.fn()
+    f.activate(notify => { nextSource = notify; return stop })?.({ goal: goal('active', 6) })
+    f.event('turn/started', { turn: turn('C') })
+    // Starting C releases A/B display ownership. Its unrelated revision must
+    // not discard the watch already armed for exact C.
+    nextSource('C')
+    await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual({ failedTurnId: 'B', resumedTurnId: 'C' }))
+    finish(true)
+    expect(await f.observer.list(threadId)).toEqual([link])
+    expect(f.observer.activity(threadId)).toEqual({ failedTurnId: 'B', resumedTurnId: 'C' })
+    expect(stop).toHaveBeenCalledOnce()
+  })
+
+  it.each(['rejected', 'wrong-goal', 'interrupt', 'queue', 'clear', 'reset', 'external', 'new-turn', 'complete'])(
+    'disposes a pending startup watch on %s and rejects a late source callback', async action => {
+      const f = watched()
+      f.event('turn/started', { turn: turn('B') })
+      if (action === 'rejected') f.receipt?.(undefined, true)
+      else if (action === 'wrong-goal') f.receipt?.({ goal: { ...goal('active', 3), objective: 'Different' } })
+      else {
+        f.receipt?.({ goal: goal('active', 3) })
+        if (action === 'interrupt') f.observer.beforeRpc('turn/interrupt', { threadId })
+        if (action === 'queue') f.observer.beforeRpc('codes/queue/add', { threadId })
+        if (action === 'clear') await f.observer.clear(threadId)
+        if (action === 'reset') f.observer.reset()
+        if (action === 'external') f.observer.external(threadId)
+        if (action === 'new-turn') f.event('turn/started', { turn: turn('C') })
+        if (action === 'complete') f.event('turn/completed', { turn: turn('B', 'completed') })
+      }
+      expect(f.stop).toHaveBeenCalledOnce()
+      f.notify()
+      await Promise.resolve(); await Promise.resolve()
+      expect(f.early).not.toHaveBeenCalled()
+      expect(f.publishActivity).not.toHaveBeenCalled()
+      expect(f.observer.activity(threadId)).toBeNull()
+    },
+  )
+
+  it('does not revive a cover if a delayed verifier finishes after reset', async () => {
+    const f = watched()
+    let finish!: (confirmed: boolean) => void
+    f.early.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    f.receipt?.({ goal: goal('active', 3) })
+    f.event('turn/started', { turn: turn('B') })
+    f.notify()
+    expect(f.early).toHaveBeenCalledOnce()
+    f.observer.reset()
+    finish(true)
+    await Promise.resolve(); await Promise.resolve()
+    expect(f.stop).toHaveBeenCalledOnce()
+    expect(f.observer.activity(threadId)).toBeNull()
+    expect(f.publishActivity).not.toHaveBeenCalled()
+  })
+
+  it('handles a synchronous source during installation and releases its cleanup exactly once', async () => {
+    const f = fixture(true, true)
+    f.attach(); f.source()
+    const stop = vi.fn()
+    const receipt = f.activate(notify => { notify('B'); return stop })
+    expect(stop).toHaveBeenCalledOnce()
+    receipt?.({ goal: goal('active', 3) })
+    f.event('turn/started', { turn: turn('B') })
+    await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual(link))
+    f.observer.reset()
+    expect(stop).toHaveBeenCalledOnce()
+  })
+
+  it('does not arm a source watcher without an eligible owned automatic Goal failure', () => {
+    const f = fixture(true, true)
+    const watch = vi.fn(() => vi.fn())
+    f.activate(watch)
+    f.attach(); f.source()
+    f.observer.beforeRpc('thread/goal/set', { threadId, status: 'active', origin: 'user' }, undefined, f.early, watch)
+    expect(watch).not.toHaveBeenCalled()
+  })
+
+  it('does not associate a proven source with a different public candidate', async () => {
+    const f = watched()
+    f.notify()
+    f.event('turn/started', { turn: turn('C') })
+    f.receipt?.({ goal: goal('active', 3) })
+    await Promise.resolve()
+    expect(f.stop).toHaveBeenCalledOnce()
+    expect(f.early).not.toHaveBeenCalled()
+    expect(f.publishActivity).not.toHaveBeenCalled()
+  })
+
+  it.each(['paused', 'different', 'cleared'])(
+    'revokes pending source verification after an authoritative Goal getter is %s', async change => {
+      const f = watched()
+      let finish!: (confirmed: boolean) => void
+      f.early.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      f.receipt?.({ goal: goal('active', 3) })
+      f.event('turn/started', { turn: turn('B') })
+      f.notify()
+      const received = change === 'cleared' ? null : { ...goal(change === 'paused' ? 'paused' : 'active', 5),
+        ...(change === 'different' ? { objective: 'A different Goal' } : {}) }
+      f.observer.beforeRpc('thread/goal/get', { threadId })?.({ goal: received })
+      finish(true)
+      await Promise.resolve(); await Promise.resolve()
+      expect(f.observer.activity(threadId)).toBeNull()
+      expect(f.publishActivity).not.toHaveBeenCalled()
+      expect(f.stop).toHaveBeenCalledOnce()
+    },
+  )
+
+  it.each(['paused', 'different', 'cleared'])(
+    'releases published activity after authoritative Goal getter is %s without corrupting completed durability', async change => {
+      const f = watched()
+      f.receipt?.({ goal: goal('active', 3) })
+      f.event('turn/started', { turn: turn('B') })
+      f.notify()
+      await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual(link))
+      const received = change === 'cleared' ? null : { ...goal(change === 'paused' ? 'paused' : 'active', 5),
+        ...(change === 'different' ? { objective: 'A different Goal' } : {}) }
+      f.observer.beforeRpc('thread/goal/get', { threadId })?.({ goal: received })
+      expect(f.observer.activity(threadId)).toBeNull()
+      expect(f.publishActivity).toHaveBeenLastCalledWith(threadId, link, false)
+      expect(f.stop).toHaveBeenCalledOnce()
+      expect(f.store.record).not.toHaveBeenCalled()
+    },
+  )
+
+  it('ignores an older Goal getter and does not clear newer native Goal evidence with an old null response', async () => {
+    const f = watched()
+    f.receipt?.({ goal: goal('active', 3) })
+    f.event('turn/started', { turn: turn('B') })
+    f.notify()
+    await vi.waitFor(() => expect(f.observer.activity(threadId)).toEqual(link))
+    f.observer.beforeRpc('thread/goal/get', { threadId })?.({ goal: goal('paused', 2) })
+    expect(f.observer.activity(threadId)).toEqual(link)
+    const oldRead = f.observer.beforeRpc('thread/goal/get', { threadId })
+    f.event('thread/goal/updated', { goal: goal('active', 6), turnId: 'B' })
+    oldRead?.({ goal: null })
+    expect(f.observer.activity(threadId)).toEqual(link)
+    f.event('thread/goal/updated', { goal: goal('complete', 7), turnId: 'B' })
+    f.event('turn/completed', { turn: turn('B', 'completed') })
+    expect(await f.observer.list(threadId)).toEqual([link])
   })
 })
