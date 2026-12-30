@@ -103,7 +103,28 @@ export function restoreReadingPosition(container: HTMLElement, position: ThreadR
   let row = messageKey ? message(messageKey) : entry(entryKey)
   let offset = position.offset ?? 0
   const item = block === undefined ? undefined : row?.querySelectorAll<HTMLElement>(blocks)[block]
-  const output = outputOffset === undefined ? undefined : row?.querySelector<HTMLElement>(outputText)
+  // A tool can be reparented when a steer joins the same turn. On narrow
+  // layouts the wrapper's transcript key may change even though the expanded
+  // output pane is still the one the reader was using. Prefer the keyed row,
+  // then recover the visible pane by its preserved inner scroll position.
+  let output = outputOffset === undefined ? undefined : row?.querySelector<HTMLElement>(outputText)
+  if (!output && outputOffset !== undefined) {
+    const rememberedScroll = position.outputScroll && [...position.outputScroll.values()]
+    const bounds = container.getBoundingClientRect()
+    const candidates = [...container.querySelectorAll<HTMLElement>(outputText)]
+      .filter(candidate => candidate.getBoundingClientRect().height > 0 && !candidate.closest('[inert]'))
+    const visible = candidates.filter(candidate => {
+      const box = candidate.getBoundingClientRect()
+      return box.bottom > bounds.top && box.top < bounds.bottom
+    })
+    const byOffset = (rows: HTMLElement[]) => [...rows]
+      .sort((first, second) => Math.abs(first.getBoundingClientRect().top - bounds.top - outputOffset)
+        - Math.abs(second.getBoundingClientRect().top - bounds.top - outputOffset))[0]
+    const matching = (rows: HTMLElement[]) => rememberedScroll?.length
+      ? rows.filter(candidate => rememberedScroll.some(top => Math.abs(candidate.scrollTop - top) <= 1))
+      : rows
+    output = byOffset(matching(visible)) ?? byOffset(matching(candidates))
+  }
   if (output && outputOffset !== undefined) {
     row = output
     offset = outputOffset

@@ -31,7 +31,8 @@ export function transcriptItemKey(message: Pick<UiMessage, 'id' | 'turnId' | 'tu
 
 export function isFileChangeActivity(message: UiMessage): boolean {
   return message.messageType === 'fileChange' && (Boolean(message.fileChanges?.length)
-    || message.fileChangeStatus === 'inProgress' || message.fileChangeStatus === 'failed' || message.fileChangeStatus === 'declined')
+    || message.fileChangeStatus === 'inProgress' || message.fileChangeStatus === 'failed' || message.fileChangeStatus === 'declined'
+    || message.fileChangeStatus === 'interrupted')
 }
 
 /** The server can replace a generation item with its saved image on completion. */

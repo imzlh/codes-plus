@@ -109,13 +109,20 @@ describe('thread file change utilities', () => {
     expect(readFileChangeMessageSummary(message())).toBeNull()
   })
 
-  it.each(['declined', 'failed'] as const)('does not count a %s patch or offer it as an applied diff', fileChangeStatus => {
+  it.each(['declined', 'failed', 'interrupted'] as const)('does not count a %s patch or offer it as an applied diff', fileChangeStatus => {
     const patch = fileChange({ diff: '+not applied', addedLineCount: 1 })
     const edit = message({ turnId: 'one', fileChanges: [patch], fileChangeStatus })
     const answer = message({ id: 'answer', turnId: 'one', messageType: 'agentMessage', text: 'Done.', fileChanges: [patch] })
     expect(readFileChangeMessageSummary(edit)).toBeNull()
     expect(fileChangeActivityRows(edit, key => key)[0].change).toBeNull()
     expect(summarizeTurnChanges([edit, answer]).byTurnId.size).toBe(0)
+  })
+
+  it('labels interrupted file edits without an active editing claim, including an empty patch', () => {
+    const edit = message({ fileChangeStatus: 'interrupted', fileChanges: [fileChange({ path: 'src/stopped.ts' })] })
+    const translate = (key: string, args?: Record<string, string | number>) => key.replace('{name}', String(args?.name ?? ''))
+    expect(fileChangeActivityRows(edit, translate)).toMatchObject([{ label: 'Edit interrupted: stopped.ts', change: null }])
+    expect(fileChangeActivityRows({ ...edit, fileChanges: [] }, translate)).toMatchObject([{ label: 'File edit interrupted', change: null }])
   })
 
   it('merges repeated paths in first-seen patch order', () => {

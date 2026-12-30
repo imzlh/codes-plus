@@ -13,7 +13,7 @@ import {
 } from './useDesktopState'
 import type { ReasoningEffort, UiMessage, UiModelOption, UiProjectGroup } from '../types/codex'
 import type { WorkspaceRootsState } from '../api/codexGateway'
-import { normalizeThreadGroupsV2, readThreadRuntimeStatus } from '../api/normalizers/v2'
+import { normalizeThreadGroupsV2, normalizeThreadMessagesV2, readThreadRuntimeStatus } from '../api/normalizers/v2'
 import { turnErrorAttemptMessage, turnErrorMessage } from '../api/threadErrors'
 import { projectTitle, sidebarProjects } from '../utils/threadOrder'
 import { transcriptItemKey } from '../utils/turnActivity'
@@ -3830,6 +3830,33 @@ describe('external turn item changes', () => {
     state.stopRealtimeSync()
   })
 
+  it.each(['before', 'during', 'after'])('restores only provisional pending work when owning external activity arrives %s an uncertain interrupted page', async timing => {
+    const { state, emit } = open()
+    const mcp: UiMessage = { id: 'pending-mcp', role: 'system', text: 'fixture · inspect', messageType: 'mcpToolCall', turnId, turnIndex: 3, interruptedByTurn: true, toolCall: { kind: 'mcp', name: 'fixture · inspect', status: 'interrupted', output: 'partial MCP' } }
+    const edit: UiMessage = { id: 'pending-edit', role: 'system', text: '', messageType: 'fileChange', turnId, turnIndex: 3, interruptedByTurn: true, fileChangeStatus: 'interrupted', fileChanges: [] }
+    const done: UiMessage = { ...mcp, id: 'done-mcp', interruptedByTurn: undefined, toolCall: { ...mcp.toolCall!, status: 'completed', output: 'already done' } }
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce({
+      ...initial, messages: [mcp, edit, done], inProgress: false, activeTurnId: '', runtimeStatus: 'interrupted',
+      turnTimingById: { [turnId]: { status: 'interrupted', startedAt: 1, completedAt: null } },
+      interruptedTurnCursor: { turnId, lastItemId: 'raw-end' },
+    })
+    const notify = () => emit(activity, active)
+    if (timing === 'before') notify()
+    const loading = state.loadMessages(threadId)
+    if (timing === 'during') notify()
+    await loading
+    if (timing === 'after') notify()
+    emit('item/mcpToolCall/progress', { ...ids, itemId: mcp.id, message: 'New live progress' })
+    const changes = [{ path: 'src/live.ts', kind: { type: 'update', move_path: null }, diff: '-old\n+live\n' }]
+    emit('item/fileChange/patchUpdated', { ...ids, itemId: edit.id, changes })
+    expect(state.selectedThreadInProgress.value).toBe(true)
+    expect(state.messages.value.find(message => message.id === mcp.id)).toMatchObject({ toolCall: { status: 'inProgress', progress: ['New live progress'], output: 'partial MCP' } })
+    expect(state.messages.value.find(message => message.id === edit.id)).toMatchObject({ fileChangeStatus: 'inProgress', fileChanges: [{ path: 'src/live.ts' }] })
+    expect(state.messages.value.find(message => message.id === done.id)?.toolCall?.status).toBe('completed')
+    expect(state.messages.value.some(message => message.interruptedByTurn)).toBe(false)
+    state.stopRealtimeSync()
+  })
+
   it('isolates a read-only agent pane from its parent even with matching item and turn IDs', async () => {
     const { state, emit } = open()
     const child = { threadId: 'child', turnId }
@@ -4020,6 +4047,72 @@ describe('live transcript continuity', () => {
     return { item: { id, type: 'userMessage', clientId, content: [{ type: 'text', text }] } }
   }
 
+  it('settles interrupted ordinary work in place and accepts definitive late results without reviving the stopped turn', async () => {
+    const { state, emit, snapshot } = startThreadStream()
+    const changes = [{ path: 'src/stopped.ts', kind: { type: 'update', move_path: null }, diff: '-old\n+pending\n' }]
+    emit('item/completed', userItem('prompt', 'Inspect the current project'))
+    const mcp = { id: 'pending-mcp', type: 'mcpToolCall', server: 'fixture', tool: 'inspect', arguments: { path: 'src' }, status: 'inProgress', result: { content: [{ text: 'partial MCP result' }] } }
+    const dynamic = { id: 'pending-dynamic', type: 'dynamicToolCall', namespace: 'fixture', tool: 'inspect', arguments: {}, status: 'inProgress', contentItems: [{ text: 'partial dynamic result' }] }
+    const edit = { id: 'pending-edit', type: 'fileChange', status: 'inProgress', changes }
+    const web = { id: 'pending-web', type: 'webSearch', query: 'current documentation', action: { type: 'search', query: 'current documentation' } }
+    for (const item of [mcp, dynamic, edit, web]) emit('item/started', { item })
+    emit('item/mcpToolCall/progress', { itemId: mcp.id, message: 'Partial progress retained' })
+    emit('item/completed', userItem('steer', 'Keep the intermediate results'))
+    emit('item/started', { item: { id: 'partial', type: 'agentMessage', phase: 'commentary', text: 'Public progress before stopping' } })
+    const beforeIds = state.messages.value.map(message => message.id)
+    emit('turn/completed', { turn: { id: 'turn-stream', status: 'interrupted', items: [] } })
+    const stopped = () => state.messages.value.filter(message => message.turnId === 'turn-stream')
+    expect(stopped().filter(message => message.id !== 'turn-summary:turn-stream').map(message => message.id)).toEqual(beforeIds)
+    const byId = (id: string) => state.messages.value.find(message => message.id === id && message.turnId === 'turn-stream')!
+    expect(byId(mcp.id)).toMatchObject({ interruptedByTurn: true, toolCall: { status: 'interrupted', output: 'partial MCP result', progress: ['Partial progress retained'] } })
+    expect(byId(dynamic.id)).toMatchObject({ interruptedByTurn: true, toolCall: { status: 'interrupted', output: 'partial dynamic result' } })
+    expect(byId(edit.id)).toMatchObject({ interruptedByTurn: true, fileChangeStatus: 'interrupted', fileChanges: [{ path: 'src/stopped.ts' }] })
+    expect(byId(web.id).toolCall?.status).toBe('interrupted')
+    expect(state.messages.value.at(-1)?.text).toBe('You stopped')
+    expect(gatewayMocks.getThreadDetail).not.toHaveBeenCalled()
+    emit('codes/thread/activity', { status: { type: 'active' } })
+    expect(state.selectedThreadInProgress.value).toBe(false)
+    expect(byId(mcp.id).toolCall?.status).toBe('interrupted')
+    const stale: UiMessage[] = JSON.parse(JSON.stringify(stopped()))
+    for (const item of [mcp, dynamic, edit, web]) emit('item/started', { item })
+    emit('item/mcpToolCall/progress', { itemId: mcp.id, message: 'stale progress' })
+    expect(byId(mcp.id).toolCall?.status).toBe('interrupted')
+    expect(byId(mcp.id).toolCall?.progress).toEqual(['Partial progress retained'])
+    emit('turn/started', { turnId: 'new-turn', turn: { id: 'new-turn', status: 'inProgress' } })
+    emit('item/started', { turnId: 'new-turn', item: { ...mcp, id: mcp.id } })
+    emit('turn/completed', { turn: { id: 'turn-stream', status: 'interrupted', items: [] } })
+    expect(state.selectedThreadInProgress.value).toBe(true)
+    expect(state.messages.value.find(message => message.turnId === 'new-turn' && message.id === mcp.id)?.toolCall?.status).toBe('inProgress')
+    emit('item/completed', { item: { ...mcp, status: 'completed', result: { content: [{ text: 'final MCP result' }] } } })
+    emit('item/completed', { item: { ...dynamic, status: 'failed', contentItems: [{ text: 'definitive dynamic failure' }] } })
+    emit('item/completed', { item: { ...edit, status: 'completed' } })
+    expect(byId(mcp.id)).toMatchObject({ toolCall: { status: 'completed', output: 'final MCP result', progress: ['Partial progress retained'] } })
+    expect(byId(mcp.id).interruptedByTurn).toBeUndefined()
+    expect(byId(dynamic.id).toolCall).toMatchObject({ status: 'failed', output: 'definitive dynamic failure' })
+    expect(byId(edit.id).fileChangeStatus).toBe('completed')
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce({
+      ...snapshot(stale), activeTurnId: 'new-turn', runtimeStatus: 'working',
+      turnIndexByTurnId: { 'turn-stream': 0, 'new-turn': 1 },
+    })
+    await state.reloadThreadMessages('thread-stream')
+    expect(byId(mcp.id).toolCall).toMatchObject({ status: 'completed', output: 'final MCP result' })
+    expect(byId(dynamic.id).toolCall?.status).toBe('failed')
+    expect(byId(edit.id).fileChangeStatus).toBe('completed')
+    expect(state.selectedThreadInProgress.value).toBe(true)
+    emit('turn/completed', { turnId: 'new-turn', turn: { id: 'new-turn', status: 'completed', items: [] } })
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce({
+      ...snapshot(stale.filter(message => message.id !== dynamic.id), false), runtimeStatus: 'interrupted',
+      turnTimingById: { 'turn-stream': { status: 'interrupted', startedAt: 1, completedAt: 2 } },
+    })
+    await state.loadMessages('thread-stream', { force: true, replace: true })
+    expect(byId(mcp.id).toolCall).toMatchObject({ status: 'completed', output: 'final MCP result' })
+    expect(byId(edit.id).fileChangeStatus).toBe('completed')
+    expect(state.messages.value.some(message => message.id === dynamic.id || message.turnId === 'new-turn')).toBe(false)
+    expect(state.messages.value.some(message => message.id === mcp.id && message.interruptedByTurn)).toBe(false)
+    expect(state.selectedThreadInProgress.value).toBe(false)
+    state.stopRealtimeSync()
+  })
+
   it.each([
     ['item/plan/delta', { itemId: 'plan', delta: '- [ ] Check the patch' }],
     ['item/reasoning/summaryTextDelta', { itemId: 'summary', summaryIndex: 0, delta: 'Checking the patch' }],
@@ -4040,6 +4133,86 @@ describe('live transcript continuity', () => {
     expect(state.selectedLiveOverlay.value).toBeNull()
     emit('error', { error: { message: 'Reconnecting 2/5' }, willRetry: true })
     expect(state.selectedLiveOverlay.value).toBeNull()
+    state.stopRealtimeSync()
+  })
+
+  it('does not resurrect a resolved retry when the same error is replayed into the still-active turn', () => {
+    const { state, notify } = startThreadStream()
+    const params = { threadId: 'thread-stream', turnId: 'turn-stream' }
+    const firstAt = '2026-12-23T10:00:00.010Z'
+    const retry = (message: string, atIso = firstAt) => notify({
+      method: 'error', params: { ...params, error: { message }, willRetry: true }, atIso,
+    })
+    const progress = (itemId: string) => notify({
+      method: 'item/agentMessage/delta', params: { ...params, itemId, delta: 'Resumed' }, atIso: '2026-12-23T10:00:00.011Z',
+    })
+    retry('Reconnecting 1/5')
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 1/5')
+    retry('Reconnecting 2/5')
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 2/5')
+    progress('reply')
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    retry('Reconnecting 1/5')
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    // Distinct retries may share a millisecond; this one still belongs to the stream.
+    retry('Reconnecting 3/5')
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 3/5')
+    progress('another-reply')
+    retry('Reconnecting 1/5')
+    retry('Reconnecting 2/5')
+    retry('Reconnecting 3/5')
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    retry('Reconnecting 1/5', '2026-12-23T10:00:00.012Z')
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 1/5')
+    state.stopRealtimeSync()
+  })
+
+  it('clears a retry when an accepted active page has new text from its turn', async () => {
+    const { state, emit, snapshot } = startThreadStream()
+    const reply = uiMessage({
+      id: 'reply', role: 'assistant', phase: 'commentary', text: 'Existing', turnId: 'turn-stream', turnIndex: 0,
+    })
+    emit('item/started', { item: { id: reply.id, type: 'agentMessage', text: reply.text, phase: reply.phase } })
+    let finishOldRead!: (page: ReturnType<typeof snapshot>) => void
+    gatewayMocks.getThreadDetail.mockImplementationOnce(() => new Promise(resolve => { finishOldRead = resolve }))
+    const earlierRequest = state.loadMessages('thread-stream', { force: true })
+    emit('error', { willRetry: true, error: { message: 'Reconnecting 1/5' } })
+    finishOldRead(snapshot([reply]))
+    await earlierRequest
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 1/5')
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce({
+      ...snapshot([
+        reply,
+        { ...reply, id: 'empty-reply', text: '' },
+        { ...reply, id: 'other-turn-reply', turnId: 'other-turn', text: 'Unrelated turn output' },
+        uiMessage({ id: 'steer', role: 'user', text: 'Keep going', turnId: reply.turnId, turnIndex: 0 }),
+      ]), runtimeStatus: 'working',
+    })
+    await state.loadMessages('thread-stream', { force: true })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 1/5')
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce({
+      ...snapshot([{ ...reply, text: 'Existing, then resumed from the snapshot' }]), runtimeStatus: 'working',
+    })
+    await state.loadMessages('thread-stream', { force: true })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    expect(state.selectedThreadInProgress.value).toBe(true)
+    expect(state.messages.value.find(message => message.id === reply.id)?.text).toContain('resumed from the snapshot')
+    state.stopRealtimeSync()
+  })
+
+  it('clears a retry when an accepted active page contains a new public assistant item', async () => {
+    const { state, emit, snapshot } = startThreadStream()
+    emit('error', { willRetry: true, error: { message: 'Reconnecting 1/5' } })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 1/5')
+    const answer = uiMessage({
+      id: 'answer-missed-by-sse', role: 'assistant', phase: 'commentary',
+      text: 'The response resumed while the event stream was disconnected.', turnId: 'turn-stream', turnIndex: 0,
+    })
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce({ ...snapshot([answer]), runtimeStatus: 'working' })
+    await state.loadMessages('thread-stream', { force: true })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    expect(state.selectedThreadInProgress.value).toBe(true)
+    expect(state.messages.value.find(message => message.id === answer.id)?.text).toBe(answer.text)
     state.stopRealtimeSync()
   })
 
@@ -5074,6 +5247,55 @@ describe('live transcript continuity', () => {
     expect(state.selectedThreadQueuedMessages.value).toEqual(fromServer)
     expect(state.selectedQueueError.value).toBeUndefined()
     expect(gatewayMocks.reorderQueuedThreadMessage).toHaveBeenLastCalledWith('thread-stream', 'a', 'b')
+    state.stopRealtimeSync()
+  })
+
+  it('keeps observed web search interruptions through history correction until actual completion', async () => {
+    vi.useFakeTimers()
+    const { state, emit, snapshot } = startThreadStream()
+    vi.stubGlobal('window', { ...window, setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout })
+    const pending = { id: 'search-pending', type: 'webSearch' as const, query: 'Pending docs', action: null }
+    const complete = { ...pending, id: 'search-completed', query: 'Completed docs' }
+    const historyOnly = { ...pending, id: 'search-history-only', query: 'History docs' }
+    const wait = { id: 'wait', type: 'collabAgentToolCall', tool: 'wait', status: 'inProgress', receiverThreadIds: ['child'] }
+    const rows = () => state.messages.value.filter(message => message.toolCall?.kind === 'webSearch')
+    const status = (id: string) => rows().find(message => message.id === id)?.toolCall?.status
+    emit('item/started', { item: pending })
+    emit('item/started', { item: complete })
+    emit('item/completed', { item: complete })
+    emit('item/started', { item: wait })
+    expect(status(pending.id)).toBe('inProgress')
+    expect(status(complete.id)).toBe('completed')
+
+    // The pending child wait causes a correction read. WebSearchItem does
+    // not contain outcome status, even in an explicitly interrupted turn.
+    const history = normalizeThreadMessagesV2({
+      thread: {
+        id: 'thread-stream', preview: '', modelProvider: 'openai', createdAt: 1, updatedAt: 2,
+        path: null, cwd: '/tmp/project', cliVersion: 'test', source: 'appServer', gitInfo: null,
+        turns: [{ id: 'turn-stream', status: 'interrupted', error: null, items: [pending, complete, historyOnly] }],
+      },
+    })
+    expect(history.find(message => message.id === pending.id)?.toolCall?.status).toBe('completed')
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce({
+      ...snapshot(history, false), runtimeStatus: 'interrupted',
+      turnTimingById: { 'turn-stream': { status: 'interrupted', startedAt: 1, completedAt: 2 } },
+    })
+    emit('turn/completed', { turn: { id: 'turn-stream', status: 'interrupted', items: [] } })
+    expect(status(pending.id)).toBe('interrupted')
+    await vi.advanceTimersByTimeAsync(300)
+    expect(gatewayMocks.getThreadDetail).toHaveBeenCalledOnce()
+    expect(status(pending.id)).toBe('interrupted')
+    expect(status(complete.id)).toBe('completed')
+    expect(status(historyOnly.id)).toBe('completed')
+
+    const order = rows().map(message => message.id)
+    emit('item/completed', { item: { ...pending, query: 'Final search query' } })
+    expect(rows().map(message => message.id)).toEqual(order)
+    expect(rows().find(message => message.id === pending.id)).toMatchObject({
+      toolCall: { status: 'completed', query: 'Final search query' },
+    })
+    expect(rows().find(message => message.id === pending.id)?.interruptedByTurn).toBeUndefined()
     state.stopRealtimeSync()
   })
 
@@ -11303,6 +11525,83 @@ describe('goal automatic retry', () => {
         ? [diagnostic('initial')] : [diagnostic('initial'), diagnostic('second')])
       expect(errors()[0].additionalDetails).toBe('request id ' + last)
     }
+    state.stopRealtimeSync()
+  })
+
+  it('keeps the native retry error covered between Goal activation and the new turn id', async () => {
+    const { state, threadId, start, fail } = await startNativeGoal()
+    const errors = () => state.messages.value.flatMap(row => row.turnError ? [row.turnError] : [])
+    fail('initial')
+    expect(state.getGoalAutoRetryState(threadId)).toMatchObject({ status: 'scheduled', pending: true, failedTurnId: 'initial' })
+    expect(errors()).toMatchObject([{ turnId: 'initial' }])
+
+    await vi.advanceTimersByTimeAsync(750)
+    // thread/goal/set acknowledged activation, but Codex has not identified
+    // the replacement turn yet. ThreadConversation must keep the original
+    // terminal diagnostic behind the retry status during this interval.
+    expect(goalMocks.setThreadGoal).toHaveBeenCalledTimes(2)
+    expect(state.getGoalAutoRetryState(threadId)).toMatchObject({ status: 'running', pending: true, failedTurnId: 'initial' })
+    expect(errors()).toMatchObject([{ turnId: 'initial' }])
+
+    start('second')
+    expect(state.getGoalAutoRetryState(threadId)).toMatchObject({ status: 'running', pending: false, failedTurnId: 'initial' })
+    expect(errors()).toEqual([])
+    state.stopRealtimeSync()
+  })
+
+  it.each(['public output', 'Goal completion'])('recovers a native retry when turn/started was missed but %s carries its turn id', async evidence => {
+    const { state, threadId, emit, fail, goal } = await startNativeGoal()
+    const errors = () => state.messages.value.flatMap(row => row.turnError ? [row.turnError] : [])
+    fail('initial')
+    await vi.advanceTimersByTimeAsync(750)
+    expect(state.getGoalAutoRetryState(threadId).pending).toBe(true)
+
+    emit('thread/status/changed', { threadId, status: { type: 'idle' } })
+    expect(state.getGoalAutoRetryState(threadId).pending).toBe(true)
+    expect(errors()).toMatchObject([{ turnId: 'initial' }])
+
+    if (evidence === 'public output') {
+      emit('item/agentMessage/delta', {
+        threadId, turnId: 'second', itemId: 'retry-answer', phase: 'final_answer', delta: 'Recovered answer',
+      })
+    } else {
+      emit('thread/goal/updated', { threadId, turnId: 'second', goal: { ...goal, status: 'complete' as const } })
+    }
+    expect(state.getGoalAutoRetryState(threadId).pending).toBe(false)
+    expect(errors()).toEqual([])
+    emit('turn/completed', { threadId, turn: { id: 'second', status: 'completed', items: [] } })
+    expect(errors()).toEqual([])
+    state.stopRealtimeSync()
+  })
+
+  it('keeps a fatal turn visible when a missed-start retry has new public output first', async () => {
+    const { state, threadId, emit, fail } = await startNativeGoal()
+    const errors = () => state.messages.value.flatMap(row => row.turnError ? [row.turnError] : [])
+    fail('initial')
+    await vi.advanceTimersByTimeAsync(750)
+    emit('item/agentMessage/delta', {
+      threadId, turnId: 'second', itemId: 'partial-retry-answer', phase: 'commentary', delta: 'Partial reply before failure',
+    })
+    expect(state.getGoalAutoRetryState(threadId).pending).toBe(false)
+    emit('turn/completed', {
+      threadId,
+      turn: { id: 'second', status: 'failed', items: [], error: { message: 'Terminal provider failure', additionalDetails: 'request id fatal-2' } },
+    })
+    expect(errors()).toMatchObject([{
+      turnId: 'second', message: 'Terminal provider failure',
+      previousAttempts: ['Too many requests\nHTTP 429\nrequest id initial'],
+    }])
+    state.stopRealtimeSync()
+  })
+
+  it('shows a fatal error without a turn ID and stops covering the earlier failure', async () => {
+    const { state, threadId, emit, fail } = await startNativeGoal()
+    fail('initial')
+    await vi.advanceTimersByTimeAsync(750)
+    expect(state.getGoalAutoRetryState(threadId).pending).toBe(true)
+    emit('error', { threadId, willRetry: false, error: { message: 'Unattributed terminal failure' } })
+    expect(state.getGoalAutoRetryState(threadId).pending).toBe(false)
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Unattributed terminal failure')
     state.stopRealtimeSync()
   })
 

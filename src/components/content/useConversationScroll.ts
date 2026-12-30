@@ -4,7 +4,6 @@ import {
   CONVERSATION_HISTORY_LOAD_DELAY_MS,
   shouldRequestEarlierHistory,
   conversationScrollProximity,
-  shouldFollowTranscriptChange,
 } from './conversationScrollIntent'
 import type { ConversationEntry } from './threadWorkedGrouping'
 import { transcriptItemKey } from '../../utils/turnActivity'
@@ -146,19 +145,26 @@ export function useConversationScroll(
     interrupt()
     disclosurePausedFollow = false
     recordPosition(list)
-    autoFollowOutput.value = conversationScrollProximity(lastGap).pinnedToBottom
+    autoFollowOutput.value = !upward && conversationScrollProximity(lastGap).pinnedToBottom
     if (upward && !autoFollowOutput.value) scheduleLoadMoreAbove(list)
   }
 
   function onGesture(event: Event, delta: number): void {
     const list = container.value
     if (!list || event.defaultPrevented || !delta || consumedByChild(event, list, delta)) return
-    interrupt()
+    // A real away gesture owns the next layout, even before the browser
+    // dispatches scroll. Gestures over a short list cannot move a reader
+    // away and must not detach the first answer from its initial bottom.
+    if (delta < 0 && list.scrollTop > 0 && bottom(list) > 0) pauseFollowing()
+    else interrupt()
     if (delta < 0) scheduleLoadMoreAbove(list)
     if (delta > 0) {
       const proximity = conversationScrollProximity(bottom(list) - list.scrollTop)
       nearBottomOutput.value = proximity.nearBottom
-      if (proximity.pinnedToBottom) autoFollowOutput.value = true
+      if (proximity.pinnedToBottom) {
+        autoFollowOutput.value = true
+        disclosurePausedFollow = false
+      }
     }
   }
 
@@ -286,6 +292,35 @@ export function useConversationScroll(
     })
   }
 
+  function existingEntryChangeCanMoveReadingPosition(
+    list: HTMLElement,
+    previous: readonly ConversationEntry[],
+    next: readonly ConversationEntry[],
+  ): boolean {
+    const viewportBottom = list.getBoundingClientRect().bottom
+    return previous.some((entry, index) => {
+      const updated = next[index]
+      if (!updated) return false
+      if (entry === updated) return false
+      const structureChanged = entry.id !== updated.id || entry.streaming !== updated.streaming
+        || entry.groups.length !== updated.groups.length
+      let contentChanged = entry.worked !== updated.worked || entry.stopped !== updated.stopped
+      if (!structureChanged && !contentChanged) {
+        contentChanged = entry.groups.some((group, groupIndex) => {
+          const nextGroup = updated.groups[groupIndex]
+          return group.id !== nextGroup.id || group.messages.length !== nextGroup.messages.length
+            || group.messages.some((message, messageIndex) => message !== nextGroup.messages[messageIndex])
+        })
+      }
+      if (!structureChanged && !contentChanged) return false
+      // Content entirely below the viewport cannot displace the reader. A
+      // changed entry that intersects or precedes it can, even when the
+      // projected row keeps the same ID and number of messages.
+      const row = list.querySelector<HTMLElement>('[data-entry-key="' + CSS.escape(entryKey(entry)) + '"]')
+      return !!row && row.getBoundingClientRect().top < viewportBottom
+    })
+  }
+
   async function loadMoreAbove(): Promise<void> {
     const list = container.value
     if (!list || !hasMoreAbove.value || isLoadingMore.value || props.isLoadingPersistedAbove) return
@@ -361,41 +396,22 @@ export function useConversationScroll(
     const previousTail = previous.at(-1)?.groups.at(-1)?.messages.at(-1)
     const nextTail = rows.at(-1)?.groups.at(-1)?.messages.at(-1)
     const tailItemChanged = !!nextTail && (!previousTail || transcriptItemKey(previousTail) !== transcriptItemKey(nextTail))
-    let movedDuringUpdate = false
     // Reparenting focused tools to Worked can transiently shrink the list
     // before the replacement is inserted. Respect pre-existing movement,
     // but don't mistake that in-patch clamp for a user scrolling upward.
     if (list && (tailItemChanged || rows.length !== previous.length || rows.at(-1)?.id !== previous.at(-1)?.id)) {
-      const beforeInteraction = interaction
       onConversationScroll()
-      movedDuringUpdate = interaction !== beforeInteraction
       const revision = interaction
       if (autoFollowOutput.value) void nextTick(() => {
         if (list === container.value && revision === interaction && autoFollowOutput.value) pinToBottom(list)
       })
     }
-    if (list && !autoFollowOutput.value && !movedDuringUpdate
-      && shouldFollowTranscriptChange({
-        tailItemChanged,
-        nearBottom: nearBottomOutput.value,
-        pinnedToBottom: autoFollowOutput.value,
-      })) {
-      autoFollowOutput.value = true
-      nearBottomOutput.value = true
-      disclosurePausedFollow = false
-      const revision = interaction
-      void nextTick(() => {
-        if (list === container.value && revision === interaction && autoFollowOutput.value) pinToBottom(list)
-      })
-    }
+    // New content is not a scroll request. Only an explicit toward-bottom
+    // movement, jump or local submit may resume a detached reader.
     if (autoFollowOutput.value) {
       renderWindowStart.value = latest
     } else {
-      if (list && previous.some((entry, index) => {
-        const next = rows[index]
-        return entry.id !== next?.id || entry.streaming !== next.streaming || entry.groups.length !== next.groups.length
-          || entry.groups[0].messages.length !== next.groups[0].messages.length
-      })) keepReading(list)
+      if (list && existingEntryChangeCanMoveReadingPosition(list, previous, rows)) keepReading(list)
       renderWindowStart.value = Math.min(renderWindowStart.value, latest)
     }
   }, { immediate: true })

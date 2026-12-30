@@ -37,6 +37,7 @@ import { parseTurnDiff, readDeferredDiff } from '../../composables/turnDiff'
 import { countFileChangeLines } from '../../utils/fileChangeCounts'
 import { normalizeTurnError, turnErrorMessage } from '../threadErrors'
 import { insertRetryAttempts } from '../retryAttempt'
+import { interruptPendingWorkMessage } from '../../utils/interruptedWork'
 
 function toIso(seconds: number): string {
   return new Date(seconds * 1000).toISOString()
@@ -993,7 +994,7 @@ function extractAssistantFileChanges(value: string): UiFileChange[] {
 }
 
 export function normalizeFileChangeStatus(value: unknown): UiFileChangeStatus {
-  if (value === 'failed' || value === 'declined' || value === 'completed') return value
+  if (value === 'failed' || value === 'declined' || value === 'completed' || value === 'interrupted') return value
   return 'inProgress'
 }
 
@@ -1679,7 +1680,8 @@ export function normalizeThreadMessagesV2(payload: ThreadReadResponse, baseTurnI
         }
       }
       const sentAtIso = readMessageSentAtIso(item, turn)
-      for (const msg of toUiMessages(item, turnId)) {
+      for (let msg of toUiMessages(item, turnId)) {
+        if (turn.status === 'interrupted' && turn.id !== activeTurnId) msg = interruptPendingWorkMessage(msg)
         if (msg.messageType === 'imageGeneration' && msg.toolCall?.status === 'inProgress'
           && turn.id !== activeTurnId) {
           if (turn.status === 'failed') msg.toolCall.status = 'failed'

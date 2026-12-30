@@ -132,6 +132,7 @@ export function activitySummary(
     const edits = new Set<string>()
     let failedEdits = 0
     let declinedEdits = 0
+    let interruptedEdits = 0
     let editing = false
     let unknownReadCount = false
     let searches = 0
@@ -159,6 +160,7 @@ export function activitySummary(
           for (const change of message.fileChanges ?? []) edits.add(resolveRelativePath(change.path, ''))
         } else if (message.fileChangeStatus === 'failed') failedEdits += 1
         else if (message.fileChangeStatus === 'declined') declinedEdits += 1
+        else if (message.fileChangeStatus === 'interrupted') interruptedEdits += 1
         else if (message.fileChangeStatus === 'inProgress') editing = true
       } else if (message.messageType === 'imageView' && !message.generatedImage) {
         images += message.images?.length ?? 0
@@ -173,6 +175,7 @@ export function activitySummary(
     add('edit', edits.size, 'Edited a file', 'Edited {count} files')
     add('edit', failedEdits, 'File edit failed', '{count} file edits failed')
     add('edit', declinedEdits, 'File edit declined', '{count} file edits declined')
+    add('edit', interruptedEdits, 'File edit interrupted', '{count} file edits interrupted')
     if (editing) parts.push({ icon: 'edit', label: t('Editing files') })
     if (unknownReadCount) parts.push({ icon: 'read', label: t('Read files') })
     else add('read', reads.size, 'Read a file', 'Read {count} files')
@@ -192,6 +195,7 @@ export function activitySummary(
   const edits = new Set<string>()
   let failedEdits = 0
   let declinedEdits = 0
+  let interruptedEdits = 0
   let editing = false
   let commands = 0
   let tools = 0
@@ -212,6 +216,7 @@ export function activitySummary(
         for (const change of message.fileChanges ?? []) edits.add(resolveRelativePath(change.path, ''))
       } else if (message.fileChangeStatus === 'failed') failedEdits += 1
       else if (message.fileChangeStatus === 'declined') declinedEdits += 1
+      else if (message.fileChangeStatus === 'interrupted') interruptedEdits += 1
       else if (message.fileChangeStatus === 'inProgress') editing = true
     } else if (message.messageType === 'imageView' && !message.generatedImage) {
       images += message.images?.length ?? 0
@@ -230,6 +235,7 @@ export function activitySummary(
   add('edit', edits.size, 'Edited a file', 'Edited files')
   add('edit', failedEdits, 'File edit failed', '{count} file edits failed')
   add('edit', declinedEdits, 'File edit declined', '{count} file edits declined')
+  add('edit', interruptedEdits, 'File edit interrupted', '{count} file edits interrupted')
   if (editing) parts.push({ icon: 'edit', label: t('Editing files') })
   if (exploration) {
     const leading = parts.length === 0

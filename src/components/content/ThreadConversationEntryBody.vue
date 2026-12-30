@@ -603,7 +603,7 @@ function viewedImages(messages: UiMessage[]): string[] {
 .activity-file span { @apply truncate; }
 button.activity-file { @apply cursor-pointer; }
 button.activity-file:is(:hover, :focus-visible) { color: var(--codex-text); }
-.activity-edits:is([data-status='failed'], [data-status='declined']) .activity-file { color: var(--codex-muted-text); }
+.activity-edits:is([data-status='failed'], [data-status='declined'], [data-status='interrupted']) .activity-file { color: var(--codex-muted-text); }
 
 
 </style>

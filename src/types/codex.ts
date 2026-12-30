@@ -234,7 +234,7 @@ export type UiAutomationPrompt = {
 
 export type UiFileAttachment = { label: string; path: string }
 export type UiFileChangeOperation = 'add' | 'delete' | 'update'
-export type UiFileChangeStatus = 'inProgress' | 'completed' | 'failed' | 'declined'
+export type UiFileChangeStatus = 'inProgress' | 'completed' | 'failed' | 'declined' | 'interrupted'
 export type UiFileChange = {
   path: string
   operation: UiFileChangeOperation
@@ -359,6 +359,8 @@ export type UiMessage = {
   fileAttachments?: UiFileAttachment[]
   fileChanges?: UiFileChange[]
   fileChangeStatus?: UiFileChangeStatus
+  /** The turn stopped before this item's result arrived; an explicit result takes precedence. */
+  interruptedByTurn?: boolean
   messageType?: string
   turnError?: UiTurnError
   /** App-server agent message phase, e.g. commentary or final_answer. */

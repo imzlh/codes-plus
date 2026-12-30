@@ -110,6 +110,9 @@ describe('activitySummary', () => {
     expect(activitySummary([file, failed, declined], false, 'en', t).label).toBe('Edited a file, file edit failed, file edit declined')
     expect(activitySummary([declined, running], false, 'en', t).label).toBe('File edit declined, editing files')
     expect(activitySummary([failed, running], true, 'en', t).label).toBe('Editing one.ts')
+    const interrupted: UiMessage = { ...file, id: 'interrupted', fileChangeStatus: 'interrupted' }
+    expect(activitySummary([interrupted], false, 'en', t).label).toBe('File edit interrupted')
+    expect(activitySummary([file, interrupted], false, 'en', t, true).label).toBe('Edited a file, file edit interrupted')
   })
 
   it('keeps a separate turn-diff snapshot out of the work summary while counting explicit patch items', () => {

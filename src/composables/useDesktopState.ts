@@ -70,6 +70,7 @@ import { findFinalAnswerIndex, findWorkedAnswerIndex, isFinalAnswer, normalizeCo
 import { formatTurnDuration, readTimestampMs } from '../utils/turnDuration'
 import { isImageGenerationTool } from '../utils/toolImageGeneration'
 import { consumeReplyReplay } from '../utils/replyReplay'
+import { interruptPendingWorkMessage, resumeUnconfirmedWorkMessage } from '../utils/interruptedWork'
 import type { ThreadGoal, ThreadGoalDisplay, ThreadGoalEdit, ThreadGoalPatch } from '../api/threadGoal'
 import {
   GOAL_BUDGET_NOT_UPDATED_ERROR,
@@ -158,6 +159,8 @@ const TURN_COMPLETION_GRACE_MS = 500
 const LIVE_COMMAND_OUTPUT_LIMIT = 12_000
 const EARLY_COMMAND_LIMIT = 64
 const RECENT_THREAD_MESSAGE_LOAD_REUSE_MS = 2000
+const RECOVERED_RETRY_BUCKET_LIMIT = 32
+const RECOVERED_RETRY_KEYS_PER_TURN = 32
 const GLOBAL_SERVER_REQUEST_SCOPE = '__global__'
 const MODEL_FALLBACK_ID = 'gpt-5.4-mini'
 const CODEX_CLI_MISSING_MESSAGE = 'Codex CLI not found. Install @openai/codex or set CODES_CODEX_COMMAND.'
@@ -1101,6 +1104,7 @@ function areMessageFieldsEqual(first: UiMessage, second: UiMessage): boolean {
     areUiFileAttachmentsEqual(first.fileAttachments, second.fileAttachments) &&
     areUiFileChangesEqual(first.fileChanges, second.fileChanges) &&
     first.fileChangeStatus === second.fileChangeStatus &&
+    first.interruptedByTurn === second.interruptedByTurn &&
     first.messageType === second.messageType &&
     first.phase === second.phase &&
     first.generatedImage === second.generatedImage &&
@@ -1204,8 +1208,21 @@ function preserveUserImages(previous: UiMessage, incoming: UiMessage): UiMessage
   return images ? { ...incoming, images } : incoming
 }
 
-/** A history page can have been captured before the terminal SSE event. */
-function preserveToolResult(previous: UiMessage | undefined, incoming: UiMessage): UiMessage {
+/** A history page can have been captured before a live item reaches its terminal outcome. */
+function preserveToolResult(previous: UiMessage | undefined, incoming: UiMessage, source: 'live' | 'history' = 'live'): UiMessage {
+  // WebSearchItem carries no status in saved history: its live notification
+  // phase is the only evidence that a search was still running at interruption.
+  // Do not let a page-normalized default "completed" erase that observation.
+  // A later live item/completed has source "live" and remains authoritative.
+  if (source === 'history' && previous?.interruptedByTurn
+    && previous.toolCall?.kind === 'webSearch' && previous.toolCall.status === 'interrupted'
+    && incoming.toolCall?.kind === 'webSearch' && incoming.toolCall.status === 'completed') return previous
+  // An interrupted turn's history may still contain its unfinished item.
+  // That inferred stop must not replace a definitive result received later.
+  if (previous && incoming.interruptedByTurn && !previous.interruptedByTurn
+    && (previous.commandExecution && previous.commandExecution.status !== 'inProgress'
+      || previous.fileChangeStatus && previous.fileChangeStatus !== 'inProgress'
+      || previous.toolCall && previous.toolCall.status !== 'inProgress')) return previous
   // Image tools can transition between a progress row, a saved image and an
   // ordinary text-only tool result. An older page must not undo that transition.
   if (incoming.messageType === 'imageGeneration' && incoming.toolCall?.status === 'inProgress'
@@ -1251,11 +1268,12 @@ function mergeMessages(
   const incomingById = new Map<string, UiMessage>()
   for (const message of incoming) {
     const key = transcriptItemKey(message)
-    incomingById.set(key, preserveToolResult(incomingById.get(key), message))
+    incomingById.set(key, preserveToolResult(incomingById.get(key), message, 'history'))
   }
   const mergedIncoming = Array.from(incomingById, ([key, message]) => {
     const previousMessage = previousById.get(key)
-    const incomingMessage = options.preserveMissing ? preserveToolResult(previousMessage, message) : message
+    const incomingMessage = options.preserveMissing || message.interruptedByTurn || previousMessage?.interruptedByTurn
+      ? preserveToolResult(previousMessage, message, 'history') : message
     if (previousMessage && areMessageFieldsEqual(previousMessage, incomingMessage)) {
       return previousMessage
     }
@@ -1491,7 +1509,12 @@ type TurnActivityState = {
   replaceDetails?: boolean
 }
 
-type TurnErrorState = UiTurnError & { transient: boolean; retryAtIso?: string; retryOrder?: number }
+type TurnErrorState = UiTurnError & {
+  transient: boolean
+  retryAtIso?: string
+  retryOrder?: number
+  retryObservedOrder?: number
+}
 
 type TurnStartedInfo = {
   threadId: string
@@ -2220,6 +2243,10 @@ export function useDesktopState(options: {
   const latestReasoningSummaryItemByTurn = new Map<string, string>()
   const newThreadActivity = ref<TurnActivityState | null>(null)
   const turnErrorByThreadId = ref<Record<string, TurnErrorState>>({})
+  // Keep a bounded identity tombstone after same-turn progress clears a
+  // transient error. SSE replay may redeliver that exact attempt later; a
+  // different error timestamp/diagnostic remains a genuinely new retry.
+  const recoveredRetryAttemptKeys = new Map<string, string[]>()
   const activeTurnIdByThreadId = ref<Record<string, string>>({})
   const activeTurnReasoningEffortByThreadId = ref<Record<string, ReasoningEffort>>({})
   const activeTurnStartedAtMsByThreadId = ref<Record<string, number>>({})
@@ -3157,6 +3184,44 @@ export function useDesktopState(options: {
     return !writerLocks.value[threadId] && !pendingServerRequestsByThreadId.value[threadId]?.length
       && !compactions.value[threadId] && !manualInterruptByThreadId.value[threadId]?.accepted
       && !turnId.endsWith(':unknown') && !hasGoalAutoRetryFinalAnswer(threadId, turnId)
+  }
+
+  function confirmAwaitingNativeGoalRetryTurn(
+    threadId: string,
+    turnId: string,
+    goal = threadGoalById.value[threadId],
+  ): boolean {
+    const retry = goalAutoRetryByThreadId.get(threadId)
+    if (!retry?.awaitingNativeTurn || !goal || !turnId || turnId.endsWith(':unknown')
+      || turnId === retry.failedTurnId || isSupersededOutcome(threadId, turnId)) return false
+    if (!retry.goal || retry.goal.threadId !== goal.threadId || retry.goal.createdAt !== goal.createdAt
+      || retry.goal.objective !== goal.objective || retry.goal.tokenBudget !== goal.tokenBudget) return false
+    const indices = turnIndexByTurnIdByThreadId.value[threadId] ?? {}
+    const failedIndex = indices[retry.failedTurnId]
+    const turnIndex = indices[turnId]
+    if (failedIndex !== undefined && turnIndex !== undefined && turnIndex <= failedIndex) return false
+    // A real public item or a Goal update carrying this turn ID is enough to
+    // replace the missed turn/started event. Thread status alone never is.
+    if (turnIndex === undefined) setTurnIndexForThread(threadId, turnId, inferNextTurnIndex(threadId))
+    goalRetryHistory.record(threadId, retry.failedTurnId, turnId)
+    retry.awaitingNativeTurn = false
+    return true
+  }
+
+  function hasSubstantiveGoalRetryOutput(notification: RpcNotification): boolean {
+    const params = asRecord(notification.params)
+    if (!params) return false
+    if (notification.method === 'item/agentMessage/delta') return readString(params.delta).length > 0
+    if (notification.method === 'item/plan/delta') return readString(params.delta).trim().length > 0
+    if (notification.method === 'item/started' || notification.method === 'item/completed') {
+      const item = asRecord(params.item)
+      return !!readString(item?.id) && !['reasoning', 'userMessage'].includes(readString(item?.type))
+    }
+    if (notification.method === 'item/fileChange/patchUpdated' || notification.method === 'item/fileChange/outputDelta'
+      || notification.method === 'item/commandExecution/outputDelta' || notification.method === 'item/mcpToolCall/progress') {
+      return !!readString(params.itemId) && !!readString(params.delta ?? params.message)
+    }
+    return false
   }
 
   function observeGoalRun(threadId: string, goal: ThreadGoal | null, turnId: string | null): void {
@@ -4841,10 +4906,19 @@ export function useDesktopState(options: {
       ...(itemId ? { itemId } : {}),
       ...(options.codexErrorInfo ? { codexErrorInfo: options.codexErrorInfo } : {}),
       ...(additionalDetails ? { additionalDetails } : {}),
+      ...(options.retryObservedOrder !== undefined ? { retryObservedOrder: options.retryObservedOrder } : {}),
     }
     if (previous?.retryAtIso && options.retryAtIso && previous.turnId === turnId && previous.retryAtIso > options.retryAtIso) {
       if (willRetry && isRetryStatusMessage(normalizedMessage)) appendTurnErrorMessage(threadId, detail, options.retryAtIso)
       return
+    }
+    if (previous?.willRetry && previous.retryAtIso && options.retryAtIso && previous.turnId === turnId
+      && previous.retryAtIso <= options.retryAtIso
+      && retryAttemptIdentity(previous, previous.retryAtIso) !== retryAttemptIdentity(detail, options.retryAtIso)) {
+      // A newer retry supersedes the old banner even before answer text
+      // resumes. Retain every such identity so stream replay cannot revive an
+      // earlier attempt after the newest one has also recovered.
+      rememberRecoveredRetryAttempt(threadId, previous, previous.retryAtIso)
     }
     if (previous?.message === normalizedMessage && previous.transient === transient && previous.willRetry === willRetry
       && previous.turnId === turnId && previous.itemId === itemId
@@ -4868,6 +4942,7 @@ export function useDesktopState(options: {
         ...(previous && !previous.transient && !transient ? preserveTerminalDetails(previous, detail) : detail),
         transient,
         ...(options.retryAtIso ? { retryAtIso: options.retryAtIso } : {}),
+        ...(options.retryObservedOrder !== undefined ? { retryObservedOrder: options.retryObservedOrder } : {}),
         // The diagnostic stays in the overlay until real output resumes, but
         // its position predates any empty reply start or intervening steer.
         ...(willRetry && additionalDetails && isRetryStatusMessage(normalizedMessage) ? { retryOrder: nextLiveMessageOrder++ } : {}),
@@ -4887,7 +4962,47 @@ export function useDesktopState(options: {
     if (!threadId) return
     const previous = turnErrorByThreadId.value[threadId]
     if (!previous?.transient || isRetryingTurnError(previous) && !resumedOutput) return
+    if (resumedOutput && previous.willRetry && previous.retryAtIso) {
+      rememberRecoveredRetryAttempt(threadId, previous, previous.retryAtIso)
+    }
     setTurnErrorForThread(threadId, null)
+  }
+
+  function retryAttemptIdentity(error: UiTurnError, atIso: string): string {
+    return JSON.stringify([
+      error.turnId ?? '', error.itemId ?? '', atIso, error.message, error.additionalDetails ?? '', error.codexErrorInfo ?? null,
+    ])
+  }
+
+  function rememberRecoveredRetryAttempt(threadId: string, error: UiTurnError, atIso: string): void {
+    const turnId = error.turnId?.trim()
+    if (!threadId || !turnId || !atIso || !Number.isFinite(Date.parse(atIso))) return
+    const key = turnStateKey(threadId, turnId)
+    const current = recoveredRetryAttemptKeys.get(key) ?? []
+    const identity = retryAttemptIdentity(error, atIso)
+    if (current.includes(identity)) return
+    recoveredRetryAttemptKeys.delete(key)
+    recoveredRetryAttemptKeys.set(key, [...current.slice(-(RECOVERED_RETRY_KEYS_PER_TURN - 1)), identity])
+    while (recoveredRetryAttemptKeys.size > RECOVERED_RETRY_BUCKET_LIMIT) {
+      recoveredRetryAttemptKeys.delete(recoveredRetryAttemptKeys.keys().next().value!)
+    }
+  }
+
+  function isRecoveredRetryReplay(threadId: string, error: UiTurnError, atIso: string): boolean {
+    const turnId = error.turnId?.trim()
+    if (!threadId || !turnId || !atIso) return false
+    return recoveredRetryAttemptKeys.get(turnStateKey(threadId, turnId))?.includes(retryAttemptIdentity(error, atIso)) === true
+  }
+
+  function forgetRecoveredRetryAttempts(threadId?: string): void {
+    if (!threadId) {
+      recoveredRetryAttemptKeys.clear()
+      return
+    }
+    const prefix = threadId + '\u0000'
+    for (const key of recoveredRetryAttemptKeys.keys()) {
+      if (key.startsWith(prefix)) recoveredRetryAttemptKeys.delete(key)
+    }
   }
 
   // Completion and history may omit fields already supplied by the error event.
@@ -6457,17 +6572,29 @@ export function useDesktopState(options: {
       || (item?.type === 'imageView' && item.generatedImage === true) || isImageGenerationTool(item)
   }
 
-  function interruptPendingCommands(threadId: string, turnId: string): void {
-    // Idle can move the live commands into history before turn/completed.
-    // Preserve streamed output; a late item/completed still owns the result.
-    for (const source of [liveCommandsByThreadId, persistedMessagesByThreadId]) {
+  function interruptPendingWork(threadId: string, turnId: string): void {
+    if (!threadId || !turnId) return
+    // Idle can move work into history before turn/completed. Preserve its
+    // partial data; only the owning turn stops, and late results still win.
+    for (const source of [liveCommandsByThreadId, liveAgentMessagesByThreadId, liveFileChangeMessagesByThreadId, persistedMessagesByThreadId]) {
       const rows = source.value[threadId]
       if (!rows) continue
-      const pending = (row: UiMessage) => row.turnId === turnId && row.commandExecution?.status === 'inProgress'
-      if (!rows.some(pending)) continue
-      source.value[threadId] = rows.map(row => pending(row)
-        ? { ...row, commandExecution: { ...row.commandExecution!, status: 'interrupted' } }
-        : row)
+      const next = rows.map(row => row.turnId === turnId ? interruptPendingWorkMessage(row) : row)
+      if (next.some((row, index) => row !== rows[index])) source.value[threadId] = next
+    }
+  }
+
+  function resumeUnconfirmedInterruptedWork(threadId: string, turnId: string): void {
+    const timing = turnTimingByTurnIdByThreadId.value[threadId]?.[turnId]
+    if (timing?.status !== 'interrupted' || timing.completedAt !== null
+      || lastSettledTurnByThreadId.get(threadId) === turnId || turnSummaryByThreadId.value[threadId]?.[turnId]) return
+    // A stale external page may mark an unclosed turn interrupted. Only an
+    // explicit owning active notification can undo that inferred item state.
+    for (const source of [liveCommandsByThreadId, liveAgentMessagesByThreadId, liveFileChangeMessagesByThreadId, persistedMessagesByThreadId]) {
+      const rows = source.value[threadId]
+      if (!rows) continue
+      const next = rows.map(row => row.turnId === turnId ? resumeUnconfirmedWorkMessage(row) : row)
+      if (next.some((row, index) => row !== rows[index])) source.value[threadId] = next
     }
   }
 
@@ -6894,6 +7021,7 @@ export function useDesktopState(options: {
     const goalNotification = parseThreadGoalNotification(notification)
     if (goalNotification) {
       const { threadId, turnId, goal } = goalNotification
+      if (goal && turnId) confirmAwaitingNativeGoalRetryTurn(threadId, turnId, goal)
       if (goal?.status === 'blocked' && turnId && isSupersededOutcome(threadId, turnId)) return
       observeGoalRun(goalNotification.threadId, goalNotification.goal, goalNotification.turnId)
       if (goalNotification.goal?.status !== 'active') rememberLocalGoal(goalNotification.threadId, null)
@@ -6979,6 +7107,7 @@ export function useDesktopState(options: {
         const request = loadMessagePromiseByThreadId.get(threadId)
         if (request) externalTurnDuringRead.set(request, turnId)
         updateActiveTurnMetadata(threadId, turnId, normalizeReasoningEffort(external?.activeTurnReasoningEffort), readNumber(external?.activeTurnStartedAtMs))
+        resumeUnconfirmedInterruptedWork(threadId, turnId)
         if (external?.activeTurnReasoningSummary) {
           setSnapshotReasoningSummary(threadId, turnId, readString(external.activeTurnReasoningSummary))
         }
@@ -7039,6 +7168,7 @@ export function useDesktopState(options: {
       if (!turnId || compactions.value[lifecycleThreadId]?.turnId === turnId) delete compactions.value[lifecycleThreadId]
       if (notification.method === 'thread/reverted') {
         goalRetryHistory.forget(lifecycleThreadId)
+        forgetRecoveredRetryAttempts(lifecycleThreadId)
         setManualStop(lifecycleThreadId)
         setThreadTokenUsage(lifecycleThreadId, null)
         pendingThreadReplacementRefresh.add(lifecycleThreadId)
@@ -7072,6 +7202,9 @@ export function useDesktopState(options: {
     const closingTurn = pendingIdleTurns.value.get(lifecycleThreadId)?.turnId
     const ownsActivity = !!startedTurn || !eventTurnId
       || (!settled && eventTurnId !== closingTurn && (!activeId || activeId.endsWith(':unknown') || eventTurnId === activeId))
+    if (ownsActivity && !settled && hasSubstantiveGoalRetryOutput(notification) && eventTurnId) {
+      confirmAwaitingNativeGoalRetryTurn(lifecycleThreadId, eventTurnId)
+    }
     const trackTranscript = lifecycleThreadId === selectedThreadId.value || lifecycleThreadId === agentThreadId.value
       || localGoalRuns.has(lifecycleThreadId) || goalAutoRetryByThreadId.has(lifecycleThreadId)
       || !!(threadGoalById.value[lifecycleThreadId] && pendingTurnRequestByThreadId.value[lifecycleThreadId])
@@ -7240,6 +7373,7 @@ export function useDesktopState(options: {
 
     const notificationThreadId = extractThreadIdFromNotification(notification)
     const notificationErrorState = readNotificationErrorState(notification)
+    if (notificationErrorState?.willRetry && isRecoveredRetryReplay(notificationThreadId, notificationErrorState, notification.atIso)) return
     if (notificationErrorState?.turnId && isSupersededOutcome(notificationThreadId, notificationErrorState.turnId)) {
       appendTurnErrorMessage(notificationThreadId, notificationErrorState, notification.atIso)
       return
@@ -7266,6 +7400,14 @@ export function useDesktopState(options: {
         }
       }
       return
+    }
+    if (notificationErrorState?.willRetry === false && notificationThreadId) {
+      const retry = goalAutoRetryByThreadId.get(notificationThreadId)
+      if (retry?.awaitingNativeTurn) {
+        const turnId = readExplicitErrorTurnId(notification)
+        if (turnId) confirmAwaitingNativeGoalRetryTurn(notificationThreadId, turnId)
+        else if (notificationErrorState.turnId !== retry.failedTurnId) cancelGoalAutoRetry(notificationThreadId)
+      }
     }
     const resumedTurnOutput = notification.method === 'item/started'
       || notification.method === 'item/completed'
@@ -7360,10 +7502,15 @@ export function useDesktopState(options: {
     const turnError = readTurnErrorState(notification)
     const turnErrorMessage = turnError?.message ?? ''
     const completedThreadId = completedTurn?.threadId ?? extractThreadIdFromNotification(notification)
+    if (completedTurn && !completedTurn.turnId.endsWith(':unknown')) {
+      confirmAwaitingNativeGoalRetryTurn(completedThreadId, completedTurn.turnId)
+    } else if (completedTurn?.failed && goalAutoRetryByThreadId.get(completedThreadId)?.awaitingNativeTurn) {
+      cancelGoalAutoRetry(completedThreadId)
+    }
     if (completedTurn) {
       const compact = compactions.value[completedTurn.threadId]
       if (compact?.turnId === completedTurn.turnId) delete compactions.value[completedTurn.threadId]
-      if (completedTurn.interrupted) interruptPendingCommands(completedTurn.threadId, completedTurn.turnId)
+      if (completedTurn.interrupted) interruptPendingWork(completedTurn.threadId, completedTurn.turnId)
       const manualInterruption = manualInterruptByThreadId.value[completedTurn.threadId]
       if (manualInterruption?.turnId === completedTurn.turnId) {
         setManualStop(completedTurn.threadId, completedTurn.interrupted ? { ...manualInterruption, interrupted: true } : undefined)
@@ -7517,6 +7664,7 @@ export function useDesktopState(options: {
         }
         setTurnErrorForThread(errorThreadId, notificationErrorState.message, {
           ...notificationErrorState, retryAtIso: notificationErrorState.willRetry ? notification.atIso : undefined,
+          retryObservedOrder: notificationErrorState.willRetry ? nextLiveMessageOrder++ : undefined,
         })
         if (isRetryAttemptError(notificationErrorState) || !notificationErrorState.willRetry) {
           appendTurnErrorMessage(errorThreadId, notificationErrorState, notification.atIso)
@@ -7940,6 +8088,7 @@ export function useDesktopState(options: {
     }
     for (const threadId of removedIds) {
       setManualStop(threadId)
+      forgetRecoveredRetryAttempts(threadId)
       externalTurns.delete(threadId)
       threadSummaryLoadById.delete(threadId)
     }
@@ -8240,15 +8389,43 @@ export function useDesktopState(options: {
     return next
   }
 
-  function applyLatestThreadPage(threadId: string, page: ThreadTurnPage, replace = false, keepActive = false): void {
+  function activePageHasTextAdvance(threadId: string, turnId: string, pageMessages: readonly UiMessage[]): boolean {
+    const currentMessages = [...(persistedMessagesByThreadId.value[threadId] ?? []), ...liveMessagesForThread(threadId)]
+    for (const message of pageMessages) {
+      if (message.turnId !== turnId || !message.text.trim()
+        || (message.messageType !== 'agentMessage' && message.messageType !== 'agentMessage.live' && message.messageType !== 'plan')) continue
+      const previous = currentMessages.find(row => sameTranscriptItem(row, message))
+      // An accepted page requested after the retry may expose a new public
+      // response/plan item whose start/delta events were missed with SSE.
+      if (!previous) return true
+      const previousText = previous?.text ?? ''
+      // Only a matching public item that gained nonempty text proves this
+      // page reflects continuation. Empty placeholders, user steers, and late
+      // tool completions cannot settle a retry banner from history.
+      if (message.text.length > previousText.length && message.text.startsWith(previousText)) return true
+    }
+    return false
+  }
+
+  function applyLatestThreadPage(
+    threadId: string,
+    page: ThreadTurnPage,
+    replace = false,
+    keepActive = false,
+    allowActiveRetryRecovery = false,
+  ): void {
     // A page may be the first evidence of completion after a missed turn/completed.
     // Flush a pending retry's diagnostic before matching it to the terminal row.
     const retry = turnErrorByThreadId.value[threadId]
-    if (!keepActive && retry?.willRetry && retry.turnId && retry.turnId !== page.activeTurnId) {
+    if (!keepActive && retry?.willRetry && retry.turnId) {
       const timing = page.turnTimingById?.[retry.turnId]
       const settled = timing?.status === 'completed' || timing?.status === 'failed'
         || (timing?.status === 'interrupted' && timing.completedAt != null)
-      if (settled || page.messages.some(message => message.turnId === retry.turnId && message.turnError?.willRetry === false)) {
+      const activeTextAdvance = allowActiveRetryRecovery && !keepActive && page.inProgress
+        && page.activeTurnId === retry.turnId
+        && activePageHasTextAdvance(threadId, retry.turnId, page.messages)
+      if (retry.turnId !== page.activeTurnId && settled || activeTextAdvance
+        || page.messages.some(message => message.turnId === retry.turnId && message.turnError?.willRetry === false)) {
         clearTransientTurnErrorForThread(threadId, true)
       }
     }
@@ -8300,7 +8477,10 @@ export function useDesktopState(options: {
     const liveTools = new Map(liveMessagesForThread(threadId)
       .filter((message) => message.toolCall || message.commandExecution || message.fileChangeStatus)
       .map((message) => [transcriptItemKey(message), message]))
-    const projectedIncoming = !replace && (liveTools.size || pending?.size || earlyCommands.size) ? expandCollabEvents(page.messages).map((message) => {
+    const projectedIncoming = !replace && (keepActive || liveTools.size || pending?.size || earlyCommands.size) ? expandCollabEvents(page.messages).map((message) => {
+      if (keepActive && message.interruptedByTurn && message.turnId === activeId) {
+        message = resumeUnconfirmedWorkMessage(message)
+      }
       const key = transcriptItemKey(message)
       const early = earlyCommands.get(threadId + '\u0000' + key)
       const live = liveTools.get(key)
@@ -8321,7 +8501,7 @@ export function useDesktopState(options: {
           })
         }
       }
-      return preserveToolResult(live, message)
+      return preserveToolResult(live, message, 'history')
     }) : page.messages
     // A settled page may know about retries missed by this SSE connection.
     // Its promoted final attempt must not take the ID of an earlier local one.
@@ -8423,6 +8603,7 @@ export function useDesktopState(options: {
 
     const alreadyLoaded = loadedMessagesByThreadId.value[threadId] === true
     const requestEpoch = runtimeStateEpoch
+    const liveOrderAtRequest = nextLiveMessageOrder
     const progressRevision = threadProgressRevisionById.get(threadId)
     const runtimeAtRequest = threadRuntimeById.value[threadId]
     const activeTurnIdAtRequest = activeTurnIdByThreadId.value[threadId] ?? ''
@@ -8609,7 +8790,10 @@ export function useDesktopState(options: {
       }
       if (!keepActive) setSnapshotReasoningSummary(threadId, activeTurnId, detail.activeTurnReasoningSummary)
       markThreadMessagesPersisted(threadId, nextMessages)
-      applyLatestThreadPage(threadId, detail, replace, keepActive)
+      const retry = turnErrorByThreadId.value[threadId]
+      const allowActiveRetryRecovery = retry?.willRetry === true
+        && retry.retryObservedOrder !== undefined && retry.retryObservedOrder < liveOrderAtRequest
+      applyLatestThreadPage(threadId, detail, replace, keepActive, allowActiveRetryRecovery)
       pendingThreadReplacementRefresh.delete(threadId)
 
       const previousLiveAgent = liveAgentMessagesByThreadId.value[threadId] ?? []
@@ -10586,7 +10770,10 @@ export function useDesktopState(options: {
     }
 
     clearBridgeRuntimeState({ clearQueuedMessages: true })
-    if (options.accountChanged) goalRetryHistory.clear()
+    if (options.accountChanged) {
+      goalRetryHistory.clear()
+      forgetRecoveredRetryAttempts()
+    }
     hasMoreOlderMessagesByThreadId.value = {}
     persistedMessagesByThreadId.value = {}
     turnIndexByTurnIdByThreadId.value = {}
@@ -10708,7 +10895,10 @@ export function useDesktopState(options: {
       attempt: state.retries,
       maxAttempts: config.maxAttempts,
       failedTurnId: state.failedTurnId,
-      pending: !state.accepted && !state.cancelAfterStart,
+      // Native Goal activation is acknowledged before Codex exposes the new
+      // turn id. Keep the prior failure covered during that gap; the matching
+      // turn/started event ends this wait and records its retry link.
+      pending: (!state.accepted || state.awaitingNativeTurn === true) && !state.cancelAfterStart,
       retryAtMs: state.timer === null ? null : state.retryAtMs,
       failure: goalRetryHistory.failure(threadId.trim(), persistedMessagesByThreadId.value[threadId.trim()] ?? [],
         turnIndexByTurnIdByThreadId.value[threadId.trim()], state),

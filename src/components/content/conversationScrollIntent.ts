@@ -19,12 +19,3 @@ export function conversationScrollProximity(gap: number): ConversationScrollProx
 export function shouldRequestEarlierHistory(scrollTop: number, hasMoreAbove: boolean): boolean {
   return hasMoreAbove && scrollTop <= CONVERSATION_HISTORY_TRIGGER_GAP
 }
-
-/** New items can catch up from near the bottom; one growing item follows only when pinned. */
-export function shouldFollowTranscriptChange(input: {
-  tailItemChanged: boolean
-  nearBottom: boolean
-  pinnedToBottom: boolean
-}): boolean {
-  return input.tailItemChanged ? input.nearBottom : input.pinnedToBottom
-}

@@ -100,6 +100,35 @@ describe('normalizeThreadMessagesV2', () => {
     expect(history[1]).toMatchObject({ messageType: 'fileChange', fileChangeStatus: status, fileChanges: [] })
   })
 
+  it('settles pending ordinary operations in interrupted history without claiming edits were applied or children stopped', () => {
+    const changes = [{ path: 'src/stopped.ts', kind: { type: 'update', move_path: null }, diff: '-old\n+pending\n' }]
+    const items = [
+      { id: 'command', type: 'commandExecution', command: 'bun inspect', status: 'inProgress', aggregatedOutput: 'partial command' },
+      { id: 'mcp', type: 'mcpToolCall', server: 'fixture', tool: 'inspect', arguments: { path: 'src' }, status: 'inProgress', result: { content: [{ text: 'partial MCP' }] } },
+      { id: 'dynamic', type: 'dynamicToolCall', namespace: 'fixture', tool: 'inspect', status: 'inProgress', arguments: {}, contentItems: [{ text: 'partial dynamic' }] },
+      { id: 'edit', type: 'fileChange', status: 'inProgress', changes },
+      { id: 'empty-edit', type: 'fileChange', status: 'inProgress', changes: [] },
+      { id: 'done-edit', type: 'fileChange', status: 'completed', changes },
+      { id: 'failed-mcp', type: 'mcpToolCall', server: 'fixture', tool: 'inspect', status: 'failed', error: { message: 'actual failure' } },
+      { id: 'child', type: 'subAgentActivity', kind: 'started', agentThreadId: 'child-thread', agentPath: '/root/child', startedAtMs: 1000, completedAtMs: null },
+    ]
+    const messages = normalizeThreadMessagesV2(threadReadResponseWithContent(items as never, { status: 'interrupted' }))
+    const byId = (id: string) => messages.find(message => message.id === id)!
+    expect(byId('command')).toMatchObject({ interruptedByTurn: true, commandExecution: { status: 'interrupted', aggregatedOutput: 'partial command' } })
+    expect(byId('mcp')).toMatchObject({ interruptedByTurn: true, toolCall: { status: 'interrupted', output: 'partial MCP' } })
+    expect(byId('dynamic')).toMatchObject({ interruptedByTurn: true, toolCall: { status: 'interrupted', output: 'partial dynamic' } })
+    expect(byId('edit')).toMatchObject({ interruptedByTurn: true, fileChangeStatus: 'interrupted', fileChanges: [{ path: 'src/stopped.ts', diff: changes[0]!.diff }] })
+    expect(byId('empty-edit')).toMatchObject({ interruptedByTurn: true, fileChangeStatus: 'interrupted', fileChanges: [] })
+    expect(byId('done-edit')).toMatchObject({ fileChangeStatus: 'completed' })
+    expect(byId('done-edit').interruptedByTurn).toBeUndefined()
+    expect(byId('failed-mcp')).toMatchObject({ toolCall: { status: 'failed', output: 'actual failure' } })
+    expect(byId('failed-mcp').interruptedByTurn).toBeUndefined()
+    expect(messages.find(message => message.toolCall?.subAgentActivity)?.toolCall?.subAgentActivity?.kind).toBe('started')
+    expect(messages.at(-1)?.text).toBe('You stopped')
+    const running = normalizeThreadMessagesV2(threadReadResponseWithContent(items as never, { status: 'inProgress' }))
+    expect(running.find(message => message.id === 'edit')?.fileChangeStatus).toBe('inProgress')
+  })
+
   it('preserves a historical turn patch as metadata and never invents ids for writes', () => {
     const diff = 'diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-before\n+after\n'
     const messages = normalizeThreadMessagesV2(threadReadResponseWithContent([

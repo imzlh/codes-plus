@@ -206,6 +206,7 @@ export function fileChangeActivityRows(message: UiMessage, translate: FileChange
     let label: string
     if (status === 'failed') label = name ? translate('Failed to edit {name}', { name }) : translate('File edit failed')
     else if (status === 'declined') label = name ? translate('Edit declined: {name}', { name }) : translate('File edit declined')
+    else if (status === 'interrupted') label = name ? translate('Edit interrupted: {name}', { name }) : translate('File edit interrupted')
     else if (status === 'inProgress') label = name ? translate('Editing {name}', { name }) : translate('Editing files')
     else label = status === 'completed' && name ? translate('Edited {name}', { name }) : translate('File changes')
     const viewable = (status === 'completed' || status === 'inProgress') && hasDiffViewerContent(change)

@@ -218,5 +218,152 @@ export async function checkConversationRenderTransitions(page, { menu, rightClic
   assert.equal(await stopCommand.getAttribute('aria-expanded'), 'true')
   report.steeringFocusAndStoppedPartials = true
   await screenshot('render-state-transitions.png')
+  report.scrollIntent = await checkConversationScrollIntent(page)
   return report
+}
+
+/** An explicit away gesture remains authoritative when a new tail item arrives. */
+async function checkConversationScrollIntent(page) {
+  const settle = () => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))
+  const list = page.locator('.conversation-list')
+  await page.evaluate(() => {
+    Object.assign(window.__contextControls, {
+      activeThreadId: 'scroll-short-fixture', goalDisplay: null, readOnly: false,
+      editingMessageId: '', editingMessageTurnId: '', turnRunning: true, textAnimationsEnabled: false,
+      liveOverlay: { turnId: 'scroll-short-turn', activityLabel: 'Working', errorText: '' },
+      messages: [{ id: 'short-note', turnId: 'scroll-short-turn', role: 'assistant', messageType: 'agentMessage.live', phase: 'commentary', text: 'A short first response.' }],
+    })
+  })
+  await list.getByText('A short first response.', { exact: true }).waitFor()
+  await settle()
+  assert.equal(await list.evaluate(element => element.scrollHeight > element.clientHeight), false, 'short-list gesture starts with no overflow')
+  await list.scrollIntoViewIfNeeded()
+  let listBounds = await list.boundingBox()
+  assert.ok(listBounds)
+  await page.mouse.move(listBounds.x + 12, listBounds.y + listBounds.height / 2)
+  await page.mouse.wheel(0, -60)
+  await settle()
+  assert.equal(await list.getAttribute('data-following'), 'true', 'an ineffective away wheel on a short list keeps first-response following')
+  await page.evaluate(() => {
+    const controls = window.__contextControls
+    controls.messages = controls.messages.map(message => ({ ...message, text: Array.from({ length: 44 }, (_, line) => 'First response grows after an ineffective wheel ' + line).join('\n\n') }))
+  })
+  await list.getByText('First response grows after an ineffective wheel 43', { exact: true }).waitFor()
+  await settle()
+  assert.ok(await list.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop <= 1), 'the first growing response still reaches the bottom')
+  await page.evaluate(() => {
+    const controls = window.__contextControls
+    Object.assign(controls, {
+      activeThreadId: 'scroll-intent-fixture', goalDisplay: null, readOnly: false,
+      editingMessageId: '', editingMessageTurnId: '', turnRunning: true,
+      liveOverlay: { turnId: 'scroll-intent-turn', activityLabel: 'Working', errorText: '' },
+      textAnimationsEnabled: false,
+      messages: [
+        { id: 'scroll-user', turnId: 'scroll-intent-turn', turnIndex: 0, role: 'user', messageType: 'userMessage', text: 'Keep my reading position while appending work.' },
+        { id: 'scroll-earlier-note', turnId: 'scroll-intent-turn', turnIndex: 0, role: 'assistant', messageType: 'agentMessage.live', phase: 'commentary', text: 'An earlier item remains in progress while I read.' },
+        { id: 'scroll-note', turnId: 'scroll-intent-turn', turnIndex: 0, role: 'assistant', messageType: 'agentMessage.live', phase: 'commentary', text: Array.from({ length: 44 }, (_, line) => 'Scroll marker ' + line + ': Stable text remains at this screen position.').join('\n\n') },
+      ],
+    })
+  })
+  await list.getByText('Scroll marker 43: Stable text remains at this screen position.', { exact: true }).waitFor()
+  await list.scrollIntoViewIfNeeded()
+  await list.evaluate(element => { element.scrollTop = element.scrollHeight })
+  await page.waitForFunction(() => document.querySelector('.conversation-list')?.getAttribute('data-following') === 'true')
+  const bounds = await list.boundingBox()
+  assert.ok(bounds)
+  await page.mouse.move(bounds.x + 12, bounds.y + bounds.height / 2)
+  await page.mouse.wheel(0, -60)
+  await page.waitForFunction(() => {
+    const element = document.querySelector('.conversation-list')
+    const gap = element.scrollHeight - element.clientHeight - element.scrollTop
+    return gap > 10 && gap < 96 && element.getAttribute('data-following') === 'false'
+  })
+  const marker = list.getByText('Scroll marker 40: Stable text remains at this screen position.', { exact: true })
+  const before = await marker.evaluate(element => {
+    const viewport = element.closest('.conversation-list').getBoundingClientRect()
+    const bounds = element.getBoundingClientRect()
+    return { top: bounds.top, visible: bounds.top >= viewport.top && bounds.bottom <= viewport.bottom }
+  })
+  assert.equal(before.visible, true, 'scroll regression marker starts inside the transcript viewport')
+  assert.equal(await page.locator('.jump-to-latest-button').isVisible(), false, 'near-bottom button visibility is independent from follow intent')
+  await page.evaluate(() => {
+    const controls = window.__contextControls
+    controls.messages = [
+      ...controls.messages.map(message => message.id === 'scroll-note' ? { ...message, text: message.text + '\n\nA genuine continuation to the existing item.' } : message),
+      { id: 'scroll-steer', turnId: 'scroll-intent-turn', turnIndex: 0, role: 'user', messageType: 'userMessage', text: 'A new instruction must not pull a reader to the bottom.' },
+    ]
+  })
+  await list.getByText('A new instruction must not pull a reader to the bottom.', { exact: true }).waitFor({ state: 'attached' })
+  await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))
+  const after = await marker.evaluate(element => element.getBoundingClientRect().top)
+  assert.ok(Math.abs(after - before.top) <= 1, 'explicit upward scroll preserves the visible marker after new tail and existing text growth')
+  assert.equal(await list.getAttribute('data-following'), 'false')
+  const beforeEarlierGrowth = await marker.evaluate(element => element.getBoundingClientRect().top)
+  await page.evaluate(() => {
+    const controls = window.__contextControls
+    controls.messages = controls.messages.map(message => message.id === 'scroll-earlier-note'
+      ? { ...message, text: message.text + '\n\n' + Array.from({ length: 8 }, (_, line) => 'Earlier in-progress item grows above the reading anchor ' + line).join('\n\n') }
+      : message)
+  })
+  await list.getByText('Earlier in-progress item grows above the reading anchor 7', { exact: true }).waitFor({ state: 'attached' })
+  await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))
+  const afterEarlierGrowth = await marker.evaluate(element => element.getBoundingClientRect().top)
+  assert.ok(Math.abs(afterEarlierGrowth - beforeEarlierGrowth) <= 1, 'growth of an existing message above the reading marker preserves its pixel position')
+  const jump = page.locator('.jump-to-latest-button')
+  await jump.waitFor({ state: 'visible' })
+  await jump.click()
+  await page.waitForFunction(() => document.querySelector('.conversation-list')?.getAttribute('data-following') === 'true')
+  await page.evaluate(() => {
+    const controls = window.__contextControls
+    controls.messages = [...controls.messages, { id: 'scroll-answer', turnId: 'scroll-intent-turn', turnIndex: 0, role: 'assistant', messageType: 'agentMessage.live', phase: 'commentary', text: 'Explicit jump resumes following.' }]
+  })
+  await list.getByText('Explicit jump resumes following.', { exact: true }).waitFor()
+  await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))
+  const gap = await list.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop)
+  assert.ok(gap <= 1, 'a deliberate return to latest follows the next output')
+  // Deliver wheel intent and a queued content patch in the same browser task,
+  // before any native scroll event can report actual movement. The real wheel
+  // case above separately proves natural input; this checks the event ordering.
+  const earlyAway = await list.evaluate(async element => {
+    const top = element.scrollTop
+    element.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -20 }))
+    const controls = window.__contextControls
+    controls.messages = [...controls.messages, { id: 'early-away-tail', turnId: 'scroll-intent-turn', role: 'assistant', messageType: 'agentMessage.live', phase: 'commentary', text: 'Queued output must respect an away gesture before native scrolling.' }]
+    await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))
+    return { topBefore: top, topAfter: element.scrollTop, following: element.getAttribute('data-following') }
+  })
+  assert.equal(earlyAway.following, 'false', 'away intent pauses following before the native scroll event')
+  assert.ok(Math.abs(earlyAway.topAfter - earlyAway.topBefore) <= 1, 'queued output cannot preempt pending away movement')
+
+  await page.evaluate(() => {
+    const controls = window.__contextControls
+    controls.messages = [...controls.messages, {
+      id: 'nested-command', turnId: 'scroll-intent-turn', role: 'system', messageType: 'commandExecution', text: 'bun nested-scroll-check',
+      commandExecution: { command: 'bun nested-scroll-check', status: 'inProgress', aggregatedOutput: Array.from({ length: 160 }, (_, line) => 'Nested output line ' + line).join('\n'), exitCode: null },
+    }]
+  })
+  const command = list.locator('.command-execution-row')
+  await command.waitFor()
+  await command.scrollIntoViewIfNeeded()
+  await command.click()
+  const output = list.locator('.thread-tool-output-text')
+  await output.waitFor()
+  await list.evaluate(element => { element.scrollTop = 0 })
+  await settle()
+  await list.evaluate(element => { element.scrollTop = element.scrollHeight })
+  await page.waitForFunction(() => document.querySelector('.conversation-list')?.getAttribute('data-following') === 'true')
+  await output.evaluate(element => { element.scrollTop = 500 })
+  await settle()
+  const nestedBefore = await output.evaluate(element => ({ inner: element.scrollTop, outer: element.closest('.conversation-list').scrollTop }))
+  const outputBounds = await output.boundingBox()
+  assert.ok(outputBounds)
+  await page.mouse.move(outputBounds.x + outputBounds.width / 2, outputBounds.y + outputBounds.height / 2)
+  await page.mouse.wheel(0, -48)
+  await page.waitForFunction(top => document.querySelector('.thread-tool-output-text')?.scrollTop < top, nestedBefore.inner)
+  await settle()
+  const nestedAfter = await output.evaluate(element => ({ inner: element.scrollTop, outer: element.closest('.conversation-list').scrollTop, following: element.closest('.conversation-list').getAttribute('data-following') }))
+  assert.ok(nestedAfter.inner < nestedBefore.inner, 'the real nested wheel moves the command output')
+  assert.ok(Math.abs(nestedAfter.outer - nestedBefore.outer) <= 1, 'nested output consumption leaves the outer viewport in place')
+  assert.equal(nestedAfter.following, 'true', 'consumed nested gestures do not pause outer following')
+  return { markerBefore: before.top, markerAfter: after, displacement: after - before.top, earlierGrowthBefore: beforeEarlierGrowth, earlierGrowthAfter: afterEarlierGrowth, earlierGrowthDisplacement: afterEarlierGrowth - beforeEarlierGrowth, gapAfterExplicitJumpAndNewOutput: gap, shortListFirstResponseFollows: true, earlyAway, nestedBefore, nestedAfter }
 }
