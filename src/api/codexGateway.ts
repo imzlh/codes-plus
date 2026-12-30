@@ -83,6 +83,7 @@ import { DEFAULT_MODEL_REASONING_EFFORTS, normalizeReasoningEffort, resolveDefau
 import type { ThreadPermissionOverrides } from './threadPermissions'
 import { normalizeQueuedPermissionOverrides } from '../queuedPermissions.js'
 import type { ThreadSortMode } from '../utils/threadOrder'
+import { normalizeGoalRetryLinks, type GoalRetryLink } from '../types/goalRetryLinks'
 
 type CurrentModelConfig = {
   model: string
@@ -607,6 +608,7 @@ export type ThreadTurnPage = {
   hasMoreOlder: boolean
   startTurnIndex: number
   turnIndexByTurnId: ThreadTurnIndexById
+  goalRetryLinks?: GoalRetryLink[]
   turnTimingById?: Record<string, { startedAt: number | null; completedAt: number | null; status: string }>
 }
 
@@ -650,6 +652,7 @@ async function readThreadTurnPage(
 
 function normalizeThreadTurnPage(payload: ThreadTurnPageResponse): ThreadTurnPage {
   const startTurnIndex = payload.threadTurnStartIndex
+  const goalRetryLinks = normalizeGoalRetryLinks(payload.codesGoalRetryLinks)
   const turnTimingById: NonNullable<ThreadTurnPage['turnTimingById']> = {}
   for (const turn of payload.thread.turns) {
     if (!turn?.id) continue
@@ -669,6 +672,7 @@ function normalizeThreadTurnPage(payload: ThreadTurnPageResponse): ThreadTurnPag
     hasMoreOlder: payload.hasMoreOlder,
     startTurnIndex,
     turnIndexByTurnId: buildTurnIndexByTurnId(payload, startTurnIndex),
+    ...(goalRetryLinks === undefined ? {} : { goalRetryLinks }),
     turnTimingById,
   }
 }

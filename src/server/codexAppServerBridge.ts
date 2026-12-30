@@ -28,6 +28,9 @@ import { projectDiffNotification, projectDiffPage } from './deferredDiffProjecti
 import { compactCommandActions, hasToolImages, projectHistoryToolItems, projectThreadToolItems, resolveToolImages, splitToolImages, ToolNotificationPreview } from './toolOutputProjection.js'
 import { ThreadHistoryReader } from './threadHistory.js'
 import { TurnRetryHistory } from './turnRetryHistory.js'
+import { GoalRetryObserver } from './goalRetryObserver.js'
+import { captureNativeGoalRetryCheckpoint, isNativeGoalRetryTurn } from './goalRetryTurnAttribution.js'
+import { GoalRetryLinksStore } from './goalRetryLinksStore.js'
 import { hiddenTurnItem, withoutPrivateFields } from './publicItem.js'
 import { getWorkspaceRootRealPaths } from './workspaceRoots.js'
 import {
@@ -100,6 +103,7 @@ const LEGACY_RPC_ROUTES = new Map([
 
 type RpcExecutor = {
   rpc: (method: string, params: unknown) => Promise<unknown>
+  clearGoalRetryLinks?: (threadId: string) => Promise<void>
 }
 
 type ServerRequestReply = {
@@ -4204,7 +4208,9 @@ export async function deleteThreadSessionsById(
   const targets = await Promise.all(
     normalizedThreadIds.map((threadId) => resolveThreadSessionDeletionTarget(appServer, threadId)),
   )
-  return deleteResolvedThreadSessions(targets)
+  const result = await deleteResolvedThreadSessions(targets)
+  await Promise.all(result.deletedThreadIds.map(threadId => appServer.clearGoalRetryLinks?.(threadId)))
+  return result
 }
 
 export async function deleteThreadSessionsByExactCwd(
@@ -4784,6 +4790,11 @@ class AppServerProcess {
   private readonly toolNotificationPreview = new ToolNotificationPreview()
   private readonly historyReader = new ThreadHistoryReader((method, params) => this.rpc(method, params))
   private readonly retryHistory = new TurnRetryHistory()
+  private readonly goalRetrySessionPaths = new Map<string, string>()
+  private readonly goalRetryObserver = new GoalRetryObserver(
+    new GoalRetryLinksStore(getCodexHomeDir()),
+    (threadId, link) => this.emitNotification({ method: 'codes/thread/goalRetryLink', params: { threadId, ...link } }),
+  )
   private readonly capturedItemsByThreadId = new Map<string, CapturedTurn>()
   private readonly interruptedReplies = new Map<string, { threadId: string; sequence: CapturedItem[] }>()
   private readonly liveStateCache = new Map<string, { data: unknown; turnCount: number; sessionSize: number }>()
@@ -4888,10 +4899,12 @@ class AppServerProcess {
     this.stopExternalThreadEvents ??= watchExternalThreadEvents(
       getCodexHomeDir(),
       (method, params) => {
+        this.goalRetryObserver.external(params.threadId)
         for (const notify of this.externalThreadListeners) notify.activity(method, params)
       },
       (threadId, turnId) => this.runtimeTurns.isTracked(threadId, turnId),
       (threadId, turnId, entries) => {
+        this.goalRetryObserver.external(threadId)
         for (const notify of this.externalThreadListeners) notify.itemsChanged?.(threadId, turnId, entries)
       },
     )
@@ -5051,6 +5064,7 @@ class AppServerProcess {
       }
       return
     }
+    this.goalRetryObserver.notification(notification.method, notification.params)
     if (notification.method === 'thread/name/updated' && nThreadId) {
       this.noteThreadTitleMutation(nThreadId, readNonEmptyString(incoming?.threadName) || null)
     }
@@ -5146,10 +5160,24 @@ class AppServerProcess {
   }
 
   storeThreadReadSnapshot(threadId: string, snapshot: unknown): void {
+    this.rememberGoalRetrySessionPath(snapshot)
     if (Buffer.byteLength(JSON.stringify(snapshot) ?? '') <= STREAM_EVENT_BYTES_LIMIT) {
       rememberThreadValue(this.lastThreadReadSnapshotByThreadId, threadId, snapshot)
     } else {
       this.lastThreadReadSnapshotByThreadId.delete(threadId)
+    }
+  }
+
+  private rememberGoalRetrySessionPath(result: unknown): void {
+    const thread = asRecord(asRecord(result)?.thread)
+    const threadId = readNonEmptyString(thread?.id)
+    const path = readNonEmptyString(thread?.path)
+    if (!threadId || !path || thread?.ephemeral === true) return
+    try {
+      rememberThreadValue(this.goalRetrySessionPaths, threadId, assertAllowedThreadSessionPath(path))
+    } catch {
+      // No extra RPC/history fetch for a missing or unsupported local source.
+      this.goalRetrySessionPaths.delete(threadId)
     }
   }
 
@@ -5171,7 +5199,15 @@ class AppServerProcess {
     const result = await sanitizeThreadTurnsInlinePayloads('thread/read', merged)
     // Keep the fallback for thread/read independent of browser-only diagnostics.
     this.storeThreadReadSnapshot(threadId, result)
-    return mode ? result : this.retryHistory.attach(threadId, result, this.activeTurns.get(threadId))
+    if (mode) return result
+    const withAttempts = this.retryHistory.attach(threadId, result, this.activeTurns.get(threadId))
+    const codesGoalRetryLinks = await this.goalRetryObserver.list(threadId)
+    const response = asRecord(withAttempts)
+    return response ? { ...response, codesGoalRetryLinks } : withAttempts
+  }
+
+  clearGoalRetryLinks(threadId: string): Promise<void> {
+    return this.goalRetryObserver.clear(threadId)
   }
 
   async readThreadItems(threadId: string, turnId: string, itemIds: string[], deferImages = true): Promise<unknown> {
@@ -5524,7 +5560,31 @@ class AppServerProcess {
   async rpc(method: string, params: unknown): Promise<unknown> {
     await this.initializeForRecovery()
     if (this.restarting) await this.restarting
-    return this.call(method, params)
+    const request = asRecord(params)
+    let verifyGoalRetry: ((turnId: string) => Promise<boolean>) | undefined
+    if (method === 'thread/goal/set' && request?.origin === 'automatic' && request.status === 'active'
+      && request.objective === undefined && request.tokenBudget === undefined) {
+      const threadId = readNonEmptyString(request.threadId)
+      const path = this.goalRetrySessionPaths.get(threadId)
+      const checkpoint = path ? await captureNativeGoalRetryCheckpoint(path, threadId).catch(() => undefined) : undefined
+      verifyGoalRetry = turnId => path ? isNativeGoalRetryTurn(path, threadId, turnId, checkpoint) : Promise.resolve(false)
+    }
+    const receive = this.goalRetryObserver.beforeRpc(method, params, verifyGoalRetry)
+    try {
+      const result = await this.call(method, params)
+      if (method === 'thread/start' || method === 'thread/resume' || method === 'thread/fork' || method === 'thread/read') {
+        this.rememberGoalRetrySessionPath(result)
+      }
+      receive?.(result)
+      if (method === 'thread/revert' || method === 'thread/delete') {
+        const threadId = readNonEmptyString(asRecord(params)?.threadId)
+        if (threadId) await this.clearGoalRetryLinks(threadId)
+      }
+      return result
+    } catch (error) {
+      receive?.(undefined, true)
+      throw error
+    }
   }
 
   async generateThreadTitle(
@@ -5786,6 +5846,8 @@ class AppServerProcess {
   }
 
   private clearRuntimeCaches(): void {
+    this.goalRetryObserver.reset()
+    this.goalRetrySessionPaths.clear()
     if (this.keeperTextHandoff) this.keeperTextHandoff = new KeeperTextHandoff()
     this.ephemeralTitleThreadIds.clear()
     this.releasedTitleThreadIds.clear()
@@ -5800,6 +5862,7 @@ class AppServerProcess {
   }
 
   private resetProcess(failure: Error): void {
+    this.goalRetryObserver.reset()
     if (!this.usesKeeper) this.runtimeId = randomUUID()
     this.process = null
     this.upstreamProcessPid = null
@@ -5826,6 +5889,7 @@ class AppServerProcess {
   }
 
   dispose(): void {
+    this.goalRetryObserver.reset()
     this.retryHistory.clear()
     if (!this.process) return
 

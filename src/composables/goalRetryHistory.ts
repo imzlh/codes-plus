@@ -1,9 +1,11 @@
 import { shallowReactive } from 'vue'
 import { missingHttpStatus } from '../api/threadErrors'
 import type { UiMessage, UiTurnError } from '../types/codex'
+import { MAX_GOAL_RETRY_LINKS, normalizeGoalRetryLinks, type GoalRetryLink } from '../types/goalRetryLinks'
 
-const storageKey = 'codes.goal-retry-links.v1'
-const maxLinks = 256
+const storageKey = 'codes.goal-retry-links.v2'
+const unverifiedStorageKey = 'codes.goal-retry-links.v1'
+const maxLinks = MAX_GOAL_RETRY_LINKS
 type Link = [threadId: string, failed: string, resumed: string]
 
 function validId(id: unknown): id is string {
@@ -12,6 +14,9 @@ function validId(id: unknown): id is string {
 
 function readLinks(): Link[] {
   try {
+    // Previous releases inferred native successors from the next turn/output.
+    // Those associations cannot be promoted to verified bridge provenance.
+    window.sessionStorage.removeItem(unverifiedStorageKey)
     const stored: unknown = JSON.parse(window.sessionStorage.getItem(storageKey) ?? '[]')
     if (Array.isArray(stored) && stored.length <= maxLinks && stored.every(row =>
       Array.isArray(row) && row.length === 3 && row.every(validId))) return stored
@@ -20,23 +25,24 @@ function readLinks(): Link[] {
   return []
 }
 
-// Tab-local display metadata only. Never infer ownership or retry work from a
-// stored link. Diagnostics always come from the actual thread history.
+// Display metadata only. Session storage caches verified bridge confirmations
+// through a reload. Neither source authorizes retry work; diagnostics always
+// come from the actual thread history.
 export function createGoalRetryHistory() {
   const links = shallowReactive(new Map<string, Map<string, string>>())
   let saved = readLinks()
-  function add([threadId, failed, resumed]: Link): boolean {
-    const current = links.get(threadId)
-    // Append in receipt order. Each successor must be a fresh turn, so a
-    // malformed saved chain cannot create cycles or join two requests.
-    if (failed === resumed || current?.has(failed) || current?.has(resumed)
-      || current && [...current.values()].includes(resumed)) return false
-    links.set(threadId, new Map(current).set(failed, resumed))
-    return true
+  const restored = new Map<string, GoalRetryLink[]>()
+  for (const [threadId, failedTurnId, resumedTurnId] of saved) {
+    const rows = restored.get(threadId) ?? []
+    rows.push({ failedTurnId, resumedTurnId })
+    restored.set(threadId, rows)
   }
-  if (!saved.every(add)) {
+  if ([...restored.values()].some(rows => normalizeGoalRetryLinks(rows) === undefined)) {
     saved = []
-    links.clear()
+  } else {
+    for (const [threadId, rows] of restored) {
+      links.set(threadId, new Map(rows.map(({ failedTurnId, resumedTurnId }) => [failedTurnId, resumedTurnId])))
+    }
   }
 
   function save() {
@@ -44,6 +50,46 @@ export function createGoalRetryHistory() {
       if (saved.length) window.sessionStorage.setItem(storageKey, JSON.stringify(saved))
       else window.sessionStorage.removeItem(storageKey)
     } catch { /* Keep the in-memory associations. */ }
+  }
+
+  function merge(threadId: string, value: unknown): void {
+    if (!validId(threadId)) return
+    const incoming = normalizeGoalRetryLinks(value)
+    if (!incoming?.length) return
+    const current = links.get(threadId)
+    const additions = incoming.filter(({ failedTurnId, resumedTurnId }) => current?.get(failedTurnId) !== resumedTurnId)
+    if (!additions.length) return
+    // Each source is bounded separately. Validate their complete union before
+    // evicting old entries; dropping entries first could conceal a conflict or
+    // cycle, while applying the wire limit here would reject every new link
+    // once the tab reaches capacity.
+    const combined = new Map(current)
+    const previous = new Map([...combined].map(([failed, resumed]) => [resumed, failed]))
+    for (const { failedTurnId, resumedTurnId } of additions) {
+      if ((combined.has(failedTurnId) && combined.get(failedTurnId) !== resumedTurnId)
+        || (previous.has(resumedTurnId) && previous.get(resumedTurnId) !== failedTurnId)) return
+      combined.set(failedTurnId, resumedTurnId)
+      previous.set(resumedTurnId, failedTurnId)
+    }
+    for (const { failedTurnId } of additions) {
+      const visited = new Set<string>()
+      for (let turn: string | undefined = failedTurnId; turn !== undefined; turn = combined.get(turn)) {
+        if (visited.has(turn)) return
+        visited.add(turn)
+      }
+    }
+    // Conflicting provenance must never broaden the set of hidden failures.
+    // A partial page can only add validated links, never replace known links.
+    links.set(threadId, combined)
+    for (const { failedTurnId, resumedTurnId } of additions) saved.push([threadId, failedTurnId, resumedTurnId])
+    while (saved.length > maxLinks) {
+      const [oldId, oldTurn] = saved.shift()!
+      const remaining = new Map(links.get(oldId))
+      remaining.delete(oldTurn)
+      if (remaining.size) links.set(oldId, remaining)
+      else links.delete(oldId)
+    }
+    save()
   }
 
   // The persisted array and turn lookup are immutable snapshots. Streaming
@@ -60,18 +106,11 @@ export function createGoalRetryHistory() {
   }
 
   return {
-    record(threadId: string, failed: string, resumed: string) {
-      const row: Link = [threadId, failed, resumed]
-      if (!row.every(validId) || !add(row)) return
-      saved.push(row)
-      if (saved.length > maxLinks) {
-        const [oldId, oldTurn] = saved.shift()!
-        const remaining = new Map(links.get(oldId))
-        remaining.delete(oldTurn)
-        if (remaining.size) links.set(oldId, remaining)
-        else links.delete(oldId)
-      }
-      save()
+    record(threadId: string, failedTurnId: string, resumedTurnId: string) {
+      merge(threadId, [{ failedTurnId, resumedTurnId }])
+    },
+    merge(threadId: string, value: unknown) {
+      merge(threadId, value)
     },
     forget(threadId: string) {
       if (!links.delete(threadId)) return

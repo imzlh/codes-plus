@@ -286,9 +286,11 @@
 
 ## Codex Desktop 设置与工作区入口
 
-先运行 `bun run build`，再用 `bun run test:goal-retry` 检查目标重试。隔离的 Chromium 从设置页启用 2 次重试。模拟服务连续返回三次 429，等待时侧栏转圈，对话中只有一条倒计时；次数耗尽和整页刷新后都只显示一条中文错误，展开可按顺序核对三次诊断。测试只使用本地模拟 RPC 和 SSE。
+先运行 `bun run build`，再用 `bun run test:goal-retry` 检查目标重试，也可在命令后传入独立的前端构建目录。隔离的 Chromium 从设置页启用 2 次重试。模拟服务连续返回三次 429，等待时侧栏转圈，对话中只有一条倒计时；次数耗尽和整页刷新后都只显示一条中文错误，展开可按顺序核对三次诊断，原有过程文字与命令输出完整保留。测试只使用本地模拟 RPC 和 SSE。
 
-同时核对恢复成功的 Goal 重试与同回合的上游重连：恢复输出后没有历史重试错误行或空的工作过程组，最终终止才保留错误。Goal 的跨回合重试关联目前只保存在当前标签页的 sessionStorage；同标签页刷新应保留关联，新窗口或其他设备不在此保证内。
+同时核对恢复成功的 Goal 重试与同回合的上游重连：恢复后没有历史重试错误行或空的工作过程组，最终终止才保留错误。为恢复成功和重试耗尽分别新建没有 `storageState`、初始 localStorage/sessionStorage 均为空的浏览器上下文，模拟服务始终返回未经删改的原始失败回合，由真实前端按服务器提供的关联投影。成功场景仍须显示较早和较晚的独立终止错误；耗尽场景只显示最后一次失败，展开后能按顺序查看全部诊断、过程文字和命令输出。另让已打开且没有本地重试状态的观察窗口只接收一条关联 SSE，确认立即更新显示，且不增加历史 RPC 或发送请求。
+
+浏览器夹具只验证显示契约。服务端来源判定和跨进程恢复另运行 `bun run test:unit src/server/goalRetryTurnAttribution.test.ts src/server/goalRetryObserver.test.ts src/server/goalRetryLinksStore.test.ts src/server/codexAppServerBridge.goalRetryDisk.test.ts`。磁盘集成测试必须使用临时 `CODEX_HOME`、真实 bridge 和合成原生 CLI，从自动 Goal 激活及原生来源记录实际生成关联，不能预置关联或使用测试专用开关绕过判定。随后在第二个独立进程只读打开普通分页和较早分页，确认关联恢复且没有 `resume`、目标激活或新回合请求。
 
 ### 步骤
 

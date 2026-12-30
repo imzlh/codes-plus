@@ -522,6 +522,56 @@ describe('active turn changes', () => {
 })
 
 describe('thread history RPC', () => {
+  it('carries trusted retry links through detail and older pages without loading other turns', async () => {
+    const links = [
+      { failedTurnId: 'retry-b', resumedTurnId: 'retry-c' },
+      { failedTurnId: 'retry-a', resumedTurnId: 'retry-b' },
+    ]
+    rpc.mockImplementation(async (_method, params) => {
+      const older = (params as Record<string, unknown>).beforeTurnId === 'retry-c'
+      return {
+        thread: { id: 'chat', turns: [{ id: older ? 'retry-a' : 'retry-c', status: 'completed', items: [] }] },
+        threadTurnStartIndex: older ? 0 : 2, hasMoreOlder: !older, codesGoalRetryLinks: links,
+      }
+    })
+    const expected = [links[1], links[0]]
+    await expect(getThreadDetail('chat')).resolves.toMatchObject({ goalRetryLinks: expected, turnIndexByTurnId: { 'retry-c': 2 } })
+    await expect(getOlderThreadMessages('chat', 'retry-c')).resolves.toMatchObject({ goalRetryLinks: expected, turnIndexByTurnId: { 'retry-a': 0 } })
+    expect(rpcRequests()).toEqual([
+      { method: 'thread/turn-page', params: { threadId: 'chat', limit: 10, deferDiff: true } },
+      { method: 'thread/turn-page', params: { threadId: 'chat', beforeTurnId: 'retry-c', limit: 10, deferDiff: true } },
+    ])
+  })
+
+  it('keeps history readable when retry metadata is absent or unsafe', async () => {
+    const page = {
+      thread: { id: 'chat', turns: [{ id: 'latest', status: 'completed', items: [] }] },
+      threadTurnStartIndex: 0, hasMoreOlder: false,
+    }
+    for (const codesGoalRetryLinks of [undefined, null, [
+      { failedTurnId: 'a', resumedTurnId: 'b' }, { failedTurnId: 'b', resumedTurnId: 'a' },
+    ], [{ failedTurnId: 'a', resumedTurnId: 'b/unsafe' }]]) {
+      rpc.mockResolvedValueOnce({ ...page, codesGoalRetryLinks })
+      const detail = await getThreadDetail('chat')
+      expect(detail).not.toHaveProperty('goalRetryLinks')
+      expect(detail.turnIndexByTurnId).toEqual({ latest: 0 })
+    }
+    rpc.mockResolvedValueOnce({ ...page, codesGoalRetryLinks: [] })
+    await expect(getThreadDetail('chat')).resolves.toHaveProperty('goalRetryLinks', [])
+    expect(rpc).toHaveBeenCalledTimes(5)
+  })
+
+  it('does not expose retry display metadata in a review result', async () => {
+    rpc.mockResolvedValueOnce({
+      thread: { id: 'chat', turns: [] }, threadTurnStartIndex: 0, hasMoreOlder: false,
+      codesGoalRetryLinks: [{ failedTurnId: 'a', resumedTurnId: 'b' }],
+    })
+    await expect(getThreadReviewResult('chat')).resolves.toEqual({ enteredReviewLabel: null, result: null })
+    expect(rpcRequests()).toEqual([{
+      method: 'thread/turn-page', params: { threadId: 'chat', mode: 'review', limit: 10, deferDiff: true },
+    }])
+  })
+
   it('keeps unfinished compaction in the live status, including a restored page, never in completed history', async () => {
     const page = (status: string, items: object[]) => ({
       thread: { id: 'chat', turns: [{ id: 'turn', status, items }] },

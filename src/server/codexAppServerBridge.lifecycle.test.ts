@@ -1,5 +1,6 @@
 import { EventEmitter, once } from 'node:events'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -15,6 +16,27 @@ const files = vi.hoisted(() => new Map<string, string>())
 const watchDirectory = vi.hoisted(() => vi.fn((_directory: string, _options: unknown, _notify: (event: string, name: string) => void) =>
   Object.assign(new EventEmitter(), { close: vi.fn() })))
 const mediaDirectory = vi.hoisted(() => vi.fn(async () => {}))
+const retryLinks = vi.hoisted(() => ({
+  values: new Map<string, Array<{ failedTurnId: string; resumedTurnId: string }>>(),
+  record: vi.fn(async (_threadId: string, _failedTurnId: string, _resumedTurnId: string) => true),
+  clear: vi.fn(async (_threadId: string) => {}),
+}))
+const retryTurnProvenance = vi.hoisted(() => vi.fn(async (_path: string, _threadId: string, _turnId: string) => true))
+vi.mock('./goalRetryTurnAttribution', () => ({ isNativeGoalRetryTurn: retryTurnProvenance, captureNativeGoalRetryCheckpoint: async () => undefined }))
+vi.mock('./goalRetryLinksStore', () => ({
+  GoalRetryLinksStore: class {
+    async list(threadId: string) { return retryLinks.values.get(threadId) ?? [] }
+    async record(threadId: string, failedTurnId: string, resumedTurnId: string) {
+      if (!await retryLinks.record(threadId, failedTurnId, resumedTurnId)) return false
+      retryLinks.values.set(threadId, [...(retryLinks.values.get(threadId) ?? []), { failedTurnId, resumedTurnId }])
+      return true
+    }
+    async clear(threadId: string) {
+      await retryLinks.clear(threadId)
+      retryLinks.values.delete(threadId)
+    }
+  },
+}))
 
 const perf = vi.hoisted(() => ({ enabled: false, log: vi.fn(async (_line: string) => {}) }))
 vi.mock(import('./apiPerfDiagnostics.js'), () => ({
@@ -325,6 +347,10 @@ afterEach(() => {
   children.length = 0
   watchDirectory.mockClear()
   mediaDirectory.mockReset()
+  retryLinks.record.mockClear()
+  retryLinks.clear.mockClear()
+  retryLinks.values.clear()
+  retryTurnProvenance.mockReset().mockResolvedValue(true)
   files.clear()
   vi.useRealTimers()
   vi.unstubAllGlobals()
@@ -967,6 +993,130 @@ describe('shared bridge RPC dispatch', () => {
       status: 200, body: { result: { ok: true, restartedAtIso: expect.any(String) } },
     })
     expect(bridge.getRuntimeId()).not.toBe(runtimeId)
+  })
+})
+
+describe('durable Goal retry metadata on shared bridge', () => {
+  const threadId = 'retry-thread'
+  const error = { message: 'Model capacity unavailable', codexErrorInfo: 'serverOverloaded' }
+  const goal = (status: string, updatedAt: number) => ({
+    threadId, objective: 'Keep working', status, updatedAt, createdAt: 1,
+    tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0,
+  })
+  const turn = (id: string, status: string) => ({
+    id, status, rootTurnId: id, itemsView: 'notLoaded', items: [], ...(status === 'failed' ? { error } : {}),
+  })
+
+  async function setup() {
+    const bridge = createBridge()
+    const other = createBridge()
+    await bridge.dispatchRpc({ method: 'thread/loaded/list' })
+    const child = children[0]
+    let rejectGoal = false
+    child.stdin.on('data', chunk => {
+      const { id, method, params } = JSON.parse(chunk.toString())
+      if (method === 'thread/resume') child.send({ id, result: { thread: {
+        id: threadId, path: join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'sessions', 'retry.jsonl'), turns: [],
+      } } })
+      if (method === 'thread/fork') child.send({ id, result: { thread: { id: 'fork', turns: [] } } })
+      if (method === 'thread/revert') child.send({ id, result: { thread: { id: threadId, turns: [] } } })
+      if (method === 'thread/goal/set') {
+        if (rejectGoal) { child.send({ id, error: { code: -32603, message: 'resume rejected' } }); return }
+        // Native work can run synchronously before its activation receipt.
+        child.send({ method: 'turn/started', params: { threadId, turn: turn('B', 'inProgress') } })
+        child.send({ method: 'thread/goal/updated', params: { threadId, goal: goal('complete', 4), turnId: 'B' } })
+        child.send({ method: 'turn/completed', params: { threadId, turn: turn('B', 'completed') } })
+        child.send({ id, result: { goal: goal('active', 3) } })
+      }
+      if (method === 'thread/read') child.send({ id, result: { thread: { id: params.threadId, turns: [], historyMode: 'legacy' } } })
+      if (method === 'thread/turns/list') {
+        const turns = params.threadId === 'fork' ? [] : [turn('B', 'completed'), turn('A', 'failed')]
+          .map(value => ({ ...value, itemsView: params.itemsView ?? 'full' }))
+        const offset = params.cursor === 'after-B' ? 1 : 0
+        const data = turns.slice(offset, offset + params.limit)
+        child.send({ id, result: { data, nextCursor: offset + data.length < turns.length ? 'after-B' : null } })
+      }
+    })
+    await bridge.dispatchRpc({ method: 'thread/resume', params: { threadId } })
+    const source = () => {
+      child.send({ method: 'thread/goal/updated', params: { threadId, goal: goal('active', 1) } })
+      child.send({ method: 'turn/started', params: { threadId, turn: turn('A', 'inProgress') } })
+      child.send({ method: 'turn/completed', params: { threadId, turn: turn('A', 'failed') } })
+      child.send({ method: 'thread/goal/updated', params: { threadId, goal: goal('blocked', 2), turnId: 'A' } })
+    }
+    const activate = () => bridge.dispatchRpc({ method: 'thread/goal/set', params: { threadId, origin: 'automatic', status: 'active' } })
+    const page = (mode = '', method = 'thread/turn-page', selected = threadId) => bridge.dispatchRpc({
+      method, params: { threadId: selected, ...(mode ? { mode } : {}), ...(method === 'thread/read' ? { includeTurns: true } : {}) },
+    })
+    return { bridge, other, child, source, activate, page, reject: () => { rejectGoal = true } }
+  }
+
+  it('records once across clients, sends compact SSE after persistence, and decorates fresh pages', async () => {
+    const f = await setup()
+    const firstEvents = await request(f.bridge, 'events')
+    const otherEvents = await request(f.other, 'events?projection=1')
+    f.source()
+    expect(await f.activate()).toMatchObject({ status: 200 })
+    expect(await f.page()).toMatchObject({ status: 200, body: { result: {
+      codesGoalRetryLinks: [{ failedTurnId: 'A', resumedTurnId: 'B' }],
+    } } })
+    expect(retryLinks.record).toHaveBeenCalledExactlyOnceWith(threadId, 'A', 'B')
+    expect(retryTurnProvenance).toHaveBeenCalledExactlyOnceWith(
+      join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'sessions', 'retry.jsonl'), threadId, 'B',
+      undefined,
+    )
+    for (const client of [firstEvents, otherEvents]) {
+      const links = eventNotifications(client.chunks).filter(event => event.method === 'codes/thread/goalRetryLink')
+      expect(links).toHaveLength(1)
+      expect(links[0].params).toEqual({ threadId, failedTurnId: 'A', resumedTurnId: 'B' })
+      expect(Buffer.byteLength(JSON.stringify(links[0]))).toBeLessThan(250)
+    }
+    const reads = f.child.methods.length
+    const fresh = createBridge()
+    expect(await fresh.dispatchRpc({ method: 'thread/turn-page', params: { threadId, beforeTurnId: 'B' } }))
+      .toMatchObject({ status: 200, body: { result: { codesGoalRetryLinks: [{ failedTurnId: 'A', resumedTurnId: 'B' }] } } })
+    expect(f.child.methods.slice(reads)).not.toContain('thread/goal/set')
+    expect(f.child.methods.slice(reads)).not.toContain('turn/start')
+  })
+
+  it('does not decorate review/read snapshots or inherit metadata through forks', async () => {
+    const f = await setup()
+    f.source(); await f.activate(); await f.page()
+    const normal = await f.page()
+    expect(normal).toMatchObject({ body: { result: { codesGoalRetryLinks: expect.any(Array) } } })
+    for (const reply of [await f.page('review'), await f.page('', 'thread/read')]) {
+      expect(reply.status).toBe(200)
+      if (reply.status === 200) expect(reply.body.result).not.toHaveProperty('codesGoalRetryLinks')
+    }
+    await f.bridge.dispatchRpc({ method: 'thread/fork', params: { threadId } })
+    expect(await f.page('', 'thread/turn-page', 'fork')).toMatchObject({ body: { result: { codesGoalRetryLinks: [] } } })
+  })
+
+  it.each(['thread/revert', 'thread/delete'])('clears disk metadata after successful %s', async method => {
+    const f = await setup()
+    f.source(); await f.activate(); await f.page()
+    expect(await f.bridge.dispatchRpc({ method, params: { threadId, turnId: 'B' } })).toMatchObject({ status: 200 })
+    expect(retryLinks.clear).toHaveBeenCalledWith(threadId)
+    expect(await f.page()).toMatchObject({ body: { result: { codesGoalRetryLinks: [] } } })
+  })
+
+  it('keeps original native failures when activation rejects', async () => {
+    const f = await setup()
+    f.source(); f.reject()
+    expect(await f.activate()).toMatchObject({ status: 502 })
+    expect(await f.page()).toMatchObject({ body: { result: { codesGoalRetryLinks: [] } } })
+    expect(retryLinks.record).not.toHaveBeenCalled()
+  })
+
+  it('does not persist or publish a completed successor without confirmed native initial-input provenance', async () => {
+    retryTurnProvenance.mockResolvedValueOnce(false)
+    const f = await setup()
+    const events = await request(f.bridge, 'events')
+    f.source(); await f.activate()
+    expect(await f.page()).toMatchObject({ body: { result: { codesGoalRetryLinks: [] } } })
+    expect(retryTurnProvenance).toHaveBeenCalledOnce()
+    expect(retryLinks.record).not.toHaveBeenCalled()
+    expect(eventNotifications(events.chunks).filter(event => event.method === 'codes/thread/goalRetryLink')).toEqual([])
   })
 })
 

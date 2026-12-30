@@ -3,6 +3,7 @@ import type { ThreadReadResponse as GeneratedThreadReadResponse } from '../../do
 import type { ThreadItem as GeneratedThreadItem } from '../../documentation/app-server-schemas/typescript/v2/ThreadItem'
 import type { TurnSteerParams as GeneratedTurnSteerParams } from '../../documentation/app-server-schemas/typescript/v2/TurnSteerParams'
 import type { ThreadTokenUsage } from '../../documentation/app-server-schemas/typescript/v2/ThreadTokenUsage'
+import type { GoalRetryLink } from '../types/goalRetryLinks'
 
 // Runtime fields added by recent app-server versions or recovered by the
 // bridge from a TUI-owned rollout. Keep generated schema files untouched.
@@ -17,6 +18,7 @@ export type ThreadTurnPageResponse = ThreadReadResponse & {
   threadTurnStartIndex: number
   hasMoreOlder: boolean
   tokenUsage?: ThreadTokenUsage | null
+  codesGoalRetryLinks?: GoalRetryLink[]
 }
 export type ThreadItem = GeneratedThreadItem & { outputDeferred?: boolean; clientId?: string | null }
 export type TurnSteerParams = GeneratedTurnSteerParams & { clientUserMessageId?: string | null }

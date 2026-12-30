@@ -3186,7 +3186,7 @@ export function useDesktopState(options: {
       && !turnId.endsWith(':unknown') && !hasGoalAutoRetryFinalAnswer(threadId, turnId)
   }
 
-  function confirmAwaitingNativeGoalRetryTurn(
+  function observeNativeGoalTurnProgress(
     threadId: string,
     turnId: string,
     goal = threadGoalById.value[threadId],
@@ -3200,10 +3200,10 @@ export function useDesktopState(options: {
     const failedIndex = indices[retry.failedTurnId]
     const turnIndex = indices[turnId]
     if (failedIndex !== undefined && turnIndex !== undefined && turnIndex <= failedIndex) return false
-    // A real public item or a Goal update carrying this turn ID is enough to
-    // replace the missed turn/started event. Thread status alone never is.
+    // Public output can end the activation wait if turn/started was missed.
+    // It does not prove that this turn retries the failed one: only verified
+    // bridge metadata may suppress a terminal diagnostic.
     if (turnIndex === undefined) setTurnIndexForThread(threadId, turnId, inferNextTurnIndex(threadId))
-    goalRetryHistory.record(threadId, retry.failedTurnId, turnId)
     retry.awaitingNativeTurn = false
     return true
   }
@@ -6981,6 +6981,14 @@ export function useDesktopState(options: {
   }
 
   function applyRealtimeUpdates(notification: RpcNotification): void {
+    if (notification.method === 'codes/thread/goalRetryLink') {
+      const params = asRecord(notification.params)
+      const threadId = readString(params?.threadId)
+      // The bridge confirmed and persisted this exact association. Importing
+      // display metadata must not fetch history or schedule another Goal wake.
+      goalRetryHistory.merge(threadId, [{ failedTurnId: params?.failedTurnId, resumedTurnId: params?.resumedTurnId }])
+      return
+    }
     if (notification.method === 'codes/thread/itemsChanged') {
       const params = asRecord(notification.params)
       const threadId = readString(params?.threadId)
@@ -7021,7 +7029,7 @@ export function useDesktopState(options: {
     const goalNotification = parseThreadGoalNotification(notification)
     if (goalNotification) {
       const { threadId, turnId, goal } = goalNotification
-      if (goal && turnId) confirmAwaitingNativeGoalRetryTurn(threadId, turnId, goal)
+      if (goal && turnId) observeNativeGoalTurnProgress(threadId, turnId, goal)
       if (goal?.status === 'blocked' && turnId && isSupersededOutcome(threadId, turnId)) return
       observeGoalRun(goalNotification.threadId, goalNotification.goal, goalNotification.turnId)
       if (goalNotification.goal?.status !== 'active') rememberLocalGoal(goalNotification.threadId, null)
@@ -7203,7 +7211,7 @@ export function useDesktopState(options: {
     const ownsActivity = !!startedTurn || !eventTurnId
       || (!settled && eventTurnId !== closingTurn && (!activeId || activeId.endsWith(':unknown') || eventTurnId === activeId))
     if (ownsActivity && !settled && hasSubstantiveGoalRetryOutput(notification) && eventTurnId) {
-      confirmAwaitingNativeGoalRetryTurn(lifecycleThreadId, eventTurnId)
+      observeNativeGoalTurnProgress(lifecycleThreadId, eventTurnId)
     }
     const trackTranscript = lifecycleThreadId === selectedThreadId.value || lifecycleThreadId === agentThreadId.value
       || localGoalRuns.has(lifecycleThreadId) || goalAutoRetryByThreadId.has(lifecycleThreadId)
@@ -7405,7 +7413,7 @@ export function useDesktopState(options: {
       const retry = goalAutoRetryByThreadId.get(notificationThreadId)
       if (retry?.awaitingNativeTurn) {
         const turnId = readExplicitErrorTurnId(notification)
-        if (turnId) confirmAwaitingNativeGoalRetryTurn(notificationThreadId, turnId)
+        if (turnId) observeNativeGoalTurnProgress(notificationThreadId, turnId)
         else if (notificationErrorState.turnId !== retry.failedTurnId) cancelGoalAutoRetry(notificationThreadId)
       }
     }
@@ -7452,7 +7460,6 @@ export function useDesktopState(options: {
         } else {
           if (goalRetry.awaitingNativeTurn && !startedTurn.turnId.endsWith(':unknown')) {
             goalRetry.awaitingNativeTurn = false
-            goalRetryHistory.record(startedTurn.threadId, goalRetry.failedTurnId, startedTurn.turnId)
           }
           goalRetry.accepted = true
           settleGoalAutoRetryStart(startedTurn.threadId, goalRetry.requestId, true)
@@ -7503,7 +7510,7 @@ export function useDesktopState(options: {
     const turnErrorMessage = turnError?.message ?? ''
     const completedThreadId = completedTurn?.threadId ?? extractThreadIdFromNotification(notification)
     if (completedTurn && !completedTurn.turnId.endsWith(':unknown')) {
-      confirmAwaitingNativeGoalRetryTurn(completedThreadId, completedTurn.turnId)
+      observeNativeGoalTurnProgress(completedThreadId, completedTurn.turnId)
     } else if (completedTurn?.failed && goalAutoRetryByThreadId.get(completedThreadId)?.awaitingNativeTurn) {
       cancelGoalAutoRetry(completedThreadId)
     }
@@ -8414,6 +8421,9 @@ export function useDesktopState(options: {
     keepActive = false,
     allowActiveRetryRecovery = false,
   ): void {
+    // Install trusted display associations before making the page's errors
+    // visible, including first load in a browser without tab-local metadata.
+    goalRetryHistory.merge(threadId, page.goalRetryLinks)
     // A page may be the first evidence of completion after a missed turn/completed.
     // Flush a pending retry's diagnostic before matching it to the terminal row.
     const retry = turnErrorByThreadId.value[threadId]
@@ -8917,6 +8927,7 @@ export function useDesktopState(options: {
         .filter(([turnId, index]) => index < boundary && currentIndices[turnId] === undefined))
       const older = page.messages.filter((message) => message.turnId && olderIndices[message.turnId] !== undefined)
       const mergedMessages = mergeMessages(older, previousPersisted, { preserveMissing: true })
+      goalRetryHistory.merge(threadId, page.goalRetryLinks)
       setPersistedMessagesForThread(threadId, mergedMessages)
       replaceTurnIndexLookupForThread(threadId, { ...olderIndices, ...currentIndices })
       if (page.turnTimingById) {
@@ -10896,8 +10907,8 @@ export function useDesktopState(options: {
       maxAttempts: config.maxAttempts,
       failedTurnId: state.failedTurnId,
       // Native Goal activation is acknowledged before Codex exposes the new
-      // turn id. Keep the prior failure covered during that gap; the matching
-      // turn/started event ends this wait and records its retry link.
+      // turn id. Keep the prior failure in the retry status during that gap;
+      // later progress ends the wait without proving a retry relationship.
       pending: (!state.accepted || state.awaitingNativeTurn === true) && !state.cancelAfterStart,
       retryAtMs: state.timer === null ? null : state.retryAtMs,
       failure: goalRetryHistory.failure(threadId.trim(), persistedMessagesByThreadId.value[threadId.trim()] ?? [],

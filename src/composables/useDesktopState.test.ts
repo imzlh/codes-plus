@@ -11340,6 +11340,114 @@ describe('active writer lock', () => {
   })
 })
 
+describe('persisted Goal retry display metadata', () => {
+  const threadId = 'goal-display-history'
+  const failure = (turnId: string, turnIndex: number, message = 'HTTP 429') => ({
+    ...turnErrorMessage({ turnId, message, additionalDetails: 'request id ' + turnId, willRetry: false }), turnIndex,
+  })
+  const page = (messages: UiMessage[], turnIndexByTurnId: Record<string, number>,
+    goalRetryLinks?: Array<{ failedTurnId: string; resumedTurnId: string }>) => ({
+    model: 'gpt-5.4', reasoningEffort: 'medium', messages, turnIndexByTurnId, goalRetryLinks,
+    runtimeStatus: 'idle', inProgress: false, activeTurnId: '',
+    startTurnIndex: Math.min(...Object.values(turnIndexByTurnId)), hasMoreOlder: false,
+  })
+  const link = (failedTurnId: string, resumedTurnId: string) => ({ failedTurnId, resumedTurnId })
+
+  function open() {
+    const { emit } = installRealtimeWindow()
+    const storage = new Map<string, string>()
+    vi.stubGlobal('window', { ...window, sessionStorage: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => { storage.set(key, value) },
+      removeItem: (key: string) => { storage.delete(key) },
+    } })
+    expect(storage.size).toBe(0)
+    const state = useDesktopState({ goalAutoRetryEnabled: true, goalAutoRetryMaxAttempts: 2 })
+    state.primeSelectedThread(threadId)
+    state.startRealtimeSync()
+    const errors = () => state.messages.value.flatMap(row => row.turnError ? [row.turnError] : [])
+    return { state, emit, errors, storage }
+  }
+
+  function expectNoRetryWork() {
+    expect(goalMocks.setThreadGoal).not.toHaveBeenCalled()
+    expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
+    expect(gatewayMocks.resumeThread).not.toHaveBeenCalled()
+  }
+
+  it('hydrates a fresh tab before projecting its first page without resuming a goal or losing public output', async () => {
+    const { state, errors, storage } = open()
+    const commentary = uiMessage({ id: 'commentary', role: 'assistant', text: 'Inspecting files', phase: 'commentary', turnId: 'a', turnIndex: 1 })
+    const command = uiMessage({ id: 'command', role: 'assistant', text: 'bun test', messageType: 'commandExecution', turnId: 'a', turnIndex: 1,
+      commandExecution: { command: 'bun test', status: 'completed', aggregatedOutput: 'All tests passed', exitCode: 0 } })
+    const answer = uiMessage({ id: 'answer', role: 'assistant', text: 'Recovered answer', phase: 'final_answer', turnId: 'b', turnIndex: 2 })
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(page([failure('earlier', 0, 'Earlier independent error'),
+      commentary, command, failure('a', 1), answer, failure('later', 3, 'Later independent error')],
+    { earlier: 0, a: 1, b: 2, later: 3 }, [link('a', 'b')]))
+    await state.loadMessages(threadId)
+    expect(errors().map(row => row.turnId)).toEqual(['earlier', 'later'])
+    expect(errors().every(row => row.previousAttempts === undefined)).toBe(true)
+    expect(state.messages.value).toEqual(expect.arrayContaining([commentary, command, answer]))
+    expect([...storage.values()].join('')).not.toMatch(/Inspecting|bun test|request id|Recovered/u)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(gatewayMocks.getThreadDetail).toHaveBeenCalledOnce()
+    expect(state.getGoalAutoRetryState(threadId).status).toBe('idle')
+    expectNoRetryWork()
+    state.stopRealtimeSync()
+  })
+
+  it('imports links from an older page and keeps an unloaded successor error visible', async () => {
+    const { state, errors } = open()
+    // b -> c is confirmed metadata, but c has not been loaded. The error in
+    // b must remain even after the older a -> b association is hydrated.
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce({ ...page([failure('b', 1)], { b: 1 }), hasMoreOlder: true })
+    gatewayMocks.getOlderThreadMessages.mockResolvedValueOnce(page([failure('a', 0)], { a: 0 }, [link('b', 'c'), link('a', 'b')]))
+    await state.loadMessages(threadId)
+    expect(errors().map(row => row.turnId)).toEqual(['b'])
+    await state.loadOlderMessages(threadId)
+    expect(errors()).toMatchObject([{ turnId: 'b', previousAttempts: ['HTTP 429\nrequest id a'] }])
+    expect(gatewayMocks.getOlderThreadMessages).toHaveBeenCalledExactlyOnceWith(threadId, 'b')
+    const answer = uiMessage({ id: 'answer', role: 'assistant', text: 'Recovered', phase: 'final_answer', turnId: 'c', turnIndex: 2 })
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(page([failure('b', 1), answer], { b: 1, c: 2 }))
+    await state.reloadThreadMessages(threadId)
+    expect(errors()).toEqual([])
+    expect(state.messages.value).toContainEqual(answer)
+    expectNoRetryWork()
+    state.stopRealtimeSync()
+  })
+
+  it('applies a compact duplicate SSE link without history RPC or goal scheduling and clears it on account reset', async () => {
+    const { state, errors, emit, storage } = open()
+    const answer = uiMessage({ id: 'answer', role: 'assistant', text: 'Recovered', phase: 'final_answer', turnId: 'b', turnIndex: 1 })
+    const snapshot = page([failure('a', 0), answer], { a: 0, b: 1 })
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot)
+    await state.loadMessages(threadId)
+    expect(errors().map(row => row.turnId)).toEqual(['a'])
+    emit('codes/thread/goalRetryLink', { threadId, ...link('a', 'b') })
+    expect(errors()).toEqual([])
+    const stored = [...storage.values()]
+    emit('codes/thread/goalRetryLink', { threadId, ...link('a', 'b') })
+    emit('codes/thread/goalRetryLink', { threadId, ...link('b', 'a') })
+    emit('codes/thread/goalRetryLink', { threadId, ...link('a', 'unrelated') })
+    emit('codes/thread/goalRetryLink', { threadId, failedTurnId: null, resumedTurnId: 'b' })
+    expect(errors()).toEqual([])
+    expect([...storage.values()]).toEqual(stored)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(gatewayMocks.getThreadDetail).toHaveBeenCalledOnce()
+    expect(gatewayMocks.getOlderThreadMessages).not.toHaveBeenCalled()
+    expect(state.getGoalAutoRetryState(threadId).status).toBe('idle')
+    expect(state.selectedThreadInProgress.value).toBe(false)
+    expectNoRetryWork()
+    state.stopRealtimeSync({ accountChanged: true })
+    expect(storage.size).toBe(0)
+    const reloaded = useDesktopState()
+    reloaded.primeSelectedThread(threadId)
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot)
+    await reloaded.loadMessages(threadId)
+    expect(reloaded.messages.value.flatMap(row => row.turnError ? [row.turnError.turnId] : [])).toEqual(['a'])
+  })
+})
+
 describe('goal automatic retry', () => {
   const idle = {
     model: 'gpt-5.4', reasoningEffort: 'medium', messages: [], runtimeStatus: 'idle', inProgress: false,
@@ -11388,6 +11496,9 @@ describe('goal automatic retry', () => {
       emit('thread/goal/updated', { threadId, turnId: null, goal })
       emit('turn/started', { threadId, turn: { id: turnId, status: 'inProgress' } })
     }
+    const confirm = (failedTurnId: string, resumedTurnId: string) => {
+      emit('codes/thread/goalRetryLink', { threadId, failedTurnId, resumedTurnId })
+    }
     const fail = (turnId: string, blockedLast = false) => {
       const error = { message: 'Too many requests', additionalDetails: 'request id ' + turnId,
         codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 429 } } }
@@ -11399,7 +11510,7 @@ describe('goal automatic retry', () => {
       if (blockedLast) block()
     }
     start('initial')
-    return { state, threadId, goal, blocked, start, fail, emit }
+    return { state, threadId, goal, blocked, start, fail, confirm, emit }
   }
 
   it.each([false, true])('resumes a local native Goal once even if blocked arrives last (home: %s)', async home => {
@@ -11498,13 +11609,14 @@ describe('goal automatic retry', () => {
   })
 
   it.each(['cancel', 'exhaust', 'recover'])('projects only the latest native Goal failure after %s', async outcome => {
-    const { state, threadId, start, fail, emit } = await startNativeGoal()
+    const { state, threadId, start, fail, confirm, emit } = await startNativeGoal()
     const errors = () => state.messages.value.flatMap(row => row.turnError ? [row.turnError] : [])
     fail('initial')
     await vi.advanceTimersByTimeAsync(750)
     start('second')
-    expect(errors()).toEqual([])
+    expect(errors()).toMatchObject([{ turnId: 'initial' }])
     fail('second')
+    confirm('initial', 'second')
     const retry = state.getGoalAutoRetryState(threadId)
     const diagnostic = (id: string) => 'Too many requests\nHTTP 429\nrequest id ' + id
     expect(retry.failure?.previousAttempts).toEqual([diagnostic('initial')])
@@ -11515,6 +11627,7 @@ describe('goal automatic retry', () => {
       start('third')
       if (outcome === 'exhaust') fail('third')
       else emit('turn/completed', { threadId, turn: { id: 'third', status: 'completed' } })
+      confirm('second', 'third')
     }
     expect(state.getGoalAutoRetryState(threadId).status).toBe('idle')
     if (outcome === 'recover') expect(errors()).toEqual([])
@@ -11528,8 +11641,8 @@ describe('goal automatic retry', () => {
     state.stopRealtimeSync()
   })
 
-  it('keeps the native retry error covered between Goal activation and the new turn id', async () => {
-    const { state, threadId, start, fail } = await startNativeGoal()
+  it('keeps the activation wait separate from confirmed native retry error suppression', async () => {
+    const { state, threadId, start, fail, emit, confirm } = await startNativeGoal()
     const errors = () => state.messages.value.flatMap(row => row.turnError ? [row.turnError] : [])
     fail('initial')
     expect(state.getGoalAutoRetryState(threadId)).toMatchObject({ status: 'scheduled', pending: true, failedTurnId: 'initial' })
@@ -11545,12 +11658,16 @@ describe('goal automatic retry', () => {
 
     start('second')
     expect(state.getGoalAutoRetryState(threadId)).toMatchObject({ status: 'running', pending: false, failedTurnId: 'initial' })
+    expect(errors()).toMatchObject([{ turnId: 'initial' }])
+    emit('turn/completed', { threadId, turn: { id: 'second', status: 'completed' } })
+    expect(errors()).toMatchObject([{ turnId: 'initial' }])
+    confirm('initial', 'second')
     expect(errors()).toEqual([])
     state.stopRealtimeSync()
   })
 
-  it.each(['public output', 'Goal completion'])('recovers a native retry when turn/started was missed but %s carries its turn id', async evidence => {
-    const { state, threadId, emit, fail, goal } = await startNativeGoal()
+  it.each(['public output', 'Goal completion'])('ends an activation wait on %s without inferring a native retry link', async evidence => {
+    const { state, threadId, emit, fail, goal, confirm } = await startNativeGoal()
     const errors = () => state.messages.value.flatMap(row => row.turnError ? [row.turnError] : [])
     fail('initial')
     await vi.advanceTimersByTimeAsync(750)
@@ -11568,14 +11685,16 @@ describe('goal automatic retry', () => {
       emit('thread/goal/updated', { threadId, turnId: 'second', goal: { ...goal, status: 'complete' as const } })
     }
     expect(state.getGoalAutoRetryState(threadId).pending).toBe(false)
-    expect(errors()).toEqual([])
+    expect(errors()).toMatchObject([{ turnId: 'initial' }])
     emit('turn/completed', { threadId, turn: { id: 'second', status: 'completed', items: [] } })
+    expect(errors()).toMatchObject([{ turnId: 'initial' }])
+    confirm('initial', 'second')
     expect(errors()).toEqual([])
     state.stopRealtimeSync()
   })
 
-  it('keeps a fatal turn visible when a missed-start retry has new public output first', async () => {
-    const { state, threadId, emit, fail } = await startNativeGoal()
+  it('preserves both terminal failures until the bridge confirms a missed-start retry', async () => {
+    const { state, threadId, emit, fail, confirm } = await startNativeGoal()
     const errors = () => state.messages.value.flatMap(row => row.turnError ? [row.turnError] : [])
     fail('initial')
     await vi.advanceTimersByTimeAsync(750)
@@ -11587,6 +11706,9 @@ describe('goal automatic retry', () => {
       threadId,
       turn: { id: 'second', status: 'failed', items: [], error: { message: 'Terminal provider failure', additionalDetails: 'request id fatal-2' } },
     })
+    expect(errors().map(error => error.turnId)).toEqual(['initial', 'second'])
+    expect(errors().every(error => error.previousAttempts === undefined)).toBe(true)
+    confirm('initial', 'second')
     expect(errors()).toMatchObject([{
       turnId: 'second', message: 'Terminal provider failure',
       previousAttempts: ['Too many requests\nHTTP 429\nrequest id initial'],
@@ -11605,8 +11727,38 @@ describe('goal automatic retry', () => {
     state.stopRealtimeSync()
   })
 
+  it.each(['start', 'public output', 'Goal completion', 'terminal error'] as const)(
+    'preserves an independent failure when the next unconfirmed native event is %s', async evidence => {
+      const { state, threadId, start, fail, emit, goal } = await startNativeGoal()
+      const tab = new Map<string, string>()
+      vi.stubGlobal('window', { ...window, sessionStorage: {
+        getItem: (key: string) => tab.get(key) ?? null,
+        setItem: (key: string, value: string) => tab.set(key, value),
+        removeItem: (key: string) => tab.delete(key),
+      } })
+      fail('initial')
+      await vi.advanceTimersByTimeAsync(750)
+      if (evidence === 'start') start('independent')
+      else if (evidence === 'public output') emit('item/agentMessage/delta', {
+        threadId, turnId: 'independent', itemId: 'independent-answer', phase: 'commentary', delta: 'An unrelated writer is working',
+      })
+      else if (evidence === 'Goal completion') emit('thread/goal/updated', {
+        threadId, turnId: 'independent', goal: { ...goal, status: 'complete' },
+      })
+      else emit('error', { threadId, turnId: 'independent', willRetry: false, error: { message: 'Unrelated terminal error' } })
+      expect(state.messages.value).toContainEqual(expect.objectContaining({ turnError: expect.objectContaining({ turnId: 'initial' }) }))
+      expect(tab.has('codes.goal-retry-links.v2')).toBe(false)
+      emit('turn/completed', { threadId, turn: { id: 'independent', status: 'completed' } })
+      expect(state.messages.value).toContainEqual(expect.objectContaining({ turnError: expect.objectContaining({ turnId: 'initial' }) }))
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(goalMocks.setThreadGoal).toHaveBeenCalledTimes(2)
+      expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
+      state.stopRealtimeSync()
+    },
+  )
+
   it('restores only confirmed automatic retry links on reload, without resuming the goal', async () => {
-    const { state, threadId, start, fail } = await startNativeGoal()
+    const { state, threadId, start, fail, confirm } = await startNativeGoal()
     const tab = new Map<string, string>()
     vi.stubGlobal('window', { ...window, sessionStorage: {
       getItem: (key: string) => tab.get(key) ?? null,
@@ -11617,9 +11769,11 @@ describe('goal automatic retry', () => {
     await vi.advanceTimersByTimeAsync(750)
     start('second')
     fail('second')
+    confirm('initial', 'second')
     await vi.advanceTimersByTimeAsync(1500)
     start('third')
     fail('third')
+    confirm('second', 'third')
     state.stopRealtimeSync()
     expect([...tab.values()].join('')).not.toMatch(/request id|Too many requests|Keep testing/u)
 

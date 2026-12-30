@@ -107,21 +107,31 @@ function createFixture() {
     turns: [], status: { type: 'idle' },
   }
   const requests = []
+  const rpcCalls = []
+  const goalRetryLinks = []
+  const deferredGoalRetryLinks = new Map()
+  const confirmGoalRetryOnCompletion = new Set()
+  const eventStreams = new Set()
   let goal = null
-  let events
   let activeTurn
+  let pendingAutomaticRetry
   let eventClock = Date.now()
 
-  function rpc(method, params) {
+  function rpc(method, params, contextId) {
+    rpcCalls.push({ method, params, contextId })
     switch (method) {
       case 'config/read': return { config: { model: 'fixture', sandbox_mode: 'workspace-write', approval_policy: 'on-request' } }
       case 'configRequirements/read': return { requirements: null }
       case 'thread/list': return { data: [{ ...thread, turns: [] }], nextCursor: null }
       case 'thread/loaded/list': return { data: [threadId], nextCursor: null }
-      case 'thread/turn-page': return { thread, threadTurnStartIndex: 0, hasMoreOlder: false }
+      // Keep every native failure in history. Only the app may project a
+      // confirmed association out of the visible transcript.
+      case 'thread/turn-page': return { thread, threadTurnStartIndex: 0, hasMoreOlder: false, codesGoalRetryLinks: goalRetryLinks }
       case 'thread/goal/get': return { goal }
       case 'thread/goal/set':
         requests.push(params)
+        pendingAutomaticRetry = params.origin === 'automatic' && params.status === 'active'
+          && thread.turns.at(-1)?.status === 'failed' ? thread.turns.at(-1).id : undefined
         goal = { threadId, createdAt: now(), tokensUsed: 0, timeUsedSeconds: 0, tokenBudget: null,
           ...goal, objective: params.objective ?? goal?.objective, status: params.status, updatedAt: now() }
         return { goal }
@@ -135,15 +145,18 @@ function createFixture() {
     hostname: '127.0.0.1', port: 0, idleTimeout: 0,
     fetch(request, server) {
       const path = new URL(request.url).pathname
-      if (path === '/codex-api/rpc' && server.upgrade(request)) return
+      if (path === '/codex-api/rpc' && server.upgrade(request, { data: {
+        contextId: request.headers.get('x-codes-fixture-context'),
+      } })) return
       if (path === '/codex-api/events') {
         let stream
         const body = new ReadableStream({
           start(controller) {
-            stream = events = controller
-            events.enqueue(Buffer.from('event: ready\ndata: {"ok":true,"runtimeId":"fixture"}\n\n'))
+            stream = { controller, contextId: request.headers.get('x-codes-fixture-context') }
+            eventStreams.add(stream)
+            controller.enqueue(Buffer.from('event: ready\ndata: {"ok":true,"runtimeId":"fixture"}\n\n'))
           },
-          cancel() { if (events === stream) events = undefined },
+          cancel() { eventStreams.delete(stream) },
         })
         return new Response(body, { headers: { 'Content-Type': 'text/event-stream' } })
       }
@@ -154,14 +167,15 @@ function createFixture() {
     },
     websocket: { message(socket, data) {
       const { id, method, params } = JSON.parse(data)
-      socket.send(JSON.stringify({ jsonrpc: '2.0', id, result: rpc(method, params) }))
+      socket.send(JSON.stringify({ jsonrpc: '2.0', id, result: rpc(method, params, socket.data.contextId) }))
     } },
   })
 
   function emit(method, params, atIso = new Date(eventClock++).toISOString()) {
     const event = { method, params: { threadId, ...params }, atIso }
-    if (!events) throw new Error(`Fixture event stream is not ready for ${method}`)
-    events.enqueue(Buffer.from('data: ' + JSON.stringify(event) + '\n\n'))
+    if (!eventStreams.size) throw new Error(`Fixture event stream is not ready for ${method}`)
+    const bytes = Buffer.from('data: ' + JSON.stringify(event) + '\n\n')
+    for (const stream of eventStreams) stream.controller.enqueue(bytes)
     return atIso
   }
 
@@ -183,6 +197,8 @@ function createFixture() {
   }
 
   function startTurn(prompt) {
+    // Explicit ordinary turns cannot consume an automatic wake.
+    pendingAutomaticRetry = undefined
     const turn = { id: crypto.randomUUID(), startedAt: now(), items: [], status: 'inProgress', error: null }
     activeTurn = turn
     thread.turns.push(turn)
@@ -191,6 +207,26 @@ function createFixture() {
     emit('turn/started', { turn })
     if (prompt) emitItem('completed', turn, { id: crypto.randomUUID(), type: 'userMessage',
       content: [{ type: 'text', text: prompt, text_elements: [] }] })
+    return turn
+  }
+
+  function confirmGoalRetry(turn) {
+    const link = deferredGoalRetryLinks.get(turn.id)
+    if (!link) throw new Error('No accepted automatic Goal wake for turn ' + turn.id)
+    deferredGoalRetryLinks.delete(turn.id)
+    confirmGoalRetryOnCompletion.delete(turn.id)
+    goalRetryLinks.push(link)
+    emit('codes/thread/goalRetryLink', link)
+  }
+
+  function startGoalRetryTurn({ deferLink = false } = {}) {
+    const failedTurnId = pendingAutomaticRetry
+    if (!failedTurnId) throw new Error('An automatic Goal wake must be acknowledged before its retry starts')
+    const turn = startTurn()
+    deferredGoalRetryLinks.set(turn.id, { failedTurnId, resumedTurnId: turn.id })
+    // The real bridge verifies the completed successor's native provenance
+    // before persisting an association; a bare start never confirms a retry.
+    if (!deferLink) confirmGoalRetryOnCompletion.add(turn.id)
     return turn
   }
 
@@ -204,6 +240,7 @@ function createFixture() {
     }
     emit('turn/completed', { turn })
     if (!error) setStatus({ type: 'idle' })
+    if (confirmGoalRetryOnCompletion.has(turn.id)) confirmGoalRetry(turn)
   }
 
   function failGoalAttempt(message) {
@@ -226,8 +263,13 @@ function createFixture() {
     emit('thread/name/updated', { threadName: name })
   }
 
-  return { api, requests, emit, emitItem, emitRetry, startTurn, completeTurn, failGoalAttempt, checkpoint,
-    streamReady: () => Boolean(events),
+  return { api, requests, emit, emitItem, emitRetry, startTurn, startGoalRetryTurn, confirmGoalRetry,
+    completeTurn, failGoalAttempt, checkpoint,
+    failedTurnIds: () => thread.turns.filter(turn => turn.status === 'failed').map(turn => turn.id),
+    retryLinkCount: () => goalRetryLinks.length,
+    historyReadCount: contextId => rpcCalls.filter(call => (!contextId || call.contextId === contextId)
+      && ['thread/turn-page', 'thread/read', 'thread/turns/list', 'thread/items/list', 'thread/items/read'].includes(call.method)).length,
+    streamReady: (contextId = 'primary') => [...eventStreams].some(stream => stream.contextId === contextId),
   }
 }
 
@@ -260,12 +302,46 @@ function screen(page) {
   }
 }
 
-async function goalRetriesExhausted(page, fixture, capture) {
+const historyPartials = ['first', 'second', 'third'].map(attempt => ({
+  commentary: `Preserved commentary from ${attempt} Goal attempt.`,
+  command: `bun run fixture-goal-${attempt}`,
+  output: `Preserved command output from ${attempt} Goal attempt.`,
+}))
+
+function addAttemptHistory(fixture, turn, attempt) {
+  const { commentary, command, output } = historyPartials[attempt]
+  fixture.emitItem('completed', turn, { id: `goal-commentary-${attempt}`, type: 'agentMessage', phase: 'commentary', text: commentary })
+  fixture.emitItem('completed', turn, { id: `goal-command-${attempt}`, type: 'commandExecution',
+    command, cwd: '/fixture', status: 'completed', aggregatedOutput: output, exitCode: 0 })
+}
+
+async function expectAttemptHistory(page) {
+  const { root } = screen(page)
+  // Native Desktop-style process groups may be collapsed after loading. Open
+  // the real disclosures so commentary and command output are checked visibly.
+  for (const selector of ['[data-turn-disclosure-button]', '.activity-group-toggle', '.command-execution-row']) {
+    const toggles = root.locator(selector + ':visible')
+    for (const toggle of await toggles.all()) {
+      if (await toggle.getAttribute('aria-expanded') !== 'false') continue
+      await toggle.click()
+      await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    }
+  }
+  for (const { commentary, command, output } of historyPartials) {
+    await expect(root.getByText(commentary, { exact: true })).toBeVisible()
+    await expect(root.locator('.command-text').filter({ hasText: command })).toHaveText(command)
+    await expect(root.locator('.thread-tool-output-text').filter({ hasText: output })).toHaveText(output)
+  }
+}
+
+async function goalRetriesExhausted(page, fixture, capture, openFreshPage) {
   await enableRetry(page)
   const { pending, failures, status, prompt } = screen(page)
   const messages = ['first', 'second', 'third'].map(id => 'HTTP 429 Too Many Requests, request id ' + id)
+  let attempt = fixture.startTurn()
   for (const [index, message] of messages.entries()) {
     await expect(page.locator('.thread-goal-status')).toHaveText('进行中的目标')
+    addAttemptHistory(fixture, attempt, index)
     fixture.failGoalAttempt(message)
     if (index === messages.length - 1) break
     await expect(pending).toContainText((index + 1) + '/2')
@@ -275,7 +351,7 @@ async function goalRetriesExhausted(page, fixture, capture) {
     await expect.poll(() => fixture.requests).toEqual(goalRequests(index + 1))
     // The live Goal wake is acknowledged before Codex starts the next turn.
     // Keep that ordering explicit; an unrelated turn start cancels the retry.
-    fixture.startTurn()
+    attempt = fixture.startGoalRetryTurn()
     await expect(page.locator('.thread-goal-status')).toHaveText('进行中的目标')
   }
   for (const phase of ['live', 'reload']) {
@@ -290,10 +366,27 @@ async function goalRetriesExhausted(page, fixture, capture) {
     await expect(failures.locator('.turn-error-details-content li')).toHaveText(messages)
     await capture(phase)
   }
+  expect(fixture.failedTurnIds()).toHaveLength(3)
+  expect(fixture.retryLinkCount()).toBe(2)
+  const requestsBeforeFreshRead = structuredClone(fixture.requests)
+  const fresh = await openFreshPage('exhausted-fresh-browser')
+  const freshScreen = screen(fresh)
+  await expect(freshScreen.failures.locator('.turn-error-summary')).toHaveText(['请求过于频繁，请稍后重试。'])
+  await expect(freshScreen.status).toHaveAttribute('data-state', 'error')
+  await expect(freshScreen.pending).toHaveCount(0)
+  const details = freshScreen.failures.locator('.turn-error-details-toggle')
+  await expect(details).toHaveAttribute('aria-expanded', 'false')
+  await details.click()
+  await expect(freshScreen.failures.locator('.turn-error-details-content li')).toHaveText(messages)
+  await expectAttemptHistory(fresh)
+  expect(fixture.requests, 'reading durable associations in an empty browser must not activate a Goal').toEqual(requestsBeforeFreshRead)
+  await capture('fresh-browser', fresh)
+  await freshScreen.failures.locator('.turn-error-details-content').scrollIntoViewIfNeeded()
+  await capture('fresh-browser-diagnostics', fresh)
   expect(fixture.requests).toEqual(goalRequests(2))
 }
 
-async function goalRetryRecovered(page, fixture, capture) {
+async function goalRetryRecovered(page, fixture, capture, openFreshPage) {
   const { root, pending, retries, failures, status, prompt, title } = screen(page)
   const previousFailure = 'Earlier turn ended because the input was invalid.'
   fixture.completeTurn(fixture.startTurn('Run an independent turn first.'), { message: previousFailure, codexErrorInfo: 'other' })
@@ -315,12 +408,34 @@ async function goalRetryRecovered(page, fixture, capture) {
   await expect(page.locator('.thread-goal-status')).toHaveText('等待重试')
   await capture('goal-ack-before-turn-start')
 
-  const retry = fixture.startTurn()
+  // This browser has no local automatic-wake state. Before confirmation it
+  // must retain the terminal failure; a bare next turn is not retry evidence.
+  const observer = await openFreshPage('recovered-live-observer')
+  const observed = screen(observer)
+  await expect(observed.failures).toHaveCount(2)
+  const retry = fixture.startGoalRetryTurn({ deferLink: true })
   const answer = 'The goal passed on its automatic retry.'
   fixture.emitItem('completed', retry, { id: 'goal-recovered-answer', type: 'agentMessage', phase: 'final_answer', text: answer })
   fixture.completeTurn(retry)
   fixture.checkpoint('Goal recovery delivered')
   await expect(title).toHaveText('Goal recovery delivered')
+  await expect(observed.title).toHaveText('Goal recovery delivered')
+  await expect(observed.failures).toHaveCount(2)
+  // An idle completion may already have queued its one reconciliation page.
+  // Let that settle before measuring whether the display-only link itself
+  // causes any history traffic.
+  await observer.waitForTimeout(650)
+  const readsBeforeLink = fixture.historyReadCount('recovered-live-observer')
+  expect(readsBeforeLink).toBeGreaterThan(0)
+  fixture.confirmGoalRetry(retry)
+  fixture.checkpoint('Durable Goal retry link delivered')
+  await expect(observed.title).toHaveText('Durable Goal retry link delivered')
+  await expect(observed.failures.locator('.turn-error-summary')).toHaveText([previousFailure])
+  await expect(observed.root.getByText(answer, { exact: true })).toBeVisible()
+  await observer.waitForTimeout(300)
+  expect(fixture.historyReadCount('recovered-live-observer'),
+    'compact retry-link SSE must update already-open browsers without reading history').toBe(readsBeforeLink)
+  await capture('observer-link-sse', observer)
   for (const phase of ['live', 'reload']) {
     if (phase === 'reload') await page.reload()
     await expect(root.getByText(answer, { exact: true })).toBeVisible()
@@ -338,6 +453,19 @@ async function goalRetryRecovered(page, fixture, capture) {
   await expect(root.getByText(answer, { exact: true })).toBeVisible()
   await expect(retries).toHaveCount(0)
   await capture('independent-terminal')
+  expect(fixture.failedTurnIds()).toHaveLength(3)
+  expect(fixture.retryLinkCount()).toBe(1)
+  const requestsBeforeFreshRead = structuredClone(fixture.requests)
+  const fresh = await openFreshPage('recovered-fresh-browser')
+  const freshScreen = screen(fresh)
+  await expect(freshScreen.root.getByText(answer, { exact: true })).toBeVisible()
+  await expect(freshScreen.failures.locator('.turn-error-summary')).toHaveText([previousFailure, laterFailure])
+  await expect(freshScreen.root).not.toContainText(recoveredDiagnostic)
+  await expect(freshScreen.retries).toHaveCount(0)
+  await expect(freshScreen.pending).toHaveCount(0)
+  await expect(freshScreen.status).toHaveAttribute('data-state', 'error')
+  expect(fixture.requests, 'fresh-browser hydration must not submit or retry work').toEqual(requestsBeforeFreshRead)
+  await capture('fresh-browser', fresh)
   expect(fixture.requests).toEqual(goalRequests(1))
 }
 
@@ -427,31 +555,53 @@ try {
     const { api } = fixture
     const result = { name, passed: false, screenshots: [] }
     report.push(result)
-    const page = await browser.newPage({ locale: 'zh-CN', serviceWorkers: 'block' })
+    const contexts = new Set()
+    const pages = new Set()
     const errors = []
-    const capture = async phase => {
-      if (!artifacts) return
-      const file = resolve(artifacts, `${name}-${phase}.png`)
-      await page.screenshot({ path: file, timeout: 5000 })
-      result.screenshots.push(file)
-    }
-    try {
-      page.on('pageerror', error => errors.push(error.message))
+    const openPage = async label => {
+      // Deliberately create a brand-new BrowserContext without storageState.
+      // This catches false successes that only work because sessionStorage or
+      // an in-memory singleton from the original window hid the failure.
+      const context = await browser.newContext({ locale: 'zh-CN', serviceWorkers: 'block',
+        extraHTTPHeaders: { 'X-CodeS-Fixture-Context': label } })
+      contexts.add(context)
+      await context.addInitScript(() => {
+        Object.defineProperty(window, '__codesRetryInitialStorage', { value: {
+          local: Object.keys(window.localStorage), session: Object.keys(window.sessionStorage),
+        } })
+      })
+      const page = await context.newPage()
+      pages.add(page)
+      page.setDefaultTimeout(8000)
+      page.on('pageerror', error => errors.push(`${label}: ${error.message}`))
       await page.route('**/*', route => {
         if (route.request().url().startsWith(api.url.href)) return route.continue()
-        errors.push('Unexpected external request: ' + new URL(route.request().url()).origin)
+        errors.push(`${label}: Unexpected external request: ` + new URL(route.request().url()).origin)
         return route.abort()
       })
       await page.routeWebSocket(/.*/, socket => {
         if (socket.url() === 'ws://' + api.url.host + '/codex-api/rpc') return void socket.connectToServer()
-        errors.push('Unexpected WebSocket: ' + new URL(socket.url()).origin)
+        errors.push(`${label}: Unexpected WebSocket: ` + new URL(socket.url()).origin)
         return socket.close()
       })
-      page.setDefaultTimeout(8000)
       await page.goto(api.url.href + '#/thread/' + threadId)
+      expect(await page.evaluate(() => window.__codesRetryInitialStorage),
+        label + ': app initialization must start without local or session storage').toEqual({ local: [], session: [] })
       await page.locator('textarea.thread-composer-input').waitFor()
-      await expect.poll(fixture.streamReady).toBe(true)
-      await exercise(page, fixture, capture)
+      await expect.poll(() => fixture.streamReady(label)).toBe(true)
+      return page
+    }
+    let page
+    const capture = async (phase, target = page) => {
+      if (!artifacts) return
+      const file = resolve(artifacts, `${name}-${phase}.png`)
+      await target.screenshot({ path: file, timeout: 5000 })
+      result.screenshots.push(file)
+    }
+    const openFreshPage = async label => openPage(label)
+    try {
+      page = await openPage('primary')
+      await exercise(page, fixture, capture, openFreshPage)
       expect(errors).toEqual([])
       result.passed = true
       console.log(`${name}: pass`)
@@ -461,7 +611,8 @@ try {
       console.error(`${name}: failed`, error)
       process.exitCode = 1
     } finally {
-      await page.close()
+      for (const child of pages) await child.close().catch(() => {})
+      for (const context of contexts) await context.close().catch(() => {})
       api.stop(true)
     }
   }
