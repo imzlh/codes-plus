@@ -4216,6 +4216,66 @@ describe('live transcript continuity', () => {
     state.stopRealtimeSync()
   })
 
+  function activePageRows(items: object[]) {
+    return normalizeThreadMessagesV2({
+      thread: {
+        id: 'thread-stream', preview: '', modelProvider: 'openai', createdAt: 1, updatedAt: 2,
+        path: null, cwd: '/tmp/project', cliVersion: 'test', source: 'appServer', gitInfo: null,
+        turns: [{ id: 'turn-stream', status: 'inProgress', error: null, items: items as never }],
+      },
+    })
+  }
+
+  it.each([
+    { id: 'next-command', type: 'commandExecution', command: 'bun verify', status: 'inProgress' },
+    { id: 'next-tool', type: 'mcpToolCall', server: 'fixture', tool: 'verify', status: 'completed' },
+    { id: 'next-image', type: 'imageGeneration', status: 'inProgress' },
+  ])('retires a retry when a fresh active page restores missed $type work without new prose', async next => {
+    const { state, emit, snapshot } = startThreadStream()
+    const partial = { id: 'comment', type: 'agentMessage', text: 'Checking', phase: 'commentary' }
+    const command = { id: 'running', type: 'commandExecution', command: 'bun inspect', status: 'inProgress' }
+    const retry = { willRetry: true, error: { message: 'Reconnecting 1/5', additionalDetails: 'HTTP 503' } }
+    emit('item/started', { item: partial })
+    emit('item/started', { item: command })
+    emit('error', retry)
+    const completed = { ...command, status: 'completed', aggregatedOutput: 'Previous work finished' }
+    const prior = [partial, completed, userItem('steer', 'Keep going').item, { id: 'diff', type: 'turnDiff', diff: '+updated' }]
+    const unrelated = { ...activePageRows([next])[0]!, turnId: 'other-turn' }
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot([...activePageRows(prior), unrelated]))
+    await state.loadMessages('thread-stream', { force: true })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe(retry.error.message)
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot(activePageRows([...prior, next])))
+    await state.loadMessages('thread-stream', { force: true })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    emit('error', retry)
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    expect(state.selectedThreadInProgress.value).toBe(true)
+    expect(state.messages.value.find(row => row.id === partial.id)?.text).toBe(partial.text)
+    expect(state.messages.value.find(row => row.id === command.id)?.commandExecution?.aggregatedOutput).toBe(completed.aggregatedOutput)
+    expect(state.messages.value.some(row => row.id === next.id && row.turnId === 'turn-stream')).toBe(true)
+    state.stopRealtimeSync()
+  })
+
+  it('distinguishes new grouped agent actions from late status updates during a retry', async () => {
+    const { state, emit, snapshot } = startThreadStream()
+    const spawn = { type: 'collabAgentToolCall', id: 'spawn', tool: 'spawnAgent', status: 'completed', receiverThreadIds: ['child'] }
+    const status = { type: 'subAgentActivity', id: 'status', kind: 'completed', agentThreadId: 'child', agentPath: '/root/child' }
+    const resume = { ...spawn, id: 'resume', tool: 'resumeAgent' }
+    const read = async (items: object[]) => {
+      gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot(activePageRows(items)))
+      await state.loadMessages('thread-stream', { force: true })
+    }
+    emit('item/completed', { item: spawn })
+    emit('error', { willRetry: true, error: { message: 'HTTP 429' } })
+    await read([spawn, status])
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('HTTP 429')
+    await read([spawn, status, resume])
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    expect(state.messages.value.find(row => row.id === spawn.id)?.toolCall?.collabEvents?.map(event => event.id))
+      .toEqual([spawn.id, status.id, resume.id])
+    state.stopRealtimeSync()
+  })
+
   it.each(['Reconnecting 2/5', 'Retrying', 'HTTP 429 temporarily limited'])('keeps %s until substantive same-turn output rather than empty or replayed starts', message => {
     const { state, emit } = startThreadStream()
     emit('item/started', { item: { type: 'agentMessage', id: 'answer', text: 'Already displayed', phase: 'commentary' } })

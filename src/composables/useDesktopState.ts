@@ -5121,6 +5121,13 @@ export function useDesktopState(options: {
     for (const threadId of transientThreadIds) setTurnErrorForThread(threadId, null)
   }
 
+  function isRetryProgressItem(type: string | undefined): boolean {
+    return type === 'commandExecution' || type === 'fileChange' || type === 'mcpToolCall'
+      || type === 'dynamicToolCall' || type === 'functionCallOutput' || type === 'webSearch'
+      || type === 'collabAgentToolCall' || type === 'subAgentActivity'
+      || type === 'contextCompaction' || type === 'imageView' || type === 'imageGeneration'
+  }
+
   function retryHasResumed(threadId: string, error: UiTurnError, notification: RpcNotification): boolean {
     const turnId = error.turnId?.trim()
     if (!threadId || !turnId || turnId.endsWith(':unknown') || !isRetryingTurnError(error)
@@ -5165,10 +5172,7 @@ export function useDesktopState(options: {
     // New accepted work is substantive progress even before an assistant
     // starts writing. A replay or a late completion of an existing tool is
     // not evidence that the model's retry has resumed.
-    if (itemType === 'commandExecution' || itemType === 'fileChange' || itemType === 'mcpToolCall'
-      || itemType === 'dynamicToolCall' || itemType === 'functionCallOutput' || itemType === 'webSearch'
-      || itemType === 'collabAgentToolCall' || itemType === 'subAgentActivity'
-      || itemType === 'contextCompaction' || itemType === 'imageView' || isImageGenerationItem(item)) return !previous
+    if (isRetryProgressItem(itemType) || isImageGenerationItem(item)) return !previous
     if (!text) return false
     if (itemType === 'agentMessage') {
       // Repeated starts and replayed completions often carry only a prefix of
@@ -8439,10 +8443,22 @@ export function useDesktopState(options: {
     return next
   }
 
-  function activePageHasTextAdvance(threadId: string, turnId: string, pageMessages: readonly UiMessage[]): boolean {
+  function activePageHasRetryProgress(threadId: string, turnId: string, pageMessages: readonly UiMessage[]): boolean {
     const currentMessages = [...(persistedMessagesByThreadId.value[threadId] ?? []), ...liveMessagesForThread(threadId)]
+      .filter(row => row.turnId === turnId)
+    const known = messageKeys(currentMessages)
     for (const message of pageMessages) {
-      if (message.turnId !== turnId || !message.text.trim()
+      if (message.turnId !== turnId) continue
+      // SSE may have missed a complete tool call. A new item counts even
+      // without prose, but a late result for known work does not. Grouped
+      // agent actions can arrive under an existing disclosure's ID.
+      if (!message.isUnhandled && isRetryProgressItem(message.messageType)) {
+        if (message.id?.trim() && !known.has(transcriptItemKey(message))) return true
+        if (message.toolCall?.collabEvents?.some(event => !event.hidden && event.id?.trim()
+          && !known.has(transcriptItemKey({ id: event.id, turnId })))) return true
+        continue
+      }
+      if (!message.text.trim()
         || (message.messageType !== 'agentMessage' && message.messageType !== 'agentMessage.live' && message.messageType !== 'plan')) continue
       const previous = currentMessages.find(row => sameTranscriptItem(row, message))
       // An accepted page requested after the retry may expose a new public
@@ -8474,10 +8490,10 @@ export function useDesktopState(options: {
       const timing = page.turnTimingById?.[retry.turnId]
       const settled = timing?.status === 'completed' || timing?.status === 'failed'
         || (timing?.status === 'interrupted' && timing.completedAt != null)
-      const activeTextAdvance = allowActiveRetryRecovery && !keepActive && page.inProgress
+      const activeProgress = allowActiveRetryRecovery && page.inProgress
         && page.activeTurnId === retry.turnId
-        && activePageHasTextAdvance(threadId, retry.turnId, page.messages)
-      if (retry.turnId !== page.activeTurnId && settled || activeTextAdvance
+        && activePageHasRetryProgress(threadId, retry.turnId, page.messages)
+      if (retry.turnId !== page.activeTurnId && settled || activeProgress
         || page.messages.some(message => message.turnId === retry.turnId && message.turnError?.willRetry === false)) {
         clearTransientTurnErrorForThread(threadId, true)
       }

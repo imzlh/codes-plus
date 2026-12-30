@@ -59,6 +59,17 @@ type StreamTextState = {
 
 const streamTextStates = new WeakMap<HTMLSpanElement, StreamTextState>()
 
+function isSelectedTail(tail: Text): boolean {
+  const selection = tail.ownerDocument.getSelection()
+  if (!selection) return false
+  if (selection.anchorNode === tail || selection.focusNode === tail) return true
+  // A selection made on the parent can also include the whole tail.
+  for (let i = 0; i < selection.rangeCount; i++) {
+    if (selection.getRangeAt(i).intersectsNode(tail)) return true
+  }
+  return false
+}
+
 function appendText(span: HTMLSpanElement, text: string, tail: Text | null = null): void {
   if (!text) return
 
@@ -69,7 +80,9 @@ function appendText(span: HTMLSpanElement, text: string, tail: Text | null = nul
     const cluster = breaks?.containing(start + chunkSize - 1)
     const end = cluster ? cluster.index + cluster.segment.length : text.length
     if (tail) {
-      if (end > tail.length) tail.appendData(text.slice(tail.length, end))
+      // Replace only the unfinished chunk. Partial CharacterData edits can
+      // crash Blink's incremental text layout on long streaming paragraphs.
+      if (end > tail.length) tail.data = text.slice(0, end)
       tail = null
     } else {
       span.append(text.slice(start, end))
@@ -83,8 +96,10 @@ function renderText(span: HTMLSpanElement, value: string, oldValue: string): voi
   let tail: Text | null = null
   let text = value
   if (oldValue && value.startsWith(oldValue) && span.lastChild instanceof Text) {
-    tail = span.lastChild
-    text = value.slice(oldValue.length - tail.length)
+    // Assigning Text.data resets selection offsets in that node. Leave it
+    // untouched and start a new sibling with just the incoming suffix.
+    if (!isSelectedTail(span.lastChild)) tail = span.lastChild
+    text = value.slice(oldValue.length - (tail?.length ?? 0))
   } else {
     span.replaceChildren()
   }
@@ -115,9 +130,11 @@ function queueStreamText(span: HTMLSpanElement, state: StreamTextState, value: s
 
 function updateStreamText(span: HTMLSpanElement, value: string): void {
   const state = streamTextStates.get(span)
-  if (!state || value === state.renderedValue || value === state.pendingValue) return
+  if (!state) return
 
+  // A correction back to the rendered text must cancel a pending append.
   const previousValue = state.pendingValue ?? state.renderedValue
+  if (value === previousValue) return
   const isLongAppend = state.renderedValue.length >= longTextThreshold
     && previousValue.length >= longTextThreshold
     && value.length > previousValue.length

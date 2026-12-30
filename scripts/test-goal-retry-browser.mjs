@@ -282,8 +282,16 @@ function createFixture() {
     emit('thread/name/updated', { threadName: name })
   }
 
+  function disconnectPrimary() {
+    const [stream] = [...eventStreams].filter(stream => stream.contextId === 'primary')
+    expect(stream).toBeDefined()
+    eventStreams.delete(stream)
+    stream.controller.close()
+  }
+
   return { api, requests, emit, emitItem, emitRetry, emitTransientError, startTurn, startGoalRetryTurn, confirmGoalRetry,
-    setGoalRetryActivity, emitCommandOutput, completeTurn, failGoalAttempt, checkpoint,
+    setGoalRetryActivity, emitCommandOutput, completeTurn, failGoalAttempt, checkpoint, disconnectPrimary,
+    turnPageCount: () => rpcCalls.filter(call => call.method === 'thread/turn-page').length,
     failedTurnIds: () => thread.turns.filter(turn => turn.status === 'failed').map(turn => turn.id),
     retryLinkCount: () => goalRetryLinks.length,
     historyReadCount: contextId => rpcCalls.filter(call => (!contextId || call.contextId === contextId)
@@ -798,6 +806,46 @@ async function providerRetryLifecycle(page, fixture, capture) {
   expect(fixture.requests).toEqual([])
 }
 
+async function providerRetryHistoryRecovery(page, fixture, capture) {
+  const { root, retries, failures, status, title } = screen(page)
+  const turn = fixture.startTurn('Recover the running turn from history.')
+  const commentary = 'Already visible before the connection dropped.'
+  const command = 'bun run previous-work'
+  const output = 'Late output from the earlier command.'
+  fixture.emitItem('completed', turn, { id: 'earlier-note', type: 'agentMessage', phase: 'commentary', text: commentary })
+  fixture.emitItem('started', turn, { id: 'earlier-tool', type: 'commandExecution', command, cwd: '/fixture', status: 'inProgress' })
+  await expect(root.locator('.command-execution-row').filter({ hasText: command })).toBeVisible()
+  const cause = 'HTTP 503 unavailable during reconnect'
+  const retryAt = fixture.emitRetry(turn, '1/5', cause)
+  await expect(retries).toContainText('1/5')
+
+  // Close the actual stream. Only a turn-page read can expose the offline
+  // changes; neither reconnect sends item notifications or restarts the turn.
+  const previous = turn.items.find(item => item.id === 'earlier-tool')
+  const reads = fixture.turnPageCount()
+  fixture.disconnectPrimary()
+  Object.assign(previous, { status: 'completed', aggregatedOutput: output, exitCode: 0 })
+  await expect.poll(() => fixture.turnPageCount()).toBe(reads + 1)
+  await expectAttemptHistory(page, [{ commentary, command, output }])
+  await expect(retries, 'Finishing old work is not a successful retry').toContainText('1/5')
+
+  fixture.disconnectPrimary()
+  const nextCommand = 'bun run resumed-work'
+  turn.items.push({ id: 'resumed-tool', type: 'commandExecution', command: nextCommand, cwd: '/fixture', status: 'inProgress' })
+  await expect.poll(() => fixture.turnPageCount()).toBe(reads + 2)
+  await expect(root.locator('.command-execution-row').filter({ hasText: nextCommand })).toBeVisible()
+  await expect(retries, 'New work restored from history clears the retry without waiting for prose').toHaveCount(0)
+  fixture.emitRetry(turn, '1/5', cause, retryAt)
+  fixture.checkpoint('Replayed after recovery from history')
+  await expect(title).toHaveText('Replayed after recovery from history')
+  await expect(retries).toHaveCount(0)
+  await expect(failures).toHaveCount(0)
+  await expect(status).toHaveAttribute('data-state', 'working')
+  await expectAttemptHistory(page, [{ commentary, command, output }])
+  expect(fixture.requests).toEqual([])
+  await capture('resumed-without-prose')
+}
+
 async function providerUnnumberedRetryLifecycle(page, fixture, capture) {
   const { root, retries, failures, status, title } = screen(page)
   const retainedWork = []
@@ -888,7 +936,7 @@ if (artifacts) mkdirSync(artifacts, { recursive: true })
 try {
   browser = await chromium.launch({ executablePath: existsSync(chromium.executablePath()) ? undefined : Bun.which('chromium') })
   for (const [name, exercise] of Object.entries({ goalRetriesExhausted, goalRetryRecovered, goalRetryLiveActivity,
-    goalRetryActivityCleared, providerRetryLifecycle, providerUnnumberedRetryLifecycle })) {
+    goalRetryActivityCleared, providerRetryLifecycle, providerUnnumberedRetryLifecycle, providerRetryHistoryRecovery })) {
     const fixture = createFixture()
     const { api } = fixture
     const result = { name, passed: false, screenshots: [] }

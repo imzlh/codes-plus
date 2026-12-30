@@ -219,7 +219,63 @@ export async function checkConversationRenderTransitions(page, { menu, rightClic
   report.steeringFocusAndStoppedPartials = true
   await screenshot('render-state-transitions.png')
   report.scrollIntent = await checkConversationScrollIntent(page)
+  report.streamTail = await checkStreamTail(page, selectAction, copiedText)
   return report
+}
+
+async function checkStreamTail(page, selectAction, copiedText) {
+  const selected = '保留这段 👩🏽‍💻'
+  const initial = '正文'.repeat(2048) + selected
+  const continuation = '续'.repeat(1023) + '🧑‍🚀继续'
+  const marker = '检查'.repeat(2048) + '进度'
+  await page.evaluate(text => {
+    Object.assign(window.__contextControls, {
+      activeThreadId: 'tail-thread', turnRunning: true,
+      liveOverlay: { turnId: 'tail-turn', activityLabel: 'Working', errorText: '' },
+      messages: [{ id: 'tail', turnId: 'tail-turn', role: 'assistant', messageType: 'agentMessage.live', phase: 'final_answer', text }],
+    })
+  }, initial + '\n\n' + marker)
+  const paragraphs = page.locator('.conversation-list .message-text-flow .message-text')
+  const first = paragraphs.first()
+  const prefix = await first.evaluateHandle((element, selected) => {
+    element.tabIndex = -1
+    element.focus()
+    const span = element.querySelector('span')
+    const tail = span.lastChild
+    document.getSelection().setBaseAndExtent(tail, tail.length, tail, tail.length - selected.length)
+    return span.firstChild
+  }, selected)
+  await page.evaluate(text => {
+    const controls = window.__contextControls
+    controls.messages = [{ ...controls.messages[0], text }]
+  }, initial + continuation + '\n\n' + marker)
+  await page.waitForFunction(() => document.querySelector('.message-text-flow .message-text')?.textContent.endsWith('继续'))
+  assert.equal(await first.innerText(), initial + continuation, 'long text continues without added whitespace or lost graphemes')
+  assert.equal(await first.evaluate((element, node) => element.contains(node), prefix), true, 'finished prefix stays mounted')
+  await prefix.dispose()
+  assert.equal(await page.evaluate(() => document.getSelection().toString()), selected, 'backward selection survives a tail append')
+  await page.keyboard.press('Shift+F10')
+  await selectAction('copy-selection')
+  assert.equal(await copiedText(), selected)
+
+  // Retract an append in a separate Vue update, before the batch timer runs.
+  // The second long paragraph flushes after that timer would have fired.
+  const updated = await page.evaluate(async () => {
+    document.getSelection().removeAllRanges()
+    const controls = window.__contextControls
+    const message = controls.messages[0]
+    window.__contextEntryUpdates = {}
+    controls.messages = [{ ...message, text: message.text.replace('继续', '继续撤回') }]
+    await Promise.resolve()
+    const rendered = Object.keys(window.__contextEntryUpdates).length > 0
+    controls.messages = [{ ...message, text: message.text + '已提交' }]
+    return rendered
+  })
+  assert.ok(updated, 'the pending version reached the conversation before its correction')
+  await page.waitForFunction(() => document.querySelector('.message-text-flow')?.textContent.endsWith('已提交'))
+  assert.equal(await paragraphs.last().innerText(), marker + '已提交')
+  assert.equal(await first.innerText(), initial + continuation, 'the withdrawn suffix must not reappear')
+  return { selectionCopied: true, prefixPreserved: true, correctionPreserved: true }
 }
 
 /** An explicit away gesture remains authoritative when a new tail item arrives. */
