@@ -97,7 +97,7 @@
             v-if="isSettingsOpen"
             class="settings-modal-layer"
             role="presentation"
-            @click.self="$emit('update:isSettingsOpen', false)"
+            @click.self="requestSettingsClose"
           >
             <div
               ref="settingsPanelRef"
@@ -111,7 +111,7 @@
             >
               <div class="settings-workspace-body">
                 <nav class="settings-workspace-nav" :aria-label="t('Settings sections')" @keydown="onSettingsNavKeydown">
-                  <button class="settings-workspace-back" type="button" @click="$emit('update:isSettingsOpen', false)">
+                  <button class="settings-workspace-back" type="button" @click="requestSettingsClose">
                     <IconCodexArrowLeft aria-hidden="true" />
                     {{ t('Back to app') }}
                   </button>
@@ -122,7 +122,7 @@
                       type="search"
                       :aria-label="t('Search settings')"
                       :placeholder="t('Search')"
-                      @keydown.enter="selectFirstSection"
+                      @keydown.enter="onSettingsSearchEnter"
                     />
                   </label>
                   <div class="settings-nav-items">
@@ -495,11 +495,17 @@
         type="button"
         aria-haspopup="dialog"
         :aria-expanded="isSettingsOpen"
-        @click.stop="$emit('update:isSettingsOpen', !isSettingsOpen)"
+        @click.stop="isSettingsOpen ? requestSettingsClose() : $emit('update:isSettingsOpen', true)"
       >
         <IconCodexSettingsCog class="sidebar-settings-icon" />
         <span>{{ t('Settings') }}</span>
       </button>
+      <SettingsDiscardDialog
+        v-if="settingsNavigation.pending.value"
+        :saving="settingsNavigation.saving.value"
+        @cancel="settingsNavigation.cancel"
+        @discard="settingsNavigation.proceed"
+      />
     </div>
   </section>
 </template>
@@ -536,6 +542,8 @@ import CodexSwitch from '../ui/CodexSwitch.vue'
 import SidebarPrimaryNav from './SidebarPrimaryNav.vue'
 import SidebarThreadTree, { type ThreadAction, type ThreadActionHandler } from './SidebarThreadTree.vue'
 import type { usePinnedThreads } from './pinnedThreadUtils'
+import SettingsDiscardDialog from './SettingsDiscardDialog.vue'
+import { useSettingsNavigationGuard } from './settingsNavigationGuard'
 
 const AppsSettingsPanel = defineAsyncComponent(() => import('../content/AppsSettingsPanel.vue'))
 const AutomationsPanel = defineAsyncComponent(() => import('../content/AutomationsPanel.vue'))
@@ -691,6 +699,7 @@ const settingsPanelRef = ref<HTMLElement | null>(null)
 const settingsButtonRef = ref<HTMLElement | null>(null)
 const isModelCatalogOpen = ref(false)
 const activeSettingsSection = ref('settings-general-section')
+const settingsNavigation = useSettingsNavigationGuard()
 
 const settingsQuery = ref('')
 const goalRetryHelp = 'Retry goal requests that hit temporary errors before a final answer. Only goals started or resumed in this tab can continue automatically if blocked.'
@@ -721,6 +730,7 @@ const modelCatalogStatusText = computed(() =>
 )
 
 watch(() => props.isSettingsOpen, async (isOpen) => {
+  if (!isOpen) settingsNavigation.cancel()
   await nextTick()
   if (isOpen) settingsPanelRef.value?.querySelector<HTMLInputElement>('.settings-search input')?.focus({ preventScroll: true })
   else {
@@ -728,6 +738,7 @@ watch(() => props.isSettingsOpen, async (isOpen) => {
     settingsButtonRef.value?.focus()
   }
 }, { immediate: props.isSettingsOpen })
+watch(() => props.automationCwd.trim(), settingsNavigation.cancel, { flush: 'sync' })
 
 function toggleSidebarSearch(): void {
   const nextValue = !props.isSearchVisible
@@ -765,6 +776,11 @@ function selectFirstSection(event: KeyboardEvent): void {
   if (section) scrollSettingsTo(section.id)
 }
 
+function onSettingsSearchEnter(event: KeyboardEvent): void {
+  if (event.defaultPrevented || isImeComposingKeydown(event)) return
+  selectFirstSection(event)
+}
+
 function onSettingsNavKeydown(event: KeyboardEvent): void {
   if (event.defaultPrevented || isImeComposingKeydown(event)) return
   if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
@@ -777,6 +793,16 @@ function onSettingsNavKeydown(event: KeyboardEvent): void {
 }
 
 function scrollSettingsTo(sectionId: string): void {
+  if (!settingsSections.some(section => section.id === sectionId)) return
+  if (activeSettingsSection.value === sectionId) { showSettingsSection(sectionId); return }
+  settingsNavigation.request(() => showSettingsSection(sectionId))
+}
+
+function requestSettingsClose(): void {
+  if (props.isSettingsOpen) settingsNavigation.request(() => emit('update:isSettingsOpen', false))
+}
+
+function showSettingsSection(sectionId: string): void {
   activeSettingsSection.value = sectionId
   void nextTick(() => {
     const section = document.getElementById(sectionId)
@@ -804,7 +830,7 @@ function openThreadActionDialog(action: ThreadAction, threadId: string, title: s
   threadTreeRef.value?.openThreadActionDialog(action, threadId, title)
 }
 
-defineExpose({ scrollSettingsTo, focusSettingsSearch, openThreadActionDialog, toggleActivityView })
+defineExpose({ scrollSettingsTo, focusSettingsSearch, requestSettingsClose, openThreadActionDialog, toggleActivityView })
 
 function onSettingsPanelKeydown(event: KeyboardEvent): void {
   if (event.defaultPrevented || isImeComposingKeydown(event)) return
@@ -825,7 +851,7 @@ function onSettingsPanelKeydown(event: KeyboardEvent): void {
       settingsQuery.value = ''
       return
     }
-    emit('update:isSettingsOpen', false)
+    requestSettingsClose()
     return
   }
   if (event.key !== 'Tab') return

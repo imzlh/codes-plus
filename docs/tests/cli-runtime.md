@@ -75,6 +75,22 @@ bun src/cli/index.ts --help
 
 在 Linux 或 macOS 的临时工作区运行 Bun CLI。使用独立的 `CODEX_HOME`，通过 `CODES_CODEX_COMMAND` 指向可控制审批时机、记录 RPC 和进程 PID 的模拟 Codex。
 
+完整 App 的自动验收先将 `BUILD_DIR` 设为已冻结的真实构建目录，`READY_MANIFEST` 设为对应清单，`ARTIFACT_DIR` 设为本次结果目录，再执行：
+
+```bash
+CODES_WEB_RESTART_MANIFEST="$READY_MANIFEST" \
+CODES_WEB_RESTART_REPORT="$ARTIFACT_DIR/report.json" \
+CODES_WEB_RESTART_REPORT_MD="$ARTIFACT_DIR/report.md" \
+CODES_WEB_RESTART_ARTIFACTS="$ARTIFACT_DIR" \
+bun scripts/test-web-restart-browser.mjs "$BUILD_DIR"
+```
+
+这项检查不接受只有普通 `dist/` 的未关联构建。清单的 `stage`、`htmlSha256` 和 `candidateFiles` 须匹配全部构建文件，并通过 `sourceManifest` 指向含 `files` 哈希映射的源码清单，与当前 `src/` 完全对应。若构建目录以 `-candidate` 结尾，可省略 `CODES_WEB_RESTART_MANIFEST`，脚本读取同目录下对应的 `-ready.json`。
+
+脚本使用真实 Bun CLI 和编译后的 App，在临时目录中设置独立的 `HOME`、`CODEX_HOME` 与受控 `PATH`，只连接合成 Codex 进程。它两次替换所属的 Web 进程，验证原浏览器文档不刷新、keeper／Codex PID 和运行实例不变、断线输出及审批不重复、最终状态完成，并清理所属进程；不操作正在使用的服务或账户。当前通过记录来自 Linux，macOS 仍需单独运行。
+
+多行草稿及选区在第一次 Web 断线与重连期间保留。审批面板出现后输入框会重新挂载，仍要求保留草稿；不要求审批完成后的选区位置与此前相同。
+
 ### 步骤
 
 1. 启动 `bun src/cli/index.ts --no-open --no-login`，用浏览器连接 `/codex-api/events?projection=1&deferDiff=1&reuseText=2`。提交一次消息，记录 keeper 和 Codex PID、SSE `ready` 的 `runtimeId`、线程 ID 和回合 ID。

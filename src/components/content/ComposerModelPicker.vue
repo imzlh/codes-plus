@@ -11,7 +11,7 @@
       :aria-controls="!isSlashSubmenu && isOpen ? menuId : undefined"
       aria-haspopup="dialog"
       @click="toggleView('models', modelTrigger)"
-      @keydown.down.prevent="open('models', modelTrigger)"
+      @keydown="onTriggerKeydown($event, 'models', modelTrigger)"
     >
       <IconCodexLightningBolt v-if="fast" class="speed-icon" aria-hidden="true" />
       <span class="trigger-model">{{ compactLabel(currentModelLabel) }}</span>
@@ -28,7 +28,7 @@
       :aria-controls="!isSlashSubmenu && isOpen ? menuId : undefined"
       aria-haspopup="dialog"
       @click="toggleView('reasoning', effortTrigger)"
-      @keydown.down.prevent="open('reasoning', effortTrigger)"
+      @keydown="onTriggerKeydown($event, 'reasoning', effortTrigger)"
     >
       <span v-if="effort" class="trigger-effort">{{ reasoningEffortLabel(effort) }}</span>
       <span v-else class="effort-placeholder">{{ t('Reasoning effort') }}</span>
@@ -70,7 +70,7 @@
             :aria-label="t('Select model') + ': ' + currentModelLabel"
             :data-tooltip="currentModelLabel"
             @click="switchView('models')"
-            @keydown.right.prevent="switchView('models')"
+            @keydown="onViewToggleKeydown"
           >
             <span v-if="displayEffort" class="power-label" aria-live="polite">{{ reasoningEffortLabel(displayEffort) }}</span>
             <span class="power-model">
@@ -259,6 +259,24 @@ function toggleView(requested: View, restoreTarget: HTMLButtonElement | null) {
   else open(requested, restoreTarget)
 }
 
+function ignoresCommandKey(event: KeyboardEvent): boolean {
+  return event.defaultPrevented || isImeComposingKeydown(event)
+    || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey && event.key !== 'Tab'
+    || event.key === 'Escape' && event.repeat
+}
+
+function onTriggerKeydown(event: KeyboardEvent, requested: View, restoreTarget: HTMLButtonElement | null): void {
+  if (ignoresCommandKey(event) || props.disabled || event.key !== 'ArrowDown') return
+  event.preventDefault()
+  open(requested, restoreTarget)
+}
+
+function onViewToggleKeydown(event: KeyboardEvent): void {
+  if (ignoresCommandKey(event) || event.key !== 'ArrowRight') return
+  event.preventDefault()
+  switchView('models')
+}
+
 function close(restoreFocus = false) {
   const anchor = popoverAnchor.value
   view.value = null
@@ -372,7 +390,7 @@ function commitEffort(value: string) {
 }
 
 function onKeydown(event: KeyboardEvent) {
-  if (event.defaultPrevented || isImeComposingKeydown(event)) return
+  if (ignoresCommandKey(event)) return
   const key = event.key
   const editing = event.target === search.value
   if (isSlashSubmenu.value) {

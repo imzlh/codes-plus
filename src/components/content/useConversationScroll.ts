@@ -353,10 +353,14 @@ export function useConversationScroll(
 
   function remember(key: string): void {
     const list = container.value
-    if (!list || !key) return
+    if (!list || !key || !list.clientHeight) return
     const position = autoFollowOutput.value ? null : captureReadingPosition(list, renderWindowStart.value)
     if (position) position.nearBottom = nearBottomOutput.value
     saveReadingPosition(key, position)
+  }
+
+  function rememberReadingPosition(): void {
+    remember(viewKey.value)
   }
 
   function openThread(key: string): void {
@@ -465,7 +469,7 @@ export function useConversationScroll(
   })
 
   onBeforeUnmount(() => {
-    remember(viewKey.value)
+    rememberReadingPosition()
     interrupt()
     loadRevision++
     layoutAnchorRevision = undefined
@@ -473,7 +477,7 @@ export function useConversationScroll(
 
   return {
     viewKey, autoFollowOutput, renderWindowStart, hasMoreAbove, isLoadingMore, historyFailed, loadMoreAbove,
-    showJumpToLatestButton, jumpToLatest, jumpToEntry, prepareForSubmit, pauseForDisclosure,
+    showJumpToLatestButton, jumpToLatest, jumpToEntry, prepareForSubmit, pauseForDisclosure, rememberReadingPosition,
     onConversationScroll, onConversationWheel, onConversationTouchStart, onConversationTouchMove,
     onConversationPointerDown, onConversationKeydown,
   }

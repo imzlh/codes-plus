@@ -2,13 +2,18 @@
 // credentials, model calls or saved conversations are used by this profile.
 const { chromium } = require('playwright')
 const { existsSync } = require('node:fs')
-const { resolve } = require('node:path')
-const { createSseNotificationBatch } = require('../src/server/sseNotificationBatch.ts')
-const { createSseNotificationProjection } = require('../src/server/sseNotificationProjection.ts')
-const { ToolNotificationPreview } = require('../src/server/toolOutputProjection.ts')
+const { join, resolve } = require('node:path')
+const { captureProfileIdentity, frozenManifestPath } = require('./profileBuildIdentity.cjs')
+let createSseNotificationBatch, createSseNotificationProjection, ToolNotificationPreview
 
 const durationMs = Number(process.env.CODES_LOW_BANDWIDTH_DURATION_MS ?? 180_000)
-const dist = resolve(__dirname, '../dist')
+const repositoryRoot = resolve(__dirname, '..')
+const dist = resolve(process.env.CODES_LOW_BANDWIDTH_DIST ?? join(repositoryRoot, 'dist'))
+const manifestPath = frozenManifestPath(dist, process.env.CODES_LOW_BANDWIDTH_MANIFEST)
+const identity = () => captureProfileIdentity({ dist, repositoryRoot, manifestPath, sourcePaths: [
+  'scripts/profile-sse-low-bandwidth.cjs', 'scripts/profileBuildIdentity.cjs',
+  'package.json', 'bun.lock', 'vite.config.ts',
+] })
 const threadId = '11111111-1111-4111-8111-111111111111'
 const turnId = 'turn'
 const prompt = '模拟长回复'
@@ -165,6 +170,9 @@ async function profile(page, api) {
   stats.inputProbes = inputMs.length
   stats.inputP95Ms = inputMs.sort((a, b) => a - b)[Math.ceil(inputMs.length * 0.95) - 1]
   stats.maxInputMs = inputMs.at(-1)
+  // These include Playwright scheduling and replacing the entire field. They
+  // are not single-key input latency or a browser INP measurement.
+  stats.wholeFieldFillAndTwoFramesMs = { count: inputMs.length, p95: stats.inputP95Ms, max: stats.maxInputMs }
   stats.bodyBytes = Buffer.byteLength(body)
   if (stats.rpc['thread/turn-page'] !== pageCount || stats.rpc['thread/read']) throw new Error('Unexpected history read during streaming')
   if (!(await text.textContent()).startsWith('0：' + paragraph)) throw new Error('No live reply in the DOM')
@@ -189,22 +197,64 @@ async function profile(page, api) {
 async function main() {
   if (!Number.isSafeInteger(durationMs) || durationMs < 1000) throw new Error('Set CODES_LOW_BANDWIDTH_DURATION_MS to an integer >= 1000')
   if (!existsSync(dist + '/index.html')) throw new Error('Build the frontend first with bun run build')
-  const browser = await chromium.launch({ headless: true, executablePath:
-    existsSync(chromium.executablePath()) ? chromium.executablePath() : Bun.which('chromium') ?? undefined,
-  })
-  const api = fixture()
+  // Hash the source graph before requiring those live fixture modules. The
+  // final hash catches any change that happens during module initialization.
+  const before = identity()
+  stats.identity = { before, after: null, buildStable: false, sourceStable: false, identityStable: false, error: null }
+  stats.environment = { bun: Bun.version, viewport: { width: 1440, height: 980 }, durationMs }
+  stats.metricDefinitions = {
+    networkEmulation: 'Chromium network conditions, 40 ms latency and 125000 bytes/second in each direction.',
+    inputP95Ms: 'Compatibility alias of wholeFieldFillAndTwoFramesMs.p95.',
+    wholeFieldFillAndTwoFramesMs: 'P95/max for Playwright replacing the entire composer field plus two animation frames; not single-key latency or browser INP.',
+    sseBytes: 'Raw serialized fixture SSE frame bytes before HTTP transport; receivedBytes is Chromium CDP dataLength for the EventSource response.',
+    sourceToBuildRelation: before.sourceManifestMatchesCurrent === true
+      ? 'Current product/runtime source matches the frozen ready source map; profiler and environment hashes are recorded separately as procedureFiles.'
+      : 'UNVERIFIED: no frozen ready/source manifest binds current runtime source to the built UI.',
+  }
+  let browser, api
   try {
+    // Hash the current fixture sources before importing their runtime code.
+    ;({ createSseNotificationBatch } = require('../src/server/sseNotificationBatch.ts'))
+    ;({ createSseNotificationProjection } = require('../src/server/sseNotificationProjection.ts'))
+    ;({ ToolNotificationPreview } = require('../src/server/toolOutputProjection.ts'))
+    browser = await chromium.launch({ headless: true, executablePath:
+      existsSync(chromium.executablePath()) ? chromium.executablePath() : Bun.which('chromium') ?? undefined,
+    })
+    stats.environment.chromium = browser.version()
+    api = fixture()
     const page = await browser.newPage({ viewport: { width: 1440, height: 980 }, serviceWorkers: 'block' })
     await profile(page, api)
   } catch (error) {
     stats.errors.push(String(error))
     process.exitCode = 1
   } finally {
-    await browser.close()
-    api.close()
-    const report = resolve(__dirname, '../output/playwright/sse-low-bandwidth-' + Date.now() + '.json')
-    await Bun.write(report, JSON.stringify(stats, null, 2))
-    console.log(JSON.stringify({ report, ...stats }, null, 2))
+    try { await browser?.close() } catch (error) {
+      stats.errors.push(`Browser cleanup failed: ${String(error)}`)
+      process.exitCode = 1
+    } finally {
+      try {
+        api?.close()
+      } catch (error) {
+        stats.errors.push(`Fixture cleanup failed: ${String(error)}`)
+        process.exitCode = 1
+      }
+      try {
+        const after = identity()
+        Object.assign(stats.identity, { after,
+          buildStable: JSON.stringify(before.build) === JSON.stringify(after.build),
+          sourceStable: JSON.stringify(before.source) === JSON.stringify(after.source),
+          identityStable: JSON.stringify(before) === JSON.stringify(after),
+        })
+        if (!stats.identity.identityStable) throw new Error('Profile build, source or frozen manifest changed during measurement')
+      } catch (error) {
+        stats.identity.error = String(error)
+        stats.errors.push(String(error))
+        process.exitCode = 1
+      }
+      const report = resolve(__dirname, '../output/playwright/sse-low-bandwidth-' + Date.now() + '.json')
+      await Bun.write(report, JSON.stringify(stats, null, 2))
+      console.log(JSON.stringify({ report, ...stats }, null, 2))
+    }
   }
 }
 

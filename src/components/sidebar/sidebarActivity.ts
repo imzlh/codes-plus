@@ -10,8 +10,13 @@ export function needsAttention(thread: UiThread): boolean {
 }
 
 function priorityRank(thread: UiThread): number {
+  // Match the status icon: a preserved error needs attention unless a new
+  // working turn has already superseded it. An explicit terminal status wins
+  // over an outdated inProgress flag.
+  const working = thread.runtimeStatus === 'working' || (!thread.runtimeStatus && thread.inProgress)
   if (thread.pendingRequestState || thread.runtimeStatus === 'awaiting-approval'
-    || thread.runtimeStatus === 'awaiting-response' || thread.runtimeStatus === 'error') return 0
+    || thread.runtimeStatus === 'awaiting-response' || thread.runtimeStatus === 'error'
+    || (thread.systemError && !working)) return 0
   if (thread.unread) return 1
   if (thread.inProgress || thread.runtimeStatus === 'working') return 2
   return 3

@@ -191,6 +191,87 @@ try {
   assert.equal(await page.locator('#editable').inputValue(), 'before PASTED', 'clipboard failure preserves the draft')
   await page.evaluate(() => { window.__contextClipboardDenied = false })
 
+  // A draft can change while its nonmodal context menu is still open. Old
+  // offsets must never cut/paste a replacement draft or a newer selection.
+  for (const action of ['cut', 'copy-editable', 'paste']) {
+    await page.locator('#editable').evaluate(element => {
+      element.value = 'OLD text'
+      element.focus()
+      element.setSelectionRange(0, 3)
+    })
+    await page.keyboard.press('Shift+F10')
+    await menu.waitFor()
+    const commandsBefore = await page.evaluate(() => window.__contextClipboardCommands.length)
+    await page.locator('#editable').evaluate(element => {
+      element.value = 'NEW text'
+      element.setSelectionRange(4, 8)
+      element.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertReplacementText' }))
+    })
+    await selectAction(action)
+    assert.equal((await readState()).actionSucceeded, false, `${action} rejects a replaced draft`)
+    assert.equal(await page.locator('#editable').inputValue(), 'NEW text', `${action} preserves a replaced draft`)
+    assert.deepEqual(await page.locator('#editable').evaluate(element => [element.selectionStart, element.selectionEnd]), [4, 8], `${action} leaves the newer selection intact`)
+    assert.equal(await page.evaluate(() => window.__contextClipboardCommands.length), commandsBefore, `${action} does not run a browser editing command for stale contents`)
+  }
+  await page.locator('#editable').evaluate(element => {
+    element.value = 'one two three'
+    element.focus()
+    element.setSelectionRange(0, 3)
+  })
+  await page.keyboard.press('Shift+F10')
+  await menu.waitFor()
+  await page.locator('#editable').evaluate(element => element.setSelectionRange(4, 7))
+  await selectAction('cut')
+  assert.equal((await readState()).actionSucceeded, false, 'Cut rejects a newer selection even when text is unchanged')
+  assert.equal(await page.locator('#editable').inputValue(), 'one two three')
+  assert.deepEqual(await page.locator('#editable').evaluate(element => [element.selectionStart, element.selectionEnd]), [4, 7])
+
+  for (const replacement of ['different-text', 'same-html-new-nodes']) {
+    await page.locator('#contenteditable').evaluate(element => {
+      element.innerHTML = '<b>OLD</b> text'
+      element.focus()
+      const range = document.createRange()
+      range.selectNodeContents(element.querySelector('b'))
+      const selection = window.getSelection()
+      selection.removeAllRanges()
+      selection.addRange(range)
+    })
+    await page.keyboard.press('Shift+F10')
+    await menu.waitFor()
+    const expected = replacement === 'different-text' ? '<b>NEW</b> text' : '<b>OLD</b> text'
+    await page.locator('#contenteditable').evaluate((element, html) => {
+      element.innerHTML = html
+      element.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertReplacementText' }))
+    }, expected)
+    await selectAction('cut')
+    assert.equal((await readState()).actionSucceeded, false, `rich editor rejects ${replacement}`)
+    assert.equal(await page.locator('#contenteditable').innerHTML(), expected, 'stale rich-text range cannot delete replacement nodes')
+  }
+  await page.locator('#contenteditable').evaluate(element => {
+    element.textContent = 'one two three'
+    element.focus()
+    const range = document.createRange()
+    range.setStart(element.firstChild, 0)
+    range.setEnd(element.firstChild, 3)
+    const selection = window.getSelection()
+    selection.removeAllRanges()
+    selection.addRange(range)
+  })
+  await page.keyboard.press('Shift+F10')
+  await menu.waitFor()
+  await page.locator('#contenteditable').evaluate(element => {
+    const range = document.createRange()
+    range.setStart(element.firstChild, 4)
+    range.setEnd(element.firstChild, 7)
+    const selection = window.getSelection()
+    selection.removeAllRanges()
+    selection.addRange(range)
+  })
+  await menu.waitFor({ state: 'hidden' })
+  assert.equal(await page.locator('#contenteditable').textContent(), 'one two three')
+  assert.equal(await page.evaluate(() => window.getSelection().toString()), 'two', 'new rich selection dismisses the menu without restoring the old range')
+  await page.locator('#contenteditable').evaluate(element => { element.textContent = 'Rich text draft' })
+
   await page.locator('#editable').evaluate(element => {
     if (!(element instanceof HTMLTextAreaElement)) throw new Error('editable fixture missing')
     element.value = 'complete sentence'

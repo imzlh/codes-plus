@@ -924,11 +924,17 @@ function onRejectUnknownRequest(request: UiServerRequest): void {
 @reference "tailwindcss";
 
 .thread-pending-request {
-  @apply w-full max-w-[min(var(--chat-column-max,45rem),100%)] mx-auto;
+  @apply mx-auto w-full max-w-[min(var(--chat-column-max,45rem),100%)];
 }
 
 .thread-pending-request-shell {
-  @apply w-full rounded-[1.75rem] border border-zinc-700 bg-zinc-900 px-4 py-4 sm:px-5 sm:py-4 text-zinc-100 shadow-xl;
+  @apply w-full border px-4 py-4;
+  --pending-request-primary: #006dcc;
+  --pending-request-primary-hover: #005fb8;
+  border-radius: var(--codex-radius-3xl);
+  border-color: var(--codex-border);
+  background: var(--codex-panel-surface);
+  color: var(--codex-text);
 }
 
 .thread-pending-request-shell--no-top-radius {
@@ -940,23 +946,26 @@ function onRejectUnknownRequest(request: UiServerRequest): void {
 }
 
 .thread-pending-request-heading {
-  @apply min-w-0 flex-1 flex flex-col gap-1;
+  @apply flex min-w-0 flex-1 flex-col gap-1;
 }
 
 .thread-pending-request-eyebrow {
-  @apply m-0 text-[11px] font-semibold uppercase tracking-[0.18em] text-zinc-400;
+  @apply m-0 text-xs leading-5;
+  color: var(--codex-muted-text);
 }
 
 .thread-pending-request-title {
-  @apply m-0 text-[clamp(0.94rem,2vw,1.2rem)] leading-relaxed text-zinc-50 whitespace-pre-wrap break-words;
+  @apply m-0 whitespace-pre-wrap break-words font-medium leading-5;
+  font-size: var(--codex-ui-font-size);
 }
 
 .thread-pending-request-approval-context {
-  @apply mb-3 inline-flex items-center gap-2 text-sm text-zinc-400;
+  @apply mb-2 inline-flex items-center gap-2 text-xs leading-5;
+  color: var(--codex-muted-text);
 }
 
 .thread-pending-request-approval-icon {
-  @apply size-[1.05rem] shrink-0;
+  @apply size-4 shrink-0;
 }
 
 .thread-pending-request-approval-actions {
@@ -966,23 +975,40 @@ function onRejectUnknownRequest(request: UiServerRequest): void {
 .thread-pending-request-deny,
 .thread-pending-request-allow,
 .thread-pending-request-allow-menu > summary {
-  @apply flex h-11 items-center justify-center rounded-full border text-sm font-medium transition;
+  @apply flex min-h-10 cursor-pointer items-center justify-center rounded-full border text-sm font-medium transition-colors;
 }
 
 .thread-pending-request-deny {
-  @apply min-w-24 flex-1 border-zinc-700 bg-transparent text-zinc-300 hover:border-zinc-500 hover:bg-zinc-800;
+  @apply min-w-24 flex-1 bg-transparent px-3;
+  border-color: var(--codex-border-heavy);
+  color: var(--codex-text);
+}
+
+.thread-pending-request-deny:hover,
+.thread-pending-request-secondary:hover,
+.thread-pending-request-link:hover {
+  background: var(--codex-control-hover);
 }
 
 .thread-pending-request-approval-hint {
-  @apply mt-2 mb-0 text-sm leading-relaxed text-zinc-400;
+  @apply mb-0 mt-2 text-xs leading-5;
+  color: var(--codex-muted-text);
 }
 
 .thread-pending-request-allow-split {
-  @apply relative flex min-w-28 flex-1 overflow-visible rounded-full bg-sky-600 text-white shadow-sm;
+  @apply relative flex min-w-28 flex-1 overflow-visible rounded-full;
+  background: var(--pending-request-primary);
+  color: white;
 }
 
 .thread-pending-request-allow {
-  @apply min-w-0 flex-1 border-sky-500 bg-transparent px-3 text-white hover:bg-sky-500;
+  @apply min-w-0 flex-1 bg-transparent px-3 text-white;
+  border-color: transparent;
+}
+
+.thread-pending-request-allow:hover,
+.thread-pending-request-allow-menu > summary:hover {
+  background: var(--pending-request-primary-hover);
 }
 
 .thread-pending-request-allow:not(:only-child) {
@@ -994,7 +1020,8 @@ function onRejectUnknownRequest(request: UiServerRequest): void {
 }
 
 .thread-pending-request-allow-menu > summary {
-  @apply size-11 cursor-pointer rounded-s-none rounded-e-full border-sky-500 border-s-0 bg-transparent px-3 text-white list-none;
+  @apply w-10 list-none rounded-s-none rounded-e-full border-s-0 bg-transparent px-3 text-white;
+  border-color: rgb(255 255 255 / 24%);
 }
 
 .thread-pending-request-allow-menu > summary::-webkit-details-marker {
@@ -1034,24 +1061,36 @@ function onRejectUnknownRequest(request: UiServerRequest): void {
 }
 
 .thread-pending-request-allow-menu-items {
-  @apply absolute end-0 bottom-[calc(100%+0.5rem)] z-20 min-w-44 w-max max-w-[min(22rem,75vw)] rounded-xl border border-zinc-700 bg-zinc-900 p-1 shadow-2xl;
+  @apply absolute end-0 bottom-[calc(100%+0.5rem)] z-20 min-w-44 w-max max-w-[min(22rem,75vw)] rounded-xl border p-1 shadow-lg;
+  border-color: var(--codex-border);
+  background: var(--codex-popover-surface);
+  color: var(--codex-text);
 }
 
 .thread-pending-request-allow-menu-items button {
-  @apply w-full rounded-lg px-3 py-2 text-left text-sm break-words text-zinc-100 hover:bg-zinc-800;
+  @apply w-full cursor-pointer rounded-lg px-3 py-2 text-start text-sm break-words;
+}
+
+.thread-pending-request-allow-menu-items button:hover {
+  background: var(--codex-control-hover);
 }
 
 .thread-pending-request-counter {
-  @apply shrink-0 rounded-full border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400;
+  @apply shrink-0 rounded-full px-2 py-0.5 text-xs;
+  background: var(--codex-subtle-surface);
+  color: var(--codex-muted-text);
 }
 
 .thread-pending-request-command-line,
 .thread-pending-request-preview {
-  @apply mt-3 rounded-xl bg-zinc-800/85 px-4 py-3 text-sm font-medium text-zinc-100;
+  @apply mt-3 rounded-lg px-3 py-2 text-sm;
+  background: var(--codex-subtle-surface);
+  color: var(--codex-text);
 }
 
 .thread-pending-request-command-line {
-  @apply max-h-32 overflow-auto whitespace-pre-wrap break-words font-mono text-[13px] leading-relaxed;
+  @apply max-h-32 overflow-auto whitespace-pre-wrap break-words font-mono leading-relaxed;
+  font-size: var(--codex-code-font-size);
 }
 
 .thread-pending-request-command-line code {
@@ -1064,7 +1103,7 @@ function onRejectUnknownRequest(request: UiServerRequest): void {
 
 .thread-pending-request-approval,
 .thread-pending-request-user-input {
-  @apply mt-3 flex flex-col gap-2.5;
+  @apply mt-3 flex flex-col gap-3;
 }
 
 .thread-pending-request-options {
@@ -1072,98 +1111,120 @@ function onRejectUnknownRequest(request: UiServerRequest): void {
 }
 
 .thread-pending-request-option {
-  @apply flex h-12 w-full items-center gap-3 rounded-2xl border border-zinc-800 bg-transparent px-4 text-left transition hover:border-zinc-600 hover:bg-zinc-800/70;
+  @apply flex min-h-9 w-full cursor-pointer items-center gap-2 rounded-xl px-2 py-1.5 text-start transition-colors;
 }
 
+.thread-pending-request-option:hover,
 .thread-pending-request-option.is-selected {
-  @apply border-zinc-500 bg-zinc-800/95;
-  box-shadow: inset 0 0 0 1px rgba(244, 244, 245, 0.14);
+  background: var(--codex-control-hover);
 }
 
 .thread-pending-request-option-index {
-  @apply shrink-0 text-base font-medium leading-none text-zinc-500;
+  @apply shrink-0 text-xs font-medium leading-none;
+  color: var(--codex-muted-text);
 }
 
 .thread-pending-request-option-label {
-  @apply min-w-0 truncate text-sm leading-none text-zinc-50;
+  @apply min-w-0 text-sm leading-5 break-words;
 }
 
 .thread-pending-request-inline-input {
-  @apply flex h-12 min-w-0 flex-1 items-center gap-3 rounded-2xl border border-zinc-800 bg-zinc-800/70 px-4 text-sm text-zinc-400 transition focus-within:border-zinc-500 focus-within:bg-zinc-800/90;
+  @apply flex min-h-10 min-w-0 flex-1 items-center gap-2 rounded-xl border px-3 text-sm transition-colors;
+  border-color: var(--codex-border-heavy);
+  background: var(--codex-bg);
+  color: var(--codex-muted-text);
 }
 
 .thread-pending-request-inline-input.is-active {
-  @apply text-zinc-100;
+  color: var(--codex-text);
 }
 
 .thread-pending-request-inline-control {
-  @apply w-full min-w-0 border-none bg-transparent p-0 text-sm leading-none text-zinc-100 outline-none placeholder:text-zinc-500;
+  @apply w-full min-w-0 border-none bg-transparent p-0 text-sm leading-5 outline-none;
+  color: var(--codex-text);
 }
 
 .thread-pending-request-question {
-  @apply rounded-2xl border border-zinc-800 bg-zinc-900/75 px-3 py-3;
+  @apply min-w-0 py-1;
+}
+
+.thread-pending-request-question + .thread-pending-request-question {
+  @apply border-t pt-3;
+  border-color: var(--codex-border);
 }
 
 .thread-pending-request-question-title {
-  @apply m-0 text-sm font-medium leading-relaxed text-zinc-50;
+  @apply m-0 text-sm font-medium leading-5 break-words;
 }
 
 .thread-pending-request-question-text,
 .thread-pending-request-question-description {
-  @apply m-0 mt-1 text-xs leading-relaxed text-zinc-400;
+  @apply m-0 mt-1 text-xs leading-5 break-words;
+  color: var(--codex-muted-text);
 }
 
 .thread-pending-request-validation-error {
-  @apply m-0 mt-3 text-sm leading-relaxed text-zinc-300;
+  @apply m-0 mt-3 text-sm leading-5;
+  color: var(--codex-change-removed);
 }
 
 .thread-pending-request-question-options,
 .thread-pending-request-input-wrap {
-  @apply mt-3 flex flex-col gap-1.5;
+  @apply mt-3 flex min-w-0 flex-col gap-1.5;
 }
 
 .thread-pending-request-link {
-  @apply inline-flex w-fit items-center rounded-full border border-zinc-700 px-3 py-1.5 text-sm text-zinc-100 transition hover:border-zinc-500 hover:bg-zinc-800;
+  @apply inline-flex w-fit max-w-full items-center rounded-full border px-3 py-1.5 text-sm break-words transition-colors;
+  border-color: var(--codex-border-heavy);
+  color: var(--codex-text);
 }
 
 .thread-pending-request-select-wrap {
-  @apply flex flex-col gap-1.5;
+  @apply flex min-w-0 flex-col gap-1.5;
 }
 
 .thread-pending-request-select-label {
-  @apply text-[11px] font-semibold uppercase tracking-[0.18em] text-zinc-500;
+  @apply text-xs leading-5;
+  color: var(--codex-muted-text);
 }
 
 .thread-pending-request-select,
 .thread-pending-request-input {
-  @apply h-11 rounded-xl border border-zinc-700 bg-zinc-950 px-3 text-sm text-zinc-100 outline-none;
+  @apply h-10 w-full min-w-0 rounded-lg border px-3 text-sm outline-none;
+  border-color: var(--codex-border-heavy);
+  background: var(--codex-bg);
+  color: var(--codex-text);
 }
 
 .thread-pending-request-select:focus,
-.thread-pending-request-input:focus {
-  @apply border-zinc-500;
-  box-shadow: 0 0 0 1px rgba(244, 244, 245, 0.18);
+.thread-pending-request-input:focus,
+.thread-pending-request-inline-input:focus-within {
+  border-color: var(--codex-selected-border);
+  outline: 2px solid var(--codex-focus-ring);
+  outline-offset: 1px;
 }
 
-.thread-pending-request-input::placeholder {
-  @apply text-zinc-500;
+.thread-pending-request-input::placeholder,
+.thread-pending-request-inline-control::placeholder {
+  color: var(--codex-muted-text);
 }
 
 .thread-pending-request-checkbox-row {
-  @apply flex items-center gap-2 text-sm text-zinc-200;
+  @apply flex items-center gap-2 text-sm;
 }
 
 .thread-pending-request-checkbox {
-  @apply h-4 w-4 rounded border-zinc-600 bg-zinc-950 text-zinc-100;
+  @apply size-4 rounded;
+  accent-color: var(--codex-text);
 }
 
 .thread-pending-request-checkbox-label {
-  @apply leading-relaxed;
+  @apply leading-5;
 }
 
 .thread-pending-request-actions,
 .thread-pending-request-footer {
-  @apply mt-3 flex items-center justify-end gap-2;
+  @apply mt-3 flex flex-wrap items-center justify-end gap-2;
 }
 
 .thread-pending-request-footer--approval {
@@ -1172,20 +1233,33 @@ function onRejectUnknownRequest(request: UiServerRequest): void {
 
 .thread-pending-request-primary,
 .thread-pending-request-secondary {
-  @apply h-12 shrink-0 rounded-full border px-5 text-sm font-medium transition;
+  @apply min-h-10 shrink-0 cursor-pointer rounded-full border px-4 py-2 text-sm font-medium transition-colors;
 }
 
 .thread-pending-request-primary {
-  @apply border-zinc-100 bg-zinc-100 text-zinc-950 hover:bg-white;
+  border-color: transparent;
+  background: var(--pending-request-primary);
+  color: white;
+}
+
+.thread-pending-request-primary:hover {
+  background: var(--pending-request-primary-hover);
 }
 
 .thread-pending-request-secondary {
-  @apply border-zinc-700 bg-transparent text-zinc-300 hover:border-zinc-500 hover:bg-zinc-800;
+  border-color: var(--codex-border-heavy);
+  background: transparent;
+  color: var(--codex-text);
+}
+
+.thread-pending-request-shell :is(button, summary, a):focus-visible {
+  outline: 2px solid var(--codex-focus-ring);
+  outline-offset: 2px;
 }
 
 @media (max-width: 640px) {
   .thread-pending-request-shell {
-    @apply rounded-[1.5rem] px-3 py-3;
+    @apply px-3 py-3;
   }
 
   .thread-pending-request-footer--approval {

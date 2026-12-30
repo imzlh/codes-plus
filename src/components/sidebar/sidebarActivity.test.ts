@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { UiThread } from '../../types/codex'
-import { activitySections } from './sidebarActivity'
+import { activitySections, needsAttention } from './sidebarActivity'
 
 const now = new Date(2025, 0, 2, 12)
 const defaults = { now, showPriority: true, showPinned: false }
@@ -50,6 +50,33 @@ describe('activitySections', () => {
       thread('working', '2025-01-02T10:00', { runtimeStatus: 'working' }),
       thread('input', '2025-01-01T08:00', { runtimeStatus: 'awaiting-response' }),
     ])).toEqual([['Priority', ['input', 'failed', 'pending', 'unread', 'active', 'working']]])
+  })
+
+  it('keeps preserved terminal failures in Priority and marks them as needing attention', () => {
+    const failed = thread('preserved-error', '2025-01-02T08:00', { systemError: true, runtimeStatus: 'ready' })
+    const failedWithStaleProgress = thread('terminal-error', '2025-01-02T07:00', { systemError: true, runtimeStatus: 'error', inProgress: true })
+    const clean = thread('settled', '2025-01-02T11:00', { runtimeStatus: 'ready' })
+    expect(sections([clean, failedWithStaleProgress, failed])).toEqual([
+      ['Priority', ['preserved-error', 'terminal-error']], ['Today', ['settled']],
+    ])
+    expect(needsAttention(failed)).toBe(true)
+    expect(needsAttention(failedWithStaleProgress)).toBe(true)
+    expect(needsAttention(clean)).toBe(false)
+  })
+
+  it('does not rank stale system errors as failures after work resumes, while keeping unread priority', () => {
+    const live = thread('live', '2025-01-02T11:00', { systemError: true, runtimeStatus: 'working' })
+    const active = thread('active', '2025-01-02T10:00', { systemError: true, inProgress: true })
+    const unread = thread('unread', '2025-01-02T09:00', { systemError: true, runtimeStatus: 'working', unread: true })
+    const failed = thread('failed', '2025-01-02T07:00', { systemError: true, runtimeStatus: 'idle' })
+    const pending = thread('pending', '2025-01-02T08:00', { systemError: true, runtimeStatus: 'working', pendingRequestState: 'approval' })
+    expect(sections([live, active, unread, failed, pending])).toEqual([
+      ['Priority', ['pending', 'failed', 'unread', 'live', 'active']],
+    ])
+    expect(needsAttention(live)).toBe(false)
+    expect(needsAttention(active)).toBe(false)
+    expect(needsAttention(unread)).toBe(true)
+    expect(needsAttention(pending)).toBe(true)
   })
 
   it('prefers recency and falls back to update, creation, then Earlier', () => {

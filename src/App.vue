@@ -1895,7 +1895,7 @@ function onWindowKeyDown(event: KeyboardEvent): void {
   if (event.key === 'Escape' && (event.repeat || isImeComposingKeydown(event))) return
   if (event.key === 'Escape' && isSettingsOpen.value) {
     event.preventDefault()
-    isSettingsOpen.value = false
+    appSidebarRef.value?.requestSettingsClose()
     return
   }
   // Escape can also cancel while resolving the start path or loading the dialog chunk.
@@ -2085,7 +2085,7 @@ async function runAppContextAction(action: string, threadId: string): Promise<vo
     return
   }
   if (action === 'app-close-settings') {
-    isSettingsOpen.value = false
+    appSidebarRef.value?.requestSettingsClose()
     return
   }
   if (action === 'app-new-chat') return onStartNewThreadFromToolbar()

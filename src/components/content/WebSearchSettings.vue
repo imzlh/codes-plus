@@ -62,6 +62,7 @@ import { CodexApiError } from '../../api/codexErrors'
 import { setWebSearchMode, type WebSearchMode } from '../../api/codexGateway'
 import { rpcCall } from '../../api/codexRpcClient'
 import { useUiLanguage } from '../../composables/useUiLanguage'
+import { useSettingsDraft } from '../sidebar/settingsNavigationGuard'
 
 const props = withDefaults(defineProps<{ cwd?: string }>(), { cwd: '' })
 const emit = defineEmits<{ updated: [mode: WebSearchMode | null] }>()
@@ -86,6 +87,7 @@ let disposed = false
 const selectId = useId()
 const modeValue = computed(() => mode.value ?? '')
 const hasChanges = computed(() => mode.value !== savedMode.value)
+useSettingsDraft(hasChanges, isSaving)
 const sourceType = computed(() => origin.value?.name.type ?? '')
 const sourceLocked = computed(() => sourceType.value.length > 0 && sourceType.value !== 'user')
 const isLocked = computed(() => sourceLocked.value || writeOverrideMessage.value.length > 0)

@@ -25,6 +25,7 @@ const groups = ref([
   project('beta', 'thread-b', 'Beta conversation'),
 ])
 const threadSortMode = ref<ThreadSortMode>('updated')
+const isActivityView = ref(false)
 
 declare global {
   interface Window {
@@ -32,6 +33,7 @@ declare global {
       replace(groups: UiProjectGroup[], mode: ThreadSortMode): void
       reverseProjects(): void
       setSortMode(mode: ThreadSortMode): void
+      setActivityView(active: boolean): void
     }
   }
 }
@@ -47,13 +49,16 @@ window.__threadSectionFixture = {
   setSortMode(mode) {
     threadSortMode.value = mode
   },
+  setActivityView(active) {
+    isActivityView.value = active
+  },
 }
 
 const app = createApp({
   setup() {
     const pinnedThreads = usePinnedThreads()
     return () => h(SidebarThreadTree, {
-      isActivityView: false,
+      isActivityView: isActivityView.value,
       groups: groups.value,
       configuredProjectRoots: ['/work/alpha', '/work/beta'],
       projectRootRealPaths: {},

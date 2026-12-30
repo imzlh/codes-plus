@@ -583,7 +583,7 @@ const liveErrorEntry = computed(() => {
 })
 const {
   viewKey, autoFollowOutput, renderWindowStart, hasMoreAbove, isLoadingMore, historyFailed, loadMoreAbove,
-  showJumpToLatestButton, jumpToLatest, jumpToEntry, prepareForSubmit, pauseForDisclosure,
+  showJumpToLatestButton, jumpToLatest, jumpToEntry, prepareForSubmit, pauseForDisclosure, rememberReadingPosition,
   onConversationScroll, onConversationWheel, onConversationTouchStart, onConversationTouchMove,
   onConversationPointerDown, onConversationKeydown,
 } = useConversationScroll(props, conversationListRef, transcript, entryStateKey, preserveDisclosureFocus)
@@ -1709,7 +1709,7 @@ function onRejectUnknownRequest(requestId: number): void {
   })
 }
 
-defineExpose({ jumpToLatest, prepareForSubmit })
+defineExpose({ jumpToLatest, prepareForSubmit, rememberReadingPosition })
 
 function clearRenderCaches(): void {
   messageBlockCache.clear()

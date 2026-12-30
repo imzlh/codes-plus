@@ -86,6 +86,7 @@ function editingDetails(overrides: Partial<GlobalEditableTarget> = {}): GlobalCo
     editable: {
       element, contentEditable: false, readOnly: false, disabled: false,
       selectionStart: 0, selectionEnd: 0, selectionRange: null, selectionText: '',
+      isCurrent: () => true,
       ...overrides,
     },
   }

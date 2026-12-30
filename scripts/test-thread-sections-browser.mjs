@@ -245,6 +245,44 @@ try {
   assert.deepEqual(await sectionThreads(), ['Beta newest', 'Alpha newest', 'Tie alpha', 'Tie beta'], 'a changed timestamp immediately changes Section order without breaking timestamp ties')
   assert.equal(rpcCalls.length, sectionRpcCountBeforeSort, 'switching Section sort mode and updating local rows issue no RPC')
 
+  const activityGroup = (id, title, updated, state = {}) => ({
+    projectName: '/work/activity',
+    threads: [{ id, title, projectName: '/work/activity', cwd: '/work/activity', path: '', hasWorktree: false,
+      createdAtIso: updated, updatedAtIso: updated, preview: title, unread: false, inProgress: false,
+      runtimeStatus: 'ready', ...state }],
+  })
+  const preservedFailure = activityGroup('activity-failed', 'Preserved failure', '2026-12-29T08:00:00.000Z', { systemError: true })
+  const cleanActivity = activityGroup('activity-clean', 'Clean settled thread', '2026-12-30T09:00:00.000Z')
+  const priorityTitles = () => page.locator('.activity-section[data-group="Priority"] .thread-row-title').allTextContents()
+  const statusFor = title => page.locator('.activity-section .thread-row-item').filter({ has: page.getByText(title, { exact: true }) }).locator('.thread-status-indicator')
+  await page.evaluate(groups => {
+    window.__threadSectionFixture.replace(groups, 'updated')
+    window.__threadSectionFixture.setActivityView(true)
+  }, [preservedFailure, cleanActivity])
+  await page.waitForSelector('.thread-tree-root.activity-view')
+  await page.waitForFunction(() => document.querySelector('.activity-section[data-group="Priority"] .thread-row-title')?.textContent === 'Preserved failure')
+  assert.deepEqual(await priorityTitles(), ['Preserved failure'], 'preserved terminal failure appears in Priority even when runtime snapshot says Ready')
+  assert.equal(await statusFor('Preserved failure').getAttribute('data-state'), 'error', 'Priority classification agrees with the visible error icon')
+  assert.equal(await statusFor('Preserved failure').textContent(), '', 'error state remains icon-only')
+  assert.equal(await statusFor('Clean settled thread').getAttribute('data-state'), 'ready')
+  assert.equal(await page.locator('.activity-section:not([data-group="Priority"]) .thread-row-title', { hasText: 'Clean settled thread' }).count(), 1, 'clean settled thread stays under its date')
+
+  const activityStates = [
+    activityGroup('activity-resumed', 'Resumed working', '2026-12-30T11:00:00.000Z', { systemError: true, runtimeStatus: 'working', inProgress: true }),
+    activityGroup('activity-progress', 'Progress only', '2026-12-30T10:00:00.000Z', { systemError: true, runtimeStatus: undefined, inProgress: true }),
+    activityGroup('activity-unread', 'Unread working', '2026-12-30T09:00:00.000Z', { systemError: true, runtimeStatus: 'working', unread: true }),
+    activityGroup('activity-pending', 'Pending approval', '2026-12-30T08:00:00.000Z', { systemError: true, runtimeStatus: 'working', pendingRequestState: 'approval' }),
+    activityGroup('activity-terminal', 'Terminal with stale progress', '2026-12-30T07:00:00.000Z', { systemError: true, runtimeStatus: 'error', inProgress: true }),
+    preservedFailure, cleanActivity,
+  ]
+  await page.evaluate(groups => window.__threadSectionFixture.replace(groups, 'updated'), activityStates)
+  await page.waitForFunction(() => document.querySelectorAll('.activity-section[data-group="Priority"] .thread-row-title').length === 6)
+  assert.deepEqual(await priorityTitles(), ['Pending approval', 'Terminal with stale progress', 'Preserved failure', 'Unread working', 'Resumed working', 'Progress only'], 'pending and real failures precede unread and resumed work; stale system errors do not promote running threads')
+  for (const title of ['Resumed working', 'Progress only', 'Unread working']) assert.equal(await statusFor(title).getAttribute('data-state'), 'working')
+  assert.equal(await statusFor('Pending approval').getAttribute('data-state'), 'awaiting-approval')
+  assert.equal(await statusFor('Terminal with stale progress').getAttribute('data-state'), 'error')
+  assert.equal(rpcCalls.length, sectionRpcCountBeforeSort, 'local activity state updates issue no additional RPC')
+
   assert.deepEqual(browserErrors, [])
   console.log(JSON.stringify({
     websocketRpcMethods: rpcCalls.map(call => call.method),
@@ -257,6 +295,9 @@ try {
     sectionRowsRespectSortModeAcrossProjectGroups: 'passed',
     sectionTimestampsAndTiesStayStable: 'passed',
     sectionSortAddsNoRpc: true,
+    preservedErrorsAppearInPriority: true,
+    resumedWorkDoesNotInheritFailedPriorityRank: true,
+    activityStatusChangesAddNoRpc: true,
     browserErrors,
   }, null, 2))
 } finally {

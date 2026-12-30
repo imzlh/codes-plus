@@ -17,6 +17,7 @@ import {
 import { hasEnabledContextMenuActions, type ContextMenuItem } from '../src/components/common/contextActionMenu'
 import { copyText } from '../src/components/content/threadConversationContext'
 import { t } from '../src/composables/useUiLanguage'
+import { rpcCall } from '../src/api/codexRpcClient'
 
 type MenuState = { details: GlobalContextMenuDetails; items: ContextMenuItem[] } | null
 
@@ -147,6 +148,8 @@ declare global {
     __settingsContextState: typeof state
     __settingsContextOpen: (section?: string) => Promise<void>
     __settingsContextClose: () => void
+    __settingsContextRequestClose: () => void
+    __settingsContextBarrier: () => Promise<void>
     __settingsContextFailNextRemoval: () => void
     __settingsContextRemovalCalls: () => string[]
     __settingsContextCompleteRemoval: () => void
@@ -188,7 +191,7 @@ async function selectMenuAction(id: string): Promise<void> {
   state.lastAction = id
   state.actions.push(id)
   if (id === 'app-search-settings') sidebarRef.value?.focusSettingsSearch()
-  else if (id === 'app-close-settings') settingsOpen.value = false
+  else if (id === 'app-close-settings') sidebarRef.value?.requestSettingsClose()
   else if (id === 'copy-selection' && details) await copyText(details.selectionText)
   else if (details?.editable) await runGlobalEditableContextAction(details.editable, id)
   menu.value = null
@@ -211,6 +214,8 @@ function closeSettings(): void {
 window.__settingsContextState = state
 window.__settingsContextOpen = openSettings
 window.__settingsContextClose = closeSettings
+window.__settingsContextRequestClose = () => sidebarRef.value?.requestSettingsClose()
+window.__settingsContextBarrier = async () => { await rpcCall('mock/settings/barrier'); await nextTick() }
 window.__settingsContextFailNextRemoval = () => { failNextRemoval = true }
 window.__settingsContextRemovalCalls = () => [...removalCalls]
 window.__settingsContextCompleteRemoval = () => { completeRemoval?.() }

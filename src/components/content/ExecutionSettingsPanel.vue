@@ -96,6 +96,7 @@ import { rpcCall } from '../../api/codexRpcClient'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import OverlayTransition from '../ui/OverlayTransition.vue'
 import FullAccessDialog from './FullAccessDialog.vue'
+import { useSettingsDraft } from '../sidebar/settingsNavigationGuard'
 
 const props = withDefaults(defineProps<{ cwd?: string }>(), { cwd: '' })
 const { t } = useUiLanguage()
@@ -136,6 +137,7 @@ const hasChanges = computed(() =>
   || sandbox.value !== savedSandbox.value
   || networkAccess.value !== savedNetworkAccess.value,
 )
+useSettingsDraft(hasChanges, isSaving)
 const approvalLocked = computed(() => isManagedOrigin(approvalOrigin.value) || approvalOverrideMessage.value.length > 0)
 const sandboxLocked = computed(() => isManagedOrigin(sandboxOrigin.value) || sandboxOverrideMessage.value.length > 0)
 const networkAccessLocked = computed(() => isManagedOrigin(networkAccessOrigin.value) || networkAccessOverrideMessage.value.length > 0)

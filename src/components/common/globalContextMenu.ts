@@ -15,6 +15,8 @@ export type GlobalEditableTarget = {
   selectionEnd: number | null
   selectionRange: Range | null
   selectionText: string
+  /** Contents and saved selection still belong to this menu invocation. */
+  isCurrent: () => boolean
   copyProtected?: boolean
 }
 
@@ -124,7 +126,7 @@ export async function runGlobalEditableContextAction(
   editable: GlobalEditableTarget,
   action: string,
 ): Promise<boolean> {
-  if (!editableTargetIsAvailable(editable)) return false
+  if (!editableTargetIsAvailable(editable) || !editable.isCurrent()) return false
   const changesText = action === 'undo' || action === 'redo' || action === 'cut' || action === 'paste'
   if (changesText && editableTargetIsReadOnly(editable)) return false
   if (!restoreEditableSelection(editable)) return false
@@ -424,6 +426,7 @@ function contentEditableTarget(target: Element): HTMLElement | null {
 function readEditableTarget(target: Element, event: MouseEvent | KeyboardEvent): GlobalEditableTarget | null {
   const control = textControlTarget(target)
   if (control) {
+    const value = control.value
     const selectionStart = control.selectionStart
     const selectionEnd = control.selectionEnd
     const selectionText = selectionStart !== null && selectionEnd !== null && selectionEnd > selectionStart
@@ -438,6 +441,8 @@ function readEditableTarget(target: Element, event: MouseEvent | KeyboardEvent):
       selectionEnd,
       selectionRange: null,
       selectionText,
+      isCurrent: () => control.value === value && control.selectionStart === selectionStart
+        && control.selectionEnd === selectionEnd,
       copyProtected: control instanceof HTMLInputElement && control.type === 'password',
     }
   }
@@ -445,6 +450,13 @@ function readEditableTarget(target: Element, event: MouseEvent | KeyboardEvent):
   const editor = contentEditableTarget(target)
   if (!editor) return null
   const selection = selectionRangeWithin(editor, event)
+  const currentSelection = window.getSelection()
+  const caret = currentSelection?.isCollapsed && currentSelection.rangeCount ? currentSelection.getRangeAt(0) : null
+  const range = selection.range ?? (caret && editor.contains(caret.startContainer) && editor.contains(caret.endContainer)
+    ? caret.cloneRange() : null)
+  const html = editor.innerHTML
+  const start = range && { node: range.startContainer, offset: range.startOffset }
+  const end = range && { node: range.endContainer, offset: range.endOffset }
   return {
     element: editor,
     contentEditable: true,
@@ -452,8 +464,19 @@ function readEditableTarget(target: Element, event: MouseEvent | KeyboardEvent):
     disabled: editor.getAttribute('aria-disabled') === 'true',
     selectionStart: null,
     selectionEnd: null,
-    selectionRange: selection.range,
+    selectionRange: range,
     selectionText: selection.text,
+    isCurrent: () => {
+      if (editor.innerHTML !== html) return false
+      if (!range) return true
+      const selection = window.getSelection()
+      const current = selection?.rangeCount ? selection.getRangeAt(0) : null
+      return Boolean(start && end && current && editor.contains(start.node) && editor.contains(end.node)
+        && range.startContainer === start.node && range.startOffset === start.offset
+        && range.endContainer === end.node && range.endOffset === end.offset
+        && current.startContainer === start.node && current.startOffset === start.offset
+        && current.endContainer === end.node && current.endOffset === end.offset)
+    },
   }
 }
 

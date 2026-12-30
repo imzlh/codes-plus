@@ -19,7 +19,7 @@
         <IconCodexX />
       </button>
     </header>
-    <template v-if="transcript.id">
+    <div v-if="transcript.id" class="agent-panel-content" :class="{ 'agent-panel-content--pending': pendingRequests.length }">
       <div v-if="transcript.failed" role="alert" class="agent-notice">
         {{ t('Could not load this subagent.') }}
         <button type="button" @click="emit('retry')">{{ t('Retry') }}</button>
@@ -27,6 +27,7 @@
       <ThreadConversation
         v-if="transcript.messages.length || transcript.liveOverlay"
         :key="transcript.id"
+        ref="conversation"
         class="agent-transcript"
         :messages="transcript.messages"
         :active-thread-id="transcript.id"
@@ -56,11 +57,11 @@
       >
         {{ transcript.loaded ? t('No subagent activity yet.') : t('Loading messages...') }}
       </p>
-    </template>
-    <div v-else class="agent-list">
+    </div>
+    <div v-else ref="agentList" class="agent-list">
       <template v-for="section in panel.sections" :key="section.label">
         <h3>{{ t(section.label) }} · {{ section.agents.length }}</h3>
-        <button v-for="agent in section.agents" :key="agent.threadId" type="button" class="agent-list-row" @click="emit('select', agent.threadId)">
+        <button v-for="agent in section.agents" :key="agent.threadId" :data-agent-id="agent.threadId" type="button" class="agent-list-row" @click="emit('select', agent.threadId)">
           <ThreadToolCallAvatar :seed="agent.threadId" />
           <span class="agent-list-copy">
             <strong>{{ agentName(agent.threadId, agent.displayName) }}</strong>
@@ -84,7 +85,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import type { useDesktopState } from '../../composables/useDesktopState'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import type { UiMessage, UiServerRequest, UiServerRequestReply } from '../../types/codex'
@@ -116,9 +117,40 @@ const emit = defineEmits<{
 }>()
 const { t } = useUiLanguage()
 const closeButton = ref<HTMLButtonElement | null>(null)
-watch([() => props.transcript.id, () => props.transcript.failed], () => {
-  if (document.activeElement === document.body) closeButton.value?.focus({ preventScroll: true })
-}, { flush: 'post' })
+const agentList = ref<HTMLDivElement | null>(null)
+const conversation = ref<InstanceType<typeof ThreadConversation> | null>(null)
+onBeforeUnmount(() => conversation.value?.rememberReadingPosition())
+let listBookmark: { top: number; id: string; index: number } | undefined
+watch(() => props.parentId, () => { listBookmark = undefined }, { flush: 'sync' })
+watch([() => props.parentId, () => props.transcript.id, () => props.transcript.failed], async ([parentId, id], previous, onCleanup) => {
+  const focused = document.activeElement
+  const returning = previous?.[0] === parentId && !!previous[1] && !id
+  if (previous?.[0] === parentId && !previous[1] && id && agentList.value) {
+    const rows = Array.from(agentList.value.querySelectorAll<HTMLButtonElement>('.agent-list-row'))
+    listBookmark = { top: agentList.value.scrollTop, id, index: Math.max(0, rows.findIndex(row => row.dataset.agentId === id)) }
+  }
+  let current = true
+  onCleanup(() => { current = false })
+  await nextTick()
+  if (!current || parentId !== props.parentId || id !== props.transcript.id) return
+  const list = agentList.value
+  if (returning && list && listBookmark) list.scrollTop = listBookmark.top
+  // A view change can remove the focused row or Back button. Restore its
+  // destination only when focus was lost, never after a deliberate move.
+  if (document.activeElement !== document.body && document.activeElement !== focused) return
+  if (focused instanceof HTMLElement && focused.isConnected && document.activeElement === focused) return
+  if (returning && list) {
+    const rows = Array.from(list.querySelectorAll<HTMLButtonElement>('.agent-list-row'))
+    const target = rows.find(row => row.dataset.agentId === listBookmark?.id)
+      ?? rows[Math.min(listBookmark?.index ?? 0, rows.length - 1)]
+    if (target) {
+      target.focus({ preventScroll: true })
+      target.scrollIntoView({ block: 'nearest' })
+      return
+    }
+  }
+  closeButton.value?.focus({ preventScroll: true })
+}, { flush: 'pre' })
 
 function agentName(id: string, name?: string): string {
   if (name && !name.startsWith('Agent ')) return name
@@ -172,7 +204,9 @@ const modelLabel = computed(() => {
 .agent-list-row :deep(.agent-avatar), .agent-panel-heading :deep(.agent-avatar) { @apply size-5 basis-5; }
 .agent-list-copy { @apply flex min-w-0 flex-1 flex-col gap-0.5; }
 .agent-list-copy span { @apply truncate text-xs; }
+.agent-panel-content { @apply flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain; }
 .agent-transcript { @apply min-h-0 flex-1; }
+.agent-panel-content--pending .agent-transcript { flex: 1 0 min(12rem, 25dvh); }
 .agent-transcript :deep(.conversation-list) { @apply overscroll-contain px-4 py-5; }
 .agent-pending-request { @apply shrink-0; }
 </style>

@@ -61,6 +61,7 @@
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { IconInfinity } from '@tabler/icons-vue'
 import { t } from '../../composables/useUiLanguage'
+import { isImeComposingKeydown } from '../../utils/keyboard'
 import { reasoningEffortLabel } from './modelMenuOptions'
 
 const props = defineProps<{ efforts: string[]; selected: string; previous?: string; fast: boolean }>()
@@ -162,7 +163,8 @@ function move(event: PointerEvent) {
 }
 
 function cancelOnEscape(event: KeyboardEvent) {
-  if (event.key === 'Escape') cancel()
+  if (event.key === 'Escape' && !event.defaultPrevented && !event.repeat && !isImeComposingKeydown(event)
+    && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) cancel()
 }
 
 function cancel() {
@@ -191,7 +193,8 @@ function step(delta: number) {
 }
 
 function onKeydown(event: KeyboardEvent) {
-  if (drag.value) return
+  if (event.defaultPrevented || isImeComposingKeydown(event) || event.ctrlKey || event.metaKey
+    || event.altKey || event.shiftKey || drag.value) return
   switch (event.key) {
     case 'ArrowLeft': step(-1); break
     case 'ArrowRight': step(1); break

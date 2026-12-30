@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest'
-import { centeredEntryScrollTarget } from './useConversationScroll'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createRenderer, defineComponent, h, nextTick, shallowRef } from 'vue'
+import { centeredEntryScrollTarget, useConversationScroll } from './useConversationScroll'
+import { readReadingPosition, saveReadingPosition } from './threadReadingPosition'
 
 function listElement({
   scrollTop,
@@ -56,5 +58,78 @@ describe('centeredEntryScrollTarget', () => {
     const list = listElement({ scrollTop: 0, scrollHeight: 500 })
 
     expect(centeredEntryScrollTarget(list, rowElement(300, 100))).toBe(0)
+  })
+})
+
+type HostNode = { children: HostNode[]; parent: HostNode | null }
+const hostNode = (): HostNode => ({ children: [], parent: null })
+const renderer = createRenderer<HostNode, HostNode>({
+  patchProp() {},
+  insert(child, parent) { child.parent = parent; parent.children.push(child) },
+  remove(child) {
+    const siblings = child.parent?.children
+    if (siblings) siblings.splice(siblings.indexOf(child), 1)
+  },
+  createElement: hostNode,
+  createText: hostNode,
+  createComment: hostNode,
+  setText() {},
+  setElementText() {},
+  parentNode: node => node.parent,
+  nextSibling: () => null,
+})
+
+afterEach(() => vi.unstubAllGlobals())
+
+async function mountReadingSurface(id: string, readOnly = true) {
+  vi.stubGlobal('document', { activeElement: null })
+  const list = Object.assign(listElement({ scrollTop: 0, scrollHeight: 2400 }), { querySelectorAll: () => [] })
+  let scroll!: ReturnType<typeof useConversationScroll>
+  const app = renderer.createApp(defineComponent({
+    setup() {
+      scroll = useConversationScroll({ activeThreadId: id, readOnly, isLoading: false, liveOverlay: null },
+        shallowRef(list), shallowRef([]), () => '', () => {})
+      return () => h('div')
+    },
+  }))
+  app.mount(hostNode())
+  await nextTick()
+  return { list, scroll, unmount: () => app.unmount() }
+}
+
+describe('conversation reading bookmarks during dialog teardown', () => {
+  it('keeps the visible capture when descendant unmount runs after native close hides layout', async () => {
+    const id = 'agent-close-bookmark'
+    const key = JSON.stringify([true, id])
+    saveReadingPosition(key, null)
+    const { list, scroll, unmount } = await mountReadingSurface(id)
+    list.scrollTop = 900
+    scroll.onConversationScroll()
+    scroll.rememberReadingPosition()
+    expect(readReadingPosition(key)?.scrollTop).toBe(900)
+
+    Object.assign(list, { scrollTop: 0, clientHeight: 0 })
+    unmount()
+    expect(readReadingPosition(key)?.scrollTop).toBe(900)
+    saveReadingPosition(key, null)
+  })
+
+  it('clears an older detached bookmark when the visible reader resumes following', async () => {
+    const id = 'agent-following-bookmark'
+    const key = JSON.stringify([true, id])
+    saveReadingPosition(key, null)
+    const { list, scroll, unmount } = await mountReadingSurface(id)
+    list.scrollTop = 900
+    scroll.onConversationScroll()
+    scroll.rememberReadingPosition()
+    expect(readReadingPosition(key)?.scrollTop).toBe(900)
+
+    list.scrollTop = list.scrollHeight - list.clientHeight
+    scroll.onConversationScroll()
+    scroll.rememberReadingPosition()
+    expect(readReadingPosition(key)).toBeUndefined()
+    Object.assign(list, { scrollTop: 0, clientHeight: 0 })
+    unmount()
+    expect(readReadingPosition(key)).toBeUndefined()
   })
 })

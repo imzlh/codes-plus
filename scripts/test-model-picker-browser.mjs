@@ -50,8 +50,76 @@ try {
 
   const modelTrigger = page.getByRole('button', { name: /^Select model:/ })
   const effortTrigger = page.getByRole('button', { name: /^Reasoning effort/ })
-  await modelTrigger.click()
   const picker = page.locator('[data-model-picker-view]')
+  const dispatchKey = (target, key, state = {}) => target.evaluate(async (element, { key, state }) => {
+    const { preventBefore, ...options } = state
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options })
+    if (preventBefore) event.preventDefault()
+    element.dispatchEvent(event)
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    return event.defaultPrevented
+  }, { key, state })
+  const ignoredKeys = [
+    { isComposing: true }, { keyCode: 229 }, { ctrlKey: true }, { metaKey: true },
+    { altKey: true }, { shiftKey: true }, { preventBefore: true },
+  ]
+  for (const trigger of [modelTrigger, effortTrigger]) {
+    await trigger.focus()
+    for (const state of ignoredKeys) {
+      assert.equal(await dispatchKey(trigger, 'ArrowDown', state), Boolean(state.preventBefore),
+        'ignored trigger keys preserve default behavior')
+      assert.equal(await picker.count(), 0, 'composition, modified and already-handled keys cannot open a picker')
+      assert.equal(await trigger.evaluate(element => element === document.activeElement), true,
+        'ignored trigger keys preserve focus')
+    }
+  }
+  assert.deepEqual(await page.evaluate(() => window.__modelPickerState.events), [],
+    'ignored trigger keys do not submit model, effort or speed settings')
+  await effortTrigger.press('ArrowDown')
+  await picker.waitFor()
+  assert.equal(await picker.getAttribute('data-model-picker-view'), 'reasoning', 'plain trigger ArrowDown opens reasoning')
+  const guardedSlider = page.getByRole('slider', { name: 'Reasoning effort' })
+  await guardedSlider.focus()
+  for (const key of ['ArrowLeft', 'ArrowRight', 'Home', 'End', 'Enter', ' ']) {
+    for (const state of ignoredKeys) {
+      assert.equal(await dispatchKey(guardedSlider, key, state), Boolean(state.preventBefore),
+        `ignored slider ${key} preserves default behavior`)
+      assert.equal(await picker.getAttribute('data-model-picker-view'), 'reasoning',
+        'ignored slider keys cannot confirm or change view')
+      assert.equal(await guardedSlider.getAttribute('aria-valuetext'), 'Medium')
+      assert.deepEqual(await page.evaluate(() => window.__modelPickerState.events), [],
+        'composition and modified slider keys do not change model settings')
+    }
+  }
+  const viewToggle = page.locator('[data-model-picker-view-toggle]')
+  await viewToggle.focus()
+  for (const state of ignoredKeys) {
+    assert.equal(await dispatchKey(viewToggle, 'ArrowRight', state), Boolean(state.preventBefore))
+    assert.equal(await picker.getAttribute('data-model-picker-view'), 'reasoning',
+      'composition and modified Right cannot switch out of the power panel')
+  }
+  await viewToggle.press('ArrowRight')
+  assert.equal(await picker.getAttribute('data-model-picker-view'), 'models', 'plain Right opens the model list')
+  await page.keyboard.press('Escape')
+  assert.equal(await picker.getAttribute('data-model-picker-view'), 'reasoning')
+  const dragRect = await guardedSlider.boundingBox()
+  assert.ok(dragRect)
+  await page.mouse.move(dragRect.x + dragRect.width / 2, dragRect.y + dragRect.height / 2)
+  await page.mouse.down()
+  assert.equal(await page.locator('.effort-slider.dragging').count(), 1)
+  for (const state of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }, { ctrlKey: true }]) {
+    assert.equal(await dispatchKey(guardedSlider, 'Escape', state), false)
+    assert.equal(await page.locator('.effort-slider.dragging').count(), 1,
+      'composition, repeated and modified Escape do not cancel a pointer drag')
+    assert.equal(await picker.getAttribute('data-model-picker-view'), 'reasoning')
+    assert.deepEqual(await page.evaluate(() => window.__modelPickerState.events), [])
+  }
+  await page.keyboard.press('Escape')
+  await picker.waitFor({ state: 'hidden' })
+  await page.mouse.up()
+  assert.deepEqual(await page.evaluate(() => window.__modelPickerState.events), [], 'plain Escape cancels preview without committing')
+
+  await modelTrigger.press('ArrowDown')
   await picker.waitFor()
   assert.equal(await picker.getAttribute('data-model-picker-view'), 'models')
   const search = page.getByRole('searchbox', { name: 'Search models...' })
