@@ -1,5 +1,5 @@
 <template>
-  <section class="account-settings" :aria-label="t('Accounts')">
+  <section ref="accountSettingsRef" class="account-settings" :aria-label="t('Accounts')">
     <div class="account-manager">
       <header class="account-heading">
         <div class="account-actions">
@@ -90,16 +90,16 @@
             class="account-confirm"
             role="group"
             :aria-label="t('Remove {name} from this device?', { name: accountName(account) })"
-            @keydown.esc.stop.prevent="confirming = ''"
+            @keydown.esc.stop.prevent="dismissRemovalConfirmation(account.accountId)"
           >
             <span>{{ t('Remove {name} from this device?', { name: accountName(account) }) }}</span>
             <div class="account-confirm-actions">
-              <button type="button" class="account-confirm-cancel" @click="confirming = ''">{{ t('Cancel') }}</button>
+              <button type="button" class="account-confirm-cancel" @click="dismissRemovalConfirmation(account.accountId)">{{ t('Cancel') }}</button>
               <button
                 type="button"
                 class="account-confirm-remove"
                 :disabled="busy || (isSwitchBlocked && account.isActive)"
-                @click="confirming = ''; onRemoveAccount(account.accountId)"
+                @click="acceptAccountRemoval(account.accountId)"
               >
                 {{ t('Remove') }}
               </button>
@@ -121,7 +121,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { IconAlertCircle, IconLoader2, IconRefresh } from '@tabler/icons-vue'
 import { IconCodexCheckMd, IconCodexPlus, IconCodexTrash } from '../icons/codex'
 import { isAccountUnavailable, shortAccountId } from '../../app/accountDisplay'
@@ -142,10 +142,83 @@ const {
   onRefreshAccounts, onStartCodexLogin, onSwitchAccount, onRemoveAccount,
 } = props.state
 const confirming = ref('')
+const accountSettingsRef = ref<HTMLElement | null>(null)
 const busy = computed(() => Boolean(isLoadingAccounts.value || isRefreshingAccounts.value || switchingAccountId.value || removingAccountId.value || isStartingCodexLogin.value || isCompletingCodexLogin.value))
 const activeAccount = computed(() => accounts.value.find(account => account.isActive))
 const limits = computed(() => activeAccount.value?.quotaSnapshot ? [activeAccount.value.quotaSnapshot] : props.snapshots)
 const quotaError = computed(() => activeAccount.value?.quotaStatus === 'error' ? activeAccount.value.quotaError : null)
+
+type RemovalFocusContext = {
+  accountId: string
+  focusedElement: HTMLElement | null
+  shouldRestore: boolean
+  removeButton: HTMLButtonElement | null
+  removeIndex: number
+}
+
+function captureRemovalFocus(accountId: string): RemovalFocusContext {
+  const confirmation = document.getElementById(confirmationId(accountId))
+  const active = document.activeElement
+  const removeButton = confirmation?.closest('.account-row')?.querySelector<HTMLButtonElement>('.account-remove') ?? null
+  const removeButtons = Array.from(accountSettingsRef.value?.querySelectorAll<HTMLButtonElement>('.account-remove') ?? [])
+  return {
+    accountId,
+    focusedElement: active instanceof HTMLElement ? active : null,
+    shouldRestore: active instanceof HTMLElement && Boolean(confirmation?.contains(active)),
+    removeButton,
+    removeIndex: removeButton ? removeButtons.indexOf(removeButton) : -1,
+  }
+}
+
+function availableRemovalFocusTarget(context: RemovalFocusContext): HTMLElement | null {
+  const buttons = Array.from(accountSettingsRef.value?.querySelectorAll<HTMLButtonElement>('.account-remove') ?? [])
+  const preferred = context.removeButton
+  if (preferred?.isConnected && !preferred.disabled) return preferred
+  const nearest = context.removeIndex >= 0
+    ? buttons[Math.min(context.removeIndex, buttons.length - 1)]
+    : buttons[0]
+  if (nearest && !nearest.disabled) return nearest
+  const addAccount = accountSettingsRef.value?.querySelector<HTMLButtonElement>('.account-add')
+  if (addAccount && !addAccount.disabled) return addAccount
+  return accountSettingsRef.value?.closest('.settings-workspace')?.querySelector<HTMLElement>('.settings-workspace-back') ?? null
+}
+
+function focusWasLostByConfirmationClose(context: RemovalFocusContext): boolean {
+  const active = document.activeElement
+  return active === document.body
+    || (active === context.focusedElement && context.focusedElement !== null && !context.focusedElement.isConnected)
+}
+
+async function dismissRemovalConfirmation(accountId: string): Promise<void> {
+  const context = captureRemovalFocus(accountId)
+  confirming.value = ''
+  if (!context.shouldRestore) return
+  await nextTick()
+  if (!focusWasLostByConfirmationClose(context)) return
+  availableRemovalFocusTarget(context)?.focus({ preventScroll: true })
+}
+
+async function acceptAccountRemoval(accountId: string): Promise<void> {
+  const context = captureRemovalFocus(accountId)
+  confirming.value = ''
+  const removal = onRemoveAccount(accountId)
+  await nextTick()
+  let focusWasOwned = false
+  if (context.shouldRestore && focusWasLostByConfirmationClose(context)) {
+    const dialogBackButton = accountSettingsRef.value?.closest('.settings-workspace')?.querySelector<HTMLElement>('.settings-workspace-back') ?? null
+    dialogBackButton?.focus({ preventScroll: true })
+    focusWasOwned = dialogBackButton !== null && document.activeElement === dialogBackButton
+  }
+  try {
+    await removal
+  } finally {
+    await nextTick()
+    const dialogBackButton = accountSettingsRef.value?.closest('.settings-workspace')?.querySelector<HTMLElement>('.settings-workspace-back') ?? null
+    if (focusWasOwned && dialogBackButton !== null && document.activeElement === dialogBackButton) {
+      availableRemovalFocusTarget(context)?.focus({ preventScroll: true })
+    }
+  }
+}
 
 function accountName(account: UiAccountEntry): string {
   return account.email || t('Account') + ' ' + shortAccountId(account.accountId)

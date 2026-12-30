@@ -972,6 +972,9 @@ const matchedThreadIdSet = computed(() => {
   return new Set(props.searchMatchedThreadIds)
 })
 const pinnedThreadIdSet = computed(() => new Set(pinnedThreadIds.value))
+const orderedThreads = computed<UiThread[]>((previous) =>
+  sortThreads(props.groups.flatMap(group => group.threads), chatSortMode.value, previous),
+)
 
 function threadMatchesSearch(thread: UiThread): boolean {
   if (!isSearchActive.value) return true
@@ -990,10 +993,9 @@ const sidebarGroups = computed<ReturnType<typeof sidebarProjectGroups>>((previou
   sidebarProjectGroups(props.groups, props.configuredProjectRoots, props.projectRootRealPaths, chatSortMode.value, previous?.projects),
 )
 const configuredGroups = computed(() => sidebarGroups.value.projects)
-const allLoadedThreads = computed(() => props.groups.flatMap(group => group.threads))
 const loadedSectionGroups = computed(() => loadedThreadSectionGroups(
   threadSectionState.value,
-  allLoadedThreads.value,
+  orderedThreads.value,
   pinnedThreadIdSet.value,
 ))
 const threadSectionDisplayGroups = computed(() => loadedSectionGroups.value
@@ -1014,10 +1016,6 @@ const filteredGroups = computed<UiProjectGroup[]>(() => {
 })
 
 const isChronologicalView = computed(() => threadViewMode.value === 'chronological')
-
-const orderedThreads = computed<UiThread[]>((previous) =>
-  sortThreads(props.groups.flatMap((group) => group.threads), chatSortMode.value, previous),
-)
 const globalThreads = computed(() => orderedThreads.value.filter(isVisibleConversation))
 
 const chatThreads = computed(() => {

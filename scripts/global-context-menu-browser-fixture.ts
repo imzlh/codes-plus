@@ -40,9 +40,15 @@ const controls = reactive({
   submenuActions: [] as string[],
   section: 'work',
   moveAvailability: 'available' as 'available' | 'disabled' | 'removed' | 'empty' | 'disabled-leaves',
+  liveRootAvailability: 'available' as 'available' | 'disabled' | 'removed',
+  liveChildAvailability: 'available' as 'available' | 'disabled' | 'removed',
+  liveOnly: false,
 })
 
 function submenuFixtureItems(): ContextMenuItem[] {
+  if (controls.liveOnly) return [{
+    id: 'fixture-live-root', label: 'Only live root action', disabled: controls.liveRootAvailability === 'disabled',
+  }]
   return [
     ...controls.moveAvailability === 'removed' ? [] : [{
       id: 'fixture-move', label: t('Move to section'), disabled: controls.moveAvailability === 'disabled',
@@ -51,6 +57,9 @@ function submenuFixtureItems(): ContextMenuItem[] {
         { id: 'fixture-section-none', label: t('No section'), checked: controls.section === 'none', disabled: controls.section === 'none' },
         { id: 'fixture-section-work', label: 'Work', checked: controls.section === 'work', disabled: controls.section === 'work' },
         { id: 'fixture-section-later', label: 'Later', checked: controls.section === 'later', disabled: controls.section === 'later' },
+        ...controls.liveChildAvailability === 'removed' ? [] : [{
+          id: 'fixture-live-child', label: 'Live child action', disabled: controls.liveChildAvailability === 'disabled',
+        }],
       ].map(item => ({ ...item, disabled: controls.moveAvailability === 'disabled-leaves' || item.disabled })),
     }],
     {
@@ -60,6 +69,10 @@ function submenuFixtureItems(): ContextMenuItem[] {
       ],
     },
     { id: 'fixture-direct', label: t('Fork from here'), dividerBefore: true },
+    ...controls.liveRootAvailability === 'removed' ? [] : [{
+      id: 'fixture-live-root', label: 'Live root action', dividerBefore: true,
+      disabled: controls.liveRootAvailability === 'disabled',
+    }],
   ]
 }
 const messages: UiMessage[] = [

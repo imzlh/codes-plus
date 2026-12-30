@@ -1,4 +1,4 @@
-import { createApp, h, reactive } from 'vue'
+import { createApp, h, reactive, ref } from 'vue'
 import ComposerModelPicker from '../src/components/content/ComposerModelPicker.vue'
 import type { UiModelOption } from '../src/types/codex'
 import type { SpeedMode } from '../src/types/codex'
@@ -19,18 +19,36 @@ const models: UiModelOption[] = [
 ]
 
 const state = reactive({ model: 'gpt-5.6-codex', effort: 'medium', speed: 'standard' as SpeedMode, events: [] as string[] })
+const pickerRef = ref<InstanceType<typeof ComposerModelPicker> | null>(null)
+const slashDismissCount = ref(0)
 
 declare global {
   interface Window {
     __modelPickerState: typeof state
+    __openModelPickerFromSlash: () => void
+    __modelPickerSlashDismissCount: number
   }
 }
 window.__modelPickerState = state
+window.__openModelPickerFromSlash = () => {
+  const anchor = document.querySelector<HTMLButtonElement>('#slash-model')
+  if (anchor) pickerRef.value?.openFromSlash('models', anchor)
+}
+Object.defineProperty(window, '__modelPickerSlashDismissCount', {
+  get: () => slashDismissCount.value,
+})
 
 createApp({
   setup() {
     return () => h('div', { class: 'fixture-shell' }, [
+      h('div', { class: 'thread-composer-slash-menu', role: 'listbox', 'aria-label': 'Slash commands' }, [
+        h('button', { id: 'slash-model', type: 'button', tabindex: -1, role: 'option' }, '/model'),
+      ]),
+      h('textarea', { id: 'composer-input', 'aria-label': 'Message' }),
+      h('button', { id: 'plus', type: 'button' }, 'Add'),
+      h('button', { id: 'permission', type: 'button' }, 'Permissions'),
       h(ComposerModelPicker, {
+        ref: pickerRef,
         models,
         selectedModel: state.model,
         selectedReasoningEffort: state.effort,
@@ -43,8 +61,9 @@ createApp({
         },
         onEffort: (value: string) => { state.effort = value; state.events.push('effort:' + value) },
         onSpeed: (value: SpeedMode) => { state.speed = value; state.events.push('speed:' + value) },
+        onParentDismiss: () => { slashDismissCount.value++ },
       }),
-      h('button', { id: 'outside', type: 'button' }, 'Outside control'),
+      h('button', { id: 'outside', type: 'button' }, 'Send'),
       h('output', { id: 'state' }, `${state.model}|${state.effort}|${state.speed}`),
     ])
   },

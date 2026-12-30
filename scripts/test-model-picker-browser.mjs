@@ -110,6 +110,64 @@ try {
   await picker.waitFor({ state: 'hidden' })
   assert.equal(await page.locator('#outside').evaluate(element => element === document.activeElement), true, 'outside dismissal leaves focus on the clicked control')
 
+  await modelTrigger.click()
+  await search.fill('sonnet')
+  await page.keyboard.press('ArrowDown')
+  assert.equal(await page.getByRole('menuitemradio').evaluate(element => element === document.activeElement), true,
+    'model rows remain keyboard-focusable with ArrowDown')
+  await page.keyboard.press('Tab')
+  await picker.waitFor({ state: 'hidden' })
+  assert.equal(await effortTrigger.evaluate(element => element === document.activeElement), true,
+    'Tab from the filtered model list continues after its invoking model button')
+
+  await modelTrigger.click()
+  await search.fill('')
+  await page.keyboard.press('ArrowDown')
+  const modelRows = page.getByRole('menuitemradio')
+  assert.equal(await modelRows.first().evaluate(element => element === document.activeElement), true,
+    'ArrowDown enters the model list from search')
+  await page.keyboard.press('End')
+  assert.equal(await modelRows.last().evaluate(element => element === document.activeElement), true,
+    'End still moves to the last model option')
+  await page.keyboard.press('Home')
+  assert.equal(await search.evaluate(element => element === document.activeElement), true,
+    'Home still moves to the first focusable control, the model search field')
+  await page.keyboard.press('Tab')
+  await picker.waitFor({ state: 'hidden' })
+  assert.equal(await effortTrigger.evaluate(element => element === document.activeElement), true,
+    'Tab leaves the model list after preserving Home/End navigation')
+
+  await modelTrigger.click()
+  await page.keyboard.press('Shift+Tab')
+  await picker.waitFor({ state: 'hidden' })
+  assert.equal(await page.locator('#permission').evaluate(element => element === document.activeElement), true,
+    'Shift+Tab from model search continues before its invoking model button')
+  await page.keyboard.press('Shift+Tab')
+  assert.equal(await page.locator('#plus').evaluate(element => element === document.activeElement), true,
+    'native Shift+Tab continues from permission to the preceding Add control after dismissal')
+
+  await effortTrigger.click()
+  slider = page.getByRole('slider', { name: 'Reasoning effort' })
+  await page.keyboard.press('Tab')
+  await picker.waitFor({ state: 'hidden' })
+  assert.equal(await page.locator('#outside').evaluate(element => element === document.activeElement), true,
+    'Tab from the reasoning slider continues after its invoking effort button')
+
+  await effortTrigger.click()
+  await page.keyboard.press('Shift+Tab')
+  await picker.waitFor({ state: 'hidden' })
+  assert.equal(await modelTrigger.evaluate(element => element === document.activeElement), true,
+    'Shift+Tab from the reasoning slider returns to the preceding model button')
+
+  await page.evaluate(() => window.__openModelPickerFromSlash())
+  await picker.waitFor()
+  await page.keyboard.press('Tab')
+  await picker.waitFor({ state: 'hidden' })
+  assert.equal(await page.locator('#composer-input').evaluate(element => element === document.activeElement), true,
+    'Tab from a slash-command picker hands focus to the composer editor after its command row')
+  assert.equal(await page.evaluate(() => window.__modelPickerSlashDismissCount), 1,
+    'leaving a slash-command picker also dismisses its parent menu')
+
   assert.deepEqual(browserErrors, [])
   assert.deepEqual(externalRequests, [])
   console.log(JSON.stringify({

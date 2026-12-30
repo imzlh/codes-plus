@@ -51,7 +51,6 @@ const page = ref(0)
 const followsOutput = ref(true)
 let followTimer: ReturnType<typeof setTimeout> | undefined
 let outputResizeObserver: ResizeObserver | undefined
-const outputFollowState = new WeakMap<ItemDisclosure, boolean>()
 
 const isCommand = computed(() => Boolean(props.message?.commandExecution))
 const running = computed(() => props.message?.commandExecution?.status === 'inProgress'
@@ -89,7 +88,7 @@ function rememberOutputPosition(): void {
   followsOutput.value = isOutputAtBottom(output)
   if (props.disclosure) {
     props.disclosure.outputScrollTop = output.scrollTop
-    outputFollowState.set(props.disclosure, followsOutput.value)
+    props.disclosure.outputFollowsBottom = followsOutput.value
   }
 }
 
@@ -101,7 +100,7 @@ function scrollOutputToBottom(): void {
   output.scrollTop = bottom
   if (props.disclosure) {
     props.disclosure.outputScrollTop = output.scrollTop
-    outputFollowState.set(props.disclosure, true)
+    props.disclosure.outputFollowsBottom = true
   }
 }
 
@@ -128,8 +127,9 @@ onMounted(() => {
   const output = outputPre.value
   if (output) {
     if (position !== undefined) output.scrollTop = position
-    const rememberedFollow = props.disclosure ? outputFollowState.get(props.disclosure) : undefined
-    followsOutput.value = rememberedFollow ?? (position === undefined || position === 0 || isOutputAtBottom(output))
+    // A saved zero is a real reading position. Only a never-observed output
+    // gets the default live-follow behavior.
+    followsOutput.value = props.disclosure?.outputFollowsBottom ?? true
     observeOutput(output)
     if (running.value) scheduleOutputFollow()
   }

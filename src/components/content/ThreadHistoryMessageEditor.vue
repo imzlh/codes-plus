@@ -22,6 +22,8 @@
       :disabled="disabled"
       @input="resizeInput"
       @paste="onPaste"
+      @compositionstart="onCompositionStart"
+      @compositionend="onCompositionEnd"
     />
     <div class="history-message-editor-footer">
       <button class="history-message-editor-attach" type="button" :data-tooltip="t('Add images')" :aria-label="t('Add images')" :disabled="disabled" @click="picker?.click()">
@@ -30,7 +32,7 @@
       <input ref="picker" hidden type="file" accept="image/*" multiple :disabled="disabled" @change="onSelectImages" />
       <span v-if="otherAttachmentCount" class="history-message-editor-preserved" :data-tooltip="preservedAttachmentsLabel">{{ preservedAttachmentsLabel }}</span>
       <span class="history-message-editor-spacer" />
-      <button class="history-message-editor-cancel" type="button" :disabled="disabled" @click="emit('cancel')">{{ t('Cancel') }}</button>
+      <button class="history-message-editor-cancel" type="button" :disabled="disabled" @click="cancel">{{ t('Cancel') }}</button>
       <button class="history-message-editor-send" type="submit" :disabled="!canSubmit">{{ t('Send') }}</button>
     </div>
     <OverlayTransition kind="preview">
@@ -54,6 +56,7 @@ import OverlayTransition from '../ui/OverlayTransition.vue'
 import { isImeComposingKeydown } from '../../utils/keyboard'
 import type { ComposerDraftSnapshot } from './threadComposerDraft'
 import { isImageFile, useComposerImages } from './useComposerImages'
+import { registerEditableContextPasteHandler, runContextClipboardPaste, type EditableContextPasteRequest } from '../common/editableContextPaste'
 import ComposerImageAttachment from './ComposerImageAttachment.vue'
 import ThreadImagePreview from './ThreadImagePreview.vue'
 import { IconCodexPlus } from '../icons/codex'
@@ -71,6 +74,9 @@ const {
 } = useComposerImages()
 replaceImages(props.draft)
 const otherAttachmentCount = props.draft.fileAttachments.length + props.draft.skills.length
+let contextPasteRevision = 0
+let contextPasteAction = 0
+let isComposing = false
 const preservedAttachmentsLabel = computed(() => {
   const items = [
     ...props.draft.fileAttachments.map(file => file.label),
@@ -81,9 +87,9 @@ const preservedAttachmentsLabel = computed(() => {
 const canSubmit = computed(() => props.canSend && !props.disabled && !hasIncompleteImages.value
   && (text.value.trim().length > 0 || selectedImages.value.length > 0 || props.draft.fileAttachments.length > 0))
 
-function attachImages(files?: FileList): void {
+function attachImages(files?: ArrayLike<File> | null): void {
   if (!files?.length || props.disabled) return
-  for (const file of files) attachImage(file)
+  for (const file of Array.from(files)) attachImage(file)
   void nextTick(() => {
     if (imageRow.value) imageRow.value.scrollLeft = imageRow.value.scrollWidth
   })
@@ -100,6 +106,44 @@ function onPaste(event: ClipboardEvent): void {
   attachImages(event.clipboardData.files)
 }
 
+function pasteFromContextMenu(request: EditableContextPasteRequest): Promise<boolean> {
+  const editor = input.value
+  const revision = contextPasteRevision
+  const action = ++contextPasteAction
+  const isCurrent = () => request.isCurrent() && !!editor?.isConnected && input.value === editor
+    && !props.disabled && !editor.disabled && !isComposing
+    && contextPasteRevision === revision && contextPasteAction === action
+  return runContextClipboardPaste({ ...request, isCurrent }, navigator.clipboard, ({ text: pastedText, images }) => {
+    if (!isCurrent()) return false
+    // History edits keep the same text-insertion and native Undo behavior as
+    // the ordinary textarea paste path. Only the composer turns long pastes
+    // into file attachments, so do not apply that policy here.
+    if (pastedText && !request.insertText(pastedText)) return false
+    if (images.length) attachImages(images)
+    return true
+  })
+}
+
+watch(input, (editor, _, onCleanup) => {
+  if (editor) onCleanup(registerEditableContextPasteHandler(editor, pasteFromContextMenu))
+}, { flush: 'post' })
+
+// Editing away and back, changing the existing image set, or changing the
+// editor's run availability invalidates an in-flight permission read.
+watch([text, () => props.draft, () => props.disabled,
+  () => selectedImages.value.map(image => image.id).join(','),
+], () => { contextPasteRevision++ }, { flush: 'sync' })
+
+function onCompositionStart(): void {
+  isComposing = true
+  contextPasteRevision++
+}
+
+function onCompositionEnd(): void {
+  isComposing = false
+  contextPasteRevision++
+}
+
 function onDrop(event: DragEvent): void {
   if (!event.dataTransfer?.files.length) return
   event.preventDefault()
@@ -109,9 +153,11 @@ function onDrop(event: DragEvent): void {
 function onKeydown(event: KeyboardEvent): void {
   if (props.disabled || isImeComposingKeydown(event)) return
   if (event.key === 'Escape') {
+    contextPasteRevision++
+    contextPasteAction++
     event.preventDefault()
     event.stopPropagation()
-    emit('cancel')
+    cancel()
   } else if (event.target === input.value && event.key === 'Enter'
     && (props.sendWithEnter ? !event.shiftKey : event.ctrlKey || event.metaKey)) {
     event.preventDefault()
@@ -128,6 +174,8 @@ function resizeInput(): void {
 
 function submit(): void {
   if (!canSubmit.value) return
+  contextPasteRevision++
+  contextPasteAction++
   emit('submit', {
     text: text.value.trim(),
     imageUrls: [...imageDraft.value.imageUrls],
@@ -135,6 +183,12 @@ function submit(): void {
     fileAttachments: props.draft.fileAttachments.map(file => ({ ...file })),
     skills: props.draft.skills.map(skill => ({ ...skill })),
   })
+}
+
+function cancel(): void {
+  contextPasteRevision++
+  contextPasteAction++
+  emit('cancel')
 }
 
 watch([text, imageDraft], () => {
@@ -146,7 +200,11 @@ onMounted(() => {
   input.value?.focus()
 })
 
-onBeforeUnmount(() => replaceImages({ imageUrls: [] }))
+onBeforeUnmount(() => {
+  contextPasteRevision++
+  contextPasteAction++
+  replaceImages({ imageUrls: [] })
+})
 </script>
 
 <style scoped>

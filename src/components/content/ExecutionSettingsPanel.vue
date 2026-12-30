@@ -325,6 +325,10 @@ onMounted(() => { void load() })
 .execution-settings-field { @apply flex items-center justify-between gap-4 text-xs; color: var(--codex-text); }
 .execution-settings-field span { @apply flex min-w-0 flex-col gap-1; }
 .execution-settings-field small { @apply text-[11px] leading-4; color: var(--codex-muted-text); }
+.execution-settings-source {
+  display: block;
+  margin-top: 4px;
+}
 .execution-settings-source[data-locked='true'] { color: var(--codex-warning-text, #b45309); }
 .execution-settings-field select { @apply min-w-44 rounded-lg border px-2.5 py-1.5 text-xs; border-color: var(--codex-border-heavy); background: var(--codex-control-bg); color: var(--codex-text); }
 .execution-settings-actions { @apply mt-3 flex justify-end; }

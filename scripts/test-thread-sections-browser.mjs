@@ -203,6 +203,48 @@ try {
   assert.equal(await page.getByText('Created section', { exact: true }).count(), 0)
   assert.ok(rpcCalls.some(call => call.method === 'threadSection/delete' && call.params.sectionId === 'section-created'))
 
+  const sectionThreads = () => page.locator('.thread-section-list .thread-row-title').allTextContents()
+  const sortedGroup = (id, title, created, updated) => ({
+    projectName: '/work/' + id,
+    threads: [{
+      id, title, projectName: '/work/' + id, cwd: '/work/' + id, path: '', hasWorktree: false,
+      createdAtIso: created, updatedAtIso: updated, preview: title, unread: false, inProgress: false,
+      runtimeStatus: 'ready', sectionId: 'section-work',
+    }],
+  })
+  const sortedGroups = [
+    sortedGroup('sort-alpha', 'Alpha newest', '2026-12-27T00:00:00.000Z', '2026-12-30T00:00:00.000Z'),
+    sortedGroup('sort-beta', 'Beta newest', '2026-12-30T00:00:00.000Z', '2026-12-29T00:00:00.000Z'),
+    sortedGroup('sort-tie-a', 'Tie alpha', '2026-12-28T00:00:00.000Z', '2026-12-28T00:00:00.000Z'),
+    sortedGroup('sort-tie-b', 'Tie beta', '2026-12-28T00:00:00.000Z', '2026-12-28T00:00:00.000Z'),
+  ]
+  const sectionRpcCountBeforeSort = rpcCalls.length
+  await page.evaluate(groups => window.__threadSectionFixture.replace(groups, 'updated'), sortedGroups)
+  await page.waitForFunction(() => {
+    const rows = [...document.querySelectorAll('.thread-section-list .thread-row-title')].map(element => element.textContent?.trim())
+    return rows.length === 4 && rows[0] === 'Alpha newest'
+  })
+  assert.deepEqual(await sectionThreads(), ['Alpha newest', 'Beta newest', 'Tie alpha', 'Tie beta'], 'Section rows use updated timestamps and preserve equal-timestamp input order')
+
+  await page.evaluate(() => window.__threadSectionFixture.setSortMode('created'))
+  await page.waitForFunction(() => document.querySelector('.thread-section-list .thread-row-title')?.textContent?.trim() === 'Beta newest')
+  assert.deepEqual(await sectionThreads(), ['Beta newest', 'Tie alpha', 'Tie beta', 'Alpha newest'], 'Section rows follow the selected created-date sort and preserve ties')
+
+  await page.evaluate(() => {
+    window.__threadSectionFixture.setSortMode('updated')
+    window.__threadSectionFixture.reverseProjects()
+  })
+  await page.waitForFunction(() => document.querySelector('.thread-section-list .thread-row-title')?.textContent?.trim() === 'Alpha newest')
+  assert.deepEqual(await sectionThreads(), ['Alpha newest', 'Beta newest', 'Tie alpha', 'Tie beta'], 'project reorder cannot reorder Section rows against timestamps')
+
+  const updatedGroups = sortedGroups.map(group => group.projectName.endsWith('/sort-beta')
+    ? { ...group, threads: group.threads.map(thread => ({ ...thread, updatedAtIso: '2026-12-31T00:00:00.000Z' })) }
+    : group)
+  await page.evaluate(groups => window.__threadSectionFixture.replace(groups, 'updated'), updatedGroups)
+  await page.waitForFunction(() => document.querySelector('.thread-section-list .thread-row-title')?.textContent?.trim() === 'Beta newest')
+  assert.deepEqual(await sectionThreads(), ['Beta newest', 'Alpha newest', 'Tie alpha', 'Tie beta'], 'a changed timestamp immediately changes Section order without breaking timestamp ties')
+  assert.equal(rpcCalls.length, sectionRpcCountBeforeSort, 'switching Section sort mode and updating local rows issue no RPC')
+
   assert.deepEqual(browserErrors, [])
   console.log(JSON.stringify({
     websocketRpcMethods: rpcCalls.map(call => call.method),
@@ -212,6 +254,9 @@ try {
     createRenameMoveDelete: 'passed',
     checkedSectionSubmenuAndRemove: 'passed',
     canceledDeleteDoesNotCallRpc: true,
+    sectionRowsRespectSortModeAcrossProjectGroups: 'passed',
+    sectionTimestampsAndTiesStayStable: 'passed',
+    sectionSortAddsNoRpc: true,
     browserErrors,
   }, null, 2))
 } finally {

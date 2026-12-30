@@ -632,6 +632,112 @@ try {
     await page.evaluate(() => { window.__contextControls.moveAvailability = 'available' })
   }
 
+  const liveRootAction = page.locator('[data-action="fixture-live-root"]')
+  for (const availability of ['disabled', 'removed']) {
+    await page.evaluate(() => { window.__contextControls.liveRootAvailability = 'available' })
+    await rightClick(page.locator('#submenu-target'))
+    await liveRootAction.focus()
+    await page.waitForFunction(() => document.activeElement?.getAttribute('data-action') === 'fixture-live-root')
+    await page.evaluate(value => { window.__contextControls.liveRootAvailability = value }, availability)
+    await page.waitForFunction(() => document.activeElement?.getAttribute('data-action') === 'fixture-direct')
+    assert.equal(await page.locator('[data-action="fixture-direct"]').evaluate(element => element === document.activeElement), true,
+      `focused root action ${availability} moves focus to the next enabled root sibling`)
+    assert.equal(await liveRootAction.count(), availability === 'removed' ? 0 : 1)
+    if (availability === 'disabled') assert.equal(await liveRootAction.isDisabled(), true)
+    await page.keyboard.press('Escape')
+    await liveRootAction.waitFor({ state: 'hidden' })
+    assert.equal(await page.locator('#submenu-target').evaluate(element => element === document.activeElement), true,
+      `Escape still closes the root menu after focused root action ${availability}`)
+  }
+
+  await page.evaluate(() => { window.__contextControls.liveRootAvailability = 'available' })
+  await rightClick(page.locator('#submenu-target'))
+  await page.locator('[data-action="fixture-direct"]').focus()
+  await page.evaluate(() => { window.__contextControls.liveRootAvailability = 'disabled' })
+  await page.waitForFunction(() => document.querySelector('[data-action="fixture-live-root"]')?.disabled === true)
+  assert.equal(await page.locator('[data-action="fixture-direct"]').evaluate(element => element === document.activeElement), true,
+    'updating another root action never steals focus from a still-enabled action')
+  await page.keyboard.press('Escape')
+
+  await page.evaluate(() => {
+    window.__contextControls.liveOnly = true
+    window.__contextControls.liveRootAvailability = 'available'
+  })
+  await rightClick(page.locator('#submenu-target'))
+  const onlyLiveAction = page.locator('[data-action="fixture-live-root"]')
+  await onlyLiveAction.focus()
+  await page.evaluate(() => { window.__contextControls.liveRootAvailability = 'disabled' })
+  await page.waitForFunction(() => {
+    const active = document.activeElement
+    return active?.getAttribute('role') === 'menu'
+      && active.getAttribute('data-context-menu-level') === 'root'
+  })
+  assert.equal(await liveRoot.evaluate(element => element === document.activeElement), true,
+    'root panel receives focus when its only enabled action becomes disabled')
+  await page.keyboard.press('Escape')
+  await onlyLiveAction.waitFor({ state: 'hidden' })
+  await page.evaluate(() => {
+    window.__contextControls.liveOnly = false
+    window.__contextControls.liveRootAvailability = 'available'
+  })
+
+  for (const availability of ['disabled', 'removed']) {
+    await page.evaluate(value => {
+      window.__contextControls.liveChildAvailability = 'available'
+      window.__contextControls.section = value === 'disabled' ? 'none' : 'later'
+    }, availability)
+    await rightClick(page.locator('#submenu-target'))
+    await moveParent.focus()
+    await page.keyboard.press('ArrowRight')
+    const liveChildAction = page.locator('[data-action="fixture-live-child"]')
+    const liveChildBounds = await liveChildAction.boundingBox()
+    assert.ok(liveChildBounds, 'keyboard-opened child menu positions its live action')
+    await page.mouse.move(liveChildBounds.x + liveChildBounds.width / 2, liveChildBounds.y + liveChildBounds.height / 2)
+    await liveChildAction.focus()
+    await page.waitForFunction(() => document.activeElement?.getAttribute('data-action') === 'fixture-live-child')
+    await page.evaluate(value => { window.__contextControls.liveChildAvailability = value }, availability)
+    await page.waitForFunction(() => {
+      const active = document.activeElement
+      const panel = active?.closest('[role="menu"]')
+      return panel?.getAttribute('data-context-menu-level') === 'submenu'
+        && active instanceof HTMLButtonElement
+        && !active.disabled
+        && active.dataset.action !== 'fixture-live-child'
+    })
+    const childFocusAfterUpdate = await page.evaluate(() => ({
+      action: document.activeElement?.getAttribute('data-action'),
+      disabled: document.activeElement instanceof HTMLButtonElement && document.activeElement.disabled,
+      level: document.activeElement?.closest('[role="menu"]')?.getAttribute('data-context-menu-level'),
+    }))
+    const expectedChildSibling = availability === 'disabled' ? 'fixture-section-later' : 'fixture-section-work'
+    assert.equal(childFocusAfterUpdate.level, 'submenu', `focused child action ${availability} stays in the same menu level`)
+    assert.equal(childFocusAfterUpdate.disabled, false, `focused child action ${availability} moves to an enabled sibling`)
+    assert.equal(childFocusAfterUpdate.action, expectedChildSibling,
+      `focused child action ${availability} skips any now-disabled neighbor to the closest enabled sibling`)
+    assert.equal(await liveChildAction.count(), availability === 'removed' ? 0 : 1)
+    if (availability === 'disabled') assert.equal(await liveChildAction.isDisabled(), true)
+    await page.keyboard.press('Escape')
+    await page.locator('[data-context-menu-level="submenu"]').waitFor({ state: 'hidden' })
+    assert.equal(await moveParent.evaluate(element => element === document.activeElement), true,
+      `Escape returns from child after focused child action ${availability}`)
+    await page.keyboard.press('Escape')
+    await liveChildAction.waitFor({ state: 'hidden' })
+    assert.equal(await page.locator('#submenu-target').evaluate(element => element === document.activeElement), true)
+  }
+
+  await page.evaluate(() => { window.__contextControls.liveRootAvailability = 'available' })
+  await rightClick(page.locator('#submenu-target'))
+  await liveRootAction.focus()
+  await page.evaluate(() => {
+    window.__contextControls.liveRootAvailability = 'disabled'
+    document.querySelector('#outside')?.focus()
+  })
+  await page.waitForFunction(() => document.activeElement?.id === 'outside')
+  assert.equal(await liveRootAction.waitFor({ state: 'hidden' }).then(() => true), true,
+    'intentional outside focus closes the menu without being pulled back')
+  assert.equal(await page.locator('#outside').evaluate(element => element === document.activeElement), true,
+    'menu item recovery never steals an externally moved focus')
+
   await rightClick(page.locator('#submenu-edge-target'))
   await moveParent.hover()
   await sectionLater.waitFor({ state: 'visible' })

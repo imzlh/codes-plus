@@ -239,6 +239,41 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 watch(isPositioned, positioned => { if (positioned && props.focusOnOpen) focusFirst() }, { flush: 'post' })
+watch(() => props.items, async (_nextItems, previousItems) => {
+  const focused = document.activeElement
+  const owner = panel.value
+  if (!(focused instanceof HTMLButtonElement) || !owner?.contains(focused)) return
+
+  const actionId = focused.dataset.action
+  const previousIndex = previousItems.findIndex(item => item.id === actionId)
+  if (!actionId || previousIndex < 0) return
+
+  await nextTick()
+
+  const nextItem = props.items.find(item => item.id === actionId)
+  if (!isContextMenuItemDisabled(nextItem ?? { disabled: true })) return
+
+  // A caller may deliberately focus something else while this reactive update
+  // is queued. Recover only when disabling/removing the focused action itself
+  // caused focus to fall to the document or left it on the stale button.
+  const active = document.activeElement
+  if (active !== document.body && active !== focused) return
+
+  const candidates = [
+    ...props.items.slice(Math.max(previousIndex + 1, 0)),
+    ...props.items.slice(0, Math.max(previousIndex, 0)).reverse(),
+  ]
+  for (const candidate of candidates) {
+    if (isContextMenuItemDisabled(candidate)) continue
+    const button = Array.from(owner.querySelectorAll<HTMLButtonElement>('button:enabled'))
+      .find(element => element.dataset.action === candidate.id)
+    if (!button) continue
+    button.focus({ preventScroll: true })
+    button.scrollIntoView({ block: 'nearest' })
+    return
+  }
+  focusFirst()
+}, { deep: true, flush: 'pre' })
 watch(() => {
   const item = openChild.value
   return openChildId.value !== null && (!item?.children || isContextMenuItemDisabled(item))

@@ -86,6 +86,7 @@ describe('transcript disclosure state', () => {
     const render = vi.fn(() => state.itemDisclosure(first)?.outputScrollTop)
     const stop = watchEffect(render, { flush: 'sync' })
     state.itemDisclosure(first)!.outputScrollTop = 11140
+    state.itemDisclosure(first)!.outputFollowsBottom = false
     expect(render).toHaveBeenCalledTimes(1)
     stop()
 
@@ -96,11 +97,53 @@ describe('transcript disclosure state', () => {
     state.toggleWorkedEntry(done)
     state.toggleWorkedEntry(done)
     expect(state.itemDisclosure(group.messages[0])?.outputScrollTop).toBe(11140)
+    expect(state.itemDisclosure(group.messages[0])?.outputFollowsBottom).toBe(false)
     expect(state.itemDisclosure(command('build', 'second'))).toBeUndefined()
     state.itemDisclosure(first)!.outputScrollTop = 0
     expect(state.itemDisclosure(group.messages[0])?.outputScrollTop).toBe(0)
+    state.itemDisclosure(first)!.outputFollowsBottom = true
+    expect(state.itemDisclosure(group.messages[0])?.outputFollowsBottom).toBe(true)
     state.pruneDisclosures([])
     expect(state.itemDisclosure(first)).toBeUndefined()
+  })
+
+  it('retains the explicit output offset and follow intent after closing and reopening an item', () => {
+    const state = useThreadDisclosures(transcriptItemKey, vi.fn())
+    const message = command('close-reopen')
+    const [entry] = buildConversationEntries([message])
+    const group = entry.groups[0]
+
+    state.toggleItem(entry, group, message)
+    state.itemDisclosure(message)!.outputScrollTop = 0
+    state.itemDisclosure(message)!.outputFollowsBottom = false
+    state.toggleItem(entry, group, message)
+    expect(state.itemDisclosure(message)).toBeUndefined()
+
+    state.toggleItem(entry, group, message)
+    expect(state.itemDisclosure(message)).toMatchObject({ outputScrollTop: 0, outputFollowsBottom: false })
+    state.toggleItem(entry, group, message)
+    state.pruneDisclosures([])
+    state.toggleItem(entry, group, message)
+    expect(state.itemDisclosure(message)).toEqual({ outputScrollTop: 0 })
+  })
+
+  it('bounds closed output bookmarks and restores the newest retained bookmark', () => {
+    const state = useThreadDisclosures(transcriptItemKey, vi.fn())
+    const messages = Array.from({ length: 129 }, (_, index) => command('bounded-' + index))
+    const entries = messages.map(message => buildConversationEntries([message])[0])
+    for (let index = 0; index < messages.length; index++) {
+      const message = messages[index]
+      const entry = entries[index]
+      state.toggleItem(entry, entry.groups[0], message)
+      state.itemDisclosure(message)!.outputScrollTop = index + 1
+      state.itemDisclosure(message)!.outputFollowsBottom = false
+      state.toggleItem(entry, entry.groups[0], message)
+    }
+
+    state.toggleItem(entries[0], entries[0].groups[0], messages[0])
+    expect(state.itemDisclosure(messages[0])).toEqual({ outputScrollTop: 0 })
+    state.toggleItem(entries[128], entries[128].groups[0], messages[128])
+    expect(state.itemDisclosure(messages[128])).toMatchObject({ outputScrollTop: 129, outputFollowsBottom: false })
   })
 
   it('keeps an open command visible as a group forms and the turn completes', () => {

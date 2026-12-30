@@ -38,8 +38,13 @@ const account = {
   unavailableReason: null,
   isActive: true,
 }
+const accountTwo = { ...account, accountId: 'context-fixture-account-two', email: 'second@example.test', isActive: false }
+const accountThree = { ...account, accountId: 'context-fixture-account-three', email: 'third@example.test', isActive: false }
+const accountFour = { ...account, accountId: 'context-fixture-account-four', email: 'fourth@example.test', isActive: false }
+const removalCalls: string[] = []
+let failNextRemoval = false
 const accountState = {
-  accounts: ref([account]),
+  accounts: ref([account, accountTwo, accountThree, accountFour]),
   isLoadingAccounts: ref(false),
   isRefreshingAccounts: ref(false),
   switchingAccountId: ref(''),
@@ -51,7 +56,18 @@ const accountState = {
   onRefreshAccounts: async () => undefined,
   onStartCodexLogin: async () => undefined,
   onSwitchAccount: async () => undefined,
-  onRemoveAccount: async () => undefined,
+  onRemoveAccount: async (accountId: string) => {
+    removalCalls.push(accountId)
+    accountState.removingAccountId.value = accountId
+    await new Promise(resolve => setTimeout(resolve, 180))
+    if (failNextRemoval) {
+      failNextRemoval = false
+      accountState.accountActionError.value = 'Synthetic account removal failure'
+    } else {
+      accountState.accounts.value = accountState.accounts.value.filter(item => item.accountId !== accountId)
+    }
+    accountState.removingAccountId.value = ''
+  },
 }
 const pinnedThreads = { ids: ref<string[]>([]), toggleThreadPin: () => undefined }
 const sidebarProps = {
@@ -129,6 +145,8 @@ declare global {
     __settingsContextState: typeof state
     __settingsContextOpen: (section?: string) => Promise<void>
     __settingsContextClose: () => void
+    __settingsContextFailNextRemoval: () => void
+    __settingsContextRemovalCalls: () => string[]
   }
 }
 
@@ -190,6 +208,8 @@ function closeSettings(): void {
 window.__settingsContextState = state
 window.__settingsContextOpen = openSettings
 window.__settingsContextClose = closeSettings
+window.__settingsContextFailNextRemoval = () => { failNextRemoval = true }
+window.__settingsContextRemovalCalls = () => [...removalCalls]
 
 const app = createApp({
   setup() {

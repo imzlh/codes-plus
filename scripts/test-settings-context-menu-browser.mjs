@@ -16,6 +16,7 @@ let fixtureServer
 let rpcSockets
 const eventResponses = new Set()
 const errors = []
+const rpcMethods = []
 
 try {
   await build({
@@ -36,12 +37,14 @@ try {
     eventResponses.add(response)
     response.on('close', () => eventResponses.delete(response))
   })
+  app.get('/__rpc-methods', (_request, response) => response.json(rpcMethods))
   app.use(express.static(buildDir, { fallthrough: false }))
   const server = createServer(app)
   fixtureServer = server
   rpcSockets = new WebSocketServer({ server, path: '/codex-api/rpc' })
   rpcSockets.on('connection', socket => socket.on('message', frame => {
     const request = JSON.parse(frame.toString())
+    rpcMethods.push(request.method)
     const result = request.method === 'config/read'
       ? { config: { approval_policy: 'on-request', sandbox_mode: 'workspace-write' }, origins: {}, layers: [] }
       : request.method === 'configRequirements/read'
@@ -72,6 +75,7 @@ try {
   })
   await page.goto(`http://127.0.0.1:${address.port}/scripts/settings-context-menu-browser-fixture.html`, { waitUntil: 'networkidle' })
   await page.waitForFunction(() => document.documentElement.dataset.fixtureReady === 'true')
+  await page.waitForTimeout(100)
 
   const dialog = page.locator('.settings-workspace')
   const menu = page.locator('.context-action-menu[data-context-menu-level="root"]')
@@ -128,6 +132,78 @@ try {
   await selectAction('copy-selection')
   assert.equal(await page.evaluate(() => window.__settingsContextCopies.at(-1)), 'fixture@example.test', 'Copy selection copies the selected account text')
 
+  const initialRpcMethods = await page.evaluate(async () => await (await fetch('/__rpc-methods')).json())
+  const accountRemove = email => dialog.getByRole('button', { name: `Remove ${email}` })
+  const accountConfirmation = email => dialog.locator('.account-confirm').filter({ hasText: `Remove ${email} from this device?` })
+  const assertTabStaysInSettings = async () => {
+    await page.keyboard.press('Tab')
+    assert.equal(await dialog.evaluate(element => element.contains(document.activeElement)), true, 'Tab stays inside the open settings dialog')
+  }
+
+  const firstRemove = accountRemove('fixture@example.test')
+  await firstRemove.click()
+  await accountConfirmation('fixture@example.test').getByRole('button', { name: 'Cancel' }).focus()
+  await page.keyboard.press('Escape')
+  await firstRemove.waitFor({ state: 'visible' })
+  assert.equal(await firstRemove.evaluate(element => element === document.activeElement), true, 'Escape returns focus to the originating account Remove button')
+  await page.screenshot({ path: '/tmp/codes-next-settings-focus-after.png', fullPage: true })
+  await assertTabStaysInSettings()
+
+  await firstRemove.click()
+  await accountConfirmation('fixture@example.test').getByRole('button', { name: 'Cancel' }).click()
+  assert.equal(await firstRemove.evaluate(element => element === document.activeElement), true, 'Cancel returns focus to the originating account Remove button')
+  await assertTabStaysInSettings()
+
+  const secondRemove = accountRemove('second@example.test')
+  await secondRemove.click()
+  await accountConfirmation('second@example.test').getByRole('button', { name: 'Remove' }).click()
+  const settingsBack = dialog.getByRole('button', { name: 'Back to app' })
+  await page.waitForFunction(() => document.activeElement?.classList.contains('settings-workspace-back'))
+  assert.equal(await settingsBack.evaluate(element => element === document.activeElement), true, 'an in-flight removal has a stable focus target inside the settings dialog')
+  await page.waitForFunction(() => !Array.from(document.querySelectorAll('.account-name')).some(element => element.textContent === 'second@example.test'))
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Remove third@example.test')
+  assert.deepEqual(await page.evaluate(() => window.__settingsContextRemovalCalls()), ['context-fixture-account-two'], 'accepted removal reaches only the selected account operation')
+  await assertTabStaysInSettings()
+
+  const thirdRemove = accountRemove('third@example.test')
+  await page.evaluate(() => window.__settingsContextFailNextRemoval())
+  await thirdRemove.click()
+  await accountConfirmation('third@example.test').getByRole('button', { name: 'Remove' }).click()
+  await page.waitForFunction(() => document.activeElement?.classList.contains('settings-workspace-back'))
+  await page.waitForSelector('.account-error-message')
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Remove third@example.test')
+  assert.equal(await accountRemove('third@example.test').count(), 1, 'failed removal keeps the originating account row available')
+  assert.deepEqual(await page.evaluate(() => window.__settingsContextRemovalCalls()), ['context-fixture-account-two', 'context-fixture-account-three'], 'failed removal does not invoke an unrelated account operation')
+  await assertTabStaysInSettings()
+
+  const fourthRemove = accountRemove('fourth@example.test')
+  await fourthRemove.click()
+  await accountConfirmation('fourth@example.test').getByRole('button', { name: 'Remove' }).click()
+  await page.waitForFunction(() => document.activeElement?.classList.contains('settings-workspace-back'))
+  await page.keyboard.press('Tab')
+  assert.equal(await dialog.evaluate(element => element.contains(document.activeElement)), true, 'Tab stays inside Settings during an in-flight accepted removal')
+  await page.waitForFunction(() => !Array.from(document.querySelectorAll('.account-name')).some(element => element.textContent === 'fourth@example.test'))
+  assert.equal(await dialog.locator('.settings-search input').evaluate(element => element === document.activeElement), true, 'a deliberate focus move during account removal is preserved when removal finishes')
+  assert.deepEqual(await page.evaluate(() => window.__settingsContextRemovalCalls()), ['context-fixture-account-two', 'context-fixture-account-three', 'context-fixture-account-four'], 'accepted removals only invoke their selected account operations')
+  assert.deepEqual(await page.evaluate(async () => await (await fetch('/__rpc-methods')).json()), initialRpcMethods, 'account confirmation actions do not add unrelated Codex RPC calls')
+
+  await page.evaluate(() => window.__settingsContextOpen('settings-general-section'))
+  const executionSources = dialog.locator('.execution-settings-source')
+  await executionSources.first().waitFor({ state: 'visible' })
+  const sourceSpacing = await executionSources.evaluateAll(elements => elements.map(element => {
+    const description = element.previousElementSibling
+    return {
+      display: getComputedStyle(element).display,
+      separation: description ? element.getBoundingClientRect().top - description.getBoundingClientRect().bottom : Number.NaN,
+      text: element.textContent?.trim(),
+    }
+  }))
+  assert.equal(sourceSpacing.length, 3, 'all execution setting source messages are present in the fixture')
+  assert.ok(sourceSpacing.every(source => source.display === 'block' && source.separation >= 3), 'execution source messages are visually separated from each preceding description')
+  assert.equal(sourceSpacing[0].text, 'Effective value from Codex configuration.')
+  assert.equal(sourceSpacing[2].text, 'Using Codex default.')
+  await page.screenshot({ path: '/tmp/codes-next-settings-execution-spacing.png', fullPage: true })
+
   const settingsSearch = dialog.locator('.settings-search input')
   await settingsSearch.fill('model menu')
   await settingsSearch.evaluate(element => {
@@ -150,7 +226,6 @@ try {
   assert.deepEqual(await menuActions(), ['app-search-settings', 'app-close-settings'], 'native select receives the app Settings menu after its native menu is prevented')
   await selectAction('app-close-settings')
   await dialog.waitFor({ state: 'hidden' })
-
   assert.deepEqual(errors, [], `Settings context-menu browser fixture has no runtime errors: ${errors.join(' | ')}`)
   await browser.close()
   browser = undefined

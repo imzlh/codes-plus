@@ -268,6 +268,57 @@ function close(restoreFocus = false) {
   if (restoreFocus) anchor?.focus({ preventScroll: true })
 }
 
+const TAB_STOP_SELECTOR = 'a[href], button, input, select, textarea, [tabindex], [contenteditable]:not([contenteditable="false"])'
+
+/**
+ * This popover is teleported to body, so the browser's native Tab order is
+ * detached from the model/reasoning buttons that opened it. Continue from
+ * that trigger instead of trapping focus in the nonmodal dialog.
+ */
+function focusComposerTabTarget(anchor: HTMLElement | null, backwards: boolean): void {
+  if (!anchor?.isConnected) {
+    close()
+    return
+  }
+
+  const candidates = Array.from(document.querySelectorAll<HTMLElement>(TAB_STOP_SELECTOR)).filter((element) => {
+    if (menu.value?.contains(element) || element.tabIndex < 0 || element.matches(':disabled')) return false
+    if (element instanceof HTMLInputElement && element.type === 'hidden') return false
+    if (element.closest('[hidden], [inert], [aria-hidden="true"]')) return false
+    const style = window.getComputedStyle(element)
+    return style.display !== 'none' && style.visibility !== 'hidden' && element.getClientRects().length > 0
+  })
+
+  let target: HTMLElement | undefined
+  const anchorIndex = candidates.indexOf(anchor)
+  if (anchorIndex >= 0 && candidates.length > 1) {
+    const nextIndex = (anchorIndex + (backwards ? -1 : 1) + candidates.length) % candidates.length
+    target = candidates[nextIndex]
+  } else {
+    // Slash-command rows use tabindex=-1. Locate the neighboring natural tab
+    // stop by DOM position so closing a picker opened from /model returns to
+    // the composer field instead of jumping to the end of document/body.
+    for (const candidate of candidates) {
+      const relation = anchor.compareDocumentPosition(candidate)
+      if (!backwards && relation & Node.DOCUMENT_POSITION_FOLLOWING) {
+        target = candidate
+        break
+      }
+      if (backwards && relation & Node.DOCUMENT_POSITION_PRECEDING) target = candidate
+    }
+    if (!target && candidates.length) target = backwards ? candidates.at(-1) : candidates[0]
+  }
+
+  const returnToSlashMenu = Boolean(slashParentMenu.value && isSlashSubmenu.value)
+  const returnAnchor = anchor
+  close()
+  if (returnToSlashMenu) emit('parentDismiss')
+  void nextTick(() => {
+    if (target?.isConnected) target.focus({ preventScroll: true })
+    else if (returnAnchor.isConnected) returnAnchor.focus({ preventScroll: true })
+  })
+}
+
 function confirm() {
   const fromSlash = isSlashSubmenu.value
   close(!fromSlash)
@@ -354,15 +405,20 @@ function onKeydown(event: KeyboardEvent) {
     if (model) selectModel(model)
     return
   }
+  if (key === 'Tab') {
+    event.preventDefault()
+    focusComposerTabTarget(popoverAnchor.value, event.shiftKey)
+    return
+  }
   if (editing && (key === 'Home' || key === 'End')) return
-  if (!['ArrowUp', 'ArrowDown', 'Home', 'End', 'Tab'].includes(key)) return
+  if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(key)) return
   event.preventDefault()
-  const selector = key !== 'Tab' && view.value === 'models'
+  const selector = view.value === 'models'
     ? 'input, [role="menuitemradio"]'
     : 'button:not(:disabled), input, [role="slider"]'
   const items = Array.from(menu.value?.querySelectorAll<HTMLElement>(selector) ?? [])
   const active = items.indexOf(document.activeElement as HTMLElement)
-  const backwards = key === 'ArrowUp' || (key === 'Tab' && event.shiftKey)
+  const backwards = key === 'ArrowUp'
   const next = key === 'Home' ? 0 : key === 'End' ? items.length - 1 : moveMenuIndex(active, backwards ? -1 : 1, items.length)
   items[next]?.focus({ preventScroll: view.value === 'models' })
   if (list.value?.contains(items[next])) revealModel()

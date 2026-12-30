@@ -2,11 +2,19 @@ import { reactive, shallowReactive } from 'vue'
 import type { UiMessage } from '../../types/codex'
 import { activityGroupNeedsDisclosure, type ConversationEntry, type WorkedActivityGroup } from './threadWorkedGrouping'
 
-export type ItemDisclosure = { outputScrollTop: number }
+export type ItemDisclosure = {
+  outputScrollTop: number
+  /** Undefined until an output has been opened and its scroll intent observed. */
+  outputFollowsBottom?: boolean
+}
 
 function createDisclosureState() {
   return {
     expandedItems: shallowReactive(new Map<string, ItemDisclosure>()),
+    // A command may be deliberately closed and reopened. Keep its last small
+    // scroll bookmark separately from expansion state so the DOM can unmount
+    // without losing the reading position. This cache contains no output.
+    outputPositions: new Map<string, ItemDisclosure>(),
     itemDetails: reactive(new Map<string, Set<string>>()),
     groupExpansion: reactive(new Map<string, boolean>()),
     workedExpansion: reactive(new Map<string, boolean>()),
@@ -27,7 +35,13 @@ function readDisclosures(key: string) {
 }
 
 export function useThreadDisclosures(messageKey: (message: UiMessage) => string, pauseFollowing: () => void, key = '') {
-  const { expandedItems, itemDetails, groupExpansion, workedExpansion } = readDisclosures(key)
+  const { expandedItems, outputPositions, itemDetails, groupExpansion, workedExpansion } = readDisclosures(key)
+
+  function rememberOutputPosition(key: string, disclosure: ItemDisclosure): void {
+    outputPositions.delete(key)
+    outputPositions.set(key, disclosure)
+    while (outputPositions.size > 128) outputPositions.delete(outputPositions.keys().next().value!)
+  }
 
   function itemDisclosure(message: UiMessage): ItemDisclosure | undefined {
     return expandedItems.get(messageKey(message))
@@ -80,9 +94,15 @@ export function useThreadDisclosures(messageKey: (message: UiMessage) => string,
   function toggleItem(entry: ConversationEntry, group: WorkedActivityGroup, message: UiMessage): void {
     const key = messageKey(message)
     const grouped = activityGroupNeedsDisclosure(group)
-    if (!expandedItems.delete(key)) {
+    const disclosure = expandedItems.get(key)
+    if (disclosure) {
+      expandedItems.delete(key)
+      rememberOutputPosition(key, disclosure)
+    } else {
       pauseFollowing()
-      expandedItems.set(key, { outputScrollTop: 0 })
+      const previous = outputPositions.get(key)
+      if (previous) outputPositions.delete(key)
+      expandedItems.set(key, previous ?? { outputScrollTop: 0 })
       if (!grouped) groupExpansion.delete(key)
     }
     if (grouped) groupExpansion.set(messageKey(group.messages[0]), true)
@@ -101,9 +121,9 @@ export function useThreadDisclosures(messageKey: (message: UiMessage) => string,
   }
 
   function pruneDisclosures(messages: readonly UiMessage[]): void {
-    if (!expandedItems.size && !itemDetails.size && !groupExpansion.size && !workedExpansion.size) return
+    if (!expandedItems.size && !outputPositions.size && !itemDetails.size && !groupExpansion.size && !workedExpansion.size) return
     const items = new Set(messages.map(messageKey))
-    for (const keys of [expandedItems, itemDetails, groupExpansion, workedExpansion]) {
+    for (const keys of [expandedItems, outputPositions, itemDetails, groupExpansion, workedExpansion]) {
       for (const key of keys.keys()) if (!items.has(key)) keys.delete(key)
     }
   }
