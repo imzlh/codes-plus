@@ -799,13 +799,17 @@ function scrollSettingsTo(sectionId: string): void {
   })
 }
 
+function focusSettingsSearch(): void {
+  void nextTick(() => settingsPanelRef.value?.querySelector<HTMLInputElement>('.settings-search input')?.focus())
+}
+
 const threadTreeRef = ref<InstanceType<typeof SidebarThreadTree> | null>(null)
 
 function openThreadActionDialog(action: ThreadAction, threadId: string, title: string): void {
   threadTreeRef.value?.openThreadActionDialog(action, threadId, title)
 }
 
-defineExpose({ scrollSettingsTo, openThreadActionDialog, toggleActivityView })
+defineExpose({ scrollSettingsTo, focusSettingsSearch, openThreadActionDialog, toggleActivityView })
 
 function onSettingsPanelKeydown(event: KeyboardEvent): void {
   if (event.isComposing) return
@@ -947,17 +951,17 @@ function onSettingsPanelKeydown(event: KeyboardEvent): void {
 }
 
 .settings-modal-layer {
-  @apply fixed inset-0 z-[100] grid place-items-center;
+  @apply fixed inset-0 z-[100] grid place-items-center p-6;
   background: rgb(0 0 0 / 36%);
 }
 
 .settings-workspace {
   @apply relative overflow-hidden outline-none;
-  width: min(1200px, 92vw);
-  height: min(784px, 85dvh);
-  border-radius: var(--codex-radius-3xl);
+  width: min(1040px, calc(100vw - 48px));
+  height: min(720px, calc(100dvh - 48px));
+  border-radius: 22px;
   background: var(--codex-surface-under);
-  box-shadow: 0 0 0 1px var(--codex-border), 0 16px 64px rgb(0 0 0 / 25%);
+  box-shadow: 0 0 0 1px var(--codex-border), 0 20px 64px rgb(0 0 0 / 24%);
   color: var(--codex-text);
   --codex-switch-checked-bg: var(--accent-blue-icon, #0084ff);
   --codex-switch-checked-thumb-bg: white;
@@ -983,23 +987,23 @@ function onSettingsPanelKeydown(event: KeyboardEvent): void {
 .settings-workspace-body {
   display: grid;
   height: 100%;
-  grid-template-columns: min(32%, 272px) minmax(0, 1fr);
+  grid-template-columns: clamp(216px, 22vw, 248px) minmax(0, 1fr);
 }
 
 .settings-workspace-nav {
-  @apply flex min-h-0 flex-col gap-4 px-2 pt-2;
+  @apply flex min-h-0 flex-col gap-3 px-2.5 py-3;
   background: var(--codex-surface-under);
 }
 
 .settings-nav-group {
-  @apply m-0 px-2 pb-2 pt-6 text-sm;
+  @apply m-0 px-2 pb-1.5 pt-5 text-[13px];
   color: var(--codex-muted-text);
 }
 
 .settings-nav-group:first-child { padding-top: 0; }
 
 .settings-search {
-  @apply flex h-[34px] shrink-0 items-center gap-2 rounded-full border px-3;
+  @apply flex h-9 shrink-0 items-center gap-2 rounded-full border px-3;
   color: var(--codex-muted-text);
   border-color: var(--codex-border-heavy);
 }
@@ -1024,7 +1028,8 @@ function onSettingsPanelKeydown(event: KeyboardEvent): void {
 }
 
 .settings-workspace-nav-item {
-  @apply flex h-8 w-full shrink-0 items-center gap-2 rounded-[10px] border-0 bg-transparent px-2 text-left text-sm font-normal transition;
+  @apply flex h-9 w-full shrink-0 items-center gap-2 rounded-[10px] border-0 bg-transparent px-2.5 text-left text-sm font-normal transition;
+  white-space: nowrap;
   color: var(--codex-text);
 }
 
@@ -1037,9 +1042,9 @@ function onSettingsPanelKeydown(event: KeyboardEvent): void {
 }
 
 .settings-workspace-content {
-  @apply my-1.5 mr-1.5 min-h-0 min-w-0 overflow-y-auto overscroll-contain px-8 pb-8;
-  border-radius: 14px;
-  box-shadow: 0 0 0 1px var(--codex-border-light);
+  @apply m-2 min-h-0 min-w-0 overflow-y-auto overscroll-contain pb-8;
+  padding-inline: clamp(20px, 4.3vw, 48px);
+  border-radius: 18px;
   background: var(--codex-surface);
   scrollbar-width: thin;
 }
@@ -1136,8 +1141,11 @@ function onSettingsPanelKeydown(event: KeyboardEvent): void {
 }
 
 @media (max-width: 680px) {
+  .settings-modal-layer { @apply place-items-stretch p-0; }
+
   .settings-workspace {
     @apply h-dvh w-full rounded-none shadow-none;
+    border-radius: 0;
   }
 
   .settings-workspace-body {
@@ -1145,7 +1153,7 @@ function onSettingsPanelKeydown(event: KeyboardEvent): void {
   }
 
   .settings-workspace-nav {
-    @apply grid shrink-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-2 pt-3;
+    @apply grid shrink-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-2 px-3 pt-3;
   }
 
   .settings-nav-group { display: none; }
@@ -1158,7 +1166,10 @@ function onSettingsPanelKeydown(event: KeyboardEvent): void {
     @apply w-auto whitespace-nowrap px-3 py-1.5;
   }
   .settings-workspace-nav-item svg { display: none; }
-  .settings-workspace-content { @apply mx-0 mb-0 flex-1 rounded-none px-4; }
+  .settings-workspace-content {
+    @apply mx-0 mb-0 flex-1 rounded-none px-4;
+    border-radius: 0;
+  }
   .settings-section-heading { @apply pt-5; }
   .settings-section-description { @apply mb-5; }
   .settings-workspace-content .sidebar-settings-row { @apply gap-2; }

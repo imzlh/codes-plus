@@ -49,6 +49,7 @@
     "test:mcp-panel": "bun scripts/test-mcp-panel-browser.mjs",
     "test:model-picker": "bun scripts/test-model-picker-browser.mjs",
     "test:goal-retry": "bun scripts/test-goal-retry-browser.mjs",
+    "test:settings-context-menu": "bun scripts/test-settings-context-menu-browser.mjs",
     "preview": "vite preview",
     "profile:browser": "bun scripts/profile-browser-runtime.cjs",
     "profile:thread": "PROFILE_ROUTE='#/thread/019da7c0-4e12-7a91-837c-f7c11cc8ab6c' bun scripts/profile-browser-runtime.cjs",

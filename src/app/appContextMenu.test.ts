@@ -29,6 +29,12 @@ describe('app context actions', () => {
     ])
     expect(items.find(item => item.id === 'app-search')?.shortcutKeys).toEqual({ key: 'k', ctrl: true })
   })
+
+  it('gives the Settings dialog useful background actions after global override', () => {
+    const items = buildAppContextMenuItems({ surface: 'settings', currentThreadId: '', sidebarCollapsed: false, canExport: false, canRename: false }, translate, 'linux')
+    expect(items.map(item => item.id)).toEqual(['app-search-settings', 'app-close-settings'])
+  })
+
 })
 
 describe('quoted draft context', () => {

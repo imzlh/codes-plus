@@ -1,22 +1,34 @@
 import type { ContextMenuItem, ContextMenuShortcut } from '../components/common/contextActionMenu'
 import {
-  IconCodexCopy, IconCodexDownload, IconCodexLink, IconCodexPencil, IconCodexPlus, IconCodexSearch, IconCodexSettingsCog,
+  IconCodexArrowLeft, IconCodexCopy, IconCodexDownload, IconCodexLink, IconCodexPencil, IconCodexPlus, IconCodexSearch, IconCodexSettingsCog,
 } from '../components/icons/codex'
 import { CODEX_SHORTCUTS, detectShortcutPlatform, formatCodexShortcut, type CodexShortcutId, type ShortcutPlatform } from '../utils/shortcuts'
 
+export type AppContextMenuSurface = 'content' | 'sidebar' | 'settings'
+
 export type AppContextMenuState = {
-  surface?: 'content' | 'sidebar'
+  surface?: AppContextMenuSurface
   currentThreadId: string
   sidebarCollapsed: boolean
   canExport: boolean
   canRename: boolean
 }
 
-/** An explicit dialog/menu owns its own context; app navigation must not escape it. */
-export function isAppContextMenuSurface(target: HTMLElement): boolean {
+/** Resolve the application-owned surface that should supply background actions. */
+export function appContextMenuSurface(target: HTMLElement): AppContextMenuSurface | null {
+  // The Settings window is an application surface inside the sidebar. Resolve
+  // it before the generic dialog exclusions so its background never becomes a
+  // dead zone after the global listener cancels the browser menu.
+  if (target.closest('.settings-workspace')) return 'settings'
   if (target.closest('dialog, [role="dialog"], [role="menu"], [role="listbox"], [data-context-menu-surface], '
-    + '.thread-tree-root, .inspector-panel, .agent-panel')) return false
-  return Boolean(target.closest('.content-root, .desktop-layout, .sidebar-root'))
+    + '.thread-tree-root, .inspector-panel, .agent-panel')) return null
+  if (target.closest('.sidebar-root')) return 'sidebar'
+  if (target.closest('.content-root, .desktop-layout')) return 'content'
+  return null
+}
+
+export function isAppContextMenuSurface(target: HTMLElement): boolean {
+  return appContextMenuSurface(target) !== null
 }
 
 /** Surface actions are separate from editor/link/image commands and keep captured target IDs. */
@@ -32,6 +44,12 @@ export function buildAppContextMenuItems(
     return { shortcut: formatCodexShortcut(id, platform), shortcutKeys }
   }
   const items: ContextMenuItem[] = []
+  if (state.surface === 'settings') {
+    return [
+      { id: 'app-search-settings', label: translate('Search settings'), icon: IconCodexSearch },
+      { id: 'app-close-settings', label: translate('Close settings'), icon: IconCodexArrowLeft },
+    ]
+  }
   if (state.surface === 'sidebar') {
     items.push(
       { id: 'app-new-chat', label: translate('New chat'), icon: IconCodexPlus, ...shortcut('newConversation') },

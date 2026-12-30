@@ -777,7 +777,7 @@ import { copyImage, triggerDownload } from './components/content/attachmentConte
 import { copyText } from './components/content/threadConversationContext'
 import { getEditableContextPasteHandler } from './components/common/editableContextPaste'
 import { threadContextLink } from './components/sidebar/sidebarContextMenu'
-import { buildAppContextMenuItems, formatContextQuote, isAppContextMenuSurface } from './app/appContextMenu'
+import { appContextMenuSurface, buildAppContextMenuItems, formatContextQuote } from './app/appContextMenu'
 import { readThreadClipboardMarkdown } from './app/threadClipboard'
 
 const ThreadConversation = defineAsyncComponent(() => import('./components/content/ThreadConversation.vue'))
@@ -2002,9 +2002,9 @@ function openGlobalContextMenu(event: MouseEvent | KeyboardEvent): void {
   }
   const threadId = route.name === 'thread' && routeThreadId.value === selectedThreadId.value
     ? selectedThreadId.value : ''
-  const sidebarSurface = Boolean(details.target.closest('.sidebar-root'))
-  const contextualItems = isAppContextMenuSurface(details.target) ? buildAppContextMenuItems({
-    surface: sidebarSurface ? 'sidebar' : 'content',
+  const surface = appContextMenuSurface(details.target)
+  const contextualItems = surface ? buildAppContextMenuItems({
+    surface,
     currentThreadId: threadId,
     sidebarCollapsed: isSidebarCollapsed.value,
     canExport: Boolean(threadId && filteredMessages.value.length),
@@ -2080,6 +2080,14 @@ function focusConversationSearch(): void {
 }
 
 async function runAppContextAction(action: string, threadId: string): Promise<void> {
+  if (action === 'app-search-settings') {
+    appSidebarRef.value?.focusSettingsSearch()
+    return
+  }
+  if (action === 'app-close-settings') {
+    isSettingsOpen.value = false
+    return
+  }
   if (action === 'app-new-chat') return onStartNewThreadFromToolbar()
   if (action === 'app-add-project') return onOpenExistingFolder()
   if (action === 'app-search') return focusConversationSearch()

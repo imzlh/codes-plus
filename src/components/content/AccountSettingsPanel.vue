@@ -50,11 +50,10 @@
               :aria-current="account.isActive ? 'true' : undefined"
               :aria-label="account.isActive ? t('Current account: {name}', { name: accountName(account) }) : t('Switch to {name}', { name: accountName(account) })"
               :aria-describedby="isSwitchBlocked && !account.isActive ? 'account-switch-hint' : undefined"
-              :data-tooltip="accountTitle(account)"
+              :data-tooltip="account.quotaError || undefined"
               :disabled="busy || account.isActive || isAccountUnavailable(account) || isSwitchBlocked"
               @click="onSwitchAccount(account.accountId)"
             >
-              <span class="account-avatar" aria-hidden="true">{{ accountInitial(account) }}</span>
               <span class="account-identity">
                 <span class="account-name">{{ accountName(account) }}</span>
                 <span class="account-detail" :class="{ 'account-error': isAccountUnavailable(account) }">{{ accountDetail(account) }}</span>
@@ -152,19 +151,11 @@ function accountName(account: UiAccountEntry): string {
   return account.email || t('Account') + ' ' + shortAccountId(account.accountId)
 }
 
-function accountInitial(account: UiAccountEntry): string {
-  return accountName(account).trim().charAt(0).toLocaleUpperCase() || 'A'
-}
-
 function accountDetail(account: UiAccountEntry): string {
   if (isAccountUnavailable(account)) return t('Unavailable account')
   const plan = account.planType || account.quotaSnapshot?.planType || ''
   const provider = account.authMode?.toLowerCase() === 'chatgpt' ? 'ChatGPT' : account.authMode
   return [provider, plan.replace(/[_-]+/g, ' ').replace(/\b\w/g, char => char.toUpperCase())].filter(Boolean).join(' ') || shortAccountId(account.accountId)
-}
-
-function accountTitle(account: UiAccountEntry): string {
-  return [accountName(account), t('Workspace') + ': ' + account.accountId, account.quotaError].filter(Boolean).join('\n')
 }
 
 function confirmationId(accountId: string): string {
@@ -183,7 +174,7 @@ function confirmationId(accountId: string): string {
 .account-manager { @apply min-w-0; }
 
 .account-heading {
-  @apply mb-2 flex min-h-8 min-w-0 items-center justify-end gap-2;
+  @apply mb-1 flex min-h-8 min-w-0 items-center justify-end gap-1;
 }
 
 .account-actions {
@@ -196,9 +187,9 @@ function confirmationId(accountId: string): string {
 }
 
 .account-add {
-  @apply min-h-8 gap-1.5 border px-3 text-[13px] font-medium;
+  @apply min-h-8 gap-1.5 rounded-lg border px-3 text-[13px] font-medium;
   border-color: var(--codex-border);
-  background: var(--codex-control-bg);
+  background: transparent;
   color: var(--codex-text);
 }
 
@@ -239,6 +230,7 @@ function confirmationId(accountId: string): string {
 
 .account-list {
   @apply m-0 list-none p-0;
+  border-top: 1px solid var(--codex-border);
 }
 
 .account-row { @apply min-w-0; }
@@ -252,15 +244,11 @@ function confirmationId(accountId: string): string {
 }
 
 .account-switch {
-  @apply flex min-h-[58px] min-w-0 flex-1 items-center gap-3 rounded-xl px-2.5 py-2 text-left transition-colors;
+  @apply flex min-h-[54px] min-w-0 flex-1 items-center gap-3 rounded-md px-2 py-2 text-left transition-colors;
 }
 
 .account-switch:not(:disabled):hover {
   background: var(--codex-control-hover);
-}
-
-.account-row.is-current .account-switch {
-  background: var(--codex-control-bg);
 }
 
 .account-switch:disabled { cursor: default; }
@@ -268,17 +256,7 @@ function confirmationId(accountId: string): string {
   opacity: 1;
   color: var(--codex-text);
 }
-.account-row:not(.is-current) .account-switch:disabled { opacity: 0.62; }
-
-.account-avatar {
-  @apply flex size-9 shrink-0 items-center justify-center rounded-full text-[15px] font-medium;
-  color: var(--codex-text);
-  background: var(--codex-surface-under);
-}
-
-.account-row.is-current .account-avatar {
-  background: var(--codex-surface);
-}
+.account-row:not(.is-current) .account-switch:disabled { opacity: 0.72; }
 
 .account-identity {
   @apply flex min-w-0 flex-1 flex-col gap-0.5;
@@ -301,12 +279,11 @@ function confirmationId(accountId: string): string {
 :global(.dark) .account-error { color: var(--color-red-400); }
 
 .account-current {
-  @apply inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-1 text-xs;
+  @apply inline-flex shrink-0 items-center gap-1.5 px-1.5 py-1 text-xs;
   color: var(--codex-muted-text);
-  background: var(--codex-surface);
 }
 
-.account-current svg { @apply size-4; }
+.account-current svg { @apply size-[15px]; }
 .account-current-loading { @apply gap-1.5; }
 .account-current-loading svg { @apply size-4; }
 .account-state-icon { @apply flex size-8 shrink-0 items-center justify-center; color: var(--color-red-600); }
@@ -316,8 +293,8 @@ function confirmationId(accountId: string): string {
 .account-spin { @apply motion-safe:animate-spin; }
 
 .account-confirm {
-  @apply mb-2 flex items-center justify-between gap-3 rounded-xl px-3 py-2 text-[13px];
-  background: var(--codex-control-bg);
+  @apply mb-2 ml-2 flex items-center justify-between gap-3 rounded-lg px-2 py-2 text-[13px];
+  background: color-mix(in srgb, var(--codex-control-bg) 62%, transparent);
 }
 
 .account-confirm > span {
