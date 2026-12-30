@@ -105,6 +105,22 @@ try {
   }
 
   assert.equal(await dialog.isVisible(), true, 'real AppSidebar Settings dialog is mounted')
+  const settingsSearch = dialog.locator('.settings-search input')
+  assert.equal(await settingsSearch.evaluate(element => element === document.activeElement), true, 'opening Settings focuses its search input')
+  await settingsSearch.fill('limits')
+  await dialog.locator('#settings-account-heading').focus()
+  const searchShortcut = await dialog.locator('#settings-account-heading').evaluate(element => {
+    const event = new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, bubbles: true, cancelable: true })
+    element.dispatchEvent(event)
+    return event.defaultPrevented
+  })
+  assert.equal(searchShortcut, true, 'Ctrl+F is handled by Settings instead of browser Find')
+  assert.equal(await settingsSearch.evaluate(element => element === document.activeElement), true, 'Ctrl+F focuses Settings search from content')
+  assert.deepEqual(await settingsSearch.evaluate(element => [element.selectionStart, element.selectionEnd]), [0, 6], 'Ctrl+F selects the existing Settings query')
+  await dialog.locator('#settings-account-heading').focus()
+  await page.keyboard.press('Escape')
+  assert.equal(await dialog.isVisible(), true, 'Escape from content clears an active Settings query before closing')
+  assert.equal(await settingsSearch.inputValue(), '', 'Escape clears an active Settings query')
   await openMenu(page.locator('#settings-account-heading'))
   assert.deepEqual(await menuActions(), ['app-search-settings', 'app-close-settings'], 'plain Settings content exposes useful actions')
   await selectAction('app-search-settings')
@@ -160,6 +176,7 @@ try {
   const settingsBack = dialog.getByRole('button', { name: 'Back to app' })
   await page.waitForFunction(() => document.activeElement?.classList.contains('settings-workspace-back'))
   assert.equal(await settingsBack.evaluate(element => element === document.activeElement), true, 'an in-flight removal has a stable focus target inside the settings dialog')
+  await page.evaluate(() => window.__settingsContextCompleteRemoval())
   await page.waitForFunction(() => !Array.from(document.querySelectorAll('.account-name')).some(element => element.textContent === 'second@example.test'))
   await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Remove third@example.test')
   assert.deepEqual(await page.evaluate(() => window.__settingsContextRemovalCalls()), ['context-fixture-account-two'], 'accepted removal reaches only the selected account operation')
@@ -170,6 +187,7 @@ try {
   await thirdRemove.click()
   await accountConfirmation('third@example.test').getByRole('button', { name: 'Remove' }).click()
   await page.waitForFunction(() => document.activeElement?.classList.contains('settings-workspace-back'))
+  await page.evaluate(() => window.__settingsContextCompleteRemoval())
   await page.waitForSelector('.account-error-message')
   await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Remove third@example.test')
   assert.equal(await accountRemove('third@example.test').count(), 1, 'failed removal keeps the originating account row available')
@@ -182,6 +200,7 @@ try {
   await page.waitForFunction(() => document.activeElement?.classList.contains('settings-workspace-back'))
   await page.keyboard.press('Tab')
   assert.equal(await dialog.evaluate(element => element.contains(document.activeElement)), true, 'Tab stays inside Settings during an in-flight accepted removal')
+  await page.evaluate(() => window.__settingsContextCompleteRemoval())
   await page.waitForFunction(() => !Array.from(document.querySelectorAll('.account-name')).some(element => element.textContent === 'fourth@example.test'))
   assert.equal(await dialog.locator('.settings-search input').evaluate(element => element === document.activeElement), true, 'a deliberate focus move during account removal is preserved when removal finishes')
   assert.deepEqual(await page.evaluate(() => window.__settingsContextRemovalCalls()), ['context-fixture-account-two', 'context-fixture-account-three', 'context-fixture-account-four'], 'accepted removals only invoke their selected account operations')
@@ -204,7 +223,6 @@ try {
   assert.equal(sourceSpacing[2].text, 'Using Codex default.')
   await page.screenshot({ path: '/tmp/codes-next-settings-execution-spacing.png', fullPage: true })
 
-  const settingsSearch = dialog.locator('.settings-search input')
   await settingsSearch.fill('model menu')
   await settingsSearch.evaluate(element => {
     element.setSelectionRange(0, 5)

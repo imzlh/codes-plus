@@ -57,3 +57,51 @@ export function hasEnabledContextMenuActions(items: readonly Pick<ContextMenuIte
 export function isContextMenuItemDisabled(item: Pick<ContextMenuItem, 'disabled' | 'children'>): boolean {
   return Boolean(item.disabled || (item.children && !hasEnabledContextMenuActions(item.children)))
 }
+
+/** Match only this menu level; repeated letters cycle its available labels. */
+export function findContextMenuTypeaheadMatch(
+  items: readonly ContextMenuItem[], search: string, currentId?: string,
+): ContextMenuItem | undefined {
+  const characters = Array.from(search.toLocaleLowerCase())
+  if (!characters.length) return
+  const repeatedCharacter = characters.every(character => character === characters[0])
+  const prefix = repeatedCharacter ? characters[0]! : characters.join('')
+  const available = items.filter(item => !isContextMenuItemDisabled(item))
+  const currentIndex = available.findIndex(item => item.id === currentId)
+  const start = currentIndex < 0 ? 0 : currentIndex + (repeatedCharacter ? 1 : 0)
+  for (let offset = 0; offset < available.length; offset++) {
+    const item = available[(start + offset) % available.length]!
+    if (item.label.trimStart().toLocaleLowerCase().startsWith(prefix)) return item
+  }
+}
+
+type ContextMenuPoint = { x: number; y: number }
+export type ContextMenuPointerGrace = { side: 'left' | 'right'; polygon: readonly ContextMenuPoint[] }
+
+export function contextMenuPointerGrace(
+  point: ContextMenuPoint, rect: Pick<DOMRect, 'left' | 'right' | 'top' | 'bottom'>, side: 'left' | 'right',
+): ContextMenuPointerGrace {
+  return { side, polygon: [
+    { x: point.x + (side === 'right' ? -5 : 5), y: point.y },
+    { x: side === 'right' ? rect.left : rect.right, y: rect.top },
+    { x: side === 'right' ? rect.right : rect.left, y: rect.top },
+    { x: side === 'right' ? rect.right : rect.left, y: rect.bottom },
+    { x: side === 'right' ? rect.left : rect.right, y: rect.bottom },
+  ] }
+}
+
+/** Protect the open child only while the pointer heads into its actual bounds. */
+export function isPointerInContextMenuGrace(
+  point: ContextMenuPoint, direction: 'left' | 'right' | undefined, grace: ContextMenuPointerGrace,
+): boolean {
+  if (direction !== grace.side) return false
+  const polygon = grace.polygon
+  let inside = false
+  for (let index = 0, previous = polygon.length - 1; index < polygon.length; previous = index++) {
+    const a = polygon[index]!
+    const b = polygon[previous]!
+    if ((a.y > point.y) !== (b.y > point.y)
+      && point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x) inside = !inside
+  }
+  return inside
+}

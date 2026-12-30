@@ -139,6 +139,7 @@
             class="model-option"
             role="menuitemradio"
             :aria-checked="option.value === selectedModel"
+            :data-model-id="option.value"
             :data-tooltip="option.label === option.value ? option.label : option.label + ' · ' + option.value"
             type="button"
             @click="selectModel(option.value)"
@@ -452,6 +453,31 @@ watch(isOpen, (active, _, onCleanup) => {
     document.removeEventListener('focusin', dismissOutside, true)
   })
 })
+watch(filtered, async (_options, _previous, onCleanup) => {
+  const container = list.value
+  const picker = menu.value
+  const focused = document.activeElement
+  if (view.value !== 'models' || !(focused instanceof HTMLButtonElement) || !container?.contains(focused)) return
+  const rows = Array.from(container.querySelectorAll<HTMLButtonElement>('.model-option'))
+  const index = rows.indexOf(focused)
+  if (index < 0) return
+
+  // Catalog refreshes can remove the keyed row holding keyboard focus. Only
+  // repair that lost focus; retained rows, search selection and deliberate
+  // moves outside this nonmodal picker belong to the user.
+  let active = true
+  onCleanup(() => { active = false })
+  await nextTick()
+  if (!active || view.value !== 'models' || menu.value !== picker || list.value !== container
+    || !container.isConnected
+    || (document.activeElement !== document.body && document.activeElement !== focused)) return
+  if (document.activeElement === focused && focused.isConnected) return
+  const remaining = Array.from(container.querySelectorAll<HTMLButtonElement>('.model-option:enabled'))
+  const retained = remaining.find(row => row.dataset.modelId === focused.dataset.modelId)
+  const target = retained ?? remaining[Math.min(index, remaining.length - 1)] ?? search.value
+  target?.focus({ preventScroll: true })
+  revealModel()
+}, { flush: 'pre' })
 watch([list, query, () => props.selectedModel, filtered], revealModel, { flush: 'post' })
 watch(list, (container, _, onCleanup) => {
   if (!container || typeof ResizeObserver === 'undefined') return

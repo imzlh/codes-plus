@@ -43,6 +43,7 @@ const accountThree = { ...account, accountId: 'context-fixture-account-three', e
 const accountFour = { ...account, accountId: 'context-fixture-account-four', email: 'fourth@example.test', isActive: false }
 const removalCalls: string[] = []
 let failNextRemoval = false
+let completeRemoval: (() => void) | undefined
 const accountState = {
   accounts: ref([account, accountTwo, accountThree, accountFour]),
   isLoadingAccounts: ref(false),
@@ -59,7 +60,8 @@ const accountState = {
   onRemoveAccount: async (accountId: string) => {
     removalCalls.push(accountId)
     accountState.removingAccountId.value = accountId
-    await new Promise(resolve => setTimeout(resolve, 180))
+    await new Promise<void>(resolve => { completeRemoval = resolve })
+    completeRemoval = undefined
     if (failNextRemoval) {
       failNextRemoval = false
       accountState.accountActionError.value = 'Synthetic account removal failure'
@@ -147,6 +149,7 @@ declare global {
     __settingsContextClose: () => void
     __settingsContextFailNextRemoval: () => void
     __settingsContextRemovalCalls: () => string[]
+    __settingsContextCompleteRemoval: () => void
   }
 }
 
@@ -210,6 +213,7 @@ window.__settingsContextOpen = openSettings
 window.__settingsContextClose = closeSettings
 window.__settingsContextFailNextRemoval = () => { failNextRemoval = true }
 window.__settingsContextRemovalCalls = () => [...removalCalls]
+window.__settingsContextCompleteRemoval = () => { completeRemoval?.() }
 
 const app = createApp({
   setup() {

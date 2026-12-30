@@ -1,4 +1,4 @@
-import { createApp, h, provide } from 'vue'
+import { createApp, h, provide, shallowReactive } from 'vue'
 import ComposerPermissionDropdown from '../src/components/content/ComposerPermissionDropdown.vue'
 import { pendingComposerPermissionsKey } from '../src/components/content/pendingComposerPermissions'
 
@@ -15,15 +15,18 @@ type FixtureState = {
   settings: Record<string, unknown>
   options: Option[]
   updateCalls: Array<{ threadId: string; overrides: Record<string, unknown> }>
-  updateBehavior: 'resolve' | 'reject'
+  updateBehavior: 'resolve' | 'reject' | 'deferred'
+  pendingSave?: { resolve: () => void; reject: (error: Error) => void }
   lastError?: unknown
   saving: Map<string, Promise<void>>
+  context: { activeThreadId: string; cwd: string; disabled: boolean; permissionContextReady: boolean }
+  permissionUpdates: Array<Record<string, unknown> | undefined>
 }
 
 declare global {
   interface Window {
     __permissionBrowserState: FixtureState
-    mountPermissionDropdown: (state: Omit<FixtureState, 'updateCalls' | 'saving'>) => void
+    mountPermissionDropdown: (state: Omit<FixtureState, 'updateCalls' | 'saving' | 'context' | 'permissionUpdates'>) => void
     unmountPermissionDropdown: () => void
   }
 }
@@ -32,7 +35,10 @@ let app: ReturnType<typeof createApp> | undefined
 
 window.mountPermissionDropdown = (input) => {
   app?.unmount()
-  const state: FixtureState = { ...input, updateCalls: [], saving: new Map() }
+  const state: FixtureState = {
+    ...input, updateCalls: [], saving: shallowReactive(new Map()), permissionUpdates: [],
+    context: shallowReactive({ activeThreadId: 'thread-1', cwd: '/work/project', disabled: false, permissionContextReady: true }),
+  }
   window.__permissionBrowserState = state
   const pendingPermissions = {
     checking: { value: '' },
@@ -53,10 +59,15 @@ window.mountPermissionDropdown = (input) => {
   app = createApp({
     setup() {
       provide(pendingComposerPermissionsKey, pendingPermissions as never)
-      return () => h(ComposerPermissionDropdown, {
-        activeThreadId: 'thread-1', cwd: '/work/project', modelId: 'fixture-model',
-        onPermissionError: (_threadId: string, error: unknown) => { state.lastError = error },
-      })
+      return () => [
+        h(ComposerPermissionDropdown, {
+          ...state.context, modelId: 'fixture-model',
+          onPermissionError: (_threadId: string, error: unknown) => { state.lastError = error },
+          'onUpdate:permission-mode': (overrides: Record<string, unknown> | undefined) => { state.permissionUpdates.push(overrides) },
+        }),
+        h('textarea', { id: 'permission-draft', 'aria-label': 'Message draft' }),
+        h('button', { id: 'permission-outside', type: 'button' }, 'Other action'),
+      ]
     },
   })
   app.mount('#app')

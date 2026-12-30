@@ -168,6 +168,89 @@ try {
   assert.equal(await page.evaluate(() => window.__modelPickerSlashDismissCount), 1,
     'leaving a slash-command picker also dismisses its parent menu')
 
+  // Refresh the actual reactive catalog while the real picker owns focus.
+  // Unlike search filtering, these updates can remove the active keyed row.
+  const catalog = ['gpt-5.6-codex', 'claude-3-7-sonnet', 'unavailable-model']
+  const eventsBeforeRefresh = await page.evaluate(() => [...window.__modelPickerState.events])
+  const replaceCatalog = async ids => {
+    await page.evaluate(ids => window.__replaceModelPickerCatalog(ids), ids)
+    await page.waitForFunction(ids => {
+      const actual = Array.from(document.querySelectorAll('.model-option')).map(row => row.dataset.modelId)
+      return JSON.stringify(actual) === JSON.stringify(ids.filter(id => id !== 'unavailable-model'))
+    }, ids)
+  }
+  await modelTrigger.click()
+  await page.keyboard.press('ArrowDown')
+  const gptRow = page.locator('[data-model-id="gpt-5.6-codex"]')
+  const claudeRow = page.locator('[data-model-id="claude-3-7-sonnet"]')
+  await claudeRow.focus()
+  await replaceCatalog(['gpt-5.6-codex'])
+  assert.equal(await gptRow.evaluate(element => element === document.activeElement), true,
+    'removing the focused final model restores the nearest remaining model')
+  await page.keyboard.press('ArrowUp')
+  assert.equal(await search.evaluate(element => element === document.activeElement), true,
+    'catalog removal preserves usable picker keyboard navigation')
+
+  await replaceCatalog(catalog)
+  await gptRow.focus()
+  await replaceCatalog(['claude-3-7-sonnet'])
+  assert.equal(await claudeRow.evaluate(element => element === document.activeElement), true,
+    'removing the focused first model restores the following remaining model')
+  await replaceCatalog([])
+  assert.equal(await search.evaluate(element => element === document.activeElement), true,
+    'emptying the catalog returns lost model focus to the search field')
+  assert.equal(await picker.getAttribute('data-model-picker-view'), 'models',
+    'catalog updates preserve the current picker view')
+
+  await replaceCatalog(catalog)
+  await claudeRow.focus()
+  const focusedRow = await claudeRow.elementHandle()
+  await replaceCatalog(['claude-3-7-sonnet', 'gpt-5.6-codex'])
+  assert.equal(await focusedRow.evaluate(element => element === document.activeElement), true,
+    'reordering a surviving model preserves its original focused DOM row')
+  await search.fill('codex')
+  await search.evaluate(element => { element.focus(); element.setSelectionRange(1, 4) })
+  await page.evaluate(ids => window.__replaceModelPickerCatalog(ids), catalog)
+  await page.waitForFunction(() => document.querySelectorAll('.model-option').length === 1)
+  assert.deepEqual(await search.evaluate(element => ({ focused: element === document.activeElement,
+    value: element.value, start: element.selectionStart, end: element.selectionEnd })),
+  { focused: true, value: 'codex', start: 1, end: 4 },
+  'catalog refresh preserves search query, focus and text selection')
+  await search.fill('')
+  await claudeRow.focus()
+  await page.locator('#outside').focus()
+  await page.evaluate(() => window.__replaceModelPickerCatalog(['gpt-5.6-codex']))
+  await picker.waitFor({ state: 'hidden' })
+  assert.equal(await page.locator('#outside').evaluate(element => element === document.activeElement), true,
+    'refreshing after deliberate outside focus never reclaims focus or reopens the picker')
+  await page.evaluate(ids => window.__replaceModelPickerCatalog(ids), catalog)
+  await modelTrigger.click()
+  await claudeRow.focus()
+  await page.evaluate(() => {
+    window.__replaceModelPickerCatalog(['gpt-5.6-codex'])
+    document.querySelector('#permission').focus()
+  })
+  await picker.waitFor({ state: 'hidden' })
+  assert.equal(await page.locator('#permission').evaluate(element => element === document.activeElement), true,
+    'deliberate outside focus in the same catalog update wins over pending focus repair')
+  await page.evaluate(ids => window.__replaceModelPickerCatalog(ids), catalog)
+
+  await page.evaluate(() => window.__openModelPickerFromSlash())
+  await search.waitFor()
+  await claudeRow.focus()
+  await replaceCatalog(['gpt-5.6-codex'])
+  assert.equal(await gptRow.evaluate(element => element === document.activeElement), true,
+    'a catalog refresh also repairs focus inside the slash-command model submenu')
+  await page.keyboard.press('Tab')
+  await picker.waitFor({ state: 'hidden' })
+  assert.equal(await page.locator('#composer-input').evaluate(element => element === document.activeElement), true,
+    'catalog repair preserves the slash submenu Tab exit')
+  assert.equal(await page.evaluate(() => window.__modelPickerSlashDismissCount), 2,
+    'leaving the refreshed slash submenu dismisses its parent once')
+  assert.deepEqual(await page.evaluate(() => window.__modelPickerState.events), eventsBeforeRefresh,
+    'repairing catalog focus does not change or submit model, effort or speed selections')
+  await page.evaluate(ids => window.__replaceModelPickerCatalog(ids), catalog)
+
   assert.deepEqual(browserErrors, [])
   assert.deepEqual(externalRequests, [])
   console.log(JSON.stringify({
@@ -175,6 +258,7 @@ try {
     selection: 'updates model and restores trigger focus',
     reasoningSlider: 'opens, supports Home/End/ArrowRight/pointer drag, commits and resets',
     dismissal: 'Escape restores effort trigger focus; outside click leaves focus outside',
+    catalogRefresh: 'focused removal, empty catalog, surviving reorder, search selection and outside focus verified',
     browserErrors,
     externalRequests,
   }, null, 2))

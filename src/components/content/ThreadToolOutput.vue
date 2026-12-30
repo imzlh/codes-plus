@@ -10,11 +10,11 @@
       @scroll="rememberOutputPosition"
     >{{ displayedOutput || placeholder }}</pre>
     <div v-if="!isCommand && !previewOnly && pageCount > 1" class="output-pages">
-      <button type="button" :disabled="page === 0" @click="page = 0">{{ t('First page') }}</button>
-      <button type="button" :disabled="page === 0" @click="page--">{{ t('Previous page') }}</button>
-      <span aria-live="polite">{{ t('Page {page} of {total}', { page: page + 1, total: pageCount }) }}</span>
-      <button type="button" :disabled="page === pageCount - 1" @click="page++">{{ t('Next page') }}</button>
-      <button type="button" :disabled="page === pageCount - 1" @click="page = pageCount - 1">{{ t('Last page') }}</button>
+      <button type="button" :disabled="displayPage === 0" @click="changePage(0)">{{ t('First page') }}</button>
+      <button type="button" :disabled="displayPage === 0" @click="changePage(displayPage - 1)">{{ t('Previous page') }}</button>
+      <span aria-live="polite">{{ t('Page {page} of {total}', { page: displayPage + 1, total: pageCount }) }}</span>
+      <button type="button" :disabled="displayPage === pageCount - 1" @click="changePage(displayPage + 1)">{{ t('Next page') }}</button>
+      <button type="button" :disabled="displayPage === pageCount - 1" @click="changePage(pageCount - 1)">{{ t('Last page') }}</button>
     </div>
     <p v-if="loading" class="output-note" role="status">{{ t('Loading full output…') }}</p>
     <p v-if="loadFailed" class="output-note" role="status">{{ t('Could not load full output') }}</p>
@@ -29,7 +29,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import type { UiMessage } from '../../types/codex'
 import { isImageGeneration } from '../../utils/turnActivity'
@@ -51,6 +51,9 @@ const page = ref(0)
 const followsOutput = ref(true)
 let followTimer: ReturnType<typeof setTimeout> | undefined
 let outputResizeObserver: ResizeObserver | undefined
+let outputKey: string | undefined
+let restorePending = true
+let restoreScrollTop = 0
 
 const isCommand = computed(() => Boolean(props.message?.commandExecution))
 const running = computed(() => props.message?.commandExecution?.status === 'inProgress'
@@ -63,11 +66,15 @@ const inlineNote = computed(() => !!props.message && isImageGeneration(props.mes
 const previewOnly = computed(() => inlineNote.value && !expandedNote.value)
 const fullOutput = computed(() => loaded.value ?? props.output ?? '')
 const pageCount = computed(() => Math.max(1, Math.ceil(fullOutput.value.length / PAGE_SIZE)))
+// A small history preview is not the full result. Keep the saved page and
+// offset until its text arrives, including after a failed read and retry.
+const outputReady = computed(() => !deferred.value || running.value || previewOnly.value || loaded.value !== null)
+const displayPage = computed(() => outputReady.value ? Math.min(page.value, pageCount.value - 1) : 0)
 const displayedOutput = computed(() => {
   if (isCommand.value) return fullOutput.value
   if (previewOnly.value) return props.output
   const value = fullOutput.value
-  return value.slice(textBoundary(value, page.value * PAGE_SIZE), textBoundary(value, (page.value + 1) * PAGE_SIZE))
+  return value.slice(textBoundary(value, displayPage.value * PAGE_SIZE), textBoundary(value, (displayPage.value + 1) * PAGE_SIZE))
 })
 const placeholder = computed(() => {
   if (previewOnly.value || loading.value || loadFailed.value) return ''
@@ -84,12 +91,37 @@ function textBoundary(value: string, offset: number): number {
 
 function rememberOutputPosition(): void {
   const output = outputPre.value
-  if (!output) return
+  if (!output || restorePending) return
   followsOutput.value = isOutputAtBottom(output)
   if (props.disclosure) {
     props.disclosure.outputScrollTop = output.scrollTop
     props.disclosure.outputFollowsBottom = followsOutput.value
+    if (!isCommand.value) props.disclosure.outputPage = displayPage.value
   }
+}
+
+function changePage(next: number): void {
+  page.value = Math.max(0, Math.min(next, pageCount.value - 1))
+  restoreScrollTop = 0
+  restorePending = true
+  void nextTick(restoreOutputPosition)
+}
+
+function restoreOutputPosition(): void {
+  const output = outputPre.value
+  if (!restorePending || !outputReady.value || !output) return
+  if (page.value !== displayPage.value) {
+    page.value = displayPage.value
+    restoreScrollTop = 0
+  }
+  output.scrollTop = restoreScrollTop
+  restorePending = false
+  if (props.disclosure) {
+    props.disclosure.outputScrollTop = output.scrollTop
+    props.disclosure.outputFollowsBottom = followsOutput.value
+    if (!isCommand.value) props.disclosure.outputPage = page.value
+  }
+  if (running.value) scheduleOutputFollow()
 }
 
 function scrollOutputToBottom(): void {
@@ -105,7 +137,7 @@ function scrollOutputToBottom(): void {
 }
 
 function scheduleOutputFollow(allowCompleted = false): void {
-  if (!isCommand.value || (!running.value && !allowCompleted) || !followsOutput.value || !outputPre.value) return
+  if (restorePending || !isCommand.value || (!running.value && !allowCompleted) || !followsOutput.value || !outputPre.value) return
   if (followTimer !== undefined) clearTimeout(followTimer)
   followTimer = setTimeout(() => {
     followTimer = undefined
@@ -123,28 +155,31 @@ function observeOutput(output: HTMLPreElement | null): void {
 }
 
 onMounted(() => {
-  const position = props.disclosure?.outputScrollTop
-  const output = outputPre.value
-  if (output) {
-    if (position !== undefined) output.scrollTop = position
-    // A saved zero is a real reading position. Only a never-observed output
-    // gets the default live-follow behavior.
-    followsOutput.value = props.disclosure?.outputFollowsBottom ?? true
-    observeOutput(output)
-    if (running.value) scheduleOutputFollow()
-  }
+  observeOutput(outputPre.value)
+  restoreOutputPosition()
 })
 
 watch(outputPre, (output) => {
   observeOutput(output)
+  restoreOutputPosition()
 }, { flush: 'post' })
 
 watch(cacheKey, () => { expandedNote.value = false })
 watch([cacheKey, deferred, running, previewOnly, retry], async ([key], _, onCleanup) => {
+  if (outputKey !== key) {
+    outputKey = key
+    const savedPage = props.disclosure?.outputPage
+    page.value = Number.isSafeInteger(savedPage) && savedPage! >= 0 ? savedPage! : 0
+    restoreScrollTop = props.disclosure?.outputScrollTop ?? 0
+    followsOutput.value = props.disclosure?.outputFollowsBottom ?? true
+  } else if (!restorePending) {
+    restoreScrollTop = outputPre.value?.scrollTop ?? 0
+  }
+  restorePending = true
   loaded.value = null
   loading.value = false
   loadFailed.value = false
-  page.value = 0
+  void nextTick(restoreOutputPosition)
   if (!deferred.value || running.value || previewOnly.value) return
   const { threadId, message } = props
   if (!threadId || !message?.turnId || !message.id) {
@@ -166,9 +201,12 @@ watch([cacheKey, deferred, running, previewOnly, retry], async ([key], _, onClea
     if (active) loading.value = false
   }
 }, { immediate: true })
-watch(pageCount, (count) => { page.value = Math.min(page.value, count - 1) })
-watch([page, previewOnly], () => {
-  if (outputPre.value) outputPre.value.scrollTop = 0
+watch([pageCount, outputReady], ([count, ready]) => {
+  if (ready && !restorePending && page.value >= count) changePage(count - 1)
+})
+watch([displayedOutput, outputReady], restoreOutputPosition, { flush: 'post' })
+watch(previewOnly, () => {
+  changePage(0)
 }, { flush: 'post' })
 watch([displayedOutput, running], ([, nowRunning], [, wasRunning]) => {
   if (isCommand.value && (nowRunning || wasRunning)) scheduleOutputFollow(wasRunning)

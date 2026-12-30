@@ -34,6 +34,7 @@
           :aria-controls="item.children && openChild?.id === item.id ? childPanelId : undefined"
           @mousedown.prevent
           @pointermove="onPointerMove($event, item)"
+          @pointerleave="onItemPointerLeave($event, item)"
           @click.stop="activate(item, $event.currentTarget as HTMLElement)"
         >
           <span v-if="hasIcons" class="context-action-menu-icon" aria-hidden="true">
@@ -62,7 +63,7 @@
       @select="emit('select', $event)"
       @close="emit('close')"
       @return="closeChild(true)"
-      @enter="cancelHoverTimers(); emit('enter')"
+      @enter="onDescendantEnter"
     />
   </Teleport>
 </template>
@@ -73,8 +74,9 @@ import { computed, nextTick, onBeforeUnmount, ref, shallowRef, useId, watch } fr
 import { isImeComposingKeydown } from '../../utils/keyboard'
 import { IconCodexCheckMd, IconCodexChevronRight } from '../icons/codex'
 import {
-  contextMenuAriaShortcut, isContextMenuItemDisabled, matchesContextMenuShortcut,
-  type ContextMenuAnchor, type ContextMenuItem,
+  contextMenuAriaShortcut, contextMenuPointerGrace, findContextMenuTypeaheadMatch,
+  isContextMenuItemDisabled, isPointerInContextMenuGrace, matchesContextMenuShortcut,
+  type ContextMenuAnchor, type ContextMenuItem, type ContextMenuPointerGrace,
 } from './contextActionMenu'
 
 defineOptions({ inheritAttrs: false })
@@ -109,6 +111,21 @@ const { floatingStyles, isPositioned, placement } = useFloating(referenceElement
 })
 let hoverTimer: ReturnType<typeof setTimeout> | undefined
 let closeTimer: ReturnType<typeof setTimeout> | undefined
+let searchTimer: ReturnType<typeof setTimeout> | undefined
+let search = ''
+let pointerGraceTimer: ReturnType<typeof setTimeout> | undefined
+let pointerGrace: ContextMenuPointerGrace | undefined
+let lastPointerX: number | undefined
+
+function clearPointerGrace(): void {
+  clearTimeout(pointerGraceTimer)
+  pointerGrace = undefined
+}
+
+function clearSearch(): void {
+  clearTimeout(searchTimer)
+  search = ''
+}
 
 function cancelHoverTimers(): void {
   clearTimeout(hoverTimer)
@@ -117,6 +134,7 @@ function cancelHoverTimers(): void {
 
 function closeChild(restoreFocus = false): void {
   cancelHoverTimers()
+  clearPointerGrace()
   const trigger = childAnchor.value
   openChildId.value = null
   childAnchor.value = null
@@ -141,6 +159,8 @@ function openSubmenu(item: ContextMenuItem, target: HTMLElement, keyboard: boole
   if (!currentItem?.children || isContextMenuItemDisabled(currentItem)) return
   item = currentItem
   cancelHoverTimers()
+  clearPointerGrace()
+  clearSearch()
   focusChildOnOpen.value = keyboard
   childAnchor.value = target
   if (openChild.value?.id === item.id) {
@@ -162,7 +182,19 @@ function activate(item: ContextMenuItem, target: HTMLElement): void {
 function onPointerMove(event: PointerEvent, item: ContextMenuItem): void {
   const target = event.currentTarget
   if (event.pointerType !== 'mouse' || !(target instanceof HTMLButtonElement) || target.disabled) return
-  if (target !== document.activeElement) target.focus({ preventScroll: true })
+  const direction = lastPointerX === undefined || lastPointerX === event.clientX ? undefined
+    : event.clientX > lastPointerX ? 'right' : 'left'
+  lastPointerX = event.clientX
+  if (item.id !== openChildId.value && pointerGrace
+    && isPointerInContextMenuGrace({ x: event.clientX, y: event.clientY }, direction, pointerGrace)) {
+    cancelHoverTimers()
+    return
+  }
+  clearPointerGrace()
+  if (target !== document.activeElement) {
+    clearSearch()
+    target.focus({ preventScroll: true })
+  }
   clearTimeout(closeTimer)
   clearTimeout(hoverTimer)
   if (item.children) {
@@ -170,6 +202,24 @@ function onPointerMove(event: PointerEvent, item: ContextMenuItem): void {
   } else if (openChild.value) {
     hoverTimer = setTimeout(() => closeChild(), 180)
   }
+}
+
+function onItemPointerLeave(event: PointerEvent, item: ContextMenuItem): void {
+  if (event.pointerType !== 'mouse' || item.id !== openChildId.value) return
+  const child = document.getElementById(childPanelId)
+  if (!child) return
+  const rect = child.getBoundingClientRect()
+  const side = rect.left >= event.clientX ? 'right' : 'left'
+  clearPointerGrace()
+  clearTimeout(hoverTimer)
+  pointerGrace = contextMenuPointerGrace({ x: event.clientX, y: event.clientY }, rect, side)
+  pointerGraceTimer = setTimeout(clearPointerGrace, 300)
+}
+
+function onDescendantEnter(): void {
+  cancelHoverTimers()
+  clearPointerGrace()
+  emit('enter')
 }
 
 function onPointerEnter(): void {
@@ -181,14 +231,16 @@ function onPointerLeave(event: PointerEvent): void {
   if (event.pointerType !== 'mouse') return
   clearTimeout(hoverTimer)
   clearTimeout(closeTimer)
-  if (openChild.value) closeTimer = setTimeout(() => closeChild(), 240)
+  if (openChild.value) closeTimer = setTimeout(() => closeChild(), pointerGrace ? 300 : 240)
 }
 
 function onKeydown(event: KeyboardEvent): void {
   if (isImeComposingKeydown(event)) return
+  clearPointerGrace()
   if (event.key === 'Tab') { emit('close'); return }
   if (event.key === 'Escape') {
     event.preventDefault()
+    clearSearch()
     if (openChild.value) closeChild(true)
     else if (props.root) emit('close')
     else emit('return')
@@ -197,6 +249,7 @@ function onKeydown(event: KeyboardEvent): void {
   const shortcut = props.items.find(item => !isContextMenuItemDisabled(item) && matchesContextMenuShortcut(item, event))
   if (shortcut) {
     event.preventDefault()
+    clearSearch()
     if (!event.repeat) {
       const target = Array.from(panel.value?.querySelectorAll<HTMLButtonElement>('button') ?? [])
         .find(button => button.dataset.action === shortcut.id)
@@ -205,11 +258,11 @@ function onKeydown(event: KeyboardEvent): void {
     return
   }
   if (event.ctrlKey || event.metaKey || event.altKey) return
-  if (event.key === 'ArrowLeft' && !props.root) { event.preventDefault(); emit('return'); return }
+  if (event.key === 'ArrowLeft' && !props.root) { event.preventDefault(); clearSearch(); emit('return'); return }
   const buttons = Array.from(panel.value?.querySelectorAll<HTMLButtonElement>('button:enabled') ?? [])
   if (!buttons.length) return
   const current = buttons.findIndex(button => button === document.activeElement)
-  if (event.key === 'Enter' || event.key === ' ') {
+  if (event.key === 'Enter' || (event.key === ' ' && !search)) {
     const target = buttons[current]
     const item = props.items.find(candidate => candidate.id === target?.dataset.action)
     if (item && target) {
@@ -219,20 +272,36 @@ function onKeydown(event: KeyboardEvent): void {
     return
   }
   if (event.key === 'ArrowRight') {
+    clearSearch()
     const target = buttons[current]
     const item = props.items.find(candidate => candidate.id === target?.dataset.action)
     if (item?.children && target) { event.preventDefault(); openSubmenu(item, target, true) }
     return
   }
+  if (Array.from(event.key).length === 1 && (!/\s/u.test(event.key) || event.key === ' ' && search)) {
+    event.preventDefault()
+    clearTimeout(searchTimer)
+    search = Array.from(search + event.key).slice(-64).join('')
+    searchTimer = setTimeout(clearSearch, 1000)
+    const match = findContextMenuTypeaheadMatch(props.items, search, buttons[current]?.dataset.action)
+    const target = buttons.find(button => button.dataset.action === match?.id)
+    if (target) {
+      closeChild()
+      target.focus({ preventScroll: true })
+      target.scrollIntoView({ block: 'nearest' })
+    }
+    return
+  }
   let next: number
   switch (event.key) {
-    case 'Home': next = 0; break
-    case 'End': next = buttons.length - 1; break
+    case 'Home': case 'PageUp': next = 0; break
+    case 'End': case 'PageDown': next = buttons.length - 1; break
     case 'ArrowUp': next = current <= 0 ? buttons.length - 1 : current - 1; break
     case 'ArrowDown': next = (current + 1) % buttons.length; break
     default: return
   }
   event.preventDefault()
+  clearSearch()
   closeChild()
   buttons[next]?.focus({ preventScroll: true })
   buttons[next]?.scrollIntoView({ block: 'nearest' })
@@ -293,11 +362,12 @@ watch(() => {
   else focusFirst()
 })
 watch(() => props.reference, async () => {
+  clearSearch()
   closeChild()
   await nextTick()
   if (isPositioned.value && props.focusOnOpen) focusFirst()
 }, { flush: 'post' })
-onBeforeUnmount(cancelHoverTimers)
+onBeforeUnmount(() => { cancelHoverTimers(); clearSearch(); clearPointerGrace() })
 </script>
 
 <style scoped>

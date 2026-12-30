@@ -54,7 +54,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, useId, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import type { ConfigLayerMetadata } from '../../../documentation/app-server-schemas/typescript/v2/ConfigLayerMetadata'
 import type { ConfigReadResponse } from '../../../documentation/app-server-schemas/typescript/v2/ConfigReadResponse'
 import type { ConfigRequirementsReadResponse } from '../../../documentation/app-server-schemas/typescript/v2/ConfigRequirementsReadResponse'
@@ -78,6 +78,11 @@ const writeOverrideMessage = ref('')
 const errorMessage = ref('')
 const requirementsMessage = ref('')
 const savedMessage = ref('')
+const cwd = computed(() => props.cwd.trim())
+let contextRevision = 0
+let loadRequest = 0
+let saveRequest = 0
+let disposed = false
 const selectId = useId()
 const modeValue = computed(() => mode.value ?? '')
 const hasChanges = computed(() => mode.value !== savedMode.value)
@@ -117,7 +122,9 @@ function isUnsupportedError(error: unknown): boolean {
   return /unknown method|method .*not found|not supported|unsupported|does not support|not available/i.test(error.message)
 }
 
-async function load(): Promise<void> {
+async function load(): Promise<boolean> {
+  const revision = contextRevision
+  const request = ++loadRequest
   isLoading.value = true
   hasLoaded.value = false
   unsupported.value = false
@@ -125,11 +132,13 @@ async function load(): Promise<void> {
   requirementsMessage.value = ''
   savedMessage.value = ''
   writeOverrideMessage.value = ''
-  const params = { cwd: props.cwd?.trim() || null, includeLayers: true }
+  requirements.value = null
+  const params = { cwd: cwd.value || null, includeLayers: true }
   const [configResult, requirementsResult] = await Promise.allSettled([
     rpcCall<ConfigReadResponse>('config/read', params),
     rpcCall<ConfigRequirementsReadResponse>('configRequirements/read'),
   ])
+  if (disposed || revision !== contextRevision || request !== loadRequest) return false
   if (configResult.status === 'fulfilled') {
     mode.value = configResult.value.config.web_search
     savedMode.value = mode.value
@@ -146,6 +155,7 @@ async function load(): Promise<void> {
     requirementsMessage.value = t('Workspace web search requirements could not be read.')
   }
   isLoading.value = false
+  return hasLoaded.value
 }
 
 function onModeChange(event: Event): void {
@@ -156,26 +166,41 @@ function onModeChange(event: Event): void {
 }
 
 async function save(): Promise<void> {
-  if (isSaving.value || !hasLoaded.value || !hasChanges.value) return
+  if (isLoading.value || isSaving.value || !hasLoaded.value || !hasChanges.value || isLocked.value) return
   isSaving.value = true
   errorMessage.value = ''
   savedMessage.value = ''
+  const revision = contextRevision
+  const request = ++saveRequest
+  const ownsSave = () => !disposed && revision === contextRevision && request === saveRequest
+  const desired = mode.value
   try {
-    const result = await setWebSearchMode(mode.value)
-    await load()
+    const result = await setWebSearchMode(desired)
+    if (!ownsSave()) return
+    const confirmed = await load()
+    if (!ownsSave() || !confirmed) return
     writeOverrideMessage.value = result.overriddenMetadata?.message ?? ''
     savedMessage.value = result.overriddenMetadata?.message || t('Web search settings saved.')
     emit('updated', mode.value)
   } catch (error) {
+    if (!ownsSave()) return
     unsupported.value = isUnsupportedError(error)
     errorMessage.value = unsupported.value ? '' : error instanceof Error ? error.message : t('Failed to save web search settings')
   } finally {
-    isSaving.value = false
+    if (ownsSave()) isSaving.value = false
   }
 }
 
-watch(() => props.cwd, () => { void load() })
+watch(cwd, () => {
+  contextRevision++
+  loadRequest++
+  saveRequest++
+  hasLoaded.value = false
+  isSaving.value = false
+}, { flush: 'sync' })
+watch(cwd, () => { void load() })
 onMounted(() => { void load() })
+onBeforeUnmount(() => { disposed = true; contextRevision++; loadRequest++; saveRequest++ })
 </script>
 
 <style scoped>

@@ -4,6 +4,8 @@ import { activityGroupNeedsDisclosure, type ConversationEntry, type WorkedActivi
 
 export type ItemDisclosure = {
   outputScrollTop: number
+  /** Zero-based page for paged tool results; no output text is retained. */
+  outputPage?: number
   /** Undefined until an output has been opened and its scroll intent observed. */
   outputFollowsBottom?: boolean
 }
@@ -11,7 +13,7 @@ export type ItemDisclosure = {
 function createDisclosureState() {
   return {
     expandedItems: shallowReactive(new Map<string, ItemDisclosure>()),
-    // A command may be deliberately closed and reopened. Keep its last small
+    // A tool may be deliberately closed and reopened. Keep its last small
     // scroll bookmark separately from expansion state so the DOM can unmount
     // without losing the reading position. This cache contains no output.
     outputPositions: new Map<string, ItemDisclosure>(),

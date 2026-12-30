@@ -6,7 +6,7 @@
       class="composer-permission-trigger"
       data-composer-navigation-target="permissions"
       :data-mode="mode"
-      :class="{ 'composer-permission-load-error': loadFailed }"
+      :class="{ 'composer-permission-load-error': !!errorMessage }"
       :disabled="disabled || !permissionContextReady || isLoading || isSaving || managed"
       :aria-busy="!permissionContextReady || isLoading || isSaving"
       :aria-expanded="isOpen"
@@ -14,12 +14,12 @@
       :aria-label="triggerLabel"
       :data-tooltip="isOpen ? undefined : triggerTitle"
       @click="toggle"
-      @keydown.down.prevent="openMenu(false)"
-      @keydown.up.prevent="openMenu(true)"
+      @keydown="onTriggerKeydown"
     >
       <component :is="triggerIcon" class="composer-permission-icon" aria-hidden="true" />
       <span :id="labelId" class="composer-permission-label">{{ triggerLabel }}</span>
     </button>
+    <span v-if="errorMessage && !isOpen" class="sr-only" role="alert">{{ t(errorMessage) }}</span>
     <OverlayTransition kind="menu">
       <div
         v-if="isOpen"
@@ -77,6 +77,7 @@ import { useComposerPermissions } from './useComposerPermissions'
 import { matchesPermissionUpdate, pendingComposerPermissionsKey, permissionScope } from './pendingComposerPermissions'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import OverlayTransition from '../ui/OverlayTransition.vue'
+import { isImeComposingKeydown } from '../../utils/keyboard'
 import {
   isAutoReviewer, onThreadPermissionSettings, permissionModeForSettings, permissionOptions,
   requiresFullAccessConfirmation, updateThreadPermissions, type ComposerPermissionMode, type ComposerPermissionOption,
@@ -104,9 +105,15 @@ const pendingAccess = ref<ComposerPermissionMode>()
 const pendingPermissions = inject(pendingComposerPermissionsKey)!
 const isSaving = computed(() => !!pendingPermissions.saving(props.activeThreadId, props.cwd))
 const pendingChoice = computed(() => pendingPermissions.pending(props.activeThreadId, props.cwd))
+let saveFocus: AbortController | undefined
+function releaseSaveFocus(): void {
+  saveFocus?.abort()
+  saveFocus = undefined
+}
 const permissionState = useComposerPermissions(() => ({
   ready: props.permissionContextReady, threadId: props.activeThreadId, cwd: props.cwd,
 }), () => {
+  releaseSaveFocus()
   isOpen.value = false
   pendingAccess.value = undefined
   localSelection.value = undefined
@@ -148,7 +155,8 @@ const loadFailed = computed(() => !data.value && !!errorMessage.value && !isLoad
 const mode = computed(() => localSelection.value ?? permissionModeForSettings(settings.value) ?? '')
 const managed = computed(() => options.value.length > 0 && options.value.every((item) => !item.allowed))
 const triggerTitle = computed(() => loadFailed.value ? t('Failed to load permissions') + ' · ' + t('Retry')
-  : t(managed.value ? 'Managed by enterprise policy' : 'Change permissions'))
+  : errorMessage.value ? t(errorMessage.value)
+    : t(managed.value ? 'Managed by enterprise policy' : 'Change permissions'))
 const triggerLabel = computed(() => {
   if (loadFailed.value) return t('Failed to load permissions')
   if (managed.value) return t('Managed')
@@ -166,7 +174,7 @@ const triggerLabel = computed(() => {
   }
 })
 const triggerIcon = computed(() => {
-  if (loadFailed.value) return IconCodexShieldExclamation
+  if (errorMessage.value) return IconCodexShieldExclamation
   if (managed.value) return IconCodexLock
   switch (mode.value) {
     case 'read-only':
@@ -183,8 +191,10 @@ function optionLabel(option: ComposerPermissionOption): string {
 }
 
 function openMenu(last?: boolean): void {
+  if (props.disabled || !props.permissionContextReady) return
   isOpen.value = true
   void nextTick(() => {
+    if (!isOpen.value || props.disabled || !props.permissionContextReady) return
     const buttons = menuButtons()
     const target = last === undefined ? menu.value : buttons.at(last ? -1 : 0) ?? menu.value
     target?.focus({ preventScroll: true })
@@ -194,10 +204,21 @@ function toggle(): void {
   if (isOpen.value) isOpen.value = false
   else openMenu()
 }
+function onTriggerKeydown(event: KeyboardEvent): void {
+  if (event.defaultPrevented || isImeComposingKeydown(event) || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey
+    || props.disabled || !props.permissionContextReady || isLoading.value || isSaving.value || managed.value) return
+  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+  event.preventDefault()
+  openMenu(event.key === 'ArrowUp')
+}
 function menuButtons(): HTMLButtonElement[] {
   return Array.from(menu.value?.querySelectorAll<HTMLButtonElement>('button:enabled') ?? [])
 }
 function onMenuKeydown(event: KeyboardEvent): void {
+  if (isImeComposingKeydown(event)) {
+    event.stopPropagation()
+    return
+  }
   if (event.key === 'Escape') {
     event.preventDefault()
     isOpen.value = false
@@ -259,6 +280,22 @@ async function save(option: ComposerPermissionOption): Promise<void> {
     return
   }
   const finish = pendingPermissions.beginSave(threadId, cwd)
+  releaseSaveFocus()
+  const focus = new AbortController()
+  saveFocus = focus
+  // A delayed write must not move focus away from a draft or action the user
+  // deliberately chose while waiting. Track departure even if that element
+  // is later removed and the browser leaves focus on the body.
+  let focusLeft = false
+  const observeFocus = (event: FocusEvent) => {
+    const target = event.target
+    if (!(target instanceof Node) || trigger.value?.contains(target) || menu.value?.contains(target)
+      || target instanceof Element && target.closest('.permission-confirm')) return
+    focusLeft = true
+  }
+  document.addEventListener('focusin', observeFocus, { signal: focus.signal })
+  const shouldRestoreFocus = () => !focus.signal.aborted && !props.disabled && !focusLeft && (document.activeElement === document.body
+    || document.activeElement === trigger.value || menu.value?.contains(document.activeElement))
   let saved = false
   try {
     await updateThreadPermissions(threadId, option.overrides)
@@ -277,16 +314,18 @@ async function save(option: ComposerPermissionOption): Promise<void> {
   } catch (error) {
     if (request !== permissionState.generation) return
     errorMessage.value = 'Could not update permissions'
-    openMenu()
+    if (shouldRestoreFocus()) openMenu()
     emit('permission-error', threadId, error)
   } finally {
     finish(saved)
-    if (request === permissionState.generation) {
+    if (request === permissionState.generation && !focus.signal.aborted) {
       await nextTick()
-      if (request === permissionState.generation && !isOpen.value && document.activeElement === document.body) {
+      if (request === permissionState.generation && !isOpen.value && shouldRestoreFocus()) {
         trigger.value?.focus({ preventScroll: true })
       }
     }
+    focus.abort()
+    if (saveFocus === focus) saveFocus = undefined
   }
 }
 
@@ -302,6 +341,7 @@ const unsubscribe = onThreadPermissionSettings((threadId, next) => {
 })
 watch(() => props.disabled, (disabled) => {
   if (!disabled) return
+  releaseSaveFocus()
   isOpen.value = false
   pendingAccess.value = undefined
 })
@@ -313,6 +353,7 @@ watch(() => props.modelId, () => {
   }
 })
 onBeforeUnmount(() => {
+  releaseSaveFocus()
   unsubscribe()
 })
 </script>

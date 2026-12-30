@@ -3,7 +3,7 @@ import ComposerModelPicker from '../src/components/content/ComposerModelPicker.v
 import type { UiModelOption } from '../src/types/codex'
 import type { SpeedMode } from '../src/types/codex'
 
-const models: UiModelOption[] = [
+const initialModels: UiModelOption[] = [
   {
     id: 'gpt-5.6-codex', label: 'GPT-5.6 Codex', source: 'codex', isHidden: false, isSelectable: true,
     reasoningEfforts: ['low', 'medium', 'high', 'ultra'], defaultReasoningEffort: 'medium',
@@ -17,6 +17,7 @@ const models: UiModelOption[] = [
     reasoningEfforts: ['low', 'high'], defaultReasoningEffort: 'low',
   },
 ]
+const models = ref(initialModels)
 
 const state = reactive({ model: 'gpt-5.6-codex', effort: 'medium', speed: 'standard' as SpeedMode, events: [] as string[] })
 const pickerRef = ref<InstanceType<typeof ComposerModelPicker> | null>(null)
@@ -27,9 +28,16 @@ declare global {
     __modelPickerState: typeof state
     __openModelPickerFromSlash: () => void
     __modelPickerSlashDismissCount: number
+    __replaceModelPickerCatalog: (ids: string[]) => void
   }
 }
 window.__modelPickerState = state
+window.__replaceModelPickerCatalog = ids => {
+  models.value = ids.flatMap(id => {
+    const model = initialModels.find(option => option.id === id)
+    return model ? [{ ...model }] : []
+  })
+}
 window.__openModelPickerFromSlash = () => {
   const anchor = document.querySelector<HTMLButtonElement>('#slash-model')
   if (anchor) pickerRef.value?.openFromSlash('models', anchor)
@@ -49,13 +57,13 @@ createApp({
       h('button', { id: 'permission', type: 'button' }, 'Permissions'),
       h(ComposerModelPicker, {
         ref: pickerRef,
-        models,
+        models: models.value,
         selectedModel: state.model,
         selectedReasoningEffort: state.effort,
         selectedSpeedMode: state.speed,
         onModel: (value: string) => {
           state.model = value
-          const next = models.find(model => model.id === value)
+          const next = models.value.find(model => model.id === value)
           if (next && !next.reasoningEfforts.includes(state.effort)) state.effort = next.defaultReasoningEffort
           state.events.push('model:' + value)
         },

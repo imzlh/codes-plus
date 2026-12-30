@@ -148,6 +148,7 @@
                     :message="message"
                     :thread-id="activeThreadId"
                     :expanded="messageView(message).itemExpanded"
+                    :disclosure="messageView(message).disclosure"
                     :expanded-details="messageView(message).details"
                     :live="group.messages.length === 1 && groupView(group).live && isActivityInProgress(message)"
                     :text-animations-enabled="textAnimationsEnabled"

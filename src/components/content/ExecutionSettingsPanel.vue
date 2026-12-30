@@ -75,7 +75,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, useId, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import type { AskForApproval } from '../../../documentation/app-server-schemas/typescript/v2/AskForApproval'
 import type { ConfigLayerMetadata } from '../../../documentation/app-server-schemas/typescript/v2/ConfigLayerMetadata'
 import type { ConfigReadResponse } from '../../../documentation/app-server-schemas/typescript/v2/ConfigReadResponse'
@@ -122,6 +122,11 @@ const hasLoaded = ref(false)
 const errorMessage = ref('')
 const requirementsMessage = ref('')
 const savedMessage = ref('')
+const cwd = computed(() => props.cwd.trim())
+let contextRevision = 0
+let loadRequest = 0
+let saveRequest = 0
+let disposed = false
 
 const approvalValue = computed(() => approval.value ?? '')
 const sandboxValue = computed(() => sandbox.value ?? '')
@@ -221,7 +226,9 @@ function confirmFullAccess(): void {
   savedMessage.value = ''
 }
 
-async function load(): Promise<void> {
+async function load(): Promise<boolean> {
+  const revision = contextRevision
+  const request = ++loadRequest
   pendingFullAccess.value = false
   isLoading.value = true
   hasLoaded.value = false
@@ -231,11 +238,13 @@ async function load(): Promise<void> {
   approvalOverrideMessage.value = ''
   sandboxOverrideMessage.value = ''
   networkAccessOverrideMessage.value = ''
-  const params = { includeLayers: true, cwd: props.cwd?.trim() || null }
+  requirements.value = null
+  const params = { includeLayers: true, cwd: cwd.value || null }
   const [configResult, requirementsResult] = await Promise.allSettled([
     rpcCall<ConfigReadResponse>('config/read', params),
     rpcCall<ConfigRequirementsReadResponse>('configRequirements/read'),
   ])
+  if (disposed || revision !== contextRevision || request !== loadRequest) return false
   if (configResult.status === 'rejected') {
     errorMessage.value = isUnsupported(configResult.reason) ? t('Execution settings are unavailable in this Codex version.') : configResult.reason instanceof Error ? configResult.reason.message : t('Failed to load execution settings')
   } else {
@@ -257,10 +266,11 @@ async function load(): Promise<void> {
     requirementsMessage.value = t('Workspace policy requirements could not be read.')
   }
   isLoading.value = false
+  return hasLoaded.value
 }
 
 async function save(): Promise<void> {
-  if (isSaving.value || !hasLoaded.value || !hasChanges.value) return
+  if (isLoading.value || isSaving.value || !hasLoaded.value || !hasChanges.value) return
   if (approval.value && !isAllowed('approval', approval.value)) {
     errorMessage.value = t('The selected approval policy is restricted by your workspace policy.')
     return
@@ -272,6 +282,17 @@ async function save(): Promise<void> {
   isSaving.value = true
   errorMessage.value = ''
   savedMessage.value = ''
+  const revision = contextRevision
+  const request = ++saveRequest
+  const ownsSave = () => !disposed && revision === contextRevision && request === saveRequest
+  // Preserve the user's accepted choices even if the next project loads while
+  // an earlier write is waiting for its receipt.
+  const desired = { approval: approval.value, sandbox: sandbox.value, networkAccess: networkAccess.value }
+  const changed = {
+    approval: !approvalLocked.value && desired.approval !== savedApproval.value,
+    sandbox: !sandboxLocked.value && desired.sandbox !== savedSandbox.value,
+    networkAccess: !networkAccessLocked.value && desired.networkAccess !== savedNetworkAccess.value,
+  }
   try {
     const write = (keyPath: string, value: string | null): Promise<ConfigWriteResponse> => {
       const params: ConfigValueWriteParams = {
@@ -283,19 +304,23 @@ async function save(): Promise<void> {
       }
       return rpcCall<ConfigWriteResponse>('config/value/write', params)
     }
-    const approvalResult = approval.value !== savedApproval.value
-      ? await write('approval_policy', approval.value)
+    const approvalResult = changed.approval
+      ? await write('approval_policy', desired.approval)
       : null
-    const sandboxResult = sandbox.value !== savedSandbox.value
-      ? await write('sandbox_mode', sandbox.value)
+    if (!ownsSave()) return
+    const sandboxResult = changed.sandbox
+      ? await write('sandbox_mode', desired.sandbox)
       : null
-    const networkAccessResult = networkAccess.value !== savedNetworkAccess.value && !networkAccessLocked.value
+    if (!ownsSave()) return
+    const networkAccessResult = changed.networkAccess
       ? await rpcCall<ConfigWriteResponse>(
         'config/value/write',
-        workspaceNetworkAccessWrite(networkAccess.value),
+        workspaceNetworkAccessWrite(desired.networkAccess),
       )
       : null
-    await load()
+    if (!ownsSave()) return
+    const confirmed = await load()
+    if (!ownsSave() || !confirmed) return
     approvalOverrideMessage.value = approvalResult?.overriddenMetadata?.message ?? ''
     sandboxOverrideMessage.value = sandboxResult?.overriddenMetadata?.message ?? ''
     networkAccessOverrideMessage.value = networkAccessResult?.overriddenMetadata?.message ?? ''
@@ -304,12 +329,22 @@ async function save(): Promise<void> {
       || networkAccessResult?.overriddenMetadata?.message
       || t('Execution settings saved.')
   } catch (error) {
+    if (!ownsSave()) return
     errorMessage.value = isUnsupported(error) ? t('Execution settings are unavailable in this Codex version.') : error instanceof Error ? error.message : t('Failed to save execution settings')
-  } finally { isSaving.value = false }
+  } finally { if (ownsSave()) isSaving.value = false }
 }
 
-watch(() => props.cwd, () => { void load() })
+watch(cwd, () => {
+  contextRevision++
+  loadRequest++
+  saveRequest++
+  hasLoaded.value = false
+  isSaving.value = false
+  pendingFullAccess.value = false
+}, { flush: 'sync' })
+watch(cwd, () => { void load() })
 onMounted(() => { void load() })
+onBeforeUnmount(() => { disposed = true; contextRevision++; loadRequest++; saveRequest++ })
 </script>
 
 <style scoped>

@@ -9,9 +9,10 @@ import { build } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import tailwindcss from '@tailwindcss/vite'
 import { chromium } from 'playwright'
+import { expect } from '@playwright/test'
 
 const root = process.cwd()
-const resultPath = '/tmp/codes-next-grouping-browser-result.json'
+const resultPath = process.env.CODES_GROUPING_TEST_REPORT ?? '/tmp/codes-next-grouping-browser-result.json'
 const buildDir = mkdtempSync(join(tmpdir(), 'codes-grouping-scroll-browser-'))
 const report = {
   root,
@@ -21,6 +22,8 @@ const report = {
   sourceHashes: Object.fromEntries([
     'src/components/content/threadDisclosureState.ts',
     'src/components/content/ThreadToolOutput.vue',
+    'src/components/content/ThreadToolCallCard.vue',
+    'src/components/content/ThreadConversationEntryBody.vue',
     'src/components/content/threadDisclosureState.test.ts',
     'scripts/grouping-scroll-browser-fixture.ts',
     'scripts/test-grouping-scroll-browser.mjs',
@@ -58,6 +61,19 @@ try {
     if (url.origin === base) return route.continue()
     report.externalRequests.push(url.href)
     return route.abort()
+  })
+  const outputReads = []
+  const pendingOutputReads = []
+  await page.routeWebSocket(/.*/, socket => {
+    if (socket.url() !== 'ws://' + address.address + ':' + address.port + '/codex-api/rpc') {
+      report.externalRequests.push(socket.url())
+      return socket.close()
+    }
+    socket.onMessage(message => {
+      const request = JSON.parse(String(message))
+      outputReads.push(request)
+      pendingOutputReads.push({ request, socket })
+    })
   })
   await page.goto(base + '/scripts/grouping-scroll-browser-fixture.html', { waitUntil: 'networkidle' })
   const itemSelector = id => '[data-transcript-key*=' + JSON.stringify(id) + ']'
@@ -184,6 +200,108 @@ try {
   dimensions = await output.evaluate(node => ({ top: node.scrollTop, max: node.scrollHeight - node.clientHeight }))
   addCheck('worked-regroup-preserves-middle-offset', dimensions.top === middleTarget, { ...dimensions, expected: middleTarget })
   await page.screenshot({ path: '/tmp/codes-next-grouping-fixed-middle.png', fullPage: true })
+
+  // Generic/MCP outputs share the same reading bookmarks as command output,
+  // including the page. All transitions use the real conversation component.
+  const toolId = 'long-mcp'
+  const tool = page.locator(itemSelector(toolId))
+  const toolToggle = tool.locator('.tool-call-toggle')
+  const toolOutput = tool.locator('.thread-tool-output-text')
+  const toolPage = tool.locator('.output-pages span')
+  const resetTool = async ({ threadId = 'paged-tools', turnId = 'paged-turn', deferred = false, short = false } = {}) => {
+    await page.evaluate(({ threadId, turnId, deferred, short }) => {
+      const controls = window.__groupScrollControls
+      controls.threadId = threadId
+      controls.turnRunning = true
+      controls.liveOverlay = { turnId, activityLabel: 'Thinking', errorText: '' }
+      controls.messages = [
+        { id: 'tool-prompt', turnId, role: 'user', messageType: 'userMessage', text: 'Read the long tool result.' },
+        { id: 'long-mcp', turnId, role: 'system', messageType: 'mcpToolCall', text: 'Long lookup', outputDeferred: deferred,
+          toolCall: { kind: 'mcp', name: 'Long lookup', status: 'completed',
+            output: deferred ? 'Small history preview.' : short ? 'Shortened tool result.'
+              : Array.from({ length: 2400 }, (_, i) => 'MCP row ' + i.toString().padStart(4, '0') + ' payload payload').join('\n') } },
+      ]
+    }, { threadId, turnId, deferred, short })
+  }
+  const openTool = async () => {
+    await toolToggle.waitFor()
+    if (await toolToggle.getAttribute('aria-expanded') !== 'true') await toolToggle.click()
+    await toolOutput.waitFor()
+  }
+  const readTool = async () => ({ page: await toolPage.textContent(), top: await toolOutput.evaluate(node => node.scrollTop),
+    text: (await toolOutput.textContent()).slice(0, 60) })
+  await resetTool()
+  await openTool()
+  await tool.getByRole('button', { name: 'Next page', exact: true }).click()
+  await expect(toolPage).toHaveText('Page 2 of 3')
+  await setScroll(toolOutput, 480)
+  const reading = await readTool()
+  await toolToggle.click()
+  await toolOutput.waitFor({ state: 'hidden' })
+  await openTool()
+  await expect.poll(readTool).toEqual(reading)
+  addCheck('mcp-close-reopen-preserves-page-and-offset', true, { reading, reopened: await readTool() })
+
+  await resetTool({ threadId: 'another-paged-thread' })
+  await openTool()
+  await expect(toolPage).toHaveText('Page 1 of 3')
+  addCheck('same-tool-id-in-other-thread-is-isolated', await toolOutput.evaluate(node => node.scrollTop) === 0, await readTool())
+  await resetTool()
+  await openTool()
+  await expect.poll(readTool).toEqual(reading)
+  addCheck('mcp-thread-return-preserves-reading', true, await readTool())
+
+  await page.evaluate(() => window.__groupScrollControls.messages.push({
+    id: 'mcp-final', turnId: 'paged-turn', role: 'assistant', phase: 'final_answer', text: 'The tool result is ready.',
+  }))
+  await page.getByText('The tool result is ready.', { exact: true }).waitFor()
+  await openTool()
+  await expect.poll(readTool).toEqual(reading)
+  addCheck('mcp-worked-regroup-preserves-reading', true, await readTool())
+
+  await resetTool({ turnId: 'different-paged-turn' })
+  await openTool()
+  await expect(toolPage).toHaveText('Page 1 of 3')
+  addCheck('same-tool-id-in-other-turn-is-isolated', await toolOutput.evaluate(node => node.scrollTop) === 0, await readTool())
+  await resetTool()
+  await openTool()
+  await expect(toolPage).toHaveText('Page 1 of 3')
+  addCheck('removed-tool-bookmark-is-pruned', await toolOutput.evaluate(node => node.scrollTop) === 0, await readTool())
+  await tool.getByRole('button', { name: 'Next page', exact: true }).click()
+  await setScroll(toolOutput, 480)
+  await expect.poll(readTool).toEqual(reading)
+
+  // A small deferred preview must not erase a saved full-result bookmark.
+  await resetTool({ deferred: true })
+  await expect.poll(() => pendingOutputReads.length).toBe(1)
+  await expect(tool.getByText('Loading full output…', { exact: true })).toBeVisible()
+  const deferredRead = pendingOutputReads.shift()
+  addCheck('deferred-output-read-has-exact-item-identity', deferredRead.request.method === 'thread/items/read'
+    && JSON.stringify(deferredRead.request.params.itemIds) === JSON.stringify([toolId])
+    && deferredRead.request.params.threadId === 'paged-tools' && deferredRead.request.params.turnId === 'paged-turn', deferredRead.request)
+  deferredRead.socket.send(JSON.stringify({ jsonrpc: '2.0', id: deferredRead.request.id, error: { code: -32000, message: 'Synthetic output read failure' } }))
+  await expect(tool.getByText('Could not load full output', { exact: true })).toBeVisible()
+  await tool.getByRole('button', { name: 'Retry', exact: true }).click()
+  await expect.poll(() => pendingOutputReads.length).toBe(1)
+  const retriedRead = pendingOutputReads.shift()
+  const completeOutput = Array.from({ length: 2400 }, (_, i) => 'MCP row ' + i.toString().padStart(4, '0') + ' payload payload').join('\n')
+  retriedRead.socket.send(JSON.stringify({ jsonrpc: '2.0', id: retriedRead.request.id, result: { threadId: 'paged-tools', data: [{
+    turnId: 'paged-turn', item: { id: toolId, type: 'mcpToolCall', server: 'fixture', tool: 'Long lookup',
+      arguments: {}, status: 'completed', result: { content: [{ type: 'text', text: completeOutput }] }, error: null },
+  }] } }))
+  await expect.poll(readTool).toEqual(reading)
+  addCheck('deferred-read-failure-and-retry-preserve-bookmark', true, { restored: await readTool(), reads: outputReads.length })
+  await toolToggle.click()
+  await toolOutput.waitFor({ state: 'hidden' })
+  await openTool()
+  await expect.poll(readTool).toEqual(reading)
+  addCheck('cached-deferred-remount-preserves-bookmark-without-read', outputReads.length === 2, await readTool())
+
+  await resetTool({ short: true })
+  await expect(toolOutput).toHaveText('Shortened tool result.')
+  await expect(toolPage).toHaveCount(0)
+  addCheck('shortened-output-clamps-invalid-saved-page', await toolOutput.evaluate(node => node.scrollTop) === 0, { text: await toolOutput.textContent() })
+  await page.screenshot({ path: '/tmp/codes-next3-grouping-tool-bookmark.png', fullPage: true })
 
   assert.deepEqual(report.errors, [], 'browser console is clear: ' + report.errors.join(' | '))
   assert.deepEqual(report.externalRequests, [], 'the fixture makes no external requests')

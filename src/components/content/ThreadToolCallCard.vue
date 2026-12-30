@@ -213,7 +213,7 @@
         </section>
         <section v-if="hasOutput" class="tool-call-detail">
           <h4 v-if="hasContext" class="tool-call-detail-label">{{ t('Output') }}</h4>
-          <ThreadToolOutput :message="message" :thread-id="threadId" :output="data.output" />
+          <ThreadToolOutput :message="message" :thread-id="threadId" :output="data.output" :disclosure="disclosure" />
         </section>
       </div>
     </ThreadDisclosure>
@@ -225,6 +225,7 @@ import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import ThreadToolCallAvatar from './ThreadToolCallAvatar.vue'
 import ThreadDisclosure from './ThreadDisclosure.vue'
 import ThreadToolOutput from './ThreadToolOutput.vue'
+import type { ItemDisclosure } from './threadDisclosureState'
 import ActivityLabelTransition from './ActivityLabelTransition.vue'
 import { joinSubagentSummaries } from './subagentStatus'
 import { activitySummary } from './activitySummary'
@@ -247,6 +248,7 @@ const props = withDefaults(defineProps<{
   message?: UiMessage
   threadId?: string
   expanded?: boolean
+  disclosure?: ItemDisclosure
   expandedDetails?: ReadonlySet<string>
   live?: boolean
   textAnimationsEnabled?: boolean

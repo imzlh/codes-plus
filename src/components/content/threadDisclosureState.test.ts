@@ -136,6 +136,7 @@ describe('transcript disclosure state', () => {
       const entry = entries[index]
       state.toggleItem(entry, entry.groups[0], message)
       state.itemDisclosure(message)!.outputScrollTop = index + 1
+      state.itemDisclosure(message)!.outputPage = index + 1
       state.itemDisclosure(message)!.outputFollowsBottom = false
       state.toggleItem(entry, entry.groups[0], message)
     }
@@ -143,7 +144,30 @@ describe('transcript disclosure state', () => {
     state.toggleItem(entries[0], entries[0].groups[0], messages[0])
     expect(state.itemDisclosure(messages[0])).toEqual({ outputScrollTop: 0 })
     state.toggleItem(entries[128], entries[128].groups[0], messages[128])
-    expect(state.itemDisclosure(messages[128])).toMatchObject({ outputScrollTop: 129, outputFollowsBottom: false })
+    expect(state.itemDisclosure(messages[128])).toMatchObject({ outputScrollTop: 129, outputPage: 129, outputFollowsBottom: false })
+  })
+
+  it('keeps paged tool reading bookmarks across closing, transcript return and regrouping only for the owning item', () => {
+    const state = useThreadDisclosures(transcriptItemKey, vi.fn(), 'main:paged-tool')
+    const item: UiMessage = {
+      id: 'same-id', turnId: 'first', role: 'system', text: 'Lookup', messageType: 'mcpToolCall',
+      toolCall: { name: 'Lookup', kind: 'mcp', status: 'completed', output: 'preview' },
+    }
+    const entry = completed([item])
+    state.toggleItem(entry, entry.groups[0], item)
+    const bookmark = state.itemDisclosure(item)!
+    bookmark.outputPage = 1
+    bookmark.outputScrollTop = 480
+    state.toggleItem(entry, entry.groups[0], item)
+    const returned = useThreadDisclosures(transcriptItemKey, vi.fn(), 'main:paged-tool')
+    returned.toggleItem(entry, entry.groups[0], item)
+    expect(returned.itemDisclosure(item)).toBe(bookmark)
+    expect(returned.itemDisclosure(item)).toMatchObject({ outputPage: 1, outputScrollTop: 480 })
+    expect(returned.itemDisclosure({ ...item, turnId: 'second' })).toBeUndefined()
+    expect(useThreadDisclosures(transcriptItemKey, vi.fn(), 'panel:paged-tool').itemDisclosure(item)).toBeUndefined()
+    expect(useThreadDisclosures(transcriptItemKey, vi.fn(), 'main:another-tool').itemDisclosure(item)).toBeUndefined()
+    returned.pruneDisclosures([])
+    expect(returned.itemDisclosure(item)).toBeUndefined()
   })
 
   it('keeps an open command visible as a group forms and the turn completes', () => {

@@ -514,6 +514,7 @@ import { useUiLanguage } from '../../composables/useUiLanguage'
 import OverlayTransition from '../ui/OverlayTransition.vue'
 import type { UiModelOption, UiProjectGroup } from '../../types/codex'
 import type { ThreadSortMode } from '../../utils/threadOrder'
+import { isImeComposingKeydown } from '../../utils/keyboard'
 import ComposerDropdown from '../content/ComposerDropdown.vue'
 import {
   IconCodexArrowLeft,
@@ -721,7 +722,7 @@ const modelCatalogStatusText = computed(() =>
 
 watch(() => props.isSettingsOpen, async (isOpen) => {
   await nextTick()
-  if (isOpen) settingsPanelRef.value?.focus()
+  if (isOpen) settingsPanelRef.value?.querySelector<HTMLInputElement>('.settings-search input')?.focus({ preventScroll: true })
   else {
     settingsQuery.value = ''
     settingsButtonRef.value?.focus()
@@ -765,13 +766,7 @@ function selectFirstSection(event: KeyboardEvent): void {
 }
 
 function onSettingsNavKeydown(event: KeyboardEvent): void {
-  if (event.isComposing) return
-  if (event.key === 'Escape' && settingsQuery.value) {
-    event.stopPropagation()
-    event.preventDefault()
-    settingsQuery.value = ''
-    return
-  }
+  if (event.defaultPrevented || isImeComposingKeydown(event)) return
   if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
   event.preventDefault()
   const buttons = Array.from(settingsPanelRef.value?.querySelectorAll<HTMLButtonElement>('.settings-workspace-nav-item') ?? [])
@@ -812,10 +807,24 @@ function openThreadActionDialog(action: ThreadAction, threadId: string, title: s
 defineExpose({ scrollSettingsTo, focusSettingsSearch, openThreadActionDialog, toggleActivityView })
 
 function onSettingsPanelKeydown(event: KeyboardEvent): void {
-  if (event.isComposing) return
-  if (event.key === 'Escape') {
+  if (event.defaultPrevented || isImeComposingKeydown(event)) return
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey
+    && !event.getModifierState('AltGraph') && event.key.toLowerCase() === 'f') {
     event.preventDefault()
     event.stopPropagation()
+    const input = settingsPanelRef.value?.querySelector<HTMLInputElement>('.settings-search input')
+    input?.focus({ preventScroll: true })
+    input?.select()
+    return
+  }
+  if (event.key === 'Escape') {
+    if (event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (settingsQuery.value) {
+      settingsQuery.value = ''
+      return
+    }
     emit('update:isSettingsOpen', false)
     return
   }
