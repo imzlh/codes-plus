@@ -1557,6 +1557,87 @@ type TurnSummaryState = {
 
 type TurnSummariesByTurnIdState = Record<string, TurnSummaryState>
 
+export type ThreadProjectionCacheKey = {
+  persisted: UiMessage[]
+  optimisticSource: UiMessage[]
+  optimisticFiltered: UiMessage[]
+  livePlanSource: UiMessage[]
+  liveCommandsSource: UiMessage[]
+  liveFileChangesSource: UiMessage[]
+  liveTurnDiffSource: UiMessage[]
+  liveAgentSource: UiMessage[]
+  liveMessageOrder: Record<string, number>
+  goalRetryHistoryRevision: number
+  goalRetryHistoryVisible: UiMessage[]
+  goalRetryActivityRevision: number
+  goalRetryActivityVisible: UiMessage[]
+  turnIndices: Record<string, number> | undefined
+  parentThreadId: string | null | undefined
+  summaries: TurnSummariesByTurnIdState
+  closingTurn: string | undefined
+  runtimeStatus: UiThreadRuntimeStatus | undefined
+  selectedOrInspected: boolean
+  completedItems: Set<string> | undefined
+  projectionRevision: number
+}
+
+type ThreadProjectionCacheEntry = {
+  key: ThreadProjectionCacheKey
+  result: UiMessage[]
+}
+
+function sameThreadProjectionCacheKey(first: ThreadProjectionCacheKey, second: ThreadProjectionCacheKey): boolean {
+  return first.persisted === second.persisted
+    && first.optimisticSource === second.optimisticSource
+    && first.optimisticFiltered === second.optimisticFiltered
+    && first.livePlanSource === second.livePlanSource
+    && first.liveCommandsSource === second.liveCommandsSource
+    && first.liveFileChangesSource === second.liveFileChangesSource
+    && first.liveTurnDiffSource === second.liveTurnDiffSource
+    && first.liveAgentSource === second.liveAgentSource
+    && first.liveMessageOrder === second.liveMessageOrder
+    && first.goalRetryHistoryRevision === second.goalRetryHistoryRevision
+    && first.goalRetryHistoryVisible === second.goalRetryHistoryVisible
+    && first.goalRetryActivityRevision === second.goalRetryActivityRevision
+    && first.goalRetryActivityVisible === second.goalRetryActivityVisible
+    && first.turnIndices === second.turnIndices
+    && first.parentThreadId === second.parentThreadId
+    && first.summaries === second.summaries
+    && first.closingTurn === second.closingTurn
+    && first.runtimeStatus === second.runtimeStatus
+    && first.selectedOrInspected === second.selectedOrInspected
+    && first.completedItems === second.completedItems
+    && first.projectionRevision === second.projectionRevision
+}
+
+export function createThreadProjectionCache() {
+  const entries = new Map<string, ThreadProjectionCacheEntry>()
+
+  return {
+    get(threadId: string, key: ThreadProjectionCacheKey): UiMessage[] | undefined {
+      const entry = entries.get(threadId)
+      return entry && sameThreadProjectionCacheKey(entry.key, key) ? entry.result : undefined
+    },
+    set(threadId: string, key: ThreadProjectionCacheKey, result: UiMessage[]): UiMessage[] {
+      entries.set(threadId, { key, result })
+      return result
+    },
+    clear(threadId?: string): void {
+      if (threadId === undefined) entries.clear()
+      else entries.delete(threadId)
+    },
+    prune(threadIds: ReadonlySet<string>): void {
+      for (const threadId of entries.keys()) {
+        if (!threadIds.has(threadId)) entries.delete(threadId)
+      }
+    },
+  }
+}
+
+const EMPTY_UI_MESSAGES: UiMessage[] = []
+const EMPTY_LIVE_MESSAGE_ORDER: Record<string, number> = {}
+const EMPTY_TURN_SUMMARIES: TurnSummariesByTurnIdState = {}
+
 type TurnActivityState = {
   label: string
   details: string[]
@@ -2073,6 +2154,18 @@ export function useDesktopState(options: {
   // Keep their first-seen order so the conversation projection can put them
   // back into the order in which the app-server emitted them.
   const liveMessageOrderByThreadId = shallowReactive(createStringKeyedRecord<Record<string, number>>())
+  const threadProjectionCache = createThreadProjectionCache()
+  const threadProjectionRevisionById = shallowReactive(new Map<string, number>())
+  const optimisticProjectionByThreadId = new Map<string, {
+    source: UiMessage[]
+    persisted: UiMessage[]
+    order: Record<string, number>
+    revision: number
+    result: UiMessage[]
+  }>()
+  const goalRetryHistoryProjectionByThreadId = new Map<string, { visible: UiMessage[]; revision: number }>()
+  let nextThreadProjectionRevision = 0
+  let nextGoalRetryHistoryProjectionRevision = 0
   let nextLiveMessageOrder = 0
   const threadRuntimeById = ref<Record<string, UiThreadRuntimeStatus>>({})
   // A list failure can outlive its turn, including in paginated cache rows.
@@ -2402,6 +2495,38 @@ export function useDesktopState(options: {
     return position && groups[position.groupIndex].threads[position.threadIndex]
   }
 
+  function bumpThreadProjectionRevision(threadId: string): void {
+    if (!threadId) return
+    threadProjectionRevisionById.set(threadId, ++nextThreadProjectionRevision)
+  }
+
+  function readThreadProjectionRevision(threadId: string): number {
+    return threadProjectionRevisionById.get(threadId) ?? 0
+  }
+
+  function readOptimisticProjection(
+    threadId: string,
+    source: UiMessage[],
+    persisted: UiMessage[],
+    order: Record<string, number>,
+  ): UiMessage[] {
+    const revision = readThreadProjectionRevision(threadId)
+    const previous = optimisticProjectionByThreadId.get(threadId)
+    if (previous && previous.source === source && previous.persisted === persisted
+      && previous.order === order && previous.revision === revision) return previous.result
+    const result = removePersistedOptimisticUserMessages(source, persisted, order)
+    optimisticProjectionByThreadId.set(threadId, { source, persisted, order, revision, result })
+    return result
+  }
+
+  function readGoalRetryHistoryProjectionRevision(threadId: string, visible: UiMessage[]): number {
+    const previous = goalRetryHistoryProjectionByThreadId.get(threadId)
+    if (previous?.visible === visible) return previous.revision
+    const revision = ++nextGoalRetryHistoryProjectionRevision
+    goalRetryHistoryProjectionByThreadId.set(threadId, { visible, revision })
+    return revision
+  }
+
   function patchThreadRow(
     groups: UiProjectGroup[],
     original: UiProjectGroup[],
@@ -2657,6 +2782,7 @@ export function useDesktopState(options: {
     const next = { ...previous, [key]: submittedOrder ?? early?.order ?? reservedOrder ?? nextLiveMessageOrder++ }
     if (localId) delete next[localId]
     liveMessageOrderByThreadId[threadId] = next
+    bumpThreadProjectionRevision(threadId)
   }
 
   function sortLiveMessagesByNotificationOrder(threadId: string, source: UiMessage[]): UiMessage[] {
@@ -2690,6 +2816,7 @@ export function useDesktopState(options: {
     if (!liveMessageOrderByThreadId[threadId] || liveMessagesForThread(threadId).length
       || optimisticUserMessagesByThreadId.value[threadId]?.length) return
     delete liveMessageOrderByThreadId[threadId]
+    bumpThreadProjectionRevision(threadId)
   }
 
   /** Match the live sequence to persisted neighbors without sorting history
@@ -2810,35 +2937,78 @@ export function useDesktopState(options: {
   function messagesForThread(threadId: string, parentThreadId?: string | null): UiMessage[] {
     if (!threadId) return []
 
-    const persisted = persistedMessagesByThreadId[threadId] ?? []
-    const optimisticUser = removePersistedOptimisticUserMessages(
-      optimisticUserMessagesByThreadId.value[threadId] ?? [],
+    const persisted = persistedMessagesByThreadId[threadId] ?? EMPTY_UI_MESSAGES
+    const optimisticSource = optimisticUserMessagesByThreadId.value[threadId] ?? EMPTY_UI_MESSAGES
+    const livePlanSource = livePlanMessagesByThreadId[threadId] ?? EMPTY_UI_MESSAGES
+    const liveCommandsSource = liveCommandsByThreadId[threadId] ?? EMPTY_UI_MESSAGES
+    const liveFileChangesSource = liveFileChangeMessagesByThreadId[threadId] ?? EMPTY_UI_MESSAGES
+    const liveTurnDiffSource = liveTurnDiffByThreadId[threadId] ?? EMPTY_UI_MESSAGES
+    const liveAgentSource = liveAgentMessagesByThreadId[threadId] ?? EMPTY_UI_MESSAGES
+    const liveMessageOrder = liveMessageOrderByThreadId[threadId] ?? EMPTY_LIVE_MESSAGE_ORDER
+    const optimisticUser = readOptimisticProjection(threadId, optimisticSource, persisted, liveMessageOrder)
+    const turnIndices = turnIndexByTurnIdByThreadId.value[threadId]
+    const goalRetryHistoryVisible = goalRetryHistory.messages(threadId, persisted, turnIndices)
+    const goalRetryHistoryRevision = readGoalRetryHistoryProjectionRevision(threadId, goalRetryHistoryVisible)
+    const goalRetryActivityVisible = goalRetryActivity.messages(threadId, goalRetryHistoryVisible, turnIndices,
+      activeTurnIdByThreadId.value[threadId] ?? '')
+    const goalRetryActivityRevision = goalRetryActivity.revision(threadId)
+    const summaries = turnSummaryByThreadId.value[threadId] ?? EMPTY_TURN_SUMMARIES
+    // Preserve the existing final-answer disclosure while waiting for its
+    // duration. This marker is only for display, never committed to history.
+    const closing = pendingIdleTurns.value.get(threadId)?.turnId
+    const runtimeStatus = threadRuntimeById.value[threadId]
+    const selectedOrInspected = threadId === selectedThreadId.value || threadId === agentThreadId.value
+    const completedItems = closing ? completedItemIdsByTurn.get(turnStateKey(threadId, closing)) : undefined
+    const key: ThreadProjectionCacheKey = {
       persisted,
-      liveMessageOrderByThreadId[threadId] ?? {},
-    )
-    const liveMessages = liveMessagesForThread(threadId)
+      optimisticSource,
+      optimisticFiltered: optimisticUser,
+      livePlanSource,
+      liveCommandsSource,
+      liveFileChangesSource,
+      liveTurnDiffSource,
+      liveAgentSource,
+      liveMessageOrder,
+      goalRetryHistoryRevision,
+      goalRetryHistoryVisible,
+      goalRetryActivityRevision,
+      goalRetryActivityVisible,
+      turnIndices,
+      parentThreadId,
+      summaries,
+      closingTurn: closing,
+      runtimeStatus,
+      selectedOrInspected,
+      completedItems,
+      projectionRevision: readThreadProjectionRevision(threadId),
+    }
+    const cached = threadProjectionCache.get(threadId, key)
+    if (cached) return cached
+
+    const liveMessages = [
+      ...livePlanSource,
+      ...liveCommandsSource,
+      ...liveFileChangesSource,
+      ...liveTurnDiffSource,
+      ...liveAgentSource,
+    ]
     const combined = mergeLiveMessagesIntoTranscript(
       threadId,
-      goalRetryActivity.messages(threadId,
-        goalRetryHistory.messages(threadId, persisted, turnIndexByTurnIdByThreadId.value[threadId]),
-        turnIndexByTurnIdByThreadId.value[threadId], activeTurnIdByThreadId.value[threadId] ?? ''),
+      goalRetryActivityVisible,
       optimisticUser.filter((message) => !message.clientId),
       liveMessages,
     )
     combined.push(...optimisticUser.filter((message) => message.clientId))
     const grouped = groupCollaborationMessages(combined, parentThreadId)
 
-    const summaries = Object.values(turnSummaryByThreadId.value[threadId] ?? {})
-    // Preserve the existing final-answer disclosure while waiting for its
-    // duration. This marker is only for display, never committed to history.
-    const closing = pendingIdleTurns.value.get(threadId)?.turnId
-    if (closing && threadRuntimeById.value[threadId] === 'ready'
+    const displaySummaries = Object.values(summaries)
+    if (closing && runtimeStatus === 'ready'
       && liveMessages.some(item => item.turnId === closing && item.phase === 'final_answer' && isFinalAnswer(item))
       && canCommitCompletedTurnLocally(threadId, closing, false)) {
-      summaries.push({ turnId: closing, durationMs: null })
+      displaySummaries.push({ turnId: closing, durationMs: null })
     }
-    if (summaries.length === 0) return grouped
-    return insertTurnSummaryMessages(grouped, summaries)
+    if (displaySummaries.length === 0) return threadProjectionCache.set(threadId, key, grouped)
+    return threadProjectionCache.set(threadId, key, insertTurnSummaryMessages(grouped, displaySummaries))
   }
 
   function getThreadReply(threadId: string): string {
@@ -3641,7 +3811,10 @@ export function useDesktopState(options: {
     if (interruption?.interrupted) setManualStop(threadId)
     if (optimistic) {
       const message = optimisticUserMessagesByThreadId.value[threadId]?.find((entry) => entry.id === optimistic.id)
-      if (message) message.turnId = turnId
+      if (message) {
+        message.turnId = turnId
+        bumpThreadProjectionRevision(threadId)
+      }
     }
     if (pending.earlyFailureTurnId === turnId) {
       void retryPendingTurnWithFallback(threadId, turnId)
@@ -4240,6 +4413,16 @@ export function useDesktopState(options: {
     writerLocks.value = pruneThreadStateMap(writerLocks.value, activeThreadIds)
     turnIndexByTurnIdByThreadId.value = pruneThreadStateMap(turnIndexByTurnIdByThreadId.value, activeThreadIds)
     pruneMessageSnapshots(persistedMessagesByThreadId, activeThreadIds)
+    threadProjectionCache.prune(activeThreadIds)
+    for (const id of threadProjectionRevisionById.keys()) {
+      if (!activeThreadIds.has(id)) threadProjectionRevisionById.delete(id)
+    }
+    for (const id of optimisticProjectionByThreadId.keys()) {
+      if (!activeThreadIds.has(id)) optimisticProjectionByThreadId.delete(id)
+    }
+    for (const id of goalRetryHistoryProjectionByThreadId.keys()) {
+      if (!activeThreadIds.has(id)) goalRetryHistoryProjectionByThreadId.delete(id)
+    }
     optimisticUserMessagesByThreadId.value = pruneThreadStateMap(optimisticUserMessagesByThreadId.value, activeThreadIds)
     for (const source of liveMessageSources) {
       if (pruneMessageSnapshots(source, activeThreadIds) && source === livePlanMessagesByThreadId) saveLivePlanMessagesMap(source)
@@ -4347,10 +4530,12 @@ export function useDesktopState(options: {
         ...previousByTurnId,
         [turnId]: { ...summary, turnId },
       }
+      bumpThreadProjectionRevision(threadId)
     } else {
       const previous = turnSummaryByThreadId.value[threadId]
       if (previous) {
         delete turnSummaryByThreadId.value[threadId]
+        bumpThreadProjectionRevision(threadId)
       }
     }
   }
@@ -4372,6 +4557,7 @@ export function useDesktopState(options: {
     if (!changed) return
     if (Object.keys(nextByTurnId).length > 0) turnSummaryByThreadId.value[threadId] = nextByTurnId
     else delete turnSummaryByThreadId.value[threadId]
+    bumpThreadProjectionRevision(threadId)
   }
 
   function setThreadInProgress(
@@ -4411,6 +4597,7 @@ export function useDesktopState(options: {
     // threads can continue loading while a sibling agent starts or finishes.
     threadProgressRevisionById.set(threadId, ++nextThreadProgressRevision)
     threadRuntimeById.value[threadId] = status
+    bumpThreadProjectionRevision(threadId)
     const stopped = isThreadRunning(previous) && !isThreadRunning(status)
     if (stopped) {
       externalTurns.delete(threadId)
@@ -5333,6 +5520,7 @@ export function useDesktopState(options: {
     prunePersistedTurnSummariesForThread(threadId, nextMessages)
     if (areMessageArraysEqual(previous, nextMessages)) return
     persistedMessagesByThreadId[threadId] = nextMessages
+    bumpThreadProjectionRevision(threadId)
   }
 
   function appendOptimisticUserMessage(
@@ -5371,6 +5559,7 @@ export function useDesktopState(options: {
       ...optimisticUserMessagesByThreadId.value,
       [threadId]: [...previous, nextMessage],
     }
+    bumpThreadProjectionRevision(threadId)
     return nextMessage
   }
 
@@ -5387,6 +5576,7 @@ export function useDesktopState(options: {
           [threadId]: next,
         }
       : omitKey(optimisticUserMessagesByThreadId.value, threadId)
+    bumpThreadProjectionRevision(threadId)
   }
 
   function retargetOptimisticSteerMessage(threadId: string, messageId: string, turnId: string): void {
@@ -5398,12 +5588,14 @@ export function useDesktopState(options: {
     const next = previous.slice()
     next[index] = { ...next[index]!, turnId, clientId: messageId }
     optimisticUserMessagesByThreadId.value = { ...optimisticUserMessagesByThreadId.value, [threadId]: next }
+    bumpThreadProjectionRevision(threadId)
   }
 
   function setLiveAgentMessagesForThread(threadId: string, nextMessages: UiMessage[]): void {
     const previous = liveAgentMessagesByThreadId[threadId] ?? []
     if (areMessageArraysEqual(previous, nextMessages)) return
     liveAgentMessagesByThreadId[threadId] = nextMessages
+    bumpThreadProjectionRevision(threadId)
     pruneLiveMessageOrder(threadId)
   }
 
@@ -5411,6 +5603,7 @@ export function useDesktopState(options: {
     if (!threadId) return
     if (!(threadId in liveAgentMessagesByThreadId)) return
     delete liveAgentMessagesByThreadId[threadId]
+    bumpThreadProjectionRevision(threadId)
     pruneLiveMessageOrder(threadId)
   }
 
@@ -5418,6 +5611,7 @@ export function useDesktopState(options: {
     const previous = liveFileChangeMessagesByThreadId[threadId] ?? []
     if (areMessageArraysEqual(previous, nextMessages)) return
     liveFileChangeMessagesByThreadId[threadId] = nextMessages
+    bumpThreadProjectionRevision(threadId)
     pruneLiveMessageOrder(threadId)
   }
 
@@ -5425,6 +5619,7 @@ export function useDesktopState(options: {
     const previous = livePlanMessagesByThreadId[threadId] ?? []
     if (areMessageArraysEqual(previous, nextMessages)) return
     livePlanMessagesByThreadId[threadId] = nextMessages
+    bumpThreadProjectionRevision(threadId)
     saveLivePlanMessagesMap(livePlanMessagesByThreadId)
     pruneLiveMessageOrder(threadId)
   }
@@ -5472,6 +5667,7 @@ export function useDesktopState(options: {
     if (!threadId) return
     if (!(threadId in livePlanMessagesByThreadId)) return
     delete livePlanMessagesByThreadId[threadId]
+    bumpThreadProjectionRevision(threadId)
     saveLivePlanMessagesMap(livePlanMessagesByThreadId)
   }
 
@@ -5479,11 +5675,13 @@ export function useDesktopState(options: {
     if (!threadId) return
     if (!(threadId in liveFileChangeMessagesByThreadId)) return
     delete liveFileChangeMessagesByThreadId[threadId]
+    bumpThreadProjectionRevision(threadId)
   }
 
   function clearLiveTurnDiffForThread(threadId: string): void {
     if (!threadId || !(threadId in liveTurnDiffByThreadId)) return
     delete liveTurnDiffByThreadId[threadId]
+    bumpThreadProjectionRevision(threadId)
   }
 
   function upsertLiveTurnDiff(update: TurnDiffUpdate): void {
@@ -5494,10 +5692,12 @@ export function useDesktopState(options: {
     const next = upsertMessage(previous, message)
     if (next === previous) return
     liveTurnDiffByThreadId[threadId] = next
+    bumpThreadProjectionRevision(threadId)
   }
 
   function clearCompletedTurnLiveState(threadId: string, options: { preservePendingRequest?: boolean } = {}): void {
     if (!threadId) return
+    bumpThreadProjectionRevision(threadId)
     finishSteerTurn(threadId)
     if (steerConflict.value?.target.threadId === threadId) dismissSteerConflict()
     for (const key of earlyCommands.keys()) {
@@ -6570,6 +6770,7 @@ export function useDesktopState(options: {
       ...previous,
       [turnId]: turnIndex,
     }
+    bumpThreadProjectionRevision(threadId)
   }
 
   function replaceTurnIndexLookupForThread(threadId: string, nextLookup: Record<string, number>): void {
@@ -6584,6 +6785,7 @@ export function useDesktopState(options: {
     }
 
     turnIndexByTurnIdByThreadId.value[threadId] = { ...nextLookup }
+    bumpThreadProjectionRevision(threadId)
   }
 
   function reconcileTurnIndices(messages: UiMessage[], indices: Record<string, number>, previousIndices?: Record<string, number>): UiMessage[] {
@@ -6691,7 +6893,10 @@ export function useDesktopState(options: {
       const rows = source[threadId]
       if (!rows) continue
       const next = rows.map(row => row.turnId === turnId ? interruptPendingWorkMessage(row) : row)
-      if (next.some((row, index) => row !== rows[index])) source[threadId] = next
+      if (next.some((row, index) => row !== rows[index])) {
+        source[threadId] = next
+        bumpThreadProjectionRevision(threadId)
+      }
     }
   }
 
@@ -6705,7 +6910,10 @@ export function useDesktopState(options: {
       const rows = source[threadId]
       if (!rows) continue
       const next = rows.map(row => row.turnId === turnId ? resumeUnconfirmedWorkMessage(row) : row)
-      if (next.some((row, index) => row !== rows[index])) source[threadId] = next
+      if (next.some((row, index) => row !== rows[index])) {
+        source[threadId] = next
+        bumpThreadProjectionRevision(threadId)
+      }
     }
   }
 
@@ -6934,6 +7142,7 @@ export function useDesktopState(options: {
     const next = upsertMessage(previous, nextMessage)
     if (next === previous) return
     liveCommandsByThreadId[threadId] = next
+    bumpThreadProjectionRevision(threadId)
   }
 
   function removeLiveCommandsPersistedIn(threadId: string, persistedMessages: UiMessage[]): void {
@@ -6947,6 +7156,7 @@ export function useDesktopState(options: {
     } else {
       liveCommandsByThreadId[threadId] = next
     }
+    bumpThreadProjectionRevision(threadId)
   }
 
   function removeLiveFileChangesPersistedIn(threadId: string, persistedMessages: UiMessage[]): void {
@@ -6960,6 +7170,7 @@ export function useDesktopState(options: {
     } else {
       liveFileChangeMessagesByThreadId[threadId] = next
     }
+    bumpThreadProjectionRevision(threadId)
   }
 
   function turnStateKey(threadId: string, turnId: string): string {
@@ -7019,12 +7230,14 @@ export function useDesktopState(options: {
     const ids = completedItemIdsByTurn.get(key) ?? new Set<string>()
     ids.add(itemId)
     completedItemIdsByTurn.set(key, ids)
+    bumpThreadProjectionRevision(threadId)
   }
 
   function clearCompletedItems(threadId: string, turnId?: string): void {
     if (turnId) {
       replyReplayByTurn.delete(turnStateKey(threadId, turnId))
       completedItemIdsByTurn.delete(turnStateKey(threadId, turnId))
+      bumpThreadProjectionRevision(threadId)
       return
     }
     unconfirmedImages.delete(threadId)
@@ -7035,6 +7248,7 @@ export function useDesktopState(options: {
     for (const key of completedItemIdsByTurn.keys()) {
       if (key.startsWith(prefix)) completedItemIdsByTurn.delete(key)
     }
+    bumpThreadProjectionRevision(threadId)
   }
 
   function canCommitCompletedTurnLocally(threadId: string, turnId: string, cancelled: boolean, manualCompaction?: TurnStartedInfo['manualCompaction']): boolean {
@@ -8285,6 +8499,10 @@ export function useDesktopState(options: {
       externalTurns.delete(threadId)
       threadSummaryLoadById.delete(threadId)
       receipts.forget(threadId)
+      threadProjectionCache.clear(threadId)
+      threadProjectionRevisionById.delete(threadId)
+      optimisticProjectionByThreadId.delete(threadId)
+      goalRetryHistoryProjectionByThreadId.delete(threadId)
     }
 
     if (removedIds.has(selectedThreadId.value)) {
@@ -11029,6 +11247,12 @@ export function useDesktopState(options: {
     loadingOlderMessagesByThreadId.value = {}
     lastMessageLoadAtByThreadId.clear()
     optimisticUserMessagesByThreadId.value = {}
+    threadProjectionCache.clear()
+    threadProjectionRevisionById.clear()
+    optimisticProjectionByThreadId.clear()
+    goalRetryHistoryProjectionByThreadId.clear()
+    nextThreadProjectionRevision = 0
+    nextGoalRetryHistoryProjectionRevision = 0
     for (const source of liveMessageSources) pruneMessageSnapshots(source)
     pruneMessageSnapshots(liveMessageOrderByThreadId)
     nextLiveMessageOrder = 0
