@@ -757,7 +757,7 @@ import {
 } from './app/turnHistoryActions'
 import type { ComposerServiceTier, ReasoningEffort, SpeedMode, UiMessage, UiServerRequest, UiServerRequestReply, UiThreadTokenUsage } from './types/codex'
 import { goalCommandAction, goalObjectiveError, type ThreadGoal, type ThreadGoalEdit } from './api/threadGoal'
-import type { ComposerDraftPayload, SubmitPayload as ThreadSubmitPayload, ThreadComposerExposed } from './components/content/ThreadComposer.vue'
+import type { ComposerDraftPayload, ComposerDraftSelection, SubmitPayload as ThreadSubmitPayload, ThreadComposerExposed } from './components/content/ThreadComposer.vue'
 import type { ComposerHistoryMessage } from './components/content/composerInputHistory'
 import { createDraftSubmissions, discardStoredDraft, newThreadDraftId, persistDraftForThread } from './components/content/threadComposerDraft'
 import { retryablePrompt } from './components/content/threadErrorPresentation'
@@ -1219,6 +1219,26 @@ const composerSelectedModelIsSelectable = computed(() => isModelSelectableForThr
 const selectedThreadPendingRequest = computed<UiServerRequest | null>(() => {
   const rows = selectedThreadServerRequests.value
   return rows.length > 0 ? rows[rows.length - 1] : null
+})
+let pendingDraftSelection: ComposerDraftSelection | null = null
+watch([selectedThreadId, routeThreadId, selectedThreadWriterLocked, isReviewPaneOpen, unavailableThreadId], () => {
+  pendingDraftSelection = null
+}, { flush: 'sync' })
+watch(() => Boolean(selectedThreadPendingRequest.value), pending => {
+  if (pending) {
+    // A second request can arrive before the remounted editor restores its selection.
+    if (pendingDraftSelection) return
+    const selection = threadComposerRef.value?.captureDraftSelection()
+    pendingDraftSelection = selection && selection.draftId === selectedThreadId.value && selection.draftId === routeThreadId.value
+      ? selection : null
+    return
+  }
+  if (!pendingDraftSelection) return
+  void nextTick(() => {
+    if (!pendingDraftSelection || selectedThreadPendingRequest.value) return
+    threadComposerRef.value?.restoreDraftSelection(pendingDraftSelection)
+    pendingDraftSelection = null
+  })
 })
 const canResumeManuallyInterruptedTurn = computed(() => Boolean(selectedManualInterruptedTurnId.value) && permissionsReady.value
   && !isEditingHistoryMessage.value && !isHistoryActionInFlight.value && !isRollingBack.value

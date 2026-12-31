@@ -580,6 +580,15 @@ export type FileAttachment = ComposerFileAttachment
 
 export type ComposerDraftPayload = ComposerDraftSnapshot
 
+export type ComposerDraftSelection = {
+  draftId: string
+  snapshot: string
+  start: number
+  end: number
+  direction: HTMLTextAreaElement['selectionDirection']
+  scrollTop: number
+}
+
 export type SubmitPayload = {
   text: string
   imageUrls: string[]
@@ -597,6 +606,8 @@ export type ThreadComposerExposed = {
   openPromptPicker: () => void
   openModelPicker: () => void
   getDraftPayload: () => ComposerDraftPayload
+  captureDraftSelection: () => ComposerDraftSelection | null
+  restoreDraftSelection: (selection: ComposerDraftSelection) => void
   hasUnsavedDraft: () => boolean
 }
 
@@ -1361,6 +1372,27 @@ function getCurrentDraftPayload(): ComposerDraftPayload {
   }
 }
 
+function captureDraftSelection(): ComposerDraftSelection | null {
+  const input = inputRef.value
+  if (!input || !input.value || input.value !== draft.value) return null
+  return {
+    draftId: draftId.value,
+    snapshot: JSON.stringify(getCurrentDraftPayload()),
+    start: input.selectionStart,
+    end: input.selectionEnd,
+    direction: input.selectionDirection,
+    scrollTop: input.scrollTop,
+  }
+}
+
+function restoreDraftSelection(selection: ComposerDraftSelection): void {
+  const input = inputRef.value
+  if (!input || input.value !== draft.value || draftId.value !== selection.draftId
+    || JSON.stringify(getCurrentDraftPayload()) !== selection.snapshot) return
+  input.setSelectionRange(selection.start, selection.end, selection.direction)
+  input.scrollTop = selection.scrollTop
+}
+
 function onInterrupt(): void {
   if (!canInterruptTurn.value) return
   emit('interrupt')
@@ -2104,6 +2136,8 @@ defineExpose<ThreadComposerExposed>({
   openPromptPicker,
   openModelPicker: () => modelPickerRef.value?.open('models'),
   getDraftPayload: getCurrentDraftPayload,
+  captureDraftSelection,
+  restoreDraftSelection,
   hasUnsavedDraft: () => hasUnsavedDraft.value,
 })
 

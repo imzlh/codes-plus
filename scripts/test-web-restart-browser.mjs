@@ -170,13 +170,15 @@ try {
   report.initialRuntime = { ...initial, runtimeId: await page.evaluate(() => window.__restartProbe.readies[0].runtimeId) }
   const draft = 'Draft remains in this page.\nSecond line with a selected phrase.\nThird line.'
   await composer.fill(draft)
-  await composer.evaluate(input => { input.focus(); input.setSelectionRange(9, 35, 'forward') })
-  const selectionBefore = await composer.evaluate(input => ({ start: input.selectionStart, end: input.selectionEnd, direction: input.selectionDirection }))
+  const readSelection = () => composer.evaluate(input => ({ start: input.selectionStart, end: input.selectionEnd, direction: input.selectionDirection }))
+  await composer.evaluate(input => { input.focus(); input.setSelectionRange(9, 35, 'backward') })
+  const selectionBefore = await readSelection()
+  assert.deepEqual(selectionBefore, { start: 9, end: 35, direction: 'backward' }, 'draft starts with a backward selection across lines')
   await page.screenshot({ path: join(artifacts, 'before-web-stop.png') })
   const firstPid = currentWeb.child.pid
   await stopWeb(currentWeb)
   await expect(composer).toHaveValue(draft)
-  assert.deepEqual(await composer.evaluate(input => ({ start: input.selectionStart, end: input.selectionEnd, direction: input.selectionDirection })), selectionBefore, 'draft selection remains while Web is offline')
+  assert.deepEqual(await readSelection(), selectionBefore, 'draft selection remains while Web is offline')
   assert.equal(signalKnown(initial.codexPid, 0), true, 'Codex PID remains alive while Web is offline')
   assert.equal(signalKnown(initial.keeperPid, 0), true, 'keeper PID remains alive while Web is offline')
   signalKnown(initial.codexPid, 'SIGUSR2')
@@ -187,7 +189,7 @@ try {
   await page.waitForFunction(() => window.__restartProbe.readies.length >= 2, undefined, { timeout: 25_000 })
   await expect(page.locator('.conversation-root')).toContainText('Offline output survived the Web outage.', { timeout: 25_000 })
   await expect(composer).toHaveValue(draft)
-  const selectionAfterRestart = await composer.evaluate(input => ({ start: input.selectionStart, end: input.selectionEnd, direction: input.selectionDirection }))
+  const selectionAfterRestart = await readSelection()
   assert.deepEqual(selectionAfterRestart, selectionBefore, 'draft selection remains after Web reconnect')
   await page.screenshot({ path: join(artifacts, 'after-reconnect-draft.png') })
   signalKnown(initial.codexPid, 'SIGUSR1')
@@ -211,7 +213,8 @@ try {
   await page.waitForFunction(() => window.__restartProbe.notifications.some(row => row.method === 'thread/name/updated' && row.params?.threadName === 'Restart fixture completed'), undefined, { timeout: 25_000 })
   await expect(page.locator('.thread-pending-request-shell')).toHaveCount(0)
   await expect(composer).toHaveValue(draft)
-  const selectionAfterApproval = await composer.evaluate(input => ({ start: input.selectionStart, end: input.selectionEnd, direction: input.selectionDirection }))
+  const selectionAfterApproval = await readSelection()
+  assert.deepEqual(selectionAfterApproval, selectionBefore, 'draft selection and direction survive approval replacing the composer')
   const pageState = await page.evaluate(() => ({ ...window.__restartProbe, text: document.querySelector('.conversation-root')?.innerText ?? '' }))
   assert.equal(pageState.documentId, documentId, 'same document throughout Web replacement')
   assert.equal(documentNavigations, 1, 'no new document navigation or page reload during recovery')
@@ -225,7 +228,7 @@ try {
   assert.equal(signalKnown(initial.codexPid, 0), true, 'Codex PID remains alive after completion')
   assert.equal(signalKnown(initial.keeperPid, 0), true, 'keeper PID remains alive after completion')
   for (const part of ['Restart fixture partial output.', 'Offline output survived the Web outage.', 'Final output after approval.']) assert.equal(textOccurrences(pageState.text, part), 1, part + ' rendered exactly once')
-  report.assertions = { webPidChanges: 2, codexPidRetained: true, keeperPidRetained: true, runtimeIdRetained: true, sameDocument: true, documentNavigations, frameNavigations, draftRetained: true, selectionRetainedThroughWebReconnect: true, selectionBefore, selectionAfterRestart, selectionAfterApproval, oneTurnStart: true, oneApproval: true, uniquePartialOfflineFinalText: true, sseReadies: pageState.readies }
+  report.assertions = { webPidChanges: 2, codexPidRetained: true, keeperPidRetained: true, runtimeIdRetained: true, sameDocument: true, documentNavigations, frameNavigations, draftRetained: true, selectionRetainedThroughWebReconnect: true, selectionRetainedThroughApproval: true, selectionBefore, selectionAfterRestart, selectionAfterApproval, oneTurnStart: true, oneApproval: true, uniquePartialOfflineFinalText: true, sseReadies: pageState.readies }
   await page.screenshot({ path: join(artifacts, 'completed-draft-preserved.png') })
   assert.deepEqual(report.browserErrors, [], 'no uncaught browser errors')
   assert.deepEqual(report.blockedRequests, [], 'no external browser request attempted')

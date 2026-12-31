@@ -640,6 +640,66 @@ async function composerModelAndCompact(page, fixture, capture) {
   expect(methods.filter(method => method === 'thread/read')).toEqual([])
 }
 
+async function composerPendingApprovals(page, fixture, capture) {
+  const input = editor(page)
+  const turn = fixture.beginTurn()
+  const command = page.locator('.thread-pending-request-command-line')
+  const request = async id => {
+    const preview = 'echo approval-' + id
+    fixture.emit('server/request', { id, runtimeId: 'fixture', method: 'item/commandExecution/requestApproval',
+      params: { threadId, turnId: turn.id, itemId: 'command-' + id, command: preview, cwd: '/fixture' } })
+    await expect(command).toHaveText(preview)
+    await expect(input).toHaveCount(0)
+  }
+  const resolveRequest = requestId => fixture.emit('serverRequest/resolved', { requestId })
+  const position = () => input.evaluate(field => ({ start: field.selectionStart, end: field.selectionEnd, top: field.scrollTop }))
+  const draft = Array.from({ length: 36 }, (_, line) => 'Draft line ' + line + ' for the next reply').join('\n')
+  const caret = draft.indexOf('line 14')
+  await input.fill(draft)
+  await expect(input).toHaveCSS('overflow-y', 'auto')
+  await input.evaluate((field, offset) => {
+    field.setSelectionRange(offset, offset)
+    field.scrollTop = 200
+  }, caret)
+  await barrier(page, fixture, 'Editing a scrolled draft')
+  const before = await position()
+  expect(before).toEqual({ start: caret, end: caret, top: 200 })
+
+  await request(1)
+  await page.locator('.sidebar-primary-nav:visible').getByRole('button', { name: 'Search', exact: true }).click()
+  const search = page.locator('.sidebar-search-input:visible')
+  await expect(search).toBeFocused()
+  await request(2)
+  resolveRequest(2)
+  await expect(command).toHaveText('echo approval-1')
+  await expect(input).toHaveCount(0)
+  await expect(search).toBeFocused()
+  resolveRequest(1)
+  await expect(input).toHaveValue(draft)
+  await barrier(page, fixture, 'Both approvals resolved')
+  expect(await position()).toEqual(before)
+  await expect(search).toBeFocused()
+  await capture('caret-scroll-and-sidebar-focus-restored')
+
+  await request(3)
+  const replacement = draft.replace('Draft', 'Other')
+  const writer = await page.context().newPage()
+  await writer.route('**/*', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html>' }))
+  await writer.goto(fixture.api.url.href)
+  const previous = await writer.evaluate(({ key, text }) => {
+    const stored = JSON.parse(localStorage.getItem(key))
+    localStorage.setItem(key, JSON.stringify({ ...stored, text }))
+    return stored.text
+  }, { key: 'codex-web-local.thread-draft.v1.' + threadId, text: replacement })
+  await writer.close()
+  expect(previous).toBe(draft)
+  resolveRequest(3)
+  await expect(input).toHaveValue(replacement)
+  fixture.completeTurn(turn)
+  await barrier(page, fixture, 'Another tab changed the draft')
+  expect((await position()).start).not.toBe(caret)
+}
+
 async function composerSidebarReadState(page, fixture, capture) {
   const background = page.locator('.thread-row:visible').filter({ has: page.getByText('Background chat', { exact: true }) })
   const unread = background.locator('.thread-status-indicator[data-unread]')
@@ -703,7 +763,7 @@ let candidateIdentityError
 if (artifacts) mkdirSync(artifacts, { recursive: true })
 try {
   browser = await chromium.launch({ executablePath: existsSync(chromium.executablePath()) ? undefined : Bun.which('chromium') })
-  for (const [name, exercise] of Object.entries({ composerGoalDraft, composerHistoryAndFailedSend, composerStopResume, composerModelAndCompact, composerSidebarReadState })) {
+  for (const [name, exercise] of Object.entries({ composerGoalDraft, composerHistoryAndFailedSend, composerStopResume, composerModelAndCompact, composerSidebarReadState, composerPendingApprovals })) {
     const fixture = createFixture({ withReadStates: exercise === composerSidebarReadState })
     if (exercise === composerSidebarReadState) fixture.seedHistory(['Current prompt'])
     if (name === 'composerHistoryAndFailedSend') fixture.seedHistory(['First sent prompt', 'Second sent prompt'])
