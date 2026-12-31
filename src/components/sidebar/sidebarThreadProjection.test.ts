@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { UiProjectGroup, UiThread } from '../../types/codex'
 import * as threadOrder from '../../utils/threadOrder'
 import {
+  createThreadByIdProjection,
   createSidebarProjectProjection,
   createThreadOrderProjection,
   createThreadPreviewProjection,
@@ -89,6 +90,60 @@ describe('sidebar thread order projection', () => {
     expect(ordered.value.map(thread => thread.id)).toEqual(['a', 'renamed-b'])
     state.mode = 'created'
     expect(ordered.value.map(thread => thread.id)).toEqual(['a', 'renamed-b'])
+  })
+})
+
+describe('sidebar thread ID projection', () => {
+  it('reuses unchanged group maps for a single replacement across 1500 rows', () => {
+    const project = createThreadByIdProjection()
+    const groups = Array.from({ length: 100 }, (_, projectIndex) => {
+      const projectName = '/work/repo-' + projectIndex
+      return group(projectName, Array.from({ length: 15 }, (_, threadIndex) => row(
+        projectIndex + '-' + threadIndex, projectName, threadIndex,
+      )))
+    })
+    const first = project(groups)
+    const unchanged = first.get('12-7')
+    const changed = { ...groups[57].threads[4], title: 'Renamed', runtimeStatus: 'working' as const }
+    const nextGroups = groups.map((current, index) => index === 57
+      ? { ...current, threads: current.threads.map((thread, threadIndex) => threadIndex === 4 ? changed : thread) }
+      : current)
+    const next = project(nextGroups)
+
+    expect(next).not.toBe(first)
+    expect(next.get(changed.id)).toBe(changed)
+    expect(next.get('12-7')).toBe(unchanged)
+    expect(project(nextGroups.slice())).toBe(next)
+  })
+
+  it('keeps last duplicate IDs and rebuilds after in-place edits', () => {
+    const project = createThreadByIdProjection()
+    const firstRow = row('duplicate', '/a', 2)
+    const lastRow = row('duplicate', '/b', 1)
+    const groups = [group('/a', [firstRow]), group('/b', [lastRow])]
+    const first = project(groups)
+    expect(first.get('duplicate')).toBe(lastRow)
+
+    groups[1].threads[0].id = 'renamed'
+    const next = project(groups)
+    expect(next.has('duplicate')).toBe(true)
+    expect(next.get('duplicate')).toBe(firstRow)
+    expect(next.get('renamed')).toBe(lastRow)
+  })
+
+  it('rebuilds when duplicate groups change order or rows are replaced in place', () => {
+    const project = createThreadByIdProjection()
+    const firstRow = row('duplicate', '/a', 2)
+    const lastRow = row('duplicate', '/b', 1)
+    const firstGroup = group('/a', [firstRow])
+    const lastGroup = group('/b', [lastRow])
+    expect(project([firstGroup, lastGroup]).get('duplicate')).toBe(lastRow)
+    expect(project([lastGroup, firstGroup]).get('duplicate')).toBe(firstRow)
+
+    const mutableGroups = [group('/mutable', [row('mutable')])]
+    expect(project(mutableGroups).get('mutable')?.title).toBe('mutable')
+    mutableGroups[0].threads[0] = { ...mutableGroups[0].threads[0], title: 'Replaced in place' }
+    expect(project(mutableGroups).get('mutable')?.title).toBe('Replaced in place')
   })
 })
 

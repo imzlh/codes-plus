@@ -641,7 +641,7 @@ import {
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import OverlayTransition from '../ui/OverlayTransition.vue'
 import { projectTitles, type ProjectRootPaths, type ThreadSortMode } from '../../utils/threadOrder'
-import { createSidebarProjectProjection, createThreadOrderProjection, createThreadPreviewProjection, retainThreadGroups, retainThreadRows } from './sidebarThreadProjection'
+import { createSidebarProjectProjection, createThreadByIdProjection, createThreadOrderProjection, createThreadPreviewProjection, retainThreadGroups, retainThreadRows } from './sidebarThreadProjection'
 import { createSidebarThreadVisibilityProjection } from './sidebarThreadVisibility'
 import { isImeComposingKeydown, shouldHandleEnterKeydown } from '../../utils/keyboard'
 import SidebarMenuRow from './SidebarMenuRow.vue'
@@ -949,6 +949,7 @@ const { tree, observeList } = useSidebarViewport()
 const projectThreadOrder = createThreadOrderProjection()
 const projectSidebarGroups = createSidebarProjectProjection()
 const projectThreadPreview = createThreadPreviewProjection()
+const projectThreadById = createThreadByIdProjection()
 const rowProps = computed(() => ({
   observeList,
   windowShortLists: props.groups.reduce((sum, group) => sum + group.threads.length, 0) > 120,
@@ -1040,17 +1041,7 @@ const hasHiddenChatThreads = computed(() => {
   return chatThreads.value.length > 10
 })
 
-const threadById = computed(() => {
-  const map = new Map<string, UiThread>()
-
-  for (const group of props.groups) {
-    for (const thread of group.threads) {
-      map.set(thread.id, thread)
-    }
-  }
-
-  return map
-})
+const threadById = computed(() => projectThreadById(props.groups))
 
 function threadReadAction(thread: UiThread | undefined): ThreadReadAction | undefined {
   if (!props.setThreadReadState || !thread?.readState || thread.parentThreadId) return

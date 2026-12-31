@@ -16,6 +16,129 @@ export function retainThreadGroups(previous: UiProjectGroup[] | undefined, next:
   return previous?.length === groups.length && groups.every((group, index) => group === previous[index]) ? previous : groups
 }
 
+type ThreadByIdGroupCache = {
+  threads: UiThread[]
+  map: Map<string, UiThread>
+}
+
+class ThreadByIdLookup {
+  constructor(private readonly map: Map<string, UiThread>) {}
+  has(id: string): boolean { return this.map.has(id) }
+  get(id: string): UiThread | undefined { return this.map.get(id) }
+}
+
+/** Cache the flat thread lookup by source group identity.
+ *
+ * Normal sidebar updates replace only the changed group's thread array. Reuse
+ * every other group map and update the global last-wins lookup incrementally.
+ * If a caller mutates a snapshot in place, rebuild it so ID changes, inserts,
+ * removals, and duplicate-ID fallback remain observable. */
+export function createThreadByIdProjection() {
+  let previousGroups: UiProjectGroup[] | undefined
+  let groupCaches: ThreadByIdGroupCache[] = []
+  let occurrences = new Map<string, Map<number, UiThread>>()
+  let index = new Map<string, UiThread>()
+  let result: ThreadByIdLookup | undefined
+
+  const mapThreads = (threads: UiThread[]): Map<string, UiThread> => {
+    const map = new Map<string, UiThread>()
+    for (const thread of threads) map.set(thread.id, thread)
+    return map
+  }
+
+  const rebuild = (groups: UiProjectGroup[]): ThreadByIdLookup => {
+    const nextCaches = groups.map(({ threads }) => ({ threads, map: mapThreads(threads) }))
+    const nextOccurrences = new Map<string, Map<number, UiThread>>()
+    const nextResult = new Map<string, UiThread>()
+    for (const [groupIndex, cache] of nextCaches.entries()) {
+      for (const [id, thread] of cache.map) {
+        let owners = nextOccurrences.get(id)
+        if (!owners) {
+          owners = new Map<number, UiThread>()
+          nextOccurrences.set(id, owners)
+        }
+        owners.set(groupIndex, thread)
+        nextResult.set(id, thread)
+      }
+    }
+    previousGroups = groups
+    groupCaches = nextCaches
+    occurrences = nextOccurrences
+    index = nextResult
+    result = new ThreadByIdLookup(index)
+    return result
+  }
+
+  const updateResult = (id: string): void => {
+    const owners = occurrences.get(id)
+    if (!owners || owners.size === 0) {
+      index.delete(id)
+      occurrences.delete(id)
+      return
+    }
+    let lastGroupIndex = -1
+    let lastThread: UiThread | undefined
+    for (const [groupIndex, thread] of owners) {
+      if (groupIndex > lastGroupIndex) {
+        lastGroupIndex = groupIndex
+        lastThread = thread
+      }
+    }
+    if (lastThread) index.set(id, lastThread)
+  }
+
+  return (groups: UiProjectGroup[]): ThreadByIdLookup => {
+    // Same-array calls can observe reactive in-place edits. The source arrays
+    // are immutable in the normal path, so this fallback is limited to that
+    // compatibility case.
+    if (!previousGroups || groups === previousGroups || groups.length !== previousGroups.length) {
+      return rebuild(groups)
+    }
+
+    const changedIndexes: number[] = []
+    const changedIds = new Set<string>()
+    for (let index = 0; index < groups.length; index += 1) {
+      const previous = previousGroups[index]
+      const current = groups[index]
+      const cache = groupCaches[index]
+      if (previous === current) continue
+      if (current.threads === cache.threads) return rebuild(groups)
+      changedIndexes.push(index)
+    }
+
+    if (changedIndexes.length === 0) {
+      previousGroups = groups
+      return result!
+    }
+
+    for (const index of changedIndexes) {
+      const oldCache = groupCaches[index]
+      for (const id of oldCache.map.keys()) {
+        occurrences.get(id)?.delete(index)
+        changedIds.add(id)
+      }
+      const nextCache: ThreadByIdGroupCache = {
+        threads: groups[index].threads,
+        map: mapThreads(groups[index].threads),
+      }
+      groupCaches[index] = nextCache
+      for (const [id, thread] of nextCache.map) {
+        let owners = occurrences.get(id)
+        if (!owners) {
+          owners = new Map<number, UiThread>()
+          occurrences.set(id, owners)
+        }
+        owners.set(index, thread)
+        changedIds.add(id)
+      }
+    }
+    previousGroups = groups
+    for (const id of changedIds) updateResult(id)
+    result = new ThreadByIdLookup(index)
+    return result
+  }
+}
+
 type OrderSnapshot = { rows: UiThread[]; times: Map<string, number>; mode: ThreadSortMode }
 
 function threadTimes(groups: UiProjectGroup[], mode: ThreadSortMode): Map<string, number> {
