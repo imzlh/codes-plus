@@ -466,6 +466,49 @@ describe('temporary proven Goal retry activity', () => {
     return receipt
   }
 
+  function startAfterReply(method: string, phase?: string) {
+    const session = fixture(true, true)
+    session.attach()
+    session.event('thread/goal/updated', { goal: goal() })
+    session.event('turn/started', { turn: turn('A') })
+    const item = { id: 'reply', type: 'agentMessage', text: 'Progress', ...(phase ? { phase } : {}) }
+    if (method !== 'turn/completed') session.event(method, { turnId: 'A', item })
+    const items = method === 'turn/completed' ? [item] : []
+    session.event('turn/completed', { turn: turn('A', 'failed', { error: failure, items }) })
+    session.event('thread/goal/updated', { goal: goal('blocked', 2), turnId: 'A' })
+    session.activate()?.({ goal: goal('active', 3) })
+    session.event('turn/started', { turn: turn('B') })
+    return session
+  }
+
+  it.each(['item/started', 'item/completed', 'turn/completed'])(
+    'allows a verified Goal retry after partial_answer in %s', async method => {
+      const session = startAfterReply(method, 'partial_answer')
+      expect(session.observer.activity(threadId)).toBeNull()
+      await vi.waitFor(() => expect(session.observer.activity(threadId)).toEqual(link))
+      expect(session.early).toHaveBeenCalledExactlyOnceWith('B')
+      expect(session.store.record).not.toHaveBeenCalled()
+      session.event('thread/goal/updated', { goal: goal('complete', 4), turnId: 'B' })
+      session.event('turn/completed', { turn: turn('B', 'completed') })
+      expect(await session.observer.list(threadId)).toEqual([link])
+      expect(session.verify).toHaveBeenCalledExactlyOnceWith(threadId, 'B')
+      expect(session.observer.activity(threadId)).toBeNull()
+    },
+  )
+
+  it.each(['item/completed', 'turn/completed'])(
+    'keeps final and unclassified answers in %s outside Goal retries', async method => {
+      for (const phase of ['final_answer', undefined, 'unknown']) {
+        const session = startAfterReply(method, phase)
+        session.event('thread/goal/updated', { goal: goal('complete', 4), turnId: 'B' })
+        session.event('turn/completed', { turn: turn('B', 'completed') })
+        expect(await session.observer.list(threadId)).toEqual([])
+        expect(session.early).not.toHaveBeenCalled()
+        expect(session.verify).not.toHaveBeenCalled()
+      }
+    },
+  )
+
   it('publishes an exact ephemeral pair only after activation and native startup are proved', async () => {
     const f = fixture(true, true)
     const receipt = start(f, false)
@@ -572,6 +615,36 @@ describe('temporary proven Goal retry activity', () => {
     await Promise.resolve(); await Promise.resolve()
     expect(f.observer.activity(threadId)).toBeNull()
     expect(f.publishActivity).not.toHaveBeenCalled()
+  })
+
+  it.each(['pending', 'active'])('keeps %s B activity through replayed errors from settled A and X', async timing => {
+    const session = fixture(true, true)
+    session.attach()
+    session.event('turn/started', { turn: turn('X') })
+    session.event('turn/completed', { turn: turn('X', 'failed', { error: failure }) })
+    session.source()
+    session.activate()?.({ goal: goal('active', 3) })
+    session.event('turn/started', { turn: turn('B') })
+    if (timing === 'active') await vi.waitFor(() => expect(session.observer.activity(threadId)).toEqual(link))
+    for (const turnId of ['X', 'A']) {
+      session.event('error', { turnId, willRetry: true, error: failure })
+      session.event('error', { turnId, willRetry: false, error: failure })
+    }
+    await Promise.resolve(); await Promise.resolve()
+    expect(session.observer.activity(threadId)).toEqual(link)
+    expect(session.publishActivity).toHaveBeenCalledExactlyOnceWith(threadId, link, true)
+    expect(session.early).toHaveBeenCalledExactlyOnceWith('B')
+    expect(session.store.record).not.toHaveBeenCalled()
+  })
+
+  it('does not treat a prior start alone as proof an error is stale', async () => {
+    const session = fixture(true, true)
+    session.event('turn/started', { turn: turn('X') })
+    start(session)
+    await vi.waitFor(() => expect(session.observer.activity(threadId)).toEqual(link))
+    session.event('error', { turnId: 'X', willRetry: true, error: failure })
+    expect(session.observer.activity(threadId)).toBeNull()
+    expect(session.publishActivity).toHaveBeenLastCalledWith(threadId, link, false)
   })
 
   it('does not publish a pending source proof after an unrelated terminal error', async () => {

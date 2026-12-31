@@ -919,6 +919,37 @@ describe('liveActivityState', () => {
     expect(liveActivityState(entries, live, false)).toEqual({ groupId: 'activity:command', label: '' })
   })
 
+  it('keeps a later command group live while an earlier answer streams', () => {
+    const writing = overlay({ activityLabel: 'Writing response' })
+    const reply = assistantMessage('reply', 'Partial answer', { messageType: 'agentMessage.live', phase: 'final_answer' })
+    const before = [commandMessage('inspect'), reply, commandMessage('build')]
+    const messages = [...before, commandMessage('check', 'turn-1', 'inProgress')]
+    const entries = buildConversationEntries(messages, writing)
+    const active = { groupId: 'activity:build', label: '' }
+    const idle = { groupId: '', label: '' }
+    expect(liveActivityState(entries, overlay({ activityLabel: 'Running command' }), false)).toEqual(active)
+    expect(liveActivityState(entries, writing, false)).toEqual(active)
+    expect(liveActivityState(entries, writing, true)).toEqual(idle)
+    expect(liveActivityState(entries, { ...writing, errorText: 'Reconnecting' }, false)).toEqual(idle)
+    const done = buildConversationEntries([...before, commandMessage('check')], writing)
+    expect(liveActivityState(done, writing, false)).toEqual(idle)
+    const laterReply = assistantMessage('later', 'New reply', { messageType: 'agentMessage.live', phase: 'final_answer' })
+    for (const next of [laterReply, userMessage('steer', 'turn-1', 'Revise the answer')]) {
+      const updated = buildConversationEntries([...messages, next], writing)
+      expect(liveActivityState(updated, writing, false)).toEqual(idle)
+    }
+  })
+
+  it('does not let an unrelated command claim a new response before its first text', () => {
+    const writing = overlay({ activityLabel: 'Writing response' })
+    const command = commandMessage('check', 'turn-1', 'inProgress')
+    const earlier = assistantMessage('earlier', 'Earlier answer', { messageType: 'agentMessage.live', turnId: 'turn-2' })
+    const settled = assistantMessage('settled', 'Completed answer', { phase: 'final_answer' })
+    for (const messages of [[command], [earlier, command], [settled, command]]) {
+      expect(liveActivityState(buildConversationEntries(messages, writing), writing, false)).toEqual({ groupId: '', label: '' })
+    }
+  })
+
   it('keeps the public progress label separate from finished tool summaries', () => {
     const live = overlay({ activityLabel: 'Checking the activity disclosure layout' })
     const entries = buildConversationEntries([commandMessage('command'), toolMessage('docs', 'mcp')], live)

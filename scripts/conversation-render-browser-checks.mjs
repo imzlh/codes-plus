@@ -218,10 +218,208 @@ export async function checkConversationRenderTransitions(page, { menu, rightClic
   assert.equal(await stopCommand.getAttribute('aria-expanded'), 'true')
   report.steeringFocusAndStoppedPartials = true
   await screenshot('render-state-transitions.png')
+  report.historyTransitions = await checkHistoryTransitions(page, oldAnswer, historyEditor)
   report.messageRail = await checkMessageRail(page)
   report.scrollIntent = await checkConversationScrollIntent(page)
   report.streamTail = await checkStreamTail(page, selectAction, copiedText)
+  report.liveActivityOwnership = await checkLiveActivityOwnership(page)
+  report.overlappingProgress = await checkOverlappingProgress(page)
   return report
+}
+
+async function checkHistoryTransitions(page, oldAnswer, historyEditor) {
+  const original = await oldAnswer.elementHandle()
+  const settled = page.locator('.conversation-item[data-turn-key="id:render-live"]').filter({ hasText: 'Final live result after steering.' })
+  assert.equal(await settled.getAttribute('data-message-type'), 'agentMessage.live')
+  await page.evaluate(() => {
+    const controls = window.__contextControls
+    controls.messages.find(message => message.id === 'live-final').messageType = 'agentMessage'
+  })
+  assert.equal(await settled.getAttribute('data-message-type'), 'agentMessage', 'an in-place completion updates the outer row')
+
+  const diff = page.locator('.conversation-item-turn-diff[data-turn-key="id:render-old"]')
+  await page.evaluate(() => {
+    window.__contextControls.messages.push({
+      id: 'late-diff', turnId: 'render-old', turnIndex: 0, role: 'system', messageType: 'turnDiff', text: '',
+      fileChanges: [{ path: 'src/first.ts', operation: 'update', diff: '+first', addedLineCount: 1, removedLineCount: 0 }],
+    })
+  })
+  await diff.getByText('Edited first.ts', { exact: true }).waitFor()
+  assert.equal(await diff.evaluate((row, answer) => row.previousElementSibling?.contains(answer), original), true,
+    'a late diff sits immediately after the correct answer despite duplicate item IDs')
+  const undo = diff.locator('.file-change-undo')
+  assert.equal(await undo.isEnabled(), true)
+  await page.evaluate(() => {
+    const snapshot = window.__contextControls.messages.at(-1)
+    Object.assign(snapshot.fileChanges[0], { path: 'src/second.ts', diff: '+one\n+two', addedLineCount: 2 })
+  })
+  await diff.getByText('Edited second.ts', { exact: true }).waitFor()
+  assert.equal(await diff.locator('[data-tone="add"]').innerText(), '+2')
+  await page.evaluate(() => {
+    const controls = window.__contextControls
+    controls.turnRunning = true
+    controls.liveOverlay = { turnId: 'render-next', activityLabel: 'Writing response', errorText: '' }
+    controls.messages.push({ id: 'next-reply', turnId: 'render-next', turnIndex: 5, role: 'assistant', messageType: 'agentMessage.live', phase: 'final_answer', text: 'New response' })
+  })
+  assert.equal(await undo.isDisabled(), true, 'an unchanged historical diff follows current undo availability')
+  await page.evaluate(() => { window.__contextControls.messages.find(message => message.id === 'late-diff').fileChanges.length = 0 })
+  assert.equal(await diff.count(), 0, 'an empty snapshot removes the previous diff without any visible message changing')
+  await page.evaluate(() => {
+    Object.assign(window.__contextControls, { editingMessageId: 'old-prompt', editingMessageTurnId: 'render-old' })
+  })
+  await historyEditor.fill('Draft survives a new response')
+  const editor = await historyEditor.evaluateHandle(field => {
+    field.setSelectionRange(6, 14, 'backward')
+    return field
+  })
+  await page.evaluate(() => {
+    const controls = window.__contextControls
+    controls.messages.unshift({ id: 'shared-answer', turnId: 'render-prepend', role: 'assistant', messageType: 'agentMessage', phase: 'final_answer', text: 'Previous page answer' })
+    controls.messages = controls.messages.map(message => message.id === 'next-reply' ? { ...message, text: message.text + ' continues' } : message)
+  })
+  await page.getByText('Previous page answer', { exact: true }).waitFor()
+  await page.getByText('New response continues', { exact: true }).waitFor()
+  assert.equal(await oldAnswer.evaluate((current, previous) => current === previous, original), true, 'the original answer remains mounted')
+  const editorState = await historyEditor.evaluate((field, previous) => [field === previous, field === document.activeElement,
+    field.value, field.selectionStart, field.selectionEnd, field.selectionDirection], editor)
+  assert.deepEqual(editorState, [true, true, 'Draft survives a new response', 6, 14, 'backward'],
+    'a history prepend and streaming update preserve the focused inline editor and its selection')
+  await editor.dispose()
+  await original.dispose()
+  await page.evaluate(() => { Object.assign(window.__contextControls, { editingMessageId: '', editingMessageTurnId: '' }) })
+  return { settledInPlace: true, lateDiffUpdatedAndRemoved: true, editorSelectionRetained: true }
+}
+
+async function checkOverlappingProgress(page) {
+  await page.evaluate(() => {
+    const turn = { turnId: 'overlap-turn', turnIndex: 0 }
+    const command = (id, status = 'completed') => ({
+      ...turn, id, role: 'system', messageType: 'commandExecution', text: 'bun ' + id,
+      commandExecution: { command: 'bun ' + id, status, aggregatedOutput: '', exitCode: status === 'completed' ? 0 : null },
+    })
+    Object.assign(window.__contextControls, {
+      activeThreadId: 'overlap-thread', turnRunning: true, textAnimationsEnabled: true,
+      liveOverlay: { turnId: turn.turnId, activityLabel: 'Running command', errorText: '' },
+      messages: [
+        command('inspect'),
+        { ...turn, id: 'reply', role: 'assistant', messageType: 'agentMessage.live', phase: 'final_answer', text: 'Earlier reply' },
+        command('build'), command('check', 'inProgress'),
+      ],
+    })
+  })
+  const group = page.locator('[data-activity-group="activity:build"]')
+  const toggle = group.locator('.activity-group-toggle')
+  const active = page.locator('.conversation-list .thinking-shimmer.is-active')
+  await toggle.click()
+  await group.locator('.command-execution[data-status="inProgress"]').waitFor()
+  await toggle.click()
+  await group.locator('.command-execution').first().waitFor({ state: 'detached' })
+  await toggle.focus()
+  const frames = await toggle.evaluate(async button => {
+    const controls = window.__contextControls
+    const list = button.closest('.conversation-list')
+    const group = button.closest('.activity-group')
+    const shimmer = button.querySelector('.thinking-shimmer.is-active')
+    const samples = []
+    for (let tick = 1; tick <= 6; tick++) {
+      const writing = tick % 2 === 1
+      controls.liveOverlay = { ...controls.liveOverlay, activityLabel: writing ? 'Writing response' : 'Running command' }
+      controls.messages = controls.messages.map(message => {
+        if (writing && message.id === 'reply') return { ...message, text: message.text + ' ' + tick }
+        if (!writing && message.id === 'check') return { ...message, commandExecution: { ...message.commandExecution, aggregatedOutput: 'Output ' + tick } }
+        return message
+      })
+      await new Promise(resolve => requestAnimationFrame(resolve))
+      samples.push({
+        focused: button.isConnected && button === document.activeElement,
+        folded: button.getAttribute('aria-expanded') === 'false' && !group.querySelector('.command-execution'),
+        sameHeading: !!shimmer && shimmer === button.querySelector('.thinking-shimmer.is-active'),
+        label: button.querySelector('.activity-group-label .thinking-shimmer-text')?.textContent,
+        activeCount: list.querySelectorAll('.thinking-shimmer.is-active').length,
+        reply: list.querySelector('.message-text-flow .message-text')?.textContent,
+      })
+    }
+    return samples
+  })
+  for (const [index, frame] of frames.entries()) {
+    assert.deepEqual(frame, {
+      focused: true, folded: true, sameHeading: true, label: 'Running bun check', activeCount: 1,
+      reply: ['Earlier reply 1', 'Earlier reply 1 3', 'Earlier reply 1 3 5'][Math.floor(index / 2)],
+    }, 'separate answer and command updates keep the live heading stable on frame ' + (index + 1))
+  }
+  await page.evaluate(() => {
+    window.__contextControls.pendingRequests = [{
+      id: 1, method: 'item/commandExecution/requestApproval', threadId: 'overlap-thread', turnId: 'overlap-turn',
+      itemId: 'check', receivedAtIso: '2026-12-31T00:00:00Z', params: {},
+    }]
+  })
+  await active.waitFor({ state: 'detached' })
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+  await page.evaluate(() => { window.__contextControls.pendingRequests = [] })
+  await toggle.locator('.thinking-shimmer.is-active').waitFor()
+  await page.evaluate(() => {
+    const controls = window.__contextControls
+    controls.liveOverlay = { ...controls.liveOverlay, activityLabel: 'Writing response' }
+    controls.messages.push({ ...controls.messages.find(message => message.id === 'reply'), id: 'later', text: 'A later answer takes over.' })
+  })
+  await page.getByText('A later answer takes over.', { exact: true }).waitFor()
+  assert.equal(await active.count(), 0, 'a genuinely later response supersedes the command heading')
+  return { stableFrames: frames.length, waitingPaused: true, laterAnswerCleared: true }
+}
+
+async function checkLiveActivityOwnership(page) {
+  await page.evaluate(() => {
+    Object.assign(window.__contextControls, {
+      activeThreadId: 'render-owner-fixture', turnRunning: true, textAnimationsEnabled: true,
+      liveOverlay: { turnId: 'owner-old', activityLabel: 'Running command', errorText: '' },
+      messages: [
+        { id: 'owner-prompt', turnId: 'owner-prior', turnIndex: 0, role: 'user', messageType: 'userMessage', text: 'Earlier request' },
+        { id: 'owner-answer', turnId: 'owner-prior', turnIndex: 0, role: 'assistant', messageType: 'agentMessage', phase: 'final_answer', text: 'Earlier answer remains forkable.' },
+        { id: 'shared-progress-call', turnId: 'owner-old', turnIndex: 1, role: 'system', messageType: 'commandExecution', text: 'bun shared progress call', commandExecution: { command: 'bun shared progress call', status: 'inProgress', aggregatedOutput: 'Older turn output\n', exitCode: null } },
+      ],
+    })
+  })
+  const oldCommand = page.locator('.conversation-item[data-turn-key="id:owner-old"] .command-execution-row')
+  await oldCommand.locator('.thinking-shimmer.is-active').waitFor()
+  const originalCommand = await oldCommand.elementHandle()
+  const fork = page.locator('.conversation-item[data-turn-key="id:owner-prior"] .message-fork-button')
+  await fork.click()
+  assert.deepEqual(await page.evaluate(() => window.__contextControls.events.at(-1)), {
+    action: 'fork', payload: { threadId: 'render-owner-fixture', turnIndex: 0 },
+  })
+  await page.evaluate(() => {
+    const controls = window.__contextControls
+    controls.messages.push({
+      id: 'shared-progress-call', turnId: 'owner-new', turnIndex: 2, role: 'system', messageType: 'commandExecution', text: 'bun check current',
+      commandExecution: { command: 'bun check current', status: 'inProgress', aggregatedOutput: 'Current turn output\n', exitCode: null },
+    })
+    controls.liveOverlay = { turnId: 'owner-new', activityLabel: 'Running command', errorText: '' }
+  })
+  const newCommand = page.locator('.conversation-item[data-turn-key="id:owner-new"] .command-execution-row')
+  await newCommand.locator('.thinking-shimmer.is-active').waitFor()
+  assert.equal(await oldCommand.evaluate((button, original) => button === original, originalCommand), true, 'the previous command remains mounted')
+  await originalCommand.dispose()
+  assert.equal(await oldCommand.locator('.thinking-shimmer.is-active').count(), 0, 'a reused tool ID does not animate both turns')
+  await page.evaluate(() => {
+    for (const message of window.__contextControls.messages) message.turnIndex += 5
+  })
+  await fork.click()
+  assert.deepEqual(await page.evaluate(() => window.__contextControls.events.at(-1)), {
+    action: 'fork', payload: { threadId: 'render-owner-fixture', turnIndex: 5 },
+  }, 'fork follows the new turn index even when every answer keeps its original ID')
+
+  await page.evaluate(() => {
+    window.__contextControls.messages = [{
+      id: 'image-progress', turnId: 'image-owner', turnIndex: 0, role: 'system', messageType: 'imageGeneration', text: '',
+      toolCall: { kind: 'generic', name: 'Image generation', status: 'inProgress' },
+    }]
+    window.__contextControls.liveOverlay = { turnId: 'image-owner', activityLabel: 'Calling tool', errorText: '' }
+  })
+  const imageProgress = page.locator('.thread-image-generation[data-status="inProgress"] .thinking-shimmer.is-active')
+  assert.equal(await imageProgress.locator('.thinking-shimmer-text').innerText(), 'Generating image')
+  assert.equal(await page.locator('.conversation-list .thinking-shimmer.is-active').count(), 1, 'the image owns progress without a second status row')
+
+  return { duplicateToolId: 'only live turn shimmers after reassignment', priorTurnForkIndex: 5, imageGenerationProgress: true }
 }
 
 async function checkMessageRail(page) {

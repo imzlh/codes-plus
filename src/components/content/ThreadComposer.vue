@@ -1387,13 +1387,14 @@ function updateComposerOverflowState(): void {
 
   // Measure once at the natural height. Reading again after writing the
   // new height forces a second layout for each keystroke.
-  input.style.height = 'auto'
+  if (input.style.height) input.style.height = ''
+  const minHeight = 52
   const viewportHeight = typeof window === 'undefined' ? 800 : window.innerHeight
-  const maxHeight = Math.max(52, Math.floor(viewportHeight * 0.25)) // Match min-h-[52px] and max-h-[25vh].
+  const maxHeight = Math.max(minHeight, Math.floor(viewportHeight * 0.25)) // Match min-h-[52px] and max-h-[25vh].
   const scrollHeight = input.scrollHeight
   const overflowing = scrollHeight > maxHeight + 2
   const nextHeight = Math.min(scrollHeight, maxHeight)
-  input.style.height = `${nextHeight}px`
+  if (nextHeight > minHeight) input.style.height = `${nextHeight}px`
   input.style.overflowY = overflowing ? 'auto' : 'hidden'
   isDraftOverflowing.value = overflowing
 }

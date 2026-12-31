@@ -327,7 +327,12 @@ function messageView(message: UiMessage) {
 
 function createGroupView(group: WorkedActivityGroup) {
   const plain = computed(() => !activityGroupNeedsDisclosure(group))
-  const live = computed(() => context.groupIsLive(group))
+  const live = computed(() => {
+    // Normal transcript text never owns the activity shimmer. Generation
+    // progress is the exception: it lives on a standalone message row.
+    const last = group.messages.at(-1)
+    return (group.kind === 'activity' || !!last && isImageGeneration(last)) && context.groupIsLive(group)
+  })
   return proxyRefs({
     plain, live,
     expanded: computed(() => context.disclosures.value.isActivityGroupExpanded(group)),

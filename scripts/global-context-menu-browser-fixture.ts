@@ -17,7 +17,7 @@ import type { TurnFileChangeSummary } from '../src/components/content/threadFile
 import { copyText } from '../src/components/content/threadConversationContext'
 import { setUiLanguage, t, type UiLanguagePreference } from '../src/composables/useUiLanguage'
 import type { ThreadGoalDisplay } from '../src/api/threadGoal'
-import type { UiLiveOverlay, UiMessage } from '../src/types/codex'
+import type { UiLiveOverlay, UiMessage, UiServerRequest } from '../src/types/codex'
 
 type MenuState = { details: GlobalContextMenuDetails; items: ReturnType<typeof buildGlobalContextMenuItems> } | null
 type FixtureState = { handled: boolean; defaultPrevented: boolean; target: string; action: string; actionSucceeded: boolean }
@@ -26,6 +26,7 @@ const controls = reactive({
   activeThreadId: 'context-fixture-thread',
   cwd: '/work',
   messages: [] as UiMessage[],
+  pendingRequests: [] as UiServerRequest[],
   liveOverlay: null as UiLiveOverlay | null,
   turnRunning: false,
   textAnimationsEnabled: false,
@@ -203,7 +204,7 @@ const app = createApp({
         readOnly: controls.readOnly,
         cwd: controls.cwd,
         isLoading: false,
-        pendingRequests: [],
+        pendingRequests: controls.pendingRequests,
         turnRunning: controls.turnRunning,
         liveOverlay: controls.liveOverlay,
         textAnimationsEnabled: controls.textAnimationsEnabled,

@@ -546,7 +546,10 @@ async function goalRetryLiveActivity(page, fixture, capture, openFreshPage) {
   const primary = screen(page)
   const earlierFailure = 'Earlier independent error must stay visible during an active Goal retry.'
   const rateLimitSummary = '请求过于频繁，请稍后重试。'
-  fixture.completeTurn(fixture.startTurn('An earlier independent invalid request.'), {
+  const earlier = fixture.startTurn('An earlier independent invalid request.')
+  const earlierRetryAt = fixture.emitRetry(earlier, '1/5')
+  await expect(primary.retries).toContainText('1/5')
+  fixture.completeTurn(earlier, {
     message: earlierFailure, codexErrorInfo: 'other',
   })
   await expect(primary.failures.locator('.turn-error-summary')).toHaveText([earlierFailure])
@@ -605,6 +608,16 @@ async function goalRetryLiveActivity(page, fixture, capture, openFreshPage) {
   await capture('fresh-observer-active-retry', observer)
   const finishPrimaryFlashProbe = await watchRetryErrorFlashes(page, rateLimitSummary)
   const finishObserverFlashProbe = await watchRetryErrorFlashes(observer, rateLimitSummary)
+
+  // Replaying X's old reconnect must not revoke the verified A → B activity,
+  // even in the observer which never saw the original notification.
+  fixture.emitRetry(earlier, '1/5', undefined, earlierRetryAt)
+  await retryActivityBarrier(fixture, 'Earlier reconnect during verified retry', page, observer)
+  for (const view of [primary, observed]) {
+    await expect(view.failures.locator('.turn-error-summary')).toHaveText([earlierFailure])
+    await expect(view.retries).toHaveCount(0)
+    await expect(view.status).toHaveAttribute('data-state', 'working')
+  }
 
   const answer = 'Retry B completed while final provenance persistence was still pending.'
   fixture.emitItem('completed', retry, { ...command, status: 'completed', aggregatedOutput: live.output, exitCode: 0 })
@@ -782,6 +795,23 @@ async function providerRetryLifecycle(page, fixture, capture) {
   const secondCause = 'provider diagnostic for retry 2'
   fixture.emitRetry(turn, '3/5', secondCause)
   await expect(retries).toContainText('3/5')
+  // A repeated empty header announces a possible replay. Separate the chunks
+  // with barriers so the client can't coalesce them into one fresh delta.
+  fixture.emitItem('started', turn, { ...commentary, text: '' })
+  const sendDelta = delta => fixture.emit('item/agentMessage/delta', {
+    turnId: turn.id, itemId: commentary.id, phase: commentary.phase, delta,
+  })
+  for (const [index, chunk] of [commentary.text.slice(0, 7), commentary.text.slice(7)].entries()) {
+    sendDelta(chunk)
+    await retryActivityBarrier(fixture, 'Replayed commentary chunk ' + index, page)
+    await expect(root.getByText(commentary.text, { exact: true })).toBeVisible()
+    await expect(retries, 'Replayed text is not renewed output').toContainText('3/5')
+  }
+  const continuation = ' Work continues.'
+  sendDelta(continuation)
+  commentary.text += continuation
+  await expect(root.getByText(commentary.text, { exact: true })).toBeVisible()
+  await expect(retries, 'New text clears the retry before item completion').toHaveCount(0)
   fixture.emitItem('completed', turn, commentary)
   fixture.emitItem('completed', turn, { ...command, status: 'completed', aggregatedOutput: 'background command output', exitCode: 0 })
   const answer = 'The native Codex retry recovered.'
@@ -922,6 +952,68 @@ async function providerRetryGroupedAgents(page, fixture, capture) {
   expect(fixture.requests).toEqual([])
 }
 
+async function providerRetryOnlyOnModelProgress(page, fixture, capture) {
+  const { root, retries, failures, status } = screen(page)
+  const prompt = 'Wait for the model while I run a local check.'
+  const turn = fixture.startTurn(prompt)
+  const plan = { id: 'plan', type: 'plan', text: '- [ ] Review the output' }
+  const summary = { id: 'earlier-summary', type: 'reasoning' }
+  fixture.emit('item/plan/delta', { turnId: turn.id, itemId: plan.id, delta: plan.text })
+  fixture.emitItem('started', turn, summary)
+  fixture.emitItem('completed', turn, summary)
+  const cause = 'HTTP 429: waiting for a retry slot'
+  const retryAt = fixture.emitRetry(turn, '2/5', cause)
+  const stillRetrying = async label => {
+    await retryActivityBarrier(fixture, label, page)
+    await expect(retries, label).toHaveCount(1)
+    await expect(retries).toContainText('2/5')
+    await expect(failures).toHaveCount(0)
+    await expect(status).toHaveAttribute('data-state', 'working')
+  }
+  await stillRetrying('Retry started')
+  fixture.emit('item/reasoning/summaryTextDelta', { turnId: turn.id, itemId: summary.id, summaryIndex: 0, delta: 'Old summary' })
+  await stillRetrying('Closed summary delivered')
+  fixture.emitItem('completed', turn, plan)
+  fixture.emit('item/plan/delta', { turnId: turn.id, itemId: plan.id, delta: 'Late fragment' })
+  fixture.emit('turn/plan/updated', { turnId: turn.id, plan: [{ step: 'Late step', status: 'completed' }] })
+  await stillRetrying('Unchanged and stale plan delivered')
+
+  const local = { commentary: 'Background check finished.', command: 'bun run local-check', output: 'Local check passed.' }
+  fixture.emitItem('completed', turn, { id: 'local', type: 'commandExecution', source: 'userShell', command: local.command,
+    cwd: '/fixture', status: 'completed', aggregatedOutput: local.output, exitCode: 0 })
+  await stillRetrying('User shell delivered')
+  fixture.emitItem('completed', turn, { id: 'notice', type: 'agentMessage', delivery: 'async', phase: 'commentary', text: local.commentary })
+  await stillRetrying('Background message delivered')
+  await expectAttemptHistory(page, [local])
+  await expect(retries).toBeVisible()
+  await capture('local-work-still-retrying')
+
+  const agent = { id: 'model-command', type: 'commandExecution', source: 'agent', command: 'bun run review',
+    cwd: '/fixture', status: 'inProgress' }
+  fixture.emitItem('started', turn, agent)
+  await expect(root.locator('.command-execution-row').filter({ hasText: agent.command })).toBeVisible()
+  await expect(retries, 'The new model command clears the status before any answer').toHaveCount(0)
+  fixture.emitRetry(turn, '2/5', cause, retryAt)
+  await retryActivityBarrier(fixture, 'Recovered retry replay delivered', page)
+  await expect(retries).toHaveCount(0)
+  fixture.emitItem('completed', turn, { ...agent, status: 'completed', aggregatedOutput: 'Reviewed.', exitCode: 0 })
+  const answer = 'The model resumed and reviewed the local check.'
+  fixture.emitItem('completed', turn, { id: 'answer', type: 'agentMessage', phase: 'final_answer', text: answer })
+  fixture.completeTurn(turn)
+  for (const phase of ['recovered', 'reload']) {
+    if (phase === 'reload') await page.reload()
+    await expect(root.getByText(answer, { exact: true })).toBeVisible()
+    await expect(root.getByText(prompt, { exact: true })).toBeVisible()
+    await expect(status).toHaveAttribute('data-state', 'ready')
+    await expectAttemptHistory(page, [local])
+    await expect(retries).toHaveCount(0)
+    await expect(failures).toHaveCount(0)
+    await expect(root).not.toContainText(cause)
+    await capture(phase)
+  }
+  expect(fixture.requests).toEqual([])
+}
+
 async function providerUnnumberedRetryLifecycle(page, fixture, capture) {
   const { root, retries, failures, status, title } = screen(page)
   const retainedWork = []
@@ -1013,7 +1105,7 @@ try {
   browser = await chromium.launch({ executablePath: existsSync(chromium.executablePath()) ? undefined : Bun.which('chromium') })
   for (const [name, exercise] of Object.entries({ goalRetriesExhausted, goalRetryRecovered, goalRetryLiveActivity,
     goalRetryActivityCleared, providerRetryLifecycle, providerUnnumberedRetryLifecycle, providerRetryHistoryRecovery,
-    providerRetryGroupedAgents })) {
+    providerRetryGroupedAgents, providerRetryOnlyOnModelProgress })) {
     const fixture = createFixture()
     const { api } = fixture
     const result = { name, passed: false, screenshots: [] }

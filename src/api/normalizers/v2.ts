@@ -36,6 +36,7 @@ import { activityTurnKey, findWorkedAnswerIndex, isImageGeneration, normalizeCom
 import { parseTurnDiff, readDeferredDiff } from '../../composables/turnDiff'
 import { countFileChangeLines } from '../../utils/fileChangeCounts'
 import { normalizeTurnError, turnErrorMessage } from '../threadErrors'
+import { normalizeThreadReadState } from '../threadReadState'
 import { insertRetryAttempts } from '../retryAttempt'
 import { interruptPendingWorkMessage } from '../../utils/interruptedWork'
 
@@ -1045,6 +1046,7 @@ function toUiMessages(item: ThreadItem, turnId?: string): UiMessage[] {
         text: item.text,
         messageType: item.type,
         ...(phase ? { phase } : {}),
+        ...(raw.delivery === 'async' ? { delivery: 'async' as const } : {}),
       },
     ]
   }
@@ -1155,7 +1157,10 @@ function toUiMessages(item: ThreadItem, turnId?: string): UiMessage[] {
         text: cmd,
         messageType: 'commandExecution',
         ...(outputDeferred ? { outputDeferred: true } : {}),
-        commandExecution: { command: cmd, actions: normalizeCommandActions(raw.commandActions), cwd, processId, status, aggregatedOutput, exitCode, durationMs },
+        commandExecution: {
+          command: cmd, ...(typeof raw.source === 'string' ? { source: raw.source } : {}),
+          actions: normalizeCommandActions(raw.commandActions), cwd, processId, status, aggregatedOutput, exitCode, durationMs,
+        },
       },
     ]
   }
@@ -1572,7 +1577,9 @@ export function readParentThreadId(summary: Thread): string {
   return ''
 }
 
-function toUiThread(summary: Thread): UiThread {
+export { normalizeThreadReadState }
+
+function toUiThread(summary: Thread, rawReadState: unknown): UiThread {
   const rawSummary = summary as Record<string, unknown>
   const path = normalizePathForUi(typeof rawSummary.path === 'string' ? rawSummary.path : '')
   const cwd = normalizePathForUi(typeof rawSummary.cwd === 'string' ? rawSummary.cwd : summary.cwd)
@@ -1593,6 +1600,7 @@ function toUiThread(summary: Thread): UiThread {
     : rawSummary.section === null ? null : undefined
   const runtimeStatus = readThreadRuntimeStatus(summary)
   const preview = attachmentPreview(summary.preview)
+  const readState = normalizeThreadReadState(rawReadState)
 
   return {
     id: summary.id,
@@ -1608,7 +1616,8 @@ function toUiThread(summary: Thread): UiThread {
     ...(typeof rawSummary.recencyAt === 'number' && Number.isFinite(rawSummary.recencyAt)
       ? { recencyAtIso: toIso(rawSummary.recencyAt) } : {}),
     preview,
-    unread: false,
+    unread: Boolean(readState?.firstUnread),
+    ...(readState ? { readState } : {}),
     runtimeStatus,
     ...(runtimeStatus === 'error' && normalizeThreadStatus(rawSummary.status) === 'error' ? { systemError: true } : {}),
     inProgress: isThreadRunning(runtimeStatus),
@@ -1616,12 +1625,13 @@ function toUiThread(summary: Thread): UiThread {
 }
 
 export function normalizeThreadSummaryV2(payload: ThreadReadResponse): UiThread {
-  return toUiThread(payload.thread)
+  return toUiThread(payload.thread, payload.readState)
 }
 
 export function normalizeThreadSummariesV2(payload: ThreadListResponse): UiThread[] {
+  const readStates = Array.isArray(payload.readStates) ? null : payload.readStates
   return payload.data.map((summary) => {
-    const thread = toUiThread(summary)
+    const thread = toUiThread(summary, readStates?.[summary.id])
     // An external writer can finish without loading this thread here. Its
     // explicit list outcome is a badge, not evidence that we own the writer.
     const raw = summary as Record<string, unknown>

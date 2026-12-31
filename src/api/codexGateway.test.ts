@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { rpcCall } from './codexRpcClient'
-import { getThreadTitleCache } from './codexGateway'
+import { getThreadTitleCache, searchThreads, updateThreadReadState } from './codexGateway'
 import { CodexApiError } from './codexErrors'
 import { normalizeThreadItemV2 } from './normalizers/v2'
 import type { UserInput } from './appServerDtos'
@@ -105,6 +105,81 @@ describe('thread list ordering', () => {
     expect(updated.groups[0]?.threads.map((row) => row.id)).toEqual(['active', 'new', 'renamed'])
     expect(created.groups[0]?.threads.map((row) => row.id)).toEqual(['new', 'renamed', 'active'])
     expect(updated.groups[0]?.threads.at(-1)?.updatedAtIso).toBe('1970-01-01T00:00:09.000Z')
+  })
+})
+
+describe('thread read state', () => {
+  const thread = { id: 'chat', cwd: '/repo', preview: 'hello', createdAt: 1, updatedAt: 2, turns: [] }
+  const unread = { firstUnread: { type: 'turn', turnId: 'turn-2' }, revision: ' r1+/= ' }
+  const read = { firstUnread: null, revision: 'r2' }
+  const marked = { firstUnread: { type: 'threadStart' }, revision: 'r3' }
+
+  it('attaches receipts by id before sorting and reads the latest receipt from metadata', async () => {
+    rpc.mockResolvedValueOnce({
+      data: [thread, { ...thread, id: 'other', updatedAt: 3 }, { ...thread, id: 'missing', updatedAt: 4 }],
+      readStates: { other: read, chat: unread },
+      nextCursor: null,
+    }).mockResolvedValueOnce({ thread, readState: marked })
+
+    const rows = (await getThreadGroupsPage()).groups[0]!.threads
+    expect(rows.map(({ id, unread, readState }) => [id, unread, readState])).toEqual([
+      ['missing', false, undefined], ['other', false, read], ['chat', true, unread],
+    ])
+    await expect(getThreadSummary('chat')).resolves.toMatchObject({ id: 'chat', unread: true, readState: marked })
+  })
+
+  it('keeps sidebar receipts for search-only threads without a follow-up read', async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ data: {
+      threadIds: ['chat', 'missing', 'other'],
+      threads: [thread, { ...thread, id: 'missing' }, { ...thread, id: 'other' }],
+      readStates: { other: read, chat: unread, missing: { revision: 'bad' } },
+      indexedThreadCount: 3,
+    } }))
+    vi.stubGlobal('fetch', fetch)
+    const { threads } = await searchThreads('hello')
+    expect(threads.map(row => [row.id, row.unread, row.readState])).toEqual([
+      ['chat', true, unread], ['missing', false, undefined], ['other', false, read],
+    ])
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(rpc).not.toHaveBeenCalled()
+  })
+
+  it('ignores unavailable or malformed receipts without treating them as read', async () => {
+    rpc.mockResolvedValueOnce({ data: [thread], readStates: null, nextCursor: null })
+    expect((await getThreadGroupsPage()).groups[0]!.threads[0]).not.toHaveProperty('readState')
+    for (const readState of [null, {}, { revision: 'r1' }, { ...read, revision: ' ' }, { ...read, revision: 1 },
+      { ...unread, firstUnread: { type: 'turn', turnId: '' } }, { ...unread, firstUnread: { type: 'unknown' } }]) {
+      rpc.mockResolvedValueOnce({ thread, readState })
+      await expect(getThreadSummary('chat')).resolves.not.toHaveProperty('readState')
+    }
+  })
+
+  it('sends exactly the revision seen for each read and unread action', async () => {
+    rpc.mockResolvedValueOnce({ readState: read }).mockResolvedValueOnce({ readState: marked })
+    await expect(updateThreadReadState('chat', 'read', unread.revision)).resolves.toEqual(read)
+    await expect(updateThreadReadState('chat', 'unread', read.revision)).resolves.toEqual(marked)
+    expect(rpcRequests()).toEqual([
+      { method: 'thread/readState/update', params: { threadId: 'chat', operation: { type: 'read' }, expectedRevision: unread.revision } },
+      { method: 'thread/readState/update', params: { threadId: 'chat', operation: { type: 'unread' }, expectedRevision: read.revision } },
+    ])
+  })
+
+  it('refuses an unknown revision and propagates conflicts without retrying', async () => {
+    await expect(updateThreadReadState('chat', 'read', ' ')).rejects.toThrow()
+    expect(rpc).not.toHaveBeenCalled()
+    const conflict = new CodexApiError('Read state conflict', { method: 'thread/readState/update', code: 'rpc_error' })
+    rpc.mockRejectedValueOnce(conflict)
+    await expect(updateThreadReadState('chat', 'read', unread.revision)).rejects.toBe(conflict)
+    expect(rpc).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects incomplete or contradictory acknowledgements', async () => {
+    for (const readState of [null, { firstUnread: null }, { revision: 'r2' }, unread]) {
+      rpc.mockResolvedValueOnce({ readState })
+      await expect(updateThreadReadState('chat', 'read', unread.revision)).rejects.toMatchObject({
+        method: 'thread/readState/update', code: 'invalid_response',
+      })
+    }
   })
 })
 

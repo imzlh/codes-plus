@@ -62,6 +62,7 @@
         :ensure-thread-summary-loaded="ensureThreadSummaryLoaded"
         :archive-thread="archiveThread"
         :perform-thread-action="performThreadAction"
+        :set-thread-read-state="setThreadReadState"
         :is-loading="isLoadingThreads"
         :is-thread-list-fully-loaded="isThreadListFullyLoaded"
         :has-more-thread-history="hasMoreThreadHistory"
@@ -540,7 +541,7 @@ import {
 } from '../icons/codex'
 import CodexSwitch from '../ui/CodexSwitch.vue'
 import SidebarPrimaryNav from './SidebarPrimaryNav.vue'
-import SidebarThreadTree, { type ThreadAction, type ThreadActionHandler } from './SidebarThreadTree.vue'
+import SidebarThreadTree, { type ThreadAction, type ThreadActionHandler, type ThreadReadStateHandler } from './SidebarThreadTree.vue'
 import type { usePinnedThreads } from './pinnedThreadUtils'
 import SettingsDiscardDialog from './SettingsDiscardDialog.vue'
 import { useSettingsNavigationGuard } from './settingsNavigationGuard'
@@ -567,6 +568,7 @@ const props = defineProps<{
   ensureThreadSummaryLoaded: (id: string) => Promise<boolean>
   archiveThread: (id: string) => Promise<boolean>
   performThreadAction: ThreadActionHandler
+  setThreadReadState?: ThreadReadStateHandler
   isHomeActive?: boolean
   isPluginsActive?: boolean
   automationThreadId: string

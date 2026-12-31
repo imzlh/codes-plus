@@ -63,6 +63,7 @@ const gatewayMocks = vi.hoisted(() => ({
   startThread: vi.fn(),
   startThreadTurn: vi.fn(),
   steerThreadTurn: vi.fn(),
+  updateThreadReadState: vi.fn(),
   updateThreadRunSettings: vi.fn(),
   updateTurnRunSettings: vi.fn(),
   updateThreadGoalSettings: vi.fn(),
@@ -3503,35 +3504,6 @@ describe('thread lifecycle notifications', () => {
     expect(state.selectedLiveOverlay.value?.activityLabel).toBe('Inspecting the new request')
   })
 
-  it('applies durable unread positions from thread/readState/changed', async () => {
-    installTestWindow()
-    setupRefreshMocks([{ projectName: 'project', threads: [thread('thread-a', '/tmp/project'), thread('thread-other', '/tmp/project')] }])
-    let emitNotification: (notification: { method: string; params?: unknown; atIso?: string }) => void = () => {}
-    gatewayMocks.subscribeCodexNotifications.mockImplementation((callback) => {
-      emitNotification = callback
-      return vi.fn()
-    })
-
-    const state = useDesktopState()
-    await state.refreshAll({ includeSelectedThreadMessages: false })
-    state.primeSelectedThread('thread-other')
-    state.startRealtimeSync()
-
-    emitNotification({
-      method: 'thread/readState/changed',
-      params: { threadId: 'thread-a', readState: { firstUnread: { turnId: 'turn-2', itemId: 'item-1' }, revision: 'r1' } },
-      atIso: '2026-12-18T10:00:00.000Z',
-    })
-    expect(state.projectGroups.value[0]?.threads[0]?.unread).toBe(true)
-
-    emitNotification({
-      method: 'thread/readState/changed',
-      params: { threadId: 'thread-a', readState: { firstUnread: null, revision: 'r2' } },
-      atIso: '2026-12-18T10:00:01.000Z',
-    })
-    expect(state.projectGroups.value[0]?.threads[0]?.unread).toBe(false)
-  })
-
   it('updates live file changes from item/fileChange/patchUpdated', () => {
     installTestWindow()
     let emitNotification: (notification: { method: string; params?: unknown; atIso?: string }) => void = () => {}
@@ -4126,6 +4098,69 @@ describe('live transcript continuity', () => {
     state.stopRealtimeSync()
   })
 
+  it('keeps a reconnect through stale public summary parts until the current item advances', () => {
+    const { state, emit } = startThreadStream()
+    const start = (id: string) => emit('item/started', { item: { id, type: 'reasoning' } })
+    const part = (itemId: string, summaryIndex: number, delta: string) =>
+      emit('item/reasoning/summaryTextDelta', { itemId, summaryIndex, delta })
+    start('old')
+    emit('item/completed', { item: { id: 'old', type: 'reasoning' } })
+    emit('error', { willRetry: true, error: { message: 'Reconnecting 1/5' } })
+    part('old', 0, 'After completion')
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 1/5')
+    start('new')
+    part('old', 1, 'Superseded')
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 1/5')
+    part('new', 1, 'Reviewing')
+    expect(state.selectedLiveOverlay.value).toMatchObject({ activityLabel: 'Reviewing', errorText: '' })
+    emit('error', { willRetry: true, error: { message: 'Reconnecting 2/5' } })
+    part('new', 0, 'Older part')
+    expect(state.selectedLiveOverlay.value).toMatchObject({ activityLabel: 'Reviewing', errorText: 'Reconnecting 2/5' })
+    part('new', 1, ' changes')
+    expect(state.selectedLiveOverlay.value).toMatchObject({ activityLabel: 'Reviewing changes', errorText: '' })
+    expect(state.messages.value.some(row => row.messageType === 'reasoning')).toBe(false)
+    state.stopRealtimeSync()
+  })
+
+  it('keeps a reconnect through repeated plan updates and ignores deltas after plan completion', () => {
+    const { state, emit } = startThreadStream()
+    const update = (status: string) => emit('turn/plan/updated', { plan: [{ step: 'Review', status }] })
+    update('pending')
+    emit('error', { willRetry: true, error: { message: 'Reconnecting 1/5' } })
+    update('pending')
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 1/5')
+    update('inProgress')
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    emit('error', { willRetry: true, error: { message: 'Reconnecting 2/5' } })
+    const item = { id: 'native-plan', type: 'plan', text: '- [~] Review' }
+    emit('item/completed', { item })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 2/5')
+    emit('item/plan/delta', { itemId: item.id, delta: 'Ignored' })
+    update('completed')
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 2/5')
+    expect(state.messages.value.find(row => row.messageType === 'plan')?.text).toBe(item.text)
+    emit('item/completed', { item: { ...item, text: '- [x] Review' } })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    state.stopRealtimeSync()
+  })
+
+  it('matches a streamed plan to its native history ID before clearing a retry', async () => {
+    const { state, emit, snapshot } = startThreadStream()
+    const item = { id: 'native-plan', type: 'plan', text: '- [ ] Review' }
+    emit('item/plan/delta', { itemId: item.id, delta: item.text })
+    emit('error', { willRetry: true, error: { message: 'Reconnecting 1/5' } })
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot(activePageRows([item])))
+    await state.loadMessages('thread-stream', { force: true })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 1/5')
+    emit('item/plan/delta', { itemId: item.id, delta: 'Late text' })
+    emit('item/completed', { item })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 1/5')
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot(activePageRows([{ ...item, text: item.text + ' changes' }])))
+    await state.loadMessages('thread-stream', { force: true })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    state.stopRealtimeSync()
+  })
+
   it('clears a retry only when its owning turn terminates and ignores late retry notifications from it', () => {
     const { state, emit } = startThreadStream()
     emit('error', { error: { message: 'Reconnecting 1/5' }, willRetry: true })
@@ -4200,6 +4235,53 @@ describe('live transcript continuity', () => {
     state.stopRealtimeSync()
   })
 
+  it.each(['split delta', 'mixed suffix', 'completion'])('keeps a retry as a %s catches up to the displayed snapshot', async mode => {
+    const { state, emit, snapshot } = startThreadStream()
+    const item = { id: 'reply', type: 'agentMessage', phase: 'commentary', text: 'Hello world' }
+    const send = (delta: string) => emit('item/agentMessage/delta', { itemId: item.id, delta })
+    emit('item/started', { item: { ...item, text: '' } })
+    send('Hello')
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot(activePageRows([item])))
+    await state.loadMessages('thread-stream', { force: true })
+    const retry = { willRetry: true, error: { message: 'Reconnecting 1/5' } }
+    emit('error', retry)
+    if (mode === 'completion') emit('item/completed', { item })
+    else send(' wo')
+    expect(state.messages.value.map(row => row.text)).toEqual([item.text])
+    expect(state.selectedLiveOverlay.value?.errorText).toBe(retry.error.message)
+    if (mode === 'split delta') {
+      send('rld')
+      expect(state.selectedLiveOverlay.value?.errorText).toBe(retry.error.message)
+    }
+    if (mode === 'completion') emit('item/completed', { item: { ...item, text: 'Hello world!' } })
+    else send(mode === 'mixed suffix' ? 'rld!' : '!')
+    expect(state.messages.value.map(row => row.text)).toEqual(['Hello world!'])
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    state.stopRealtimeSync()
+  })
+
+  it('keeps a retry while a refreshed page only catches up to live text', async () => {
+    const { state, emit, snapshot } = startThreadStream()
+    const page = async (text: string) => {
+      const item = { id: 'reply', type: 'agentMessage', phase: 'commentary', text }
+      gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot(activePageRows([item])))
+      await state.loadMessages('thread-stream', { force: true })
+    }
+    await page('Hello')
+    emit('item/agentMessage/delta', { itemId: 'reply', delta: ' world' })
+    expect(state.messages.value[0]?.text).toBe('Hello world')
+    emit('error', { willRetry: true, error: { message: 'Reconnecting 1/5' } })
+    for (const text of ['Hello wo', 'Hello world']) {
+      await page(text)
+      expect(state.messages.value[0]?.text).toBe('Hello world')
+      expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 1/5')
+    }
+    await page('Hello world!')
+    expect(state.messages.value[0]?.text).toBe('Hello world!')
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    state.stopRealtimeSync()
+  })
+
   it('clears a retry when an accepted active page contains a new public assistant item', async () => {
     const { state, emit, snapshot } = startThreadStream()
     emit('error', { willRetry: true, error: { message: 'Reconnecting 1/5' } })
@@ -4256,6 +4338,34 @@ describe('live transcript continuity', () => {
     state.stopRealtimeSync()
   })
 
+  it.each(['history', 'SSE'])('keeps retries through %s shell activity and async replies until an agent command', async source => {
+    const { state, emit, snapshot } = startThreadStream()
+    const items: object[] = []
+    const receive = async (item: object) => {
+      if (source === 'SSE') {
+        emit('item/completed', { item })
+        return
+      }
+      items.push(item)
+      gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot(activePageRows(items)))
+      await state.loadMessages('thread-stream', { force: true })
+    }
+    const command = { type: 'commandExecution', command: 'bun inspect', status: 'completed', aggregatedOutput: 'result' }
+    emit('error', { willRetry: true, error: { message: 'Reconnecting 1/5' } })
+    for (const origin of ['userShell', 'unifiedExecStartup', 'unifiedExecInteraction']) {
+      await receive({ ...command, id: origin, source: origin })
+      expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 1/5')
+      expect(state.messages.value.find(row => row.id === origin)?.commandExecution?.aggregatedOutput).toBe('result')
+    }
+    await receive({ type: 'agentMessage', id: 'notice', delivery: 'async', text: 'Background update' })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('Reconnecting 1/5')
+    expect(state.messages.value.find(row => row.id === 'notice')?.text).toBe('Background update')
+    await receive({ ...command, id: 'model-command', source: 'agent' })
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    expect(state.selectedThreadInProgress.value).toBe(true)
+    state.stopRealtimeSync()
+  })
+
   it.each(['history', 'SSE'])('distinguishes new grouped agent actions from late %s status updates during a retry', async source => {
     const { state, emit, snapshot } = startThreadStream()
     const spawn = { type: 'collabAgentToolCall', id: 'spawn', tool: 'spawnAgent', status: 'completed', receiverThreadIds: ['child'] }
@@ -4291,6 +4401,32 @@ describe('live transcript continuity', () => {
     expect(state.selectedLiveOverlay.value?.errorText).toBe('HTTP 429')
     emit('item/started', { item: { type: 'subAgentActivity', id: 'other', kind: 'started', agentThreadId: 'other', agentPath: '/root/other' } })
     expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    state.stopRealtimeSync()
+  })
+
+  it.each(['ing files', 'ing files now'])('keeps the retry through replayed assistant text after steering (%s)', last => {
+    const { state, emit } = startThreadStream()
+    const item = { id: 'reply', type: 'agentMessage', phase: 'commentary', text: '' }
+    const send = (delta: string) => emit('item/agentMessage/delta', { itemId: item.id, delta })
+    const retry = { error: { message: 'HTTP 429' }, willRetry: true }
+    emit('item/started', { item })
+    send('Checking files')
+    emit('item/completed', userItem('steer', 'Continue'))
+    emit('error', retry)
+    emit('item/started', { item })
+    send('Check')
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('HTTP 429')
+    send(last)
+    if (last === 'ing files') {
+      expect(state.selectedLiveOverlay.value?.errorText).toBe('HTTP 429')
+      send(' now')
+    }
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    emit('error', retry)
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    expect(state.messages.value.filter(row => !row.turnError)).toMatchObject([
+      { id: 'reply', text: 'Checking files now' }, { id: 'steer', text: 'Continue' },
+    ])
     state.stopRealtimeSync()
   })
 
@@ -7400,6 +7536,276 @@ describe('workspace roots project persistence helpers', () => {
       active: ['/tmp/local-project'],
       projectOrder: ['remote-project-id', '/tmp/local-project'],
     })
+  })
+})
+
+describe('durable thread read state', () => {
+  const selected = thread('selected', '/tmp/project')
+  const background = thread('background', '/tmp/project')
+  const read = { revision: ' opaque / 99 ', firstUnread: null }
+  const unread = { revision: 'a1', firstUnread: { type: 'threadStart' as const } }
+  const newer = { revision: '03', firstUnread: { type: 'turn' as const, turnId: 'next' } }
+  const detail = { messages: [], runtimeStatus: 'idle', inProgress: false, activeTurnId: '', turnIndexByTurnId: {}, hasMoreOlder: false }
+  const refresh = { includeSelectedThreadMessages: false }
+
+  async function open(threads: UiProjectGroup['threads']) {
+    const { emit } = installRealtimeWindow()
+    setupRefreshMocks([{ projectName: 'project', threads: [selected, ...threads] }])
+    gatewayMocks.getThreadDetail.mockResolvedValue(detail)
+    const state = useDesktopState()
+    state.primeSelectedThread(selected.id)
+    await state.refreshAll(refresh)
+    state.startRealtimeSync()
+    const row = (id = background.id) => state.projectGroups.value.flatMap(group => group.threads).find(item => item.id === id)!
+    const changed = (readState: unknown) => emit('thread/readState/changed', { threadId: background.id, readState })
+    return { state, row, changed }
+  }
+
+  it('applies durable unread positions from thread/readState/changed independently of local times', async () => {
+    const future = '2099-01-01T00:00:00.000Z'
+    const { row, changed } = await open([
+      { ...background, updatedAtIso: future, readState: read },
+      { ...thread('old', '/tmp/project'), readState: unread },
+      { ...thread('local', '/tmp/project'), updatedAtIso: future },
+    ])
+    expect(row().unread).toBe(false)
+    expect(row('old').unread).toBe(true)
+    expect(row('local').unread).toBe(true)
+    changed(unread)
+    expect(row().unread).toBe(true)
+    changed(newer)
+    expect(row().readState).toEqual(newer)
+    changed({ revision: 'bad' })
+    expect(row().readState).toEqual(newer)
+    changed({ ...read, revision: 'read-after' })
+    expect(row().unread).toBe(false)
+    expect(gatewayMocks.updateThreadReadState).not.toHaveBeenCalled()
+  })
+
+  it('restores a temporarily unavailable receipt even when its revision has not changed', async () => {
+    const { state, row } = await open([{ ...background, readState: unread }])
+    gatewayMocks.getThreadGroupsPage.mockResolvedValueOnce({
+      groups: [{ projectName: 'project', threads: [selected, background] }], nextCursor: null,
+    })
+    await state.refreshAll(refresh)
+    expect(row().readState).toBeUndefined()
+    await state.refreshAll(refresh)
+    expect(row()).toMatchObject({ unread: true, readState: unread })
+    expect(gatewayMocks.updateThreadReadState).not.toHaveBeenCalled()
+    gatewayMocks.updateThreadReadState.mockResolvedValueOnce(read)
+    await state.setThreadReadState(background.id, 'read', unread.revision)
+    expect(row().readState).toEqual(read)
+  })
+
+  it('waits for confirmation and prevents stale or duplicate writes without reading the conversation', async () => {
+    const { state, row } = await open([{ ...background, readState: read }])
+    let finish!: () => void
+    gatewayMocks.updateThreadReadState.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve(unread) }))
+    const pending = state.setThreadReadState(background.id, 'unread', read.revision)
+    expect(row()).toMatchObject({ readStatePending: true, unread: false, readState: read })
+    await expect(state.setThreadReadState(background.id, 'unread', read.revision)).rejects.toThrow()
+    finish()
+    await pending
+    expect(row()).toMatchObject({ unread: true, readState: unread })
+    expect(row().readStatePending).toBeFalsy()
+    await expect(state.setThreadReadState(background.id, 'unread', read.revision)).rejects.toThrow()
+    await expect(state.setThreadReadState(selected.id, 'unread', read.revision)).rejects.toThrow()
+    expect(gatewayMocks.updateThreadReadState.mock.calls).toEqual([[background.id, 'unread', read.revision]])
+    expect(state.selectedThreadId.value).toBe(selected.id)
+    expect(gatewayMocks.getThreadDetail).not.toHaveBeenCalled()
+    expect(gatewayMocks.getThreadSummary).not.toHaveBeenCalled()
+  })
+
+  it('keeps a newer receipt over a late write, page and search summary', async () => {
+    const { state, row, changed } = await open([{ ...background, readState: unread }])
+    let finish!: () => void
+    gatewayMocks.updateThreadReadState.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve(read) }))
+    const pending = state.setThreadReadState(background.id, 'read', unread.revision)
+    let listStarted!: () => void
+    const started = new Promise<void>(resolve => { listStarted = resolve })
+    let finishPage!: () => void
+    const stale = { ...background, readState: read }
+    gatewayMocks.getThreadGroupsPage.mockImplementationOnce(() => new Promise(resolve => {
+      listStarted()
+      finishPage = () => resolve({ groups: [{ projectName: 'project', threads: [stale] }], nextCursor: null })
+    }))
+    const page = state.refreshAll(refresh)
+    await started
+    changed(newer)
+    finish()
+    await expect(pending).rejects.toThrow()
+    finishPage()
+    await page
+    state.insertThreadSummaries([stale])
+    expect(row()).toMatchObject({ unread: true, readState: newer })
+    expect(row().readStatePending).toBeFalsy()
+    expect(gatewayMocks.updateThreadReadState).toHaveBeenCalledTimes(1)
+  })
+
+  it('accepts a matching notification before the reply and ignores an older linked summary', async () => {
+    const { state, row, changed } = await open([])
+    let finishSummary!: () => void
+    gatewayMocks.getThreadSummary.mockReturnValueOnce(new Promise(resolve => {
+      finishSummary = () => resolve({ ...background, readState: read })
+    }))
+    const summary = state.ensureThreadSummaryLoaded(background.id)
+    changed(newer)
+    finishSummary()
+    await summary
+    expect(row()).toMatchObject({ unread: true, readState: newer })
+    gatewayMocks.updateThreadReadState.mockResolvedValueOnce(read)
+    const confirming = state.setThreadReadState(background.id, 'read', newer.revision)
+    changed(read)
+    await confirming
+    expect(row()).toMatchObject({ unread: false, readState: read })
+    expect(row().readStatePending).toBeFalsy()
+    expect(gatewayMocks.getThreadSummary).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not acknowledge a revision that arrived after the transcript load started', async () => {
+    const { state, row, changed } = await open([{ ...background, readState: unread }])
+    let finish!: () => void
+    gatewayMocks.getThreadDetail.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve(detail) }))
+    const opening = state.selectThread(background.id)
+    changed(newer)
+    finish()
+    await opening
+    await state.reloadThreadMessages(background.id)
+    await state.selectThread('')
+    expect(row()).toMatchObject({ unread: true, readState: newer })
+    expect(gatewayMocks.updateThreadReadState).not.toHaveBeenCalled()
+  })
+
+  it.each(['select', 'route'])('loads an unread turn missing from a recent cache before marking it read on %s', async mode => {
+    const { state, changed } = await open([{ ...background, readState: read }])
+    await state.selectThread(background.id)
+    await state.selectThread('')
+    changed(newer)
+    let finish!: () => void
+    gatewayMocks.getThreadDetail.mockReturnValueOnce(new Promise(resolve => {
+      finish = () => resolve({ ...detail, turnIndexByTurnId: { next: 0 },
+        messages: [uiMessage({ id: 'reply', role: 'assistant', text: 'Missed reply', turnId: 'next', turnIndex: 0 })] })
+    }))
+    gatewayMocks.updateThreadReadState.mockResolvedValueOnce(read)
+    if (mode === 'route') state.primeSelectedThread(background.id)
+    const opening = mode === 'route' ? state.ensureThreadMessagesLoaded(background.id) : state.selectThread(background.id)
+    expect(gatewayMocks.updateThreadReadState).not.toHaveBeenCalled()
+    expect(gatewayMocks.getThreadDetail).toHaveBeenCalledTimes(2)
+    finish()
+    await opening
+    expect(state.messages.value.map(message => message.text)).toContain('Missed reply')
+    expect(gatewayMocks.updateThreadReadState).toHaveBeenCalledExactlyOnceWith(background.id, 'read', newer.revision)
+  })
+
+  it.each(['stale', 'rejected'])('does not mark a missing unread turn after a %s shared background load', async outcome => {
+    const { state, row, changed } = await open([{ ...background, readState: read }])
+    await state.loadMessages(background.id)
+    let finish!: () => void
+    gatewayMocks.getThreadDetail.mockReturnValueOnce(new Promise((resolve, reject) => {
+      finish = () => outcome === 'stale' ? resolve({ ...detail, turnIndexByTurnId: { next: 0 } }) : reject(new Error('offline'))
+    }))
+    const loading = state.reloadThreadMessages(background.id)
+    changed(newer)
+    const opening = state.selectThread(background.id)
+    finish()
+    if (outcome === 'rejected') await expect(loading).rejects.toThrow('offline')
+    else await loading
+    await opening
+    await state.selectThread('')
+    expect(row()).toMatchObject({ unread: true, readState: newer })
+    expect(gatewayMocks.updateThreadReadState).not.toHaveBeenCalled()
+    expect(gatewayMocks.getThreadDetail).toHaveBeenCalledTimes(2)
+  })
+
+  it('reuses a cached transcript that already contains the unread turn', async () => {
+    const { state, changed } = await open([{ ...background, readState: read }])
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce({ ...detail, turnIndexByTurnId: { next: 0 },
+      messages: [uiMessage({ id: 'reply', role: 'assistant', text: 'Cached reply', turnId: 'next', turnIndex: 0 })] })
+    await state.loadMessages(background.id)
+    changed(newer)
+    gatewayMocks.updateThreadReadState.mockResolvedValueOnce(read)
+    await state.selectThread(background.id)
+    expect(gatewayMocks.getThreadDetail).toHaveBeenCalledTimes(1)
+    expect(state.messages.value.map(message => message.text)).toContain('Cached reply')
+    expect(gatewayMocks.updateThreadReadState).toHaveBeenCalledExactlyOnceWith(background.id, 'read', newer.revision)
+  })
+
+  it('marks a directly linked chat once after its missing summary arrives without fetching history again', async () => {
+    const { state, row } = await open([])
+    state.primeSelectedThread(background.id)
+    await state.loadMessages(background.id)
+    gatewayMocks.getThreadSummary.mockResolvedValueOnce({ ...background, readState: unread })
+    gatewayMocks.updateThreadReadState.mockResolvedValueOnce(read)
+    await state.ensureThreadSummaryLoaded(background.id)
+    expect(gatewayMocks.updateThreadReadState).not.toHaveBeenCalled()
+    await state.ensureThreadMessagesLoaded(background.id, { silent: true })
+    expect(gatewayMocks.getThreadDetail).toHaveBeenCalledTimes(1)
+    expect(gatewayMocks.updateThreadReadState.mock.calls).toEqual([[background.id, 'read', unread.revision]])
+    expect(row().readState).toEqual(read)
+  })
+
+  it('shares a pending transcript load with a new selection but not a background request alone', async () => {
+    const { state, row } = await open([{ ...background, readState: unread }])
+    let finish!: () => void
+    gatewayMocks.getThreadDetail.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve(detail) }))
+    gatewayMocks.updateThreadReadState.mockResolvedValueOnce(read)
+    const loading = state.loadMessages(background.id)
+    const opening = state.selectThread(background.id)
+    expect(gatewayMocks.updateThreadReadState).not.toHaveBeenCalled()
+    finish()
+    await Promise.all([loading, opening])
+    expect(gatewayMocks.getThreadDetail).toHaveBeenCalledTimes(1)
+    expect(gatewayMocks.updateThreadReadState.mock.calls).toEqual([[background.id, 'read', unread.revision]])
+    expect(row().readState).toEqual(read)
+  })
+
+  it('refreshes only the conflicted receipt for a fresh explicit action and preserves failures', async () => {
+    const { state, row } = await open([{ ...background, readState: unread }])
+    gatewayMocks.updateThreadReadState.mockRejectedValueOnce(new Error('Read state conflict')).mockRejectedValueOnce(new Error('Offline'))
+    gatewayMocks.getThreadSummary.mockResolvedValueOnce({ ...background, readState: newer })
+    await expect(state.setThreadReadState(background.id, 'read', unread.revision)).rejects.toThrow('conflict')
+    expect(row()).toMatchObject({ unread: true, readState: newer })
+    expect(gatewayMocks.updateThreadReadState).toHaveBeenCalledTimes(1)
+    await expect(state.setThreadReadState(background.id, 'read', newer.revision)).rejects.toThrow('Offline')
+    expect(row().unread).toBe(true)
+    expect(row().readStatePending).toBeFalsy()
+    expect(gatewayMocks.getThreadSummary.mock.calls).toEqual([[background.id]])
+    expect(gatewayMocks.getThreadDetail).not.toHaveBeenCalled()
+  })
+
+  it('preserves a manual unread mark while selected until a fresh open, including cached transcripts', async () => {
+    const { state, row } = await open([{ ...background, readState: read }])
+    await state.selectThread(background.id)
+    gatewayMocks.updateThreadReadState.mockResolvedValueOnce(unread).mockResolvedValueOnce({ ...read, revision: 'open' })
+    await state.setThreadReadState(background.id, 'unread', read.revision)
+    await state.reloadThreadMessages(background.id)
+    await state.refreshAll()
+    expect(row()).toMatchObject({ readState: unread, unread: false })
+    await state.selectThread('')
+    expect(row().unread).toBe(true)
+    await state.selectThread(background.id)
+    await state.loadMessages(background.id)
+    expect(gatewayMocks.updateThreadReadState.mock.calls).toEqual([
+      [background.id, 'unread', read.revision], [background.id, 'read', unread.revision],
+    ])
+    expect(row().readState?.firstUnread).toBeNull()
+  })
+
+  it('only auto-marks a seen main conversation once per revision and never retries an unconfirmed read', async () => {
+    const child = { ...thread('child', '/tmp/project'), parentThreadId: selected.id, readState: unread }
+    const { state, row } = await open([{ ...background, readState: unread }, child])
+    gatewayMocks.updateThreadReadState.mockRejectedValueOnce(new Error('Offline'))
+    await state.inspectAgent(child.id)
+    await expect(state.setThreadReadState(child.id, 'read', unread.revision)).rejects.toThrow()
+    await state.loadMessages(background.id)
+    expect(gatewayMocks.updateThreadReadState).not.toHaveBeenCalled()
+    await state.selectThread(background.id)
+    await state.reloadThreadMessages(background.id)
+    await state.selectThread(selected.id)
+    expect(row().unread).toBe(true)
+    await state.selectThread(background.id)
+    expect(gatewayMocks.updateThreadReadState.mock.calls).toEqual([[background.id, 'read', unread.revision]])
+    expect(row().readState).toEqual(unread)
   })
 })
 
@@ -11562,6 +11968,23 @@ describe('temporary confirmed Goal retry presentation', () => {
     expect(state.messages.value).toEqual(expect.arrayContaining([publicSource, publicRetry, command]))
     expect(state.selectedThreadInProgress.value).toBe(true)
     expect(state.getGoalAutoRetryState(threadId).pending).toBe(false)
+    expect(gatewayMocks.getThreadDetail).toHaveBeenCalledOnce()
+    noWork()
+    state.stopRealtimeSync()
+  })
+
+  it('keeps the verified Goal retry covered through errors replayed by an earlier turn', async () => {
+    const { state, emit, errors } = open()
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(page({ goalRetryActivity: link }))
+    await state.loadMessages(threadId)
+    expect(errors()).toEqual(['earlier'])
+    emit('error', { threadId, turnId: 'earlier', willRetry: true, error: { message: 'Reconnecting 1/5' } })
+    expect(errors()).toEqual(['earlier'])
+    expect(state.selectedLiveOverlay.value?.errorText).toBe('')
+    emit('error', { threadId, turnId: 'earlier', willRetry: false, error: { message: unrelated.text } })
+    expect(errors()).toEqual(['earlier'])
+    expect(state.selectedThreadInProgress.value).toBe(true)
+    expect(state.messages.value).toEqual(expect.arrayContaining([publicSource, publicRetry, command]))
     expect(gatewayMocks.getThreadDetail).toHaveBeenCalledOnce()
     noWork()
     state.stopRealtimeSync()

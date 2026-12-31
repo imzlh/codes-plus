@@ -1169,6 +1169,34 @@ describe('durable Goal retry metadata on shared bridge', () => {
     expect(stop).toHaveBeenCalledOnce()
   })
 
+  it('keeps retry ownership on rollout discovery until an external turn starts', async () => {
+    const fixture = await setup(true)
+    retryStartProvenance.mockResolvedValue(true)
+    const browser = await request(fixture.bridge, 'events')
+    const [directory, , notify] = watchDirectory.mock.calls.at(-1)!
+    const file = 'rollout-' + threadId + '.jsonl'
+    const path = join(directory, file)
+    const header = JSON.stringify({ type: 'session_meta', payload: { id: threadId } }) + '\n'
+    files.set(path, header)
+    notify('rename', file)
+    await vi.advanceTimersByTimeAsync(160)
+    expect(eventNotifications(browser.chunks)).toContainEqual(expect.objectContaining({
+      method: 'codes/thread/activity', params: { threadId, turnId: '', status: { type: 'idle' }, newThread: true },
+    }))
+
+    fixture.source()
+    expect(await fixture.activate()).toMatchObject({ status: 200 })
+    const pair = { failedTurnId: 'A', resumedTurnId: 'B' }
+    expect(await fixture.page()).toMatchObject({ body: { result: { codesGoalRetryActivity: pair } } })
+
+    files.set(path, header + JSON.stringify({ type: 'event_msg', payload: { type: 'task_started', turn_id: 'external' } }) + '\n')
+    notify('change', file)
+    await vi.advanceTimersByTimeAsync(160)
+    expect(eventNotifications(browser.chunks).filter(event => event.method === 'codes/thread/goalRetryActivity'))
+      .toMatchObject([{ params: { ...pair, active: true } }, { params: { ...pair, active: false } }])
+    expect(await fixture.page()).toMatchObject({ body: { result: { codesGoalRetryActivity: null, codesGoalRetryLinks: [] } } })
+  })
+
   it('revokes a locally-owned active retry from existing tail mail without raw notifications or history RPC', async () => {
     const tracked = vi.spyOn(RuntimeTurns.prototype, 'isTracked').mockReturnValue(true)
     onTestFinished(() => tracked.mockRestore())

@@ -664,6 +664,7 @@ import { createThreadPreviewReader } from '../../api/threadPreview'
 import {
   IconCodexArchive,
   IconCodexBranch,
+  IconCodexCheckCircle,
   IconCodexCheckMd,
   IconCodexClock,
   IconCodexCopy,
@@ -676,6 +677,7 @@ import {
   IconCodexThreeDots,
   IconCodexTrash,
   IconCodexUndo,
+  IconCodexUnselectedCircle,
   IconCodexX,
 } from '../icons/codex'
 import { useUiLanguage } from '../../composables/useUiLanguage'
@@ -693,6 +695,8 @@ import { activitySections } from './sidebarActivity'
 
 export type ThreadAction = 'rename' | 'archive' | 'delete'
 export type ThreadActionHandler = (action: ThreadAction, threadId: string, title: string) => Promise<void>
+type ThreadReadAction = { operation: 'read' | 'unread'; revision: string }
+export type ThreadReadStateHandler = (threadId: string, operation: ThreadReadAction['operation'], expectedRevision: string) => Promise<void>
 
 const props = defineProps<{
   isActivityView: boolean
@@ -708,6 +712,7 @@ const props = defineProps<{
   ensureThreadSummaryLoaded: (id: string) => Promise<boolean>
   archiveThread: (threadId: string) => Promise<boolean>
   performThreadAction: ThreadActionHandler
+  setThreadReadState?: ThreadReadStateHandler
   getThreadReply: (threadId: string) => string
   isLoading: boolean
   isThreadListFullyLoaded: boolean
@@ -793,7 +798,12 @@ const projectPinRanks = computed(() => new Map(pinnedProjects.value.map((name, i
 const projectMenu = shallowRef<{ projectName: string; anchor: ContextMenuAnchor } | null>(null)
 const copyActionError = ref('')
 const projectActions = ref<InstanceType<typeof SidebarProjectActions> | null>(null)
-const threadMenu = shallowRef<{ threadId: string; anchor: ContextMenuAnchor; archived: boolean } | null>(null)
+const threadMenu = shallowRef<{
+  threadId: string
+  anchor: ContextMenuAnchor
+  archived: boolean
+  readAction?: ThreadReadAction
+} | null>(null)
 const sidebarBackgroundMenu = shallowRef<ContextMenuAnchor | null>(null)
 const threadActionLabels = {
   rename: { heading: 'Rename thread', description: 'Make it short and recognizable.', confirm: 'Save' },
@@ -1047,6 +1057,11 @@ const threadById = computed(() => {
   return map
 })
 
+function threadReadAction(thread: UiThread | undefined): ThreadReadAction | undefined {
+  if (!props.setThreadReadState || !thread?.readState || thread.parentThreadId) return
+  return { operation: thread.readState.firstUnread ? 'read' : 'unread', revision: thread.readState.revision }
+}
+
 const threadMenuItems = computed<ContextMenuItem[]>(() => {
   const thread = menuThread.value
   if (!thread) return []
@@ -1068,6 +1083,7 @@ const threadMenuItems = computed<ContextMenuItem[]>(() => {
     return [{ id: 'restore', label: t('Restore'), icon: IconCodexUndo, disabled }, ...copy]
   }
   const pinned = isPinned(thread.id)
+  const readAction = threadMenu.value?.readAction
   const currentSectionId = sectionIdForThread(threadSectionState.value, thread.id)
   const sectionActions: ContextMenuItem[] = !thread.parentThreadId
     ? [{
@@ -1099,6 +1115,13 @@ const threadMenuItems = computed<ContextMenuItem[]>(() => {
     ...owningProjectForThread(thread.id) ? [{ id: 'new-chat-in-project', label: t('New chat in this project'), icon: IconCodexPlus }] : [],
     { id: 'rename', label: t('Rename thread'), icon: IconCodexPencil, shortcut: 'R' },
     { id: 'pin', label: t(pinned ? 'Unpin thread' : 'Pin thread'), icon: pinned ? IconPinFilled : IconPin, shortcut: 'P' },
+    ...readAction ? [{
+      id: 'mark-' + readAction.operation,
+      label: t(readAction.operation === 'read' ? 'Mark as read' : 'Mark as unread'),
+      icon: readAction.operation === 'read' ? IconCodexCheckCircle : IconCodexUnselectedCircle,
+      shortcut: 'U',
+      disabled: thread.readStatePending,
+    }] : [],
     { id: 'automations', label: t('Manage automations'), icon: IconCodexClock, dividerBefore: true },
     ...thread.parentThreadId ? [] : [{ id: 'fork', label: t('Create chat fork'), icon: IconCodexBranch }],
     { id: 'export', label: t('Export chat'), icon: IconCodexDownload },
@@ -1122,7 +1145,12 @@ const projectHasChats = computed(() => sidebarGroups.value.actionGroups
 const menuThread = computed(() => {
   const menu = threadMenu.value
   if (!menu) return null
-  if (!menu.archived) return threadById.value.get(menu.threadId)
+  if (!menu.archived) {
+    const thread = threadById.value.get(menu.threadId)
+    const current = threadReadAction(thread)
+    if (current?.revision !== menu.readAction?.revision || current?.operation !== menu.readAction?.operation) return null
+    return thread
+  }
   const dialog = threadDialog.value
   return dialog?.action === 'archived' ? dialog.threads.find(thread => thread.id === menu.threadId) : null
 })
@@ -1636,7 +1664,7 @@ function onThreadRowContextMenu(anchor: ContextMenuAnchor | null, threadId: stri
   sectionMenu.value = null
   isOrganizeMenuOpen.value = false
   copyActionError.value = ''
-  threadMenu.value = { threadId, anchor, archived: false }
+  threadMenu.value = { threadId, anchor, archived: false, readAction: threadReadAction(threadById.value.get(threadId)) }
 }
 
 function openArchivedThreadMenu(event: MouseEvent | KeyboardEvent, thread: UiThread): void {
@@ -1663,6 +1691,10 @@ function onThreadMenuSelect(action: string): void {
       void restoreArchivedThread(thread, dialog.threads.indexOf(thread))
     }
     return
+  }
+  const readAction = threadMenu.value?.readAction
+  if (readAction && action === 'mark-' + readAction.operation && !thread.readStatePending) {
+    return void props.setThreadReadState?.(thread.id, readAction.operation, readAction.revision)
   }
   if (action === 'remove-from-section') {
     if (!thread.parentThreadId && sectionIdForThread(threadSectionState.value, thread.id)) {

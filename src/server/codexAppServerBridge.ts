@@ -4902,7 +4902,7 @@ class AppServerProcess {
     this.stopExternalThreadEvents ??= watchExternalThreadEvents(
       getCodexHomeDir(),
       (method, params) => {
-        this.goalRetryObserver.external(params.threadId)
+        if (params.turnId) this.goalRetryObserver.external(params.threadId)
         for (const notify of this.externalThreadListeners) notify.activity(method, params)
       },
       (threadId, turnId) => this.runtimeTurns.isTracked(threadId, turnId),

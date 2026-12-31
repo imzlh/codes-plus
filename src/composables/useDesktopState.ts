@@ -1,4 +1,4 @@
-import { computed, ref, shallowReactive } from 'vue'
+import { computed, ref, shallowReactive, shallowRef } from 'vue'
 import {
 
   archiveThread,
@@ -57,12 +57,13 @@ import {
   type ThreadTurnPage,
   type WorkspaceRootsState,
 } from '../api/codexGateway'
-import { groupCollaborationMessages, isThreadRunning, normalizeThreadItemV2, normalizeThreadStatus, normalizeThreadSummaryV2 } from '../api/normalizers/v2'
+import { groupCollaborationMessages, isThreadRunning, normalizeThreadItemV2, normalizeThreadReadState, normalizeThreadStatus, normalizeThreadSummaryV2 } from '../api/normalizers/v2'
 import type { Thread, ThreadItem } from '../api/appServerDtos'
 import { lastThreadReply } from '../api/threadPreview'
 import { projectSubagentProgress, subagentRuntimeStatus, subagentTargets, subagentTurnOutcome, type SubagentProgress } from '../components/content/subagentStatus'
 import { appendMcpToolProgress } from './mcpToolProgress'
 import { createNotificationBatch } from './notificationBatch'
+import { createThreadReadState } from './threadReadState'
 import { createGoalRetryHistory } from './goalRetryHistory'
 import { createGoalRetryActivity } from './goalRetryActivity'
 import { t } from './useUiLanguage'
@@ -1665,6 +1666,8 @@ function areThreadFieldsEqual(first: UiThread, second: UiThread): boolean {
     first.recencyAtIso === second.recencyAtIso &&
     first.preview === second.preview &&
     first.unread === second.unread &&
+    first.readState?.revision === second.readState?.revision &&
+    first.readStatePending === second.readStatePending &&
     first.inProgress === second.inProgress &&
     first.runtimeStatus === second.runtimeStatus &&
     first.systemError === second.systemError &&
@@ -2052,13 +2055,14 @@ export function useDesktopState(options: {
   const agentReadFailed = ref(false)
   const subagentProgress = ref(new Map<string, SubagentProgress>())
   const threadContextById = ref<Record<string, NonNullable<ResumedThread['context']>>>({})
-  const persistedMessagesByThreadId = ref<Record<string, UiMessage[]>>({})
   const optimisticUserMessagesByThreadId = ref<Record<string, UiMessage[]>>({})
-  const livePlanMessagesByThreadId = ref<Record<string, UiMessage[]>>(loadLivePlanMessagesMap())
-  const liveAgentMessagesByThreadId = ref<Record<string, UiMessage[]>>({})
-  const liveCommandsByThreadId = ref<Record<string, UiMessage[]>>({})
-  const liveFileChangeMessagesByThreadId = ref<Record<string, UiMessage[]>>({})
-  const liveTurnDiffByThreadId = ref<Record<string, UiMessage[]>>({})
+  // Live and persisted messages share immutable snapshots. Publish changes by replacing the whole map.
+  const persistedMessagesByThreadId = shallowRef<Record<string, UiMessage[]>>({})
+  const livePlanMessagesByThreadId = shallowRef<Record<string, UiMessage[]>>(loadLivePlanMessagesMap())
+  const liveAgentMessagesByThreadId = shallowRef<Record<string, UiMessage[]>>({})
+  const liveCommandsByThreadId = shallowRef<Record<string, UiMessage[]>>({})
+  const liveFileChangeMessagesByThreadId = shallowRef<Record<string, UiMessage[]>>({})
+  const liveTurnDiffByThreadId = shallowRef<Record<string, UiMessage[]>>({})
   // Live notifications arrive through several independent protocol channels.
   // Keep their first-seen order so the conversation projection can put them
   // back into the order in which the app-server emitted them.
@@ -2172,6 +2176,8 @@ export function useDesktopState(options: {
   let pendingQueueRefresh = false
   let hasLoadedPersistedQueueState = false
   const eventUnreadByThreadId = ref<Record<string, boolean>>({})
+  const receipts = createThreadReadState(applyThreadFlags)
+  let selectedTranscriptSeen = false
   const availableModelIds = ref<string[]>([])
   const availableCollaborationModes = ref<CollaborationModeOption[]>([
     { value: 'default', label: 'Default' },
@@ -2999,7 +3005,10 @@ export function useDesktopState(options: {
     dismissSteerConflict()
     continuationRevision += 1
     agentThreadId.value = ''
+    const refreshUnread = receipts.get(selectedThreadId.value)?.state?.firstUnread || receipts.get(nextThreadId)?.state?.firstUnread
     selectedThreadId.value = nextThreadId
+    selectedTranscriptSeen = false
+    if (refreshUnread) applyThreadFlags()
     saveSelectedThreadId(nextThreadId)
     ensureAvailableModelOptions(selectedModelId.value)
     selectedCollaborationMode.value = readSelectedCollaborationMode(
@@ -4034,13 +4043,12 @@ export function useDesktopState(options: {
         const inProgress = isThreadRunning(runtimeStatus)
         const pendingRequestState = readPendingRequestState(getThreadPendingRequests(thread.id))
         const isSelected = selectedThreadId.value === thread.id
-        const unreadByEvent = eventUnreadByThreadId.value[thread.id] === true
-        const unreadByTime = isThreadUnreadByLastRead(
-          thread.updatedAtIso,
-          readStateByThreadId.value[thread.id],
-          unreadCutoffIso.value,
-        )
-        const unread = !isSelected && !inProgress && (unreadByEvent || unreadByTime)
+        const receipt = receipts.get(thread.id)
+        const unread = !isSelected && !inProgress && (receipt?.state
+          ? receipt.state.firstUnread !== null
+          : eventUnreadByThreadId.value[thread.id] === true || isThreadUnreadByLastRead(
+            thread.updatedAtIso, readStateByThreadId.value[thread.id], unreadCutoffIso.value,
+          ))
         // Live renames can race a list response. The disk cache, however,
         // is only a fallback for threads without a name in Codex.
         const title = liveThreadTitles.get(thread.id)
@@ -4053,6 +4061,8 @@ export function useDesktopState(options: {
           systemError: listedFailures.get(thread.id)?.kind === 'systemError' || undefined,
           inProgress,
           unread,
+          readState: receipt?.state,
+          readStatePending: receipt?.pending,
           pendingRequestState,
         }
       }),
@@ -4228,10 +4238,40 @@ export function useDesktopState(options: {
     }
   }
 
-  function markThreadAsRead(threadId: string): void {
+  async function setThreadReadState(threadId: string, operation: 'read' | 'unread', expectedRevision: string): Promise<void> {
+    const thread = allThreads.value.find(row => row.id === threadId)
+    if (!thread?.readState || thread.parentThreadId || threadContextById.value[threadId]?.parentThreadId) {
+      throw new Error('Read state unavailable')
+    }
+    await receipts.update(threadId, operation, expectedRevision)
+    if (operation === 'unread' && threadId === selectedThreadId.value) selectedTranscriptSeen = true
+  }
+
+  function openingReceipt(threadId: string): string | undefined {
+    if (threadId === selectedThreadId.value && !selectedTranscriptSeen) return receipts.get(threadId)?.state?.revision
+  }
+
+  function hasOpeningTurn(threadId: string, openingRevision: string | undefined): boolean {
+    const position = openingRevision && receipts.get(threadId)?.state?.firstUnread
+    if (!position || position.type !== 'turn') return true
+    // A turn/started index can exist before any of its content has arrived.
+    const belongsToTurn = (message: UiMessage) => message.turnId === position.turnId
+    return persistedMessagesByThreadId.value[threadId]?.some(belongsToTurn)
+      || liveMessagesForThread(threadId).some(belongsToTurn)
+  }
+
+  function markThreadAsRead(threadId: string, openingRevision?: string): void {
+    if (receipts.get(threadId)?.state) {
+      if (openingRevision && threadId === selectedThreadId.value && !selectedTranscriptSeen && !parentOfThread(threadId)) {
+        selectedTranscriptSeen = true
+        if (hasOpeningTurn(threadId, openingRevision)) receipts.markSeen(threadId, openingRevision)
+      }
+      if (!openingRevision) applyThreadFlags()
+      return
+    }
+
     const thread = flattenThreads(sourceGroups.value).find((row) => row.id === threadId)
     if (!thread) return
-
     readStateByThreadId.value = {
       ...readStateByThreadId.value,
       [threadId]: thread.updatedAtIso,
@@ -4481,7 +4521,7 @@ export function useDesktopState(options: {
   }
 
   function markThreadUnreadByEvent(threadId: string): void {
-    if (!threadId) return
+    if (!threadId || receipts.get(threadId)?.state) return
     if (threadId === selectedThreadId.value) return
     if (eventUnreadByThreadId.value[threadId] === true) return
     eventUnreadByThreadId.value = {
@@ -5138,14 +5178,15 @@ export function useDesktopState(options: {
     for (const threadId of transientThreadIds) setTurnErrorForThread(threadId, null)
   }
 
-  function isRetryProgressItem(type: string | undefined): boolean {
-    return type === 'commandExecution' || type === 'fileChange' || type === 'mcpToolCall'
+  function isRetryProgressItem(type: string | undefined, commandSource?: unknown): boolean {
+    if (type === 'commandExecution') return commandSource == null || commandSource === 'agent'
+    return type === 'fileChange' || type === 'mcpToolCall'
       || type === 'dynamicToolCall' || type === 'functionCallOutput' || type === 'webSearch'
       || type === 'collabAgentToolCall' || type === 'subAgentActivity'
       || type === 'contextCompaction' || type === 'imageView' || type === 'imageGeneration'
   }
 
-  function retryHasResumed(threadId: string, error: UiTurnError, notification: RpcNotification): boolean {
+  function retryHasResumed(threadId: string, error: UiTurnError, notification: RpcNotification, plan?: UiMessage): boolean {
     const turnId = error.turnId?.trim()
     if (!threadId || !turnId || turnId.endsWith(':unknown') || !isRetryingTurnError(error)
       || isSettledTurn(threadId, turnId)) return false
@@ -5167,14 +5208,23 @@ export function useDesktopState(options: {
     if (notification.method === 'thread/status/changed' || notification.method === 'codes/thread/activity') {
       return normalizeThreadStatus(params.status) === 'error'
     }
-    if (notification.method === 'item/agentMessage/delta' || notification.method === 'item/plan/delta'
-      || notification.method === 'item/reasoning/summaryTextDelta') {
-      return readString(params.delta).length > 0
+    if (notification.method === 'item/agentMessage/delta') return readString(params.delta).length > 0
+    if (notification.method === 'item/reasoning/summaryTextDelta') {
+      // readTurnActivity has already accepted a fresh part or discarded a
+      // stale one. A closed item or an older part cannot prove recovery.
+      const key = turnStateKey(threadId, turnId)
+      return !!readString(params.delta)
+        && latestReasoningSummaryItemByTurn.get(key) === (readString(params.itemId) || 'reasoning')
+        && latestReasoningSummaryIndexByTurn.get(key) === reasoningSummaryIndex(params)
     }
-    if (notification.method === 'turn/plan/updated') {
-      const plan = Array.isArray(params.plan) ? params.plan : []
-      return plan.some((step) => readString(asRecord(step)?.step).trim().length > 0)
-        || readString(params.explanation).trim().length > 0
+    if (plan) {
+      // Only the normalized update that will reach the live plan counts.
+      // A persisted plan also takes precedence over a late streaming row.
+      if (persistedMessagesByThreadId.value[threadId]?.some(row => row.turnId === turnId && row.messageType === 'plan')) return false
+      if (notification.method === 'item/plan/delta') return true
+      const existing = livePlanMessagesByThreadId.value[threadId]?.find(row => row.id === plan.id)
+      return !!(plan.plan?.explanation || plan.plan?.steps.some(step => step.step.trim()))
+        && !(existing?.text ?? '').startsWith(plan.text)
     }
     if (notification.method !== 'item/started' && notification.method !== 'item/completed') return false
 
@@ -5200,17 +5250,17 @@ export function useDesktopState(options: {
     // New accepted work is substantive progress even before an assistant
     // starts writing. A replay or a late completion of an existing tool is
     // not evidence that the model's retry has resumed.
-    if (isRetryProgressItem(itemType) || isImageGenerationItem(item)) return !previous
+    if (isRetryProgressItem(itemType, item?.source) || isImageGenerationItem(item)) return !previous
     if (!text) return false
     if (itemType === 'agentMessage') {
+      if (item?.delivery === 'async') return false
       // Repeated starts and replayed completions often carry only a prefix of
       // text already displayed. They are not evidence that a retry recovered.
-      return !(previous?.text ?? '').startsWith(text)
+      return !previous || (!previous.text.startsWith(text) && !streamSnapshot(threadId, previous)?.startsWith(text))
     }
     if (itemType === 'plan') {
-      const existing = (livePlanMessagesByThreadId.value[threadId] ?? [])
-        .find((message) => message.turnId === turnId && message.messageType === 'plan')
-      return !(existing?.text ?? '').startsWith(text)
+      const existing = livePlanMessagesByThreadId.value[threadId]?.find(message => message.turnId === turnId)
+      return !(existing?.text ?? '').startsWith(text) && !(previous?.text ?? '').startsWith(text)
     }
     return false
   }
@@ -6116,6 +6166,10 @@ export function useDesktopState(options: {
     return false
   }
 
+  function reasoningSummaryIndex(params: Record<string, unknown>): number {
+    return Math.max(0, Math.trunc(readNumber(params.summaryIndex) ?? readNumber(params.summary_index) ?? 0))
+  }
+
   function appendPublicReasoningSummary(
     threadId: string,
     params: Record<string, unknown>,
@@ -6129,7 +6183,7 @@ export function useDesktopState(options: {
     if (previousItemId && previousItemId !== itemId) {
       return latestReasoningSummaryByTurn.get(turnKey) ?? ''
     }
-    const summaryIndex = Math.max(0, Math.trunc(readNumber(params.summaryIndex) ?? readNumber(params.summary_index) ?? 0))
+    const summaryIndex = reasoningSummaryIndex(params)
     const key = reasoningSummaryKey(threadId, turnId, itemId, summaryIndex)
     const accumulated = `${reasoningSummaryTextByKey.get(key) ?? ''}${delta}`
     reasoningSummaryTextByKey.set(key, accumulated)
@@ -6389,15 +6443,10 @@ export function useDesktopState(options: {
     if (notification.method !== 'thread/readState/changed') return false
     const params = asRecord(notification.params)
     const threadId = readString(params?.threadId)
-    const readState = asRecord(params?.readState)
+    const readState = normalizeThreadReadState(params?.readState)
     if (!threadId || !readState) return true
-    const hasUnreadPosition = readState.firstUnread !== null && readState.firstUnread !== undefined
-    if (hasUnreadPosition && threadId !== selectedThreadId.value) {
-      markThreadUnreadByEvent(threadId)
-    } else if (!hasUnreadPosition && eventUnreadByThreadId.value[threadId]) {
-      eventUnreadByThreadId.value = omitKey(eventUnreadByThreadId.value, threadId)
-      applyThreadFlags()
-    }
+    receipts.replace(threadId, readState)
+    applyThreadFlags()
     return true
   }
 
@@ -6538,7 +6587,7 @@ export function useDesktopState(options: {
       if (!current?.length) continue
       const next = reconcileTurnIndices(current, indices, previousIndices)
       if (next === current) continue
-      source.value[threadId] = next
+      source.value = { ...source.value, [threadId]: next }
       if (source === livePlanMessagesByThreadId) saveLivePlanMessagesMap(source.value)
     }
   }
@@ -6625,7 +6674,7 @@ export function useDesktopState(options: {
       const rows = source.value[threadId]
       if (!rows) continue
       const next = rows.map(row => row.turnId === turnId ? interruptPendingWorkMessage(row) : row)
-      if (next.some((row, index) => row !== rows[index])) source.value[threadId] = next
+      if (next.some((row, index) => row !== rows[index])) source.value = { ...source.value, [threadId]: next }
     }
   }
 
@@ -6639,7 +6688,7 @@ export function useDesktopState(options: {
       const rows = source.value[threadId]
       if (!rows) continue
       const next = rows.map(row => row.turnId === turnId ? resumeUnconfirmedWorkMessage(row) : row)
-      if (next.some((row, index) => row !== rows[index])) source.value[threadId] = next
+      if (next.some((row, index) => row !== rows[index])) source.value = { ...source.value, [threadId]: next }
     }
   }
 
@@ -7452,13 +7501,14 @@ export function useDesktopState(options: {
 
     const notificationThreadId = extractThreadIdFromNotification(notification)
     const notificationErrorState = readNotificationErrorState(notification)
-    if (notificationErrorState && notificationThreadId) {
-      goalRetryActivity.error(notificationThreadId, notificationErrorState.turnId ?? '')
-    }
     if (notificationErrorState?.willRetry && isRecoveredRetryReplay(notificationThreadId, notificationErrorState, notification.atIso)) return
     if (notificationErrorState?.turnId && isSupersededOutcome(notificationThreadId, notificationErrorState.turnId)) {
       appendTurnErrorMessage(notificationThreadId, notificationErrorState, notification.atIso)
       return
+    }
+    // A historical error cannot revoke a different turn's confirmed Goal retry.
+    if (notificationErrorState && notificationThreadId) {
+      goalRetryActivity.error(notificationThreadId, notificationErrorState.turnId ?? '')
     }
     if (notificationErrorState && lockThreadForActiveWriter(notificationThreadId, notificationErrorState.message)) return
     const activeErrorTurnId = activeTurnIdByThreadId.value[notificationThreadId] ?? ''
@@ -7495,15 +7545,21 @@ export function useDesktopState(options: {
       || notification.method === 'item/completed'
       || notification.method === 'item/agentMessage/delta'
       || notification.method === 'turn/completed'
+    const planUpdate = readPlanUpdate(notification)
+    const planDelta = readPlanDelta(notification)
     const existingTransientError = turnErrorByThreadId.value[notificationThreadId]
+    let clearRetryOnFreshDelta = false
     if (!notificationErrorState && notificationThreadId && existingTransientError?.transient) {
       if (isRetryingTurnError(existingTransientError)) {
         const terminalNotification = notification.method === 'turn/completed'
           || notification.method === 'thread/status/changed' && normalizeThreadStatus(eventParams?.status) === 'error'
           || notification.method === 'codes/thread/activity' && normalizeThreadStatus(eventParams?.status) === 'error'
         if ((ownsActivity || terminalNotification)
-          && retryHasResumed(notificationThreadId, existingTransientError, notification)) {
-          clearTransientTurnErrorForThread(notificationThreadId, true)
+          && retryHasResumed(notificationThreadId, existingTransientError, notification, planUpdate?.message ?? planDelta?.message)) {
+          // After a repeated item header, some or all of the incoming delta
+          // may be text we already displayed. Let the writer consume it first.
+          if (trackTranscript && notification.method === 'item/agentMessage/delta') clearRetryOnFreshDelta = true
+          else clearTransientTurnErrorForThread(notificationThreadId, true)
         }
       } else if (ownsActivity && resumedTurnOutput) {
         clearTransientTurnErrorForThread(notificationThreadId)
@@ -7764,7 +7820,6 @@ export function useDesktopState(options: {
       }
     }
 
-    const planUpdate = readPlanUpdate(notification)
     if (planUpdate) {
       upsertLivePlanMessage(planUpdate.threadId, planUpdate.message)
       const activeStep = planUpdate.message.plan?.steps.find((step) => step.status === 'inProgress')
@@ -7775,7 +7830,6 @@ export function useDesktopState(options: {
       })
     }
 
-    const planDelta = readPlanDelta(notification)
     if (planDelta) {
       upsertLivePlanMessage(planDelta.threadId, planDelta.message)
       if (ownsActivity) setTurnActivityForThread(planDelta.threadId, {
@@ -7807,8 +7861,10 @@ export function useDesktopState(options: {
         delta = replay.delta
         if (!delta) return
       }
-      const nextText = appendStreamDelta(existing?.text ?? '', delta,
-        existing && streamSnapshot(liveThreadId, existing))
+      const snapshot = existing && streamSnapshot(liveThreadId, existing)
+      const nextText = appendStreamDelta(existing?.text ?? '', delta, snapshot)
+      // Catching up to an already visible page advances the accumulator only.
+      if (clearRetryOnFreshDelta && !snapshot?.startsWith(nextText)) clearTransientTurnErrorForThread(liveThreadId, true)
       upsertLiveAgentMessage(liveThreadId, {
         id: liveAgentMessageDelta.messageId,
         role: 'assistant',
@@ -8173,6 +8229,7 @@ export function useDesktopState(options: {
       forgetRecoveredRetryAttempts(threadId)
       externalTurns.delete(threadId)
       threadSummaryLoadById.delete(threadId)
+      receipts.forget(threadId)
     }
 
     if (removedIds.has(selectedThreadId.value)) {
@@ -8275,7 +8332,7 @@ export function useDesktopState(options: {
     else applyThreadFlags()
   }
 
-  function insertThreadSummaries(threads: UiThread[]): void {
+  function insertThreadSummaries(threads: UiThread[], requestedAt?: number): void {
     const normalizedThreads = threads
       .map((thread) => {
         const projectName = toHistoryProjectName(thread.cwd || thread.projectName)
@@ -8285,6 +8342,7 @@ export function useDesktopState(options: {
         return thread.id.trim().length > 0 && rows.findIndex((candidate) => candidate.id === thread.id) === index
       })
     if (normalizedThreads.length === 0) return
+    receipts.adopt(normalizedThreads, requestedAt)
     adoptThreadListState(normalizedThreads, new Map(threadProgressRevisionById))
 
     const incomingGroups = normalizedThreads.map((thread) => ({
@@ -8340,6 +8398,7 @@ export function useDesktopState(options: {
     const requestEpoch = runtimeStateEpoch
     const sortRevision = threadSortRevision
     const progressRevisions = new Map(threadProgressRevisionById)
+    const receiptSnapshot = receipts.snapshot()
     const pendingTitles = titlesToReconcile
     isLoadingMoreThreadHistory.value = true
 
@@ -8354,7 +8413,9 @@ export function useDesktopState(options: {
       isThreadListFullyLoaded.value = page.nextCursor === null
       const groups = withoutRemovedThreads(page.groups, removedIds)
       loadedThreadListGroups = mergeThreadGroupPages(loadedThreadListGroups, groups)
-      adoptThreadListState(flattenThreads(groups), progressRevisions, pendingTitles)
+      const incoming = flattenThreads(groups)
+      receipts.adopt(incoming, receiptSnapshot)
+      adoptThreadListState(incoming, progressRevisions, pendingTitles)
       applyThreadGroups(loadedThreadListGroups, loadedThreadListRootsState)
     } catch {
       return
@@ -8389,6 +8450,7 @@ export function useDesktopState(options: {
     const requestEpoch = runtimeStateEpoch
     const sortRevision = threadSortRevision
     const progressRevisions = new Map(threadProgressRevisionById)
+    const receiptSnapshot = receipts.snapshot()
     const pendingTitles = titlesToReconcile
     const loadPromise = (async () => {
     const removedIds = trackThreadRemovals()
@@ -8415,7 +8477,9 @@ export function useDesktopState(options: {
       isThreadListFullyLoaded.value = threadListNextCursor === null
       hydrateWorkspaceRootsStateIfNeeded(loadedThreadListRootsState)
 
-      adoptThreadListState(flattenThreads(groups), progressRevisions, pendingTitles)
+      const incoming = flattenThreads(groups)
+      receipts.adopt(incoming, receiptSnapshot)
+      adoptThreadListState(incoming, progressRevisions, pendingTitles)
       applyThreadGroups(loadedThreadListGroups, loadedThreadListRootsState)
       const flatThreads = flattenThreads(projectGroups.value)
       pruneThreadScopedState(flatThreads)
@@ -8476,11 +8540,11 @@ export function useDesktopState(options: {
       .filter(row => row.turnId === turnId)
     const known = messageKeys(currentMessages)
     for (const message of pageMessages) {
-      if (message.turnId !== turnId) continue
+      if (message.turnId !== turnId || message.delivery === 'async') continue
       // SSE may have missed a complete tool call. A new item counts even
       // without prose, but a late result for known work does not. Grouped
       // agent actions can arrive under an existing disclosure's ID.
-      if (!message.isUnhandled && isRetryProgressItem(message.messageType)) {
+      if (!message.isUnhandled && isRetryProgressItem(message.messageType, message.commandExecution?.source)) {
         if (message.id?.trim() && !known.has(transcriptItemKey(message))) return true
         if (message.toolCall?.collabEvents?.some(event => !event.hidden && event.id?.trim()
           && !known.has(transcriptItemKey({ id: event.id, turnId })))) return true
@@ -8488,15 +8552,13 @@ export function useDesktopState(options: {
       }
       if (!message.text.trim()
         || (message.messageType !== 'agentMessage' && message.messageType !== 'agentMessage.live' && message.messageType !== 'plan')) continue
-      const previous = currentMessages.find(row => sameTranscriptItem(row, message))
-      // An accepted page requested after the retry may expose a new public
-      // response/plan item whose start/delta events were missed with SSE.
-      if (!previous) return true
-      const previousText = previous?.text ?? ''
-      // Only a matching public item that gained nonempty text proves this
-      // page reflects continuation. Empty placeholders, user steers, and late
-      // tool completions cannot settle a retry banner from history.
-      if (message.text.length > previousText.length && message.text.startsWith(previousText)) return true
+      // A live plan uses a turn-scoped ID, while history uses its native ID.
+      if (message.messageType === 'plan' && currentMessages.some(row => row.id === turnId + ':plan'
+        && row.text.startsWith(message.text))) continue
+      // A page may contain a new item, or extend both the previous snapshot
+      // and live text. Catching up to either one isn't new visible output.
+      if (currentMessages.every(row => !sameTranscriptItem(row, message)
+        || (message.text.length > row.text.length && message.text.startsWith(row.text)))) return true
     }
     return false
   }
@@ -8692,9 +8754,11 @@ export function useDesktopState(options: {
       return
     }
 
+    const openingRevision = options.inspectedAgent ? undefined : openingReceipt(threadId)
     const existingLoad = loadMessagePromiseByThreadId.get(threadId)
     if (existingLoad) {
       await existingLoad
+      if (openingRevision && loadedMessagesByThreadId.value[threadId]) markThreadAsRead(threadId, openingRevision)
       return
     }
 
@@ -8724,6 +8788,7 @@ export function useDesktopState(options: {
         options.replace !== true &&
         !pendingThreadReplacementRefresh.has(threadId) &&
         alreadyLoaded &&
+        hasOpeningTurn(threadId, openingRevision) &&
         (
           loadedRecently ||
           (
@@ -8733,7 +8798,7 @@ export function useDesktopState(options: {
         )
 
       if (canReuseLoadedMessages) {
-        markThreadAsRead(threadId)
+        markThreadAsRead(threadId, openingRevision)
         return
       }
 
@@ -8971,7 +9036,7 @@ export function useDesktopState(options: {
         reconcileManualStop(threadId, detail, latestPageTurnId)
         externalTurns.delete(threadId)
       }
-      markThreadAsRead(threadId)
+      markThreadAsRead(threadId, openingRevision)
       } finally {
       if (shouldShowLoading && requestEpoch === runtimeStateEpoch) {
         isLoadingMessages.value = false
@@ -9045,7 +9110,11 @@ export function useDesktopState(options: {
 
   async function ensureThreadMessagesLoaded(threadId: string, options: { silent?: boolean } = {}): Promise<void> {
     if (!threadId) return
-    if (loadedMessagesByThreadId.value[threadId] === true) return
+    const revision = openingReceipt(threadId)
+    if (loadedMessagesByThreadId.value[threadId] === true && hasOpeningTurn(threadId, revision)) {
+      if (revision) markThreadAsRead(threadId, revision)
+      return
+    }
     await loadMessages(threadId, options)
   }
 
@@ -9082,9 +9151,11 @@ export function useDesktopState(options: {
     const existing = threadSummaryLoadById.get(normalizedThreadId)
     if (existing) return existing
     const removedIds = trackThreadRemovals()
+    const receiptSnapshot = receipts.snapshot()
+    const epoch = runtimeStateEpoch
     const request = getThreadSummary(normalizedThreadId).then((summary) => {
-      if (removedIds.has(normalizedThreadId)) return false
-      insertThreadSummaries([summary])
+      if (epoch !== runtimeStateEpoch || removedIds.has(normalizedThreadId)) return false
+      insertThreadSummaries([summary], receiptSnapshot)
       return allThreads.value.some((thread) => thread.id === normalizedThreadId)
     }).catch((loadError) => {
       if (!removedIds.has(normalizedThreadId)) lockThreadForActiveWriter(normalizedThreadId, loadError)
@@ -10828,6 +10899,8 @@ export function useDesktopState(options: {
     liveMessageOrderByThreadId.value = {}
     nextLiveMessageOrder = 0
     threadProgressRevisionById.clear()
+    receipts.clear()
+    threadSummaryLoadById.clear()
     listedFailures.clear()
     if (!options.preserveWriterLocks) writerLocks.value = {}
     speedByContext.value = createStringKeyedRecord()
@@ -11101,6 +11174,7 @@ export function useDesktopState(options: {
     submitGoalCommand,
     updateThreadGoal,
     clearThreadGoalForThread,
+    setThreadReadState,
     selectThread,
     loadMessages,
     loadOlderMessages,

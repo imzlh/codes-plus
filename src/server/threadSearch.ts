@@ -1,3 +1,6 @@
+import { normalizeThreadReadState } from '../api/threadReadState.js'
+import type { UiThreadReadState } from '../types/codex.js'
+
 type Row = Record<string, unknown>
 type SearchRpc = (method: 'thread/search' | 'thread/list', params: Row) => Promise<unknown>
 type TitleCache = { titles: Record<string, string>; order: string[] }
@@ -32,7 +35,7 @@ export async function searchThreadSummaries(
   requestedLimit: number,
 ) {
   const searchTerm = query.trim()
-  if (!searchTerm) return { threadIds: [], threads: [], indexedThreadCount: 0 }
+  if (!searchTerm) return { threadIds: [], threads: [], readStates: {}, indexedThreadCount: 0 }
   const limit = Math.min(SEARCH_PAGE_SIZE, Math.max(1, Math.floor(requestedLimit)))
   const common = { archived: false, sortKey: 'updated_at', sortDirection: 'desc', limit }
   const metadata = { ...common, modelProviders: [], useStateDbOnly: true }
@@ -44,14 +47,19 @@ export async function searchThreadSummaries(
   if (native.status === 'rejected' && byTitle.status === 'rejected') throw native.reason
 
   const matches = new Map<string, ReturnType<typeof summary>>()
+  const receipts = new Map<string, UiThreadReadState>()
   const titles = cache.status === 'fulfilled' ? cache.value.titles : {}
   function addPage(page: unknown, nativeSearch = false): void {
-    const rows = asRecord(page)?.data
+    const response = asRecord(page)
+    const rows = response?.data
     if (!Array.isArray(rows)) return
+    const readStates = asRecord(response?.readStates)
     for (const row of rows) {
       const thread = asRecord(nativeSearch ? asRecord(row)?.thread : row)
-      if (!thread || typeof thread.id !== 'string' || !thread.id || matches.has(thread.id)) continue
-      matches.set(thread.id, summary(thread, titles[thread.id]))
+      if (!thread || typeof thread.id !== 'string' || !thread.id) continue
+      const state = normalizeThreadReadState(readStates?.[thread.id])
+      if (state) receipts.set(thread.id, state)
+      if (!matches.has(thread.id)) matches.set(thread.id, summary(thread, titles[thread.id]))
     }
   }
 
@@ -66,5 +74,7 @@ export async function searchThreadSummaries(
   }
 
   const threads = Array.from(matches.values()).sort((first, second) => second.updatedAt - first.updatedAt).slice(0, limit)
-  return { threadIds: threads.map((thread) => thread.id), threads, indexedThreadCount: matches.size }
+  const threadIds = threads.map(thread => thread.id)
+  const readStates = Object.fromEntries(threadIds.filter(id => receipts.has(id)).map(id => [id, receipts.get(id)]))
+  return { threadIds, threads, readStates, indexedThreadCount: matches.size }
 }

@@ -329,7 +329,16 @@ export function liveActivityState(entries: readonly ConversationEntry[], live: U
     const last = group?.messages.at(-1)
     if (last?.turnId !== turnId) break
     if (last.role === 'user') continue
-    if (last.phase === 'final_answer' || status === 'Writing response') return idle
+    if (last.phase === 'final_answer') return idle
+    if (status === 'Writing response') {
+      const preceding = entries[index - 1]?.groups.at(-1)?.messages.at(-1)
+      if (index === entries.length - 1 && group?.kind === 'activity'
+        && preceding?.turnId === turnId && preceding.messageType === 'agentMessage.live'
+        && group.messages.some(message => message.commandExecution?.status === 'inProgress')) {
+        return { groupId: group.id, label: '' }
+      }
+      return idle
+    }
     // The generation row carries progress itself and stays above its result.
     // Never replace it with a generic tool heading or a second Thinking row.
     if (group && isImageGeneration(last)) {

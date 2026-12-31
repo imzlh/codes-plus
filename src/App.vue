@@ -30,6 +30,7 @@
         :ensure-thread-summary-loaded="ensureThreadSummaryLoaded"
         :archive-thread="archiveThreadById"
         :perform-thread-action="performThreadAction"
+        :set-thread-read-state="onSetThreadReadState"
         :is-home-active="isHomeRoute"
         :is-plugins-active="isPluginsRoute"
         :automation-thread-id="automationThreadTargetId"
@@ -865,6 +866,7 @@ const {
   selectThread,
   ensureThreadMessagesLoaded,
   ensureThreadSummaryLoaded,
+  setThreadReadState,
   compactSelectedThread,
   loadOlderMessages,
   loadMoreThreadHistory,
@@ -1659,6 +1661,18 @@ async function onExportThread(threadId: string): Promise<void> {
   }
   await nextTick()
   if (selectedThreadId.value === threadId) await onExportChat()
+}
+
+async function onSetThreadReadState(threadId: string, operation: 'read' | 'unread', expectedRevision: string): Promise<void> {
+  clearContextActionError()
+  const revision = contextActionRevision
+  try {
+    await setThreadReadState(threadId, operation, expectedRevision)
+  } catch {
+    if (revision === contextActionRevision) {
+      contextActionError.value = 'Could not update read status. Reopen the menu and try again.'
+    }
+  }
 }
 
 async function performThreadAction(action: 'rename' | 'archive' | 'delete', threadId: string, title: string): Promise<void> {

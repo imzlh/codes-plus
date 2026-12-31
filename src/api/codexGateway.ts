@@ -37,6 +37,7 @@ import {
   normalizeThreadGroupsV2,
   normalizeThreadItemV2,
   normalizeThreadMessagesV2,
+  normalizeThreadReadState,
   normalizeThreadSummariesV2,
   normalizeThreadStatus,
   normalizeThreadSummaryV2,
@@ -60,6 +61,7 @@ import type {
   UiMessage,
   UiProjectGroup,
   UiThread,
+  UiThreadReadState,
   UiThreadRuntimeStatus,
   UiReviewAction,
   UiReviewActionLevel,
@@ -840,6 +842,23 @@ export async function getThreadSummary(threadId: string): Promise<UiThread> {
   } catch (error) {
     throw normalizeCodexApiError(error, `Failed to load thread ${threadId}`, 'thread/read')
   }
+}
+
+export async function updateThreadReadState(
+  threadId: string,
+  operation: 'read' | 'unread',
+  expectedRevision: string,
+): Promise<UiThreadReadState> {
+  const method = 'thread/readState/update'
+  if (!readString(threadId)?.trim() || !readString(expectedRevision)?.trim() || (operation !== 'read' && operation !== 'unread')) {
+    throw new Error('Invalid thread/readState/update parameters')
+  }
+  const payload = await callRpc<{ readState: UiThreadReadState }>(method, { threadId, operation: { type: operation }, expectedRevision })
+  const readState = normalizeThreadReadState(payload?.readState)
+  if (!readState || (readState.firstUnread === null) !== (operation === 'read')) {
+    throw new CodexApiError('Invalid thread/readState/update response', { code: 'invalid_response', method })
+  }
+  return readState
 }
 
 export async function getThreadDetail(threadId: string): Promise<ThreadSnapshot> {
@@ -3182,6 +3201,7 @@ export async function searchThreads(
     data?: {
       threadIds?: unknown
       threads?: unknown
+      readStates?: ThreadListResponse['readStates']
       indexedThreadCount?: unknown
     }
     error?: string
@@ -3196,7 +3216,7 @@ export async function searchThreads(
     : []
   return {
     threadIds: Array.isArray(data.threadIds) ? data.threadIds.filter((item): item is string => typeof item === 'string') : [],
-    threads: normalizeThreadSummariesV2({ data: rawThreads, nextCursor: null }),
+    threads: normalizeThreadSummariesV2({ data: rawThreads, readStates: data.readStates, nextCursor: null }),
     indexedThreadCount: typeof data.indexedThreadCount === 'number' && Number.isFinite(data.indexedThreadCount)
       ? data.indexedThreadCount
       : 0,

@@ -79,9 +79,13 @@ function publicItemId(payload: Record<string, unknown>): string | undefined {
 function publicDelta(payload: Record<string, unknown>, threadId: string, turnId: string, itemId: string): TranscriptDelta | undefined {
   const type = payload.type
   if (type === 'agent_message_delta' && typeof payload.delta === 'string' && payload.delta) {
+    const phase = payload.phase
     return {
       method: 'item/agentMessage/delta',
-      params: { threadId, turnId, itemId, delta: payload.delta, ...(payload.phase === 'commentary' || payload.phase === 'final_answer' ? { phase: payload.phase } : {}) },
+      params: {
+        threadId, turnId, itemId, delta: payload.delta,
+        ...(phase === 'commentary' || phase === 'partial_answer' || phase === 'final_answer' ? { phase } : {}),
+      },
     }
   }
   if (type === 'exec_command_output_delta' && typeof payload.delta === 'string' && payload.delta) {

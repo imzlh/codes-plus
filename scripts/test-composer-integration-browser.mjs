@@ -18,6 +18,7 @@ const requireManifest = Boolean(process.env.CODES_COMPOSER_TEST_MANIFEST || infe
 const artifacts = process.env.CODES_COMPOSER_TEST_ARTIFACTS
 const now = () => Math.floor(Date.now() / 1000)
 const threadId = '11111111-1111-4111-8111-111111111111'
+const backgroundId = '22222222-2222-4222-8222-222222222222'
 const objective = '检查完整 Composer 链路'
 
 function sha256(bytes) {
@@ -101,11 +102,17 @@ async function inspectCandidate() {
 const candidateIdentityBefore = await inspectCandidate()
 const verifiedAssetCountBefore = candidateIdentityBefore.candidateFileCount
 
-function createFixture() {
+function createFixture({ withReadStates = false } = {}) {
   const thread = {
     id: threadId, name: 'Fixture', preview: 'Fixture', cwd: '/fixture', createdAt: now(), updatedAt: now(),
     model: 'old-model', reasoningEffort: 'medium', turns: [], status: { type: 'idle' },
   }
+  const background = { ...thread, id: backgroundId, name: 'Background chat', preview: 'Background chat',
+    createdAt: now() - 86400, updatedAt: now() - 86400, turns: [] }
+  const readStates = withReadStates ? {
+    [threadId]: { firstUnread: null, revision: 'selected/02==' },
+    [backgroundId]: { firstUnread: { type: 'threadStart' }, revision: 'initial/95==' },
+  } : undefined
   const rpcCalls = []
   const eventStreams = new Set()
   const loaded = new Set()
@@ -217,10 +224,25 @@ function createFixture() {
       case 'config/read': return { config: { model: 'old-model', model_reasoning_effort: 'medium',
         sandbox_mode: 'workspace-write', approval_policy: 'on-request' } }
       case 'configRequirements/read': return { requirements: null }
-      case 'thread/list': return { data: [{ ...thread, turns: [], ...(thread.turns.length ? { turnStatus: thread.turns.at(-1).status } : {}) }], nextCursor: null }
+      case 'thread/list': {
+        const data = [{ ...thread, turns: [], ...(thread.turns.length ? { turnStatus: thread.turns.at(-1).status } : {}) }]
+        if (readStates) data.push(background)
+        return { data, nextCursor: null, readStates }
+      }
       case 'thread/loaded/list': return { data: [...loaded], nextCursor: null }
       case 'thread/turn-page': return { thread, threadTurnStartIndex: 0, hasMoreOlder: false, ...(tokenUsage ? { tokenUsage } : {}) }
-      case 'thread/read': return { thread: params.includeTurns ? thread : { ...thread, turns: [] } }
+      case 'thread/read': {
+        const target = readStates && params.threadId === backgroundId ? background : thread
+        return { thread: params.includeTurns ? target : { ...target, turns: [] }, readState: readStates?.[target.id] }
+      }
+      case 'thread/readState/update': {
+        const current = readStates?.[params.threadId]
+        if (!current || current.revision !== params.expectedRevision) throw new Error('Read state conflict')
+        const readState = { revision: crypto.randomUUID(), firstUnread: params.operation.type === 'read' ? null : { type: 'threadStart' } }
+        readStates[params.threadId] = readState
+        emit('thread/readState/changed', { threadId: params.threadId, readState })
+        return { readState }
+      }
       case 'thread/resume': loaded.add(threadId); return resumePayload()
       case 'thread/settings/update':
         if (params.model) thread.model = params.model
@@ -301,7 +323,7 @@ function createFixture() {
   })
 
   return {
-    api, rpcCalls, responses, checkpoint, emit, emitItem, beginTurn, completeTurn, setGoalBudget, setGoalStatus, seedHistory,
+    api, rpcCalls, responses, checkpoint, emit, emitItem, beginTurn, completeTurn, setGoalBudget, setGoalStatus, seedHistory, readStates,
     calls: method => rpcCalls.filter(call => call.method === method),
     streamReady: (contextId = 'primary') => [...eventStreams].some(stream => stream.contextId === contextId),
     failNextStart(message) { failStart = message },
@@ -429,6 +451,27 @@ async function composerHistoryAndFailedSend(page, fixture, capture) {
   await expect(input).toHaveValue('Second sent prompt')
   await input.press('ArrowDown')
   await expect(input).toHaveValue(originalDraft)
+
+  const wrapped = 'Draft that wraps without explicit line breaks. '.repeat(9)
+  const height = () => input.evaluate(element => element.clientHeight)
+  const cap = Math.floor(page.viewportSize().height / 4)
+  await expect.poll(height).toBe(52)
+  await input.fill(wrapped)
+  await expect.poll(height).toBeGreaterThan(52)
+  expect(await height()).toBeLessThan(cap)
+  await expect(input).toHaveCSS('overflow-y', 'hidden')
+  await input.fill(wrapped.repeat(10))
+  await expect.poll(height).toBe(cap)
+  await expect(input).toHaveCSS('overflow-y', 'auto')
+  await expect(page.locator('.thread-composer-expand')).toBeVisible()
+  await input.evaluate(element => { element.scrollTop = 0 })
+  await input.hover()
+  await page.mouse.wheel(0, 120)
+  await expect.poll(() => input.evaluate(element => element.scrollTop)).toBeGreaterThan(0)
+  await input.fill(originalDraft)
+  await expect.poll(height).toBe(52)
+  await expect(input).toHaveCSS('overflow-y', 'hidden')
+  await expect(page.locator('.thread-composer-expand')).toHaveCount(0)
 
   await input.fill('first line\nsecond line')
   await input.evaluate(element => element.setSelectionRange(5, 5))
@@ -596,6 +639,63 @@ async function composerModelAndCompact(page, fixture, capture) {
   const methods = fixture.rpcCalls.map(row => row.method)
   expect(methods.filter(method => method === 'thread/read')).toEqual([])
 }
+
+async function composerSidebarReadState(page, fixture, capture) {
+  const background = page.locator('.thread-row:visible').filter({ has: page.getByText('Background chat', { exact: true }) })
+  const unread = background.locator('.thread-status-indicator[data-unread]')
+  const markRead = page.locator('[data-action="mark-read"]')
+  const markUnread = page.locator('[data-action="mark-unread"]')
+  const writes = () => fixture.calls('thread/readState/update').map(call => call.params)
+  const transcriptReads = () => fixture.rpcCalls.filter(call => ['thread/turn-page', 'thread/turns/list', 'thread/items/read'].includes(call.method)
+    || (call.method === 'thread/read' && call.params.includeTurns !== false))
+  const draft = 'Keep this draft while triaging other conversations'
+  await expect(transcript(page).getByText('Current prompt', { exact: true })).toBeVisible()
+  await expect(unread).toBeVisible()
+  await editor(page).fill(draft)
+  const route = page.url()
+  const reads = transcriptReads()
+
+  await background.click({ button: 'right' })
+  await expect(markRead).toBeVisible()
+  await expect(markRead).toContainText('Mark as read')
+  const newer = { firstUnread: { type: 'threadStart' }, revision: ' opaque/01+= ' }
+  fixture.readStates[backgroundId] = newer
+  fixture.emit('thread/readState/changed', { threadId: backgroundId, readState: newer })
+  await expect(markRead).toHaveCount(0)
+  expect(writes()).toEqual([])
+
+  await background.click({ button: 'right' })
+  await markRead.click()
+  await expect(unread).toHaveCount(0)
+  const read = { threadId: backgroundId, operation: { type: 'read' }, expectedRevision: newer.revision }
+  expect(writes()).toEqual([read])
+  await background.click({ button: 'right' })
+  await expect(markUnread).toBeEnabled()
+  const previous = fixture.readStates[backgroundId].revision
+  fixture.readStates[backgroundId] = { firstUnread: null, revision: 'another-client' }
+  await markUnread.click()
+  const failure = page.locator('.conversation-action-toast[role="alert"]')
+  await expect(failure).toContainText('Could not update read status')
+  await failure.getByRole('button', { name: 'Close' }).click()
+
+  await title(page).click({ button: 'right' })
+  await expect(markUnread).toContainText('Mark as unread')
+  await expect(page.locator('.context-action-menu [role=menuitem]:focus')).toHaveCount(1)
+  await page.keyboard.press('u')
+  await expect.poll(() => fixture.readStates[threadId].firstUnread).toEqual({ type: 'threadStart' })
+  await barrier(page, fixture, 'Still editing the same conversation')
+  await title(page).click({ button: 'right' })
+  await expect(markRead).toBeEnabled()
+  expect(writes()).toEqual([read,
+    { threadId: backgroundId, operation: { type: 'unread' }, expectedRevision: previous },
+    { threadId, operation: { type: 'unread' }, expectedRevision: 'selected/02==' },
+  ])
+  expect(transcriptReads()).toEqual(reads)
+  expect(page.url()).toBe(route)
+  await expect(editor(page)).toHaveValue(draft)
+  await capture('marked-unread-with-draft')
+}
+
 let browser
 const report = []
 let candidateIdentityAfter
@@ -603,8 +703,9 @@ let candidateIdentityError
 if (artifacts) mkdirSync(artifacts, { recursive: true })
 try {
   browser = await chromium.launch({ executablePath: existsSync(chromium.executablePath()) ? undefined : Bun.which('chromium') })
-  for (const [name, exercise] of Object.entries({ composerGoalDraft, composerHistoryAndFailedSend, composerStopResume, composerModelAndCompact })) {
-    const fixture = createFixture()
+  for (const [name, exercise] of Object.entries({ composerGoalDraft, composerHistoryAndFailedSend, composerStopResume, composerModelAndCompact, composerSidebarReadState })) {
+    const fixture = createFixture({ withReadStates: exercise === composerSidebarReadState })
+    if (exercise === composerSidebarReadState) fixture.seedHistory(['Current prompt'])
     if (name === 'composerHistoryAndFailedSend') fixture.seedHistory(['First sent prompt', 'Second sent prompt'])
     const { api } = fixture
     const result = { name, passed: false, screenshots: [], browserErrors: [] }

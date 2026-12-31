@@ -45,14 +45,14 @@
           </div>
         </div>
       </li>
-      <template v-for="entry in renderEntries" :key="'streamError' in entry ? entry.key : entryStateKey(entry)">
+      <template v-for="{ entry, rowKey } in renderEntries" :key="rowKey" v-memo="entryMemo(entry, rowKey)">
       <li
         v-if="'streamError' in entry"
         class="conversation-item"
         data-role="system"
         data-message-type="stream-error"
         :data-turn-key="entry.turnKey"
-        :data-entry-key="entry.key"
+        :data-entry-key="rowKey"
       >
         <div class="message-row">
           <ThreadErrorRow :error="entry.streamError" :text-animations-enabled="isTextAnimationEnabled" live />
@@ -62,14 +62,14 @@
       <li
         class="conversation-item"
         :class="{
-          'conversation-item-arriving': entry === visibleEntries.at(-1) && arrivingEntryKey === entryStateKey(entry),
+          'conversation-item-arriving': entry === visibleEntries.at(-1) && arrivingEntryKey === rowKey,
         }"
         :data-role="entryRole(entry)"
         :data-message-type="entryType(entry)"
         :data-turn-key="activityTurnKey(entry.groups[0].messages[0])"
-        :data-entry-key="entryStateKey(entry)"
+        :data-entry-key="rowKey"
       >
-        <ThreadConversationEntryBody v-if="editingEntryKey !== entryStateKey(entry)" :entry="entry" />
+        <ThreadConversationEntryBody v-if="editingEntryKey !== rowKey" :entry="entry" />
         <ThreadConversationEntryBody v-else :entry="entry">
           <template #history-editor><slot name="history-editor" /></template>
         </ThreadConversationEntryBody>
@@ -81,7 +81,7 @@
         data-role="system"
         data-message-type="turnDiff"
         :data-turn-key="activityTurnKey(row.message)"
-        :data-entry-key="entryStateKey(entry) + ':turn-diff:' + row.message.id"
+        :data-entry-key="rowKey + ':turn-diff:' + row.message.id"
       >
         <div class="message-row">
           <ThreadFileChangeSummary
@@ -98,7 +98,7 @@
         data-role="system"
         data-message-type="turnDiff"
         :data-turn-key="activityTurnKey(entry.groups[0].messages[0])"
-        :data-entry-key="entryStateKey(entry) + ':turn-diff'"
+        :data-entry-key="rowKey + ':turn-diff'"
       >
         <div class="message-row">
           <ThreadFileChangeSummary :summary="unansweredChanges(entry)" :cwd="cwd" read-only @open-diff="openDiffViewer" />
@@ -555,22 +555,23 @@ const goalElapsedTime = computed(() => formatTurnDuration(
   Math.max(0, props.goalDisplay?.timeUsedSeconds ?? 0) * 1000,
 ))
 
-function isParentAgentActivity(message: UiMessage): boolean {
-  const parent = props.parentThreadId?.trim()
-  return !!parent && message.toolCall?.subAgentActivity?.agentThreadId === parent
-}
-
 const parentAgentActivityMessage = computed(() => {
+  const parent = props.parentThreadId?.trim()
+  if (!parent) return null
   for (let i = props.messages.length - 1; i >= 0; i--) {
-    if (isParentAgentActivity(props.messages[i])) return props.messages[i]
+    if (props.messages[i].toolCall?.subAgentActivity?.agentThreadId === parent) return props.messages[i]
   }
   return null
 })
 
 const projectConversationEntries = createConversationEntriesProjector()
-const transcript = computed(() => projectConversationEntries(
-  displayMessages.value.filter((message) => !isParentAgentActivity(message)), props.liveOverlay, props.activeThreadId,
-))
+const transcript = computed(() => {
+  const parent = props.parentThreadId?.trim()
+  const messages = parent
+    ? displayMessages.value.filter(message => message.toolCall?.subAgentActivity?.agentThreadId !== parent)
+    : displayMessages.value
+  return projectConversationEntries(messages, props.liveOverlay, props.activeThreadId)
+})
 const liveErrorEntry = computed(() => {
   const streamError = props.liveOverlay?.error
   if (!streamError) return
@@ -593,11 +594,15 @@ const editingEntryKey = computed(() => {
   const entry = transcript.value.find(item => item.groups.some(group => group.messages.some(isEditingHistoryMessage)))
   return entry ? entryStateKey(entry) : ''
 })
+type RenderEntry = ConversationEntry | NonNullable<typeof liveErrorEntry.value>
 const renderEntries = computed(() => {
   const live = liveErrorEntry.value
-  if (!live || live.index < renderWindowStart.value) return visibleEntries.value
-  const entries: (ConversationEntry | typeof live)[] = visibleEntries.value.slice()
-  entries.splice(live.index - renderWindowStart.value + 1, 0, live)
+  const entries = visibleEntries.value.map<{ entry: RenderEntry; rowKey: string }>(entry => ({
+    entry, rowKey: entryStateKey(entry),
+  }))
+  if (live && live.index >= renderWindowStart.value) {
+    entries.splice(live.index - renderWindowStart.value + 1, 0, { entry: live, rowKey: live.key })
+  }
   return entries
 })
 // Animate a live addition once, never a re-mounted history page, an earlier
@@ -621,7 +626,15 @@ watch([() => props.activeThreadId, () => props.isLoading, transcript], ([id, loa
 const liveState = computed(() => liveActivityState(
   transcript.value, props.liveOverlay, props.pendingRequests.length > 0 || props.sleepCountdownVisible === true,
 ))
-const workedProcessIds = computed(() => {
+// Read every input, including in-place edits, but don't invalidate every
+// historical toolbar when a streamed update leaves its anchors unchanged.
+function stableKeys(previous: Set<string> | undefined, next: Set<string>): Set<string> {
+  if (!previous || previous.size !== next.size) return next
+  for (const key of next) if (!previous.has(key)) return next
+  return previous
+}
+
+const workedProcessIds = computed<Set<string>>(previous => {
   const keys = new Set<string>()
   for (const entry of transcript.value) {
     if (!entry.worked) continue
@@ -629,7 +642,7 @@ const workedProcessIds = computed(() => {
       if (group.collapsible) for (const message of group.messages) keys.add(transcriptItemKey(message))
     }
   }
-  return keys
+  return stableKeys(previous, keys)
 })
 
 function entryRole(entry: ConversationEntry): UiMessage['role'] {
@@ -682,12 +695,12 @@ type McpElicitationField = {
   defaultValue: string | number | boolean | string[]
 }
 
-const copyAnchors = computed(() => {
+const copyAnchors = computed<Set<string>>(previous => {
   const keys = copyableMessageKeys(displayMessages.value, isCopyableAssistantMessage)
   for (const [key, summary] of Object.entries(turnChanges.value.byAnswer)) {
     if (summary.source === 'metadata' && summary.changes.length) keys.add(key)
   }
-  return keys
+  return stableKeys(previous, keys)
 })
 
 // Only the copy action reads this computed. Resolve paths, attachments and
@@ -707,8 +720,12 @@ const copyableMessageContentByAnchorId = computed<Record<string, string>>(() => 
   return buildCopyableMessageContentByAnchorId(displayMessages.value, copyableResponseContentByAnchorId.value)
 })
 
-const forkableTurnIndexByAnchorId = computed<Record<string, number>>(() => {
-  return buildForkableTurnIndexByAnchorId(displayMessages.value, isCopyableAssistantMessage)
+const liveTurnId = computed(() => props.liveOverlay?.turnId)
+const forkableTurnIndexByAnchorId = computed<Record<string, number>>(previous => {
+  const next = buildForkableTurnIndexByAnchorId(displayMessages.value, isCopyableAssistantMessage)
+  if (!previous) return next
+  const keys = Object.keys(next)
+  return keys.length === Object.keys(previous).length && keys.every(key => previous[key] === next[key]) ? previous : next
 })
 
 function isSyntheticGoalMessage(message: UiMessage): boolean {
@@ -731,7 +748,7 @@ function showCopyResponseButton(message: UiMessage): boolean {
 function showForkResponseButton(message: UiMessage): boolean {
   // The app-server accepts earlier turns while a later one is still running.
   return message.role === 'assistant' && !props.readOnly
-    && !(props.liveOverlay?.turnId && message.turnId === props.liveOverlay.turnId)
+    && !(liveTurnId.value && message.turnId === liveTurnId.value)
     && typeof forkableTurnIndexByAnchorId.value[transcriptItemKey(message)] === 'number'
 }
 
@@ -769,6 +786,12 @@ function answerChangeRows(entry: ConversationEntry): readonly AnswerTurnDiffRow[
   if (!hasAnswerChanges.value) return noAnswerChanges
   const messages = entry.groups.length === 1 ? entry.groups[0].messages : entry.groups.flatMap(group => group.messages)
   return answerTurnDiffRows(messages, turnChanges.value.byAnswer)
+}
+
+function entryMemo(entry: RenderEntry, rowKey: string) {
+  if ('streamError' in entry || entry === visibleEntries.value.at(-1) || rowKey === editingEntryKey.value
+    || answerChangeRows(entry).length || unansweredChanges(entry)) return [{}]
+  return [entry, entryRole(entry), entryType(entry), activityTurnKey(entry.groups[0].messages[0])]
 }
 
 type TurnFileChangeAction = 'undo' | 'reapply'

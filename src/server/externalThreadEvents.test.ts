@@ -349,6 +349,8 @@ it('streams identified public deltas in rollout order without scheduling reads f
     row('event_msg', { type: 'agent_message_delta', item_id: 'invalid id', delta: 'secret' })
     + row('event_msg', { type: 'agent_message_delta', item_id: 'other', delta: 'secret', hidden: true })
     + row('event_msg', { type: 'agent_message_delta', item_id: 'other', delta: 'secret', moderation: { display: { mode: 'hide' } } })
+    + row('event_msg', { type: 'agent_message_delta', item_id: 'partial', delta: 'Part one', phase: 'partial_answer' })
+    + row('event_msg', { type: 'agent_message_delta', item_id: 'unknown', delta: 'Text', phase: 'unrecognized' })
     + row('event_msg', {
       type: 'agent_message_delta', turn_id: 'turn-1', item_id: 'answer', delta: 'lo', phase: 'final_answer',
     })
@@ -360,6 +362,14 @@ it('streams identified public deltas in rollout order without scheduling reads f
     threadId,
     'turn-1',
     [
+      {
+        method: 'item/agentMessage/delta',
+        params: { threadId, turnId: 'turn-1', itemId: 'partial', delta: 'Part one', phase: 'partial_answer' },
+      },
+      {
+        method: 'item/agentMessage/delta',
+        params: { threadId, turnId: 'turn-1', itemId: 'unknown', delta: 'Text' },
+      },
       {
         method: 'item/agentMessage/delta',
         params: { threadId, turnId: 'turn-1', itemId: 'answer', delta: 'lo', phase: 'final_answer' },

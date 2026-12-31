@@ -93,6 +93,11 @@ export type UserInput = {
 
 export type UiThreadRuntimeStatus = 'notLoaded' | 'idle' | 'working' | 'awaiting-approval' | 'awaiting-response' | 'ready' | 'interrupted' | 'error'
 
+export type UiThreadReadState = {
+  firstUnread: null | { type: 'threadStart' } | { type: 'turn'; turnId: string }
+  revision: string
+}
+
 export type UiThread = {
   id: string
   title: string
@@ -110,6 +115,8 @@ export type UiThread = {
   recencyAtIso?: string
   preview: string
   unread: boolean
+  readState?: UiThreadReadState
+  readStatePending?: boolean
   inProgress: boolean
   runtimeStatus?: UiThreadRuntimeStatus
   /** An explicit thread-level systemError, independent of the last turn's outcome. */
@@ -121,6 +128,7 @@ export type UiPendingRequestState = 'approval' | 'response'
 
 export type CommandExecutionData = {
   command: string
+  source?: string
   actions?: UiCommandAction[]
   cwd: string | null
   processId?: string | null
@@ -365,6 +373,7 @@ export type UiMessage = {
   turnError?: UiTurnError
   /** App-server agent message phase, e.g. commentary or final_answer. */
   phase?: string
+  delivery?: 'async'
   /** The app-server omitted a large tool result until the item is opened. */
   outputDeferred?: boolean
   rawPayload?: string

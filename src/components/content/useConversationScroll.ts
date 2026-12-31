@@ -297,11 +297,11 @@ export function useConversationScroll(
     previous: readonly ConversationEntry[],
     next: readonly ConversationEntry[],
   ): boolean {
-    const viewportBottom = list.getBoundingClientRect().bottom
-    return previous.some((entry, index) => {
+    const end = Math.min(previous.length, next.length)
+    for (let index = renderWindowStart.value; index < end; index++) {
+      const entry = previous[index]
       const updated = next[index]
-      if (!updated) return false
-      if (entry === updated) return false
+      if (entry === updated) continue
       const structureChanged = entry.id !== updated.id || entry.streaming !== updated.streaming
         || entry.groups.length !== updated.groups.length
       let contentChanged = entry.worked !== updated.worked || entry.stopped !== updated.stopped
@@ -312,13 +312,12 @@ export function useConversationScroll(
             || group.messages.some((message, messageIndex) => message !== nextGroup.messages[messageIndex])
         })
       }
-      if (!structureChanged && !contentChanged) return false
-      // Content entirely below the viewport cannot displace the reader. A
-      // changed entry that intersects or precedes it can, even when the
-      // projected row keeps the same ID and number of messages.
+      if (!structureChanged && !contentChanged) continue
       const row = list.querySelector<HTMLElement>('[data-entry-key="' + CSS.escape(entryKey(entry)) + '"]')
-      return !!row && row.getBoundingClientRect().top < viewportBottom
-    })
+      if (!row) continue
+      return row.getBoundingClientRect().top < list.getBoundingClientRect().bottom
+    }
+    return false
   }
 
   async function loadMoreAbove(): Promise<void> {

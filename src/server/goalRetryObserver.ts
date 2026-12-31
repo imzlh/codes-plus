@@ -30,6 +30,7 @@ type ThreadState = {
   failed?: FailedTurn
   activeId?: string
   seen: Set<string>
+  settledIds: Set<string>
   intent?: Intent
   completedIntents: Map<Intent, Readonly<GoalRetryLink>>
   attachRevision: number
@@ -148,12 +149,10 @@ function visibleItems(turn: Row): unknown[] | undefined {
   return Array.isArray(turn.items) && (turn.itemsView == null
     || ['full', 'summary', 'notLoaded'].includes(String(turn.itemsView))) ? turn.items : undefined
 }
-function answered(turn: Row): boolean {
-  return (visibleItems(turn) ?? []).some(value => {
-    const item = row(value)
-    return item?.type === 'agentMessage' && item.phase !== 'commentary'
-      && typeof item.text === 'string' && item.text.trim().length > 0
-  })
+function isFinalAnswer(value: unknown): boolean {
+  const item = row(value)
+  return item?.type === 'agentMessage' && item.phase !== 'commentary' && item.phase !== 'partial_answer'
+    && typeof item.text === 'string' && item.text.trim().length > 0
 }
 
 /** Captures display metadata prospectively; loading history never creates a
@@ -182,7 +181,8 @@ export class GoalRetryObserver {
   private state(threadId: string): ThreadState {
     let state = this.threads.get(threadId)
     if (!state) {
-      state = { threadId, owned: false, seen: new Set(), answeredIds: new Set(), completedIntents: new Map(), attachRevision: 0, evidenceRevision: 0, activityRevision: 0 }
+      state = { threadId, owned: false, seen: new Set(), settledIds: new Set(), answeredIds: new Set(),
+        completedIntents: new Map(), attachRevision: 0, evidenceRevision: 0, activityRevision: 0 }
       this.threads.set(threadId, state)
       if (this.threads.size > maximumThreads) {
         const oldest = this.threads.keys().next().value!
@@ -527,7 +527,7 @@ export class GoalRetryObserver {
     }
     if (method === 'error') {
       const owner = state.intent?.candidate?.id ?? state.activity?.link.resumedTurnId
-      if (!turnId || owner && owner !== turnId) this.invalidateActivity(threadId)
+      if (!turnId || owner && owner !== turnId && !state.settledIds.has(turnId)) this.invalidateActivity(threadId)
       if (turnId && state.intent?.candidate?.id === turnId) {
         state.intent.candidate.workObserved = true
         this.observeActivity(state)
@@ -547,8 +547,7 @@ export class GoalRetryObserver {
         this.observeActivity(state)
       }
       if (state.activity && state.activity.link.resumedTurnId !== turnId && !noCompetingItems([event.item])) this.invalidateActivity(threadId)
-      if (item?.type === 'agentMessage' && item.phase !== 'commentary'
-        && typeof item.text === 'string' && item.text.trim()) {
+      if (isFinalAnswer(item)) {
         state.answeredIds.add(turnId)
         if (state.answeredIds.size > maximumSeenTurns) state.answeredIds.delete(state.answeredIds.values().next().value!)
       }
@@ -578,17 +577,22 @@ export class GoalRetryObserver {
     }
     if (method !== 'turn/completed' || state.activeId !== turnId) return
     state.activeId = undefined
+    const settled = turn.status === 'completed' || turn.status === 'failed' || turn.status === 'interrupted'
+    if (settled) {
+      state.settledIds.add(turnId)
+      if (state.settledIds.size > maximumSeenTurns) state.settledIds.delete(state.settledIds.values().next().value!)
+    }
     const items = visibleItems(turn)
     if (intent?.candidate?.id === turnId) {
       this.stopStartWatch(intent)
       const rootId = id(turn.rootTurnId)
       if (!state.owned || turn.clientTurnId != null || !items || !noCompetingItems(items)
         || (rootId && rootId !== turnId)
-        || !['completed', 'failed', 'interrupted'].includes(String(turn.status))) this.cancel(state)
+        || !settled) this.cancel(state)
       else intent.candidate.complete = true
     }
     const failure = turn.status === 'failed' && normalizeTurnError(turn.error, { turnId })
-    if (failure && state.goal && items && !answered(turn) && !state.answeredIds.has(turnId)
+    if (failure && state.goal && items && !items.some(isFinalAnswer) && !state.answeredIds.has(turnId)
       && isGoalAutoRetryableError(failure)) {
       state.failed = { id: turnId, goal: state.goal }
     }

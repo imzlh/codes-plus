@@ -1,13 +1,18 @@
-export type { ThreadListResponse } from '../../documentation/app-server-schemas/typescript/v2/ThreadListResponse'
+import type { ThreadListResponse as GeneratedThreadListResponse } from '../../documentation/app-server-schemas/typescript/v2/ThreadListResponse'
 import type { ThreadReadResponse as GeneratedThreadReadResponse } from '../../documentation/app-server-schemas/typescript/v2/ThreadReadResponse'
 import type { ThreadItem as GeneratedThreadItem } from '../../documentation/app-server-schemas/typescript/v2/ThreadItem'
 import type { TurnSteerParams as GeneratedTurnSteerParams } from '../../documentation/app-server-schemas/typescript/v2/TurnSteerParams'
 import type { ThreadTokenUsage } from '../../documentation/app-server-schemas/typescript/v2/ThreadTokenUsage'
+import type { UiThreadReadState } from '../types/codex'
 import type { GoalRetryLink } from '../types/goalRetryLinks'
 
 // Runtime fields added by recent app-server versions or recovered by the
 // bridge from a TUI-owned rollout. Keep generated schema files untouched.
+export type ThreadListResponse = GeneratedThreadListResponse & {
+  readStates?: Partial<Record<string, UiThreadReadState>> | null
+}
 export type ThreadReadResponse = Omit<GeneratedThreadReadResponse, 'thread'> & {
+  readState?: UiThreadReadState | null
   thread: GeneratedThreadReadResponse['thread'] & {
     reasoningEffort?: string
     activeTurnReasoningEffort?: string
