@@ -280,6 +280,53 @@ describe('durable Goal retry links', () => {
     }
   }, 15_000)
 
+  it('waits for a temporary Bun writer lock before confirming a retry link', async () => {
+    const path = await home()
+    const store = new GoalRetryLinksStore(path)
+    expect(await store.record('thread', 'kept', 'next')).toBe(true)
+    const writer = spawn('bun', ['--eval', `
+      const { Database } = await import('bun:sqlite');
+      const database = new Database(process.argv[1]);
+      database.exec('BEGIN IMMEDIATE');
+      console.log('locked');
+      await Bun.stdin.text();
+      database.exec('ROLLBACK');
+      database.close();
+    `, lockPath(path)])
+    const exited = new Promise<number | null>((resolveExit, reject) => {
+      writer.once('error', reject)
+      writer.once('exit', resolveExit)
+    })
+    try {
+      await Promise.race([
+        new Promise<void>(ready => writer.stdout.setEncoding('utf8').on('data', chunk => {
+          if (chunk.includes('locked')) ready()
+        })),
+        exited.then(code => { throw new Error('Lock holder exited before readiness: ' + code) }),
+      ])
+      let settled = false
+      const pending = store.record('thread', 'waiting', 'resumed').finally(() => { settled = true })
+      // Hold past the old one-second retry window, starting only once the
+      // transaction is open. The child cannot release until we close stdin.
+      await new Promise(resolveWait => setTimeout(resolveWait, 1600))
+      const settledWhileLocked = settled
+      const during = await store.list('thread')
+      writer.stdin.end()
+      expect(await exited).toBe(0)
+      expect(await pending).toBe(true)
+      expect(settledWhileLocked).toBe(false)
+      expect(during).toEqual([{ failedTurnId: 'kept', resumedTurnId: 'next' }])
+      expect(await store.record('thread', 'waiting', 'conflicting')).toBe(false)
+      expect(await new GoalRetryLinksStore(path).list('thread')).toEqual([
+        { failedTurnId: 'kept', resumedTurnId: 'next' },
+        { failedTurnId: 'waiting', resumedTurnId: 'resumed' },
+      ])
+    } finally {
+      if (writer.exitCode === null) writer.kill('SIGKILL')
+      await exited
+    }
+  }, 15_000)
+
   it('keeps writes from two actual Bun processes and arbitrates the same failed turn once', async () => {
     const path = await home()
     const module = resolve('src/server/goalRetryLinksStore.ts')

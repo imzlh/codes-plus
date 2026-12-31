@@ -1035,6 +1035,44 @@ export function toUiFileChanges(changes: unknown): UiFileChange[] {
   return normalized
 }
 
+function normalizeWebSearch(item: Extract<ThreadItem, { type: 'webSearch' }>): UiToolCallData {
+  const base = { kind: 'webSearch', status: 'completed' } as const
+  const clean = (value: unknown) => typeof value === 'string' ? value.trim() : ''
+  const { action } = item
+  // The top-level query is a display fallback. On page actions it can repeat
+  // the URL or pattern, and a real search term can itself be a URL.
+  const fallback = clean(item.query)
+  if (action?.type === 'openPage') {
+    const address = clean(action.url)
+    const url = address || fallback || undefined
+    return { ...base, action: action.type, name: 'Open page', url, detail: url,
+      ...(!address && fallback ? { implicitWebTarget: true as const } : {}) }
+  }
+  if (action?.type === 'findInPage') {
+    const url = clean(action.url) || undefined
+    const match = clean(action.pattern)
+    const pattern = match || (fallback !== url ? fallback : '') || undefined
+    const detail = [pattern, url].filter(Boolean).join('\n')
+    return { ...base, action: action.type, name: 'Find in page', url, pattern, detail,
+      ...(!match && pattern ? { implicitWebTarget: true as const } : {}) }
+  }
+  if (action && action.type !== 'search') {
+    return { ...base, action: 'other', name: 'Web activity', detail: fallback }
+  }
+
+  const terms = Array.isArray(action?.queries) ? action.queries.map(clean).filter(Boolean) : []
+  const queries = [...new Set([clean(action?.query), ...terms].filter(Boolean))]
+  const implicitTarget = !queries.length && !!fallback
+  if (implicitTarget) queries.push(fallback)
+  return {
+    ...base, action: 'search', name: 'Web search', query: queries[0], detail: queries.join('\n'),
+    // Keep an explicit one-element list distinct from a sparse query-only update.
+    ...(terms.length ? { queries } : {}),
+    ...(action == null ? { implicitWebAction: true as const } : {}),
+    ...(implicitTarget ? { implicitWebTarget: true as const } : {}),
+  }
+}
+
 function toUiMessages(item: ThreadItem, turnId?: string): UiMessage[] {
   if (item.type === 'agentMessage') {
     const raw = item as unknown as Record<string, unknown>
@@ -1371,12 +1409,8 @@ function toUiMessages(item: ThreadItem, turnId?: string): UiMessage[] {
   }
 
   if (item.type === 'webSearch') {
-    const raw = item as unknown as Record<string, unknown>
-    const action = raw.action && typeof raw.action === 'object' ? raw.action as Record<string, unknown> : null
-    const actionType = typeof action?.type === 'string' ? action.type : 'search'
-    const query = typeof raw.query === 'string' ? raw.query : typeof action?.query === 'string' ? action.query : ''
-    const toolCall: UiToolCallData = { kind: 'webSearch', name: 'Web search', status: 'completed', detail: query, query, action: actionType }
-    return [{ id: item.id, role: 'system', text: query || 'Web search', messageType: 'webSearch', rawPayload: toRawPayload(item), toolCall }]
+    const toolCall = normalizeWebSearch(item)
+    return [{ id: item.id, role: 'system', text: toolCall.detail || toolCall.name, messageType: item.type, rawPayload: toRawPayload(item), toolCall }]
   }
 
   if (item.type === 'enteredReviewMode' || item.type === 'exitedReviewMode') {
@@ -1695,6 +1729,10 @@ export function normalizeThreadMessagesV2(payload: ThreadReadResponse, baseTurnI
       }
       const sentAtIso = readMessageSentAtIso(item, turn)
       for (let msg of toUiMessages(item, turnId)) {
+        // Only the bridge's matching active turn can restore a live web row.
+        // Ordinary web history does not carry a per-item status.
+        if (msg.toolCall?.kind === 'webSearch' && turnId === activeTurnId && isTurnInProgress(turn)
+          && (item as Record<string, unknown>).codesWebInProgress === true) msg.toolCall.status = 'inProgress'
         if (turn.status === 'interrupted' && turn.id !== activeTurnId) msg = interruptPendingWorkMessage(msg)
         if (msg.messageType === 'imageGeneration' && msg.toolCall?.status === 'inProgress'
           && turn.id !== activeTurnId) {

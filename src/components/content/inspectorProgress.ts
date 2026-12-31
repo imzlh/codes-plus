@@ -14,7 +14,8 @@ export type InspectorPlanProgress = {
 export function buildInspectorPlanProgress(messages: UiMessage[]): InspectorPlanProgress | null {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
-    const items = (message.plan?.steps ?? [])
+    if (!message.plan?.steps.length) continue
+    const items = message.plan.steps
       .map((step) => ({
         label: step.step.trim(),
         status: step.status,

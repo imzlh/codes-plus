@@ -74,6 +74,226 @@ function rpcResult(method, params) {
   return {}
 }
 
+async function checkSidebarWindows(page) {
+  const count = 320
+  const projectName = '/work/alpha'
+  const threads = Array.from({ length: count }, (_, index) => {
+    const time = new Date(Date.UTC(2020, 0, 1, 12) - index * 1000).toISOString()
+    return {
+      id: 'window-' + index, title: 'Conversation ' + index, projectName, cwd: projectName,
+      createdAtIso: time, updatedAtIso: time, path: '', preview: '', hasWorktree: false,
+      runtimeStatus: 'ready', unread: false, inProgress: false, sectionId: 'section-work',
+    }
+  })
+  await page.evaluate(group => {
+    window.__threadSectionFixture.setViewport(340)
+    window.__threadSectionFixture.setActivityView(false)
+    window.__threadSectionFixture.replace([group], 'updated')
+  }, { projectName, threads })
+
+  // Scroll to a logical row, not a locator: offscreen rows should not be mounted.
+  const checkWindow = async (list, target) => {
+    const snapshot = await list.evaluate(async (element, { index, count }) => {
+      const viewport = element.closest('.sidebar-scrollable')
+      const view = viewport.getBoundingClientRect()
+      const height = element.querySelector('.thread-row').getBoundingClientRect().height
+      const gap = parseFloat(getComputedStyle(element).rowGap) || 0
+      const stride = height + gap
+      viewport.scrollTop += element.getBoundingClientRect().top - view.top + index * stride + (height - view.height) / 2
+      await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))
+      const bounds = element.getBoundingClientRect()
+      const rows = [...element.querySelectorAll('.thread-row')]
+      const visible = rows.filter(row => {
+        const rect = row.getBoundingClientRect()
+        return rect.top >= view.top && rect.bottom <= view.bottom
+      })
+      return {
+        expectedHeight: stride * count - gap, height: bounds.height,
+        start: Math.max(0, Math.ceil((view.top - bounds.top) / stride)),
+        end: Math.min(count, Math.floor((view.bottom - bounds.top + gap) / stride)),
+        ids: rows.map(row => row.dataset.threadId),
+        visible: visible.map(row => ({
+          index: (row.getBoundingClientRect().top - bounds.top) / stride,
+          title: row.querySelector('.thread-row-title').textContent,
+          id: row.dataset.threadId,
+          position: Number(row.getAttribute('aria-posinset')),
+          size: Number(row.getAttribute('aria-setsize')),
+        })),
+      }
+    }, { index: target, count })
+    assert.equal(snapshot.height, snapshot.expectedHeight, 'window keeps the full list height')
+    assert.ok(snapshot.ids.length < 50, 'only mount the viewport, overscan and retained rows')
+    assert.equal(new Set(snapshot.ids).size, snapshot.ids.length, 'mounted rows have unique IDs')
+    assert.ok(snapshot.visible.some(row => row.index === target), 'logical row ' + target + ' is visible')
+    assert.equal(snapshot.visible.length, snapshot.end - snapshot.start, 'every full row in the viewport must be painted')
+    for (const [offset, row] of snapshot.visible.entries()) {
+      const index = snapshot.start + offset
+      assert.deepEqual(row, { index, title: threads[index].title, id: threads[index].id, position: index + 1, size: count },
+        'every visible row matches its physical and accessible position')
+    }
+  }
+
+  const section = page.locator('.thread-section-list').first()
+  await section.locator('.thread-row[aria-setsize="' + count + '"]').first().waitFor()
+  await checkWindow(section, 0)
+  await checkWindow(section, 118)
+  const button = index => section.locator('[data-thread-id="window-' + index + '"] .thread-main-button')
+  await button(118).focus()
+  await checkWindow(section, count - 1)
+  assert.ok(await button(118).evaluate(el => el === document.activeElement), 'scrolling away preserves keyboard focus')
+  await checkWindow(section, 118)
+  await page.keyboard.press('Enter')
+  assert.equal(await button(118).getAttribute('aria-current'), 'page', 'the focused conversation can still be opened')
+
+  await checkWindow(section, 255)
+  await button(255).click({ button: 'right' })
+  const pin = page.locator('.context-action-menu [data-action="pin"]')
+  await pin.waitFor()
+  await checkWindow(section, 64)
+  await pin.waitFor({ state: 'detached' })
+  await button(64).click({ button: 'right' })
+  const pinResponse = page.waitForResponse(response => response.url().endsWith('/codex-api/thread-pins') && response.request().method() === 'PUT')
+  await pin.click()
+  await pinResponse
+  assert.deepEqual(pinnedThreadIds, ['window-64'], 'menu acts on the clicked row after scrolling, not the old anchor or selection')
+  const pinned = page.locator('.pinned-section [data-thread-id="window-64"]')
+  await pinned.hover()
+  const unpinResponse = page.waitForResponse(response => response.url().endsWith('/codex-api/thread-pins') && response.request().method() === 'PUT')
+  await pinned.getByRole('button', { name: 'Unpin thread' }).click()
+  await unpinResponse
+  await pinned.waitFor({ state: 'detached' })
+
+  const project = page.locator('.project-group[data-project-name="/work/alpha"]')
+  await page.evaluate(group => window.__threadSectionFixture.replace([group], 'updated'),
+    { projectName, threads: threads.map(thread => ({ ...thread, sectionId: null })) })
+  await project.getByRole('button', { name: 'Show more', exact: true }).click()
+  await checkWindow(project.locator('.thread-list'), 200)
+  assert.equal(await section.locator('.thread-row').count(), 0, 'regrouped conversations leave their section')
+  await project.locator('[data-thread-id="window-200"] .thread-main-button').click({ button: 'right' })
+  await page.locator('.context-action-menu [data-action="rename"]').click()
+  const rename = page.getByRole('dialog', { name: 'Rename thread' })
+  await rename.waitFor()
+  await checkWindow(project.locator('.thread-list'), 64)
+  await page.keyboard.press('Escape')
+  await rename.waitFor({ state: 'detached' })
+  assert.equal(await page.evaluate(() => document.activeElement.closest('[data-thread-id]')?.dataset.threadId),
+    'window-118', 'after the original row leaves the window, Esc restores the selection instead of a recycled button')
+  await page.evaluate(() => window.__threadSectionFixture.setActivityView(true))
+  const activity = page.locator('.activity-section .thread-list')
+  await checkWindow(activity, 150)
+  await checkWindow(activity, count - 1)
+  assert.equal(await activity.locator('[aria-current="page"] .thread-row-title').textContent(), 'Conversation 118',
+    'selected conversation remains available outside the activity window')
+}
+
+async function checkManyProjects(page) {
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  const projectCount = 120
+  const rowsPerProject = 10
+  const groups = Array.from({ length: projectCount }, (_, project) => {
+    const projectName = '/work/repo-' + project
+    const threads = Array.from({ length: rowsPerProject }, (_, row) => {
+      const id = 'repo-' + project + '-row-' + row
+      const time = new Date(Date.UTC(2020, 0, 1, 12) - row * 1000).toISOString()
+      return { id, title: id, projectName, cwd: projectName, path: '', hasWorktree: false, createdAtIso: time,
+        updatedAtIso: time, preview: '', unread: false, inProgress: false, runtimeStatus: 'ready' }
+    })
+    return { projectName, threads }
+  })
+  const metrics = await page.evaluate(async groups => {
+    const fixture = window.__threadSectionFixture
+    fixture.setViewport(340)
+    const start = performance.now()
+    fixture.setActivityView(false)
+    fixture.setRoots(groups.map(group => group.projectName))
+    fixture.replace(groups, 'updated')
+    await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))
+    return {
+      replaceToTwoFramesMs: Math.round(performance.now() - start),
+      projects: document.querySelectorAll('.project-group').length,
+      mountedRows: document.querySelectorAll('.project-group .thread-row').length,
+      pageElements: document.getElementsByTagName('*').length,
+    }
+  }, groups)
+  console.log(JSON.stringify({ manyProjects: metrics }))
+  assert.equal(metrics.projects, projectCount)
+  const at = async (project, row) => {
+    const group = page.locator('.project-group[data-project-name="' + groups[project].projectName + '"]')
+    const snapshot = await group.locator('.thread-list').evaluate(async (list, { row, rowsPerProject }) => {
+      const viewport = list.closest('.sidebar-scrollable')
+      const bounds = viewport.getBoundingClientRect()
+      const rect = list.getBoundingClientRect()
+      viewport.scrollTop += rect.top - bounds.top + (row + 0.5) * rect.height / rowsPerProject - bounds.height / 2
+      await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))
+      const item = document.elementFromPoint(bounds.left + 95, bounds.top + bounds.height / 2)?.closest('.thread-row')
+      return {
+        id: item?.dataset.threadId, title: item?.querySelector('.thread-row-title')?.textContent,
+        size: Number(item?.getAttribute('aria-setsize')), position: Number(item?.getAttribute('aria-posinset')),
+        mounted: document.querySelectorAll('.project-group .thread-row').length,
+      }
+    }, { row, rowsPerProject })
+    const expected = groups[project].threads[row]
+    assert.equal(snapshot.id, expected.id, 'hit-test center of viewport after scrolling to ' + expected.id)
+    assert.equal(snapshot.title, expected.title)
+    assert.equal(snapshot.position, row + 1)
+    assert.equal(snapshot.size, rowsPerProject)
+    return snapshot.mounted
+  }
+  const counts = [metrics.mountedRows, await at(0, 5), await at(60, 5)]
+  const focused = page.locator('[data-thread-id="repo-60-row-5"] .thread-main-button')
+  await focused.focus()
+  counts.push(await at(projectCount - 1, 5))
+  assert.ok(await focused.evaluate(el => el === document.activeElement), 'an offscreen project retains its focused row')
+  await page.keyboard.press('Shift+Tab')
+  assert.equal(await page.evaluate(() => document.activeElement.closest('[data-thread-id]')?.dataset.threadId),
+    'repo-60-row-4', 'reverse tab reaches the immediately preceding conversation')
+  assert.ok(Math.max(...counts) < projectCount * rowsPerProject / 3, 'window short lists by total visible demand: ' + counts)
+}
+
+async function checkProjectSearch(page) {
+  const projectName = '/work/alpha'
+  const time = '2020-01-01T12:00:00.000Z'
+  const thread = { id: 'search-id', title: 'Unique words', projectName, cwd: projectName, path: '', hasWorktree: false,
+    createdAtIso: time, updatedAtIso: time, preview: '', unread: false, inProgress: false, runtimeStatus: 'ready' }
+  await page.evaluate(group => {
+    const fixture = window.__threadSectionFixture
+    fixture.setViewport(620)
+    fixture.setRoots([group.projectName])
+    fixture.replace([group], 'updated')
+    fixture.search('unique')
+  }, { projectName, threads: [thread] })
+  const rows = page.locator('[data-thread-id="search-id"]')
+  const inProject = page.locator('.project-group [data-thread-id="search-id"]')
+  const inRecents = page.locator('.thread-list-global [data-thread-id="search-id"]')
+  await inProject.waitFor()
+  assert.equal(await rows.count(), 1, 'local search does not duplicate a project conversation in Recents')
+  for (const control of ['.project-main-button', '.projects-section .sidebar-section-title']) {
+    await page.locator(control).click()
+    await inRecents.waitFor()
+    assert.equal(await rows.count(), 1, 'collapsed project still has one reachable match')
+    await page.locator(control).click()
+    await inProject.waitFor()
+    assert.equal(await rows.count(), 1, 'expanded project owns the result again')
+  }
+  await inProject.locator('.thread-main-button').click({ button: 'right' })
+  const menu = page.locator('.context-action-menu [data-action="rename"]')
+  await menu.waitFor()
+  await page.evaluate(group => window.__threadSectionFixture.replace([group], 'updated'),
+    { projectName, threads: [{ ...thread, title: 'Changed by a notification' }] })
+  await rows.waitFor({ state: 'detached' })
+  await menu.waitFor({ state: 'detached' })
+  await page.evaluate(() => window.__threadSectionFixture.search(''))
+  await inProject.waitFor()
+  assert.equal(await inProject.locator('.thread-row-title').textContent(), 'Changed by a notification')
+  await page.getByRole('button', { name: 'Organize threads' }).click()
+  await page.getByRole('button', { name: 'Show project chats' }).click()
+  await inRecents.waitFor()
+  assert.equal(await rows.count(), 2, 'the ordinary Recents view respects Show project chats')
+  await page.evaluate(() => window.__threadSectionFixture.search('changed'))
+  await inRecents.waitFor({ state: 'detached' })
+  assert.equal(await rows.count(), 1, 'search stays deduplicated even with Show project chats enabled')
+}
+
 try {
   await new Promise((resolveListen, rejectListen) => {
     server.once('error', rejectListen)
@@ -125,6 +345,23 @@ try {
   })
   await page.waitForSelector('#app .thread-tree-root', { timeout: 120_000 })
   await page.getByText('Work', { exact: true }).waitFor({ timeout: 120_000 })
+  if (process.argv.includes('--many-projects-only')) {
+    await checkManyProjects(page)
+    assert.deepEqual(browserErrors, [])
+  } else await runAllChecks(page)
+} finally {
+  await browser?.close()
+  if (wss) await new Promise(resolveClose => wss.close(resolveClose))
+  server.closeAllConnections()
+  await new Promise(resolveClose => server.close(() => resolveClose()))
+  if (process.env.KEEP_THREAD_SECTION_BROWSER_BUILD !== '1') {
+    rmSync(buildDir, { recursive: true, force: true })
+  } else {
+    console.log('Preserved fixture build at ' + buildDir)
+  }
+}
+
+async function runAllChecks(page) {
   const alphaTitle = page.locator('.thread-row-title', { hasText: 'Alpha conversation' })
   assert.equal(await page.locator('.pinned-section .thread-row-title', { hasText: 'Alpha conversation' }).count(), 1, 'initially pinned section thread appears in Pinned')
   assert.equal(await page.locator('.thread-section-list .thread-row-title', { hasText: 'Alpha conversation' }).count(), 0, 'initially pinned section thread is omitted from its section rows')
@@ -283,6 +520,9 @@ try {
   assert.equal(await statusFor('Terminal with stale progress').getAttribute('data-state'), 'error')
   assert.equal(rpcCalls.length, sectionRpcCountBeforeSort, 'local activity state updates issue no additional RPC')
 
+  await checkSidebarWindows(page)
+  await checkManyProjects(page)
+  await checkProjectSearch(page)
   assert.deepEqual(browserErrors, [])
   console.log(JSON.stringify({
     websocketRpcMethods: rpcCalls.map(call => call.method),
@@ -298,16 +538,10 @@ try {
     preservedErrorsAppearInPriority: true,
     resumedWorkDoesNotInheritFailedPriorityRank: true,
     activityStatusChangesAddNoRpc: true,
+    windowedSectionsProjectsAndActivity: 'passed',
+    offscreenFocusAndContextTarget: 'passed',
+    manyShortProjectLists: 'passed',
+    projectSearchAndDetachedMenu: 'passed',
     browserErrors,
   }, null, 2))
-} finally {
-  await browser?.close()
-  if (wss) await new Promise(resolveClose => wss.close(resolveClose))
-  server.closeAllConnections()
-  await new Promise(resolveClose => server.close(() => resolveClose()))
-  if (process.env.KEEP_THREAD_SECTION_BROWSER_BUILD !== '1') {
-    rmSync(buildDir, { recursive: true, force: true })
-  } else {
-    console.log(`Preserved fixture build at ${buildDir}`)
-  }
 }

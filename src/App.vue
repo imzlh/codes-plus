@@ -402,6 +402,7 @@
                     @cancel-goal-retry="onCancelGoalRetry"
                     :sleep-countdown-visible="sleepCountdownVisible"
                     :read-only="selectedThreadWriterLocked"
+                    :quote-disabled="!canQuoteToComposer"
                     :implement-disabled="!permissionsReady"
                     :writer-locked="selectedThreadWriterLocked"
                     :editing-message-id="historyEdit?.messageId"
@@ -755,7 +756,7 @@ import {
   findLatestUserTurn,
   type TurnDraft,
 } from './app/turnHistoryActions'
-import type { ComposerServiceTier, ReasoningEffort, SpeedMode, UiMessage, UiServerRequest, UiServerRequestReply, UiThreadTokenUsage } from './types/codex'
+import type { ComposerServiceTier, ReasoningEffort, SpeedMode, UiMessage, UiServerRequest, UiServerRequestReply, UiThread, UiThreadTokenUsage } from './types/codex'
 import { goalCommandAction, goalObjectiveError, type ThreadGoal, type ThreadGoalEdit } from './api/threadGoal'
 import type { ComposerDraftPayload, ComposerDraftSelection, SubmitPayload as ThreadSubmitPayload, ThreadComposerExposed } from './components/content/ThreadComposer.vue'
 import type { ComposerHistoryMessage } from './components/content/composerInputHistory'
@@ -767,7 +768,7 @@ import type {
   DirectoryTryItemPayload,
 } from './app/appTypes'
 import { encodeBrowsePath, getPathLeafName } from './pathUtils.js'
-import { projectKey, projectTitle } from './utils/threadOrder'
+import { projectKey, projectTitle, projectTitles } from './utils/threadOrder'
 import { isImeComposingKeydown, shouldHandleEnterKeydown } from './utils/keyboard'
 import { isEditableShortcutTarget, matchesCodexShortcut } from './utils/shortcuts'
 import { joinPath, normalizeAbsolutePath } from './utils/pathHelpers'
@@ -780,6 +781,7 @@ import { getEditableContextPasteHandler } from './components/common/editableCont
 import { threadContextLink } from './components/sidebar/sidebarContextMenu'
 import { appContextMenuSurface, buildAppContextMenuItems, formatContextQuote } from './app/appContextMenu'
 import { readThreadClipboardMarkdown } from './app/threadClipboard'
+import { readThreadHistory, type ThreadHistorySnapshot } from './app/threadHistoryReader'
 
 const ThreadConversation = defineAsyncComponent(() => import('./components/content/ThreadConversation.vue'))
 const AgentPanel = defineAsyncComponent(() => import('./components/content/AgentPanel.vue'))
@@ -801,6 +803,7 @@ const SETTINGS_HELP = computed(() => buildSettingsHelp(t))
 const {
   projectGroups,
   sidebarGroups,
+  getListedThread,
   configuredProjectRoots,
   projectRootRealPaths,
   loadWorkspaceRootOptionsState,
@@ -847,6 +850,7 @@ const {
   accountRateLimitSnapshots,
   messages,
   getThreadReply,
+  selectedTurnIndices,
   hasMoreOlderMessages,
   isLoadingThreads,
   isThreadListFullyLoaded,
@@ -1075,8 +1079,7 @@ const worktreeInitStatus = ref<{ phase: 'idle' | 'running' | 'error'; title: str
 const isSidebarCollapsed = ref(loadSidebarCollapsed())
 const sidebarSearchQuery = ref('')
 const isSidebarSearchVisible = ref(false)
-const serverMatchedThreadIds = ref<string[] | null>(null)
-let threadSearchTimer: ReturnType<typeof setTimeout> | null = null
+const serverMatchedThreadIds = shallowRef<string[] | null>(null)
 let threadBranchesRequestId = 0
 const isSettingsOpen = ref(false)
 const automationTarget = ref<{ scope: 'thread' | 'project'; threadId: string; cwd: string } | null>(null)
@@ -1220,6 +1223,13 @@ const selectedThreadPendingRequest = computed<UiServerRequest | null>(() => {
   const rows = selectedThreadServerRequests.value
   return rows.length > 0 ? rows[rows.length - 1] : null
 })
+const canQuoteToComposer = computed(() => {
+  const threadId = selectedThreadId.value
+  return Boolean(threadId && route.name === 'thread' && routeThreadId.value === threadId
+    && composerThreadContextId.value === threadId && threadComposerRef.value
+    && !selectedThreadWriterLocked.value && !selectedThreadPendingRequest.value && !historyEdit.value
+    && !isHistoryActionInFlight.value && !isRollingBack.value && !draftSubmissions.isPending(threadId))
+})
 let pendingDraftSelection: ComposerDraftSelection | null = null
 watch([selectedThreadId, routeThreadId, selectedThreadWriterLocked, isReviewPaneOpen, unavailableThreadId], () => {
   pendingDraftSelection = null
@@ -1341,11 +1351,17 @@ watch(() => route.fullPath, () => {
   showInspectorPanel.value = false
   forkError.value = ''
 })
-const inspectorPlanProgress = computed(() => buildInspectorPlanProgress(filteredMessages.value))
+const inspectorPlanProgress = computed(() => showInspectorPanel.value
+  ? buildInspectorPlanProgress(filteredMessages.value)
+  : null)
 const showInspectorProgressSection = computed(() => inspectorPlanProgress.value !== null)
 const inspectorProgressItems = computed(() => inspectorPlanProgress.value?.items ?? [])
 const isInspectorProgressExpanded = ref(true)
 const lastInspectorProgressAutoState = ref<{ messageId: string; isComplete: boolean } | null>(null)
+watch(selectedThreadId, () => {
+  lastInspectorProgressAutoState.value = null
+  isInspectorProgressExpanded.value = true
+}, { flush: 'sync' })
 const inspectorProgressToggleLabel = computed(() => (
   isInspectorProgressExpanded.value ? t('Collapse progress') : t('Expand progress')
 ))
@@ -1382,6 +1398,9 @@ async function onOpenTerminalFromInspector(): Promise<void> {
 
 watch(
   () => {
+    // Closing the inspector must release transcript dependencies without
+    // resetting a manual expansion choice for the same plan.
+    if (!showInspectorPanel.value) return undefined
     const progress = inspectorPlanProgress.value
     return progress
       ? {
@@ -1391,6 +1410,7 @@ watch(
       : null
   },
   (state) => {
+    if (state === undefined) return
     if (!state) {
       lastInspectorProgressAutoState.value = null
       isInspectorProgressExpanded.value = true
@@ -1466,6 +1486,7 @@ const threadContextSecondaryText = computed(() => {
 
 const threadContextTooltip = computed(() => buildThreadContextTooltip(selectedThreadTokenUsage.value))
 
+const configuredProjectTitles = computed(() => projectTitles(configuredProjectRoots.value, projectDisplayNameById.value))
 const newThreadFolderOptions = computed(() => {
   const roots = configuredProjectRoots.value
   const realPaths = projectRootRealPaths.value
@@ -1473,7 +1494,7 @@ const newThreadFolderOptions = computed(() => {
   const selectedKey = selected ? projectKey(selected, realPaths) : ''
   const options = roots.map((root) => ({
     value: projectKey(root, realPaths) === selectedKey ? selected : root,
-    label: projectTitle(root, roots, projectDisplayNameById.value),
+    label: configuredProjectTitles.value.get(root) ?? root,
   }))
   if (selected && realPaths[selected] !== null && !options.some((option) => option.value === selected)) {
     options.unshift({ value: selected, label: projectTitle(selected, roots, projectDisplayNameById.value) })
@@ -1555,10 +1576,6 @@ onUnmounted(() => {
   window.removeEventListener('resize', updateVisualViewportState)
   window.visualViewport?.removeEventListener('resize', updateVisualViewportState)
   window.visualViewport?.removeEventListener('scroll', updateVisualViewportState)
-  if (threadSearchTimer) {
-    clearTimeout(threadSearchTimer)
-    threadSearchTimer = null
-  }
   if (archivedUndoTimer) {
     clearTimeout(archivedUndoTimer)
     archivedUndoTimer = null
@@ -1573,29 +1590,27 @@ function updateVisualViewportState(): void {
   visualViewportOffsetTop.value = window.visualViewport?.offsetTop ?? 0
 }
 
-watch(sidebarSearchQuery, (value) => {
-  const query = value.trim()
-  if (threadSearchTimer) {
-    clearTimeout(threadSearchTimer)
-    threadSearchTimer = null
-  }
-  if (!query) {
-    serverMatchedThreadIds.value = null
-    return
-  }
+watch(() => sidebarSearchQuery.value.trim(), (query, _, onCleanup) => {
+  serverMatchedThreadIds.value = null
+  if (!query) return
 
-  threadSearchTimer = setTimeout(() => {
-    void searchThreads(query, 1000)
-      .then((result) => {
-        if (sidebarSearchQuery.value.trim() !== query) return
-        insertThreadSummaries(result.threads)
-        serverMatchedThreadIds.value = result.threadIds
-      })
-      .catch(() => {
-        if (sidebarSearchQuery.value.trim() !== query) return
-        serverMatchedThreadIds.value = null
-      })
+  const controller = new AbortController()
+  const timer = setTimeout(async () => {
+    try {
+      const result = await searchThreads(query, 1000, controller.signal)
+      if (controller.signal.aborted || sidebarSearchQuery.value.trim() !== query) return
+      // Search returns partial snapshots. Existing rows may already have newer live state.
+      const missing = result.threads.filter(thread => !getListedThread(thread.id))
+      if (missing.length) insertThreadSummaries(missing)
+      serverMatchedThreadIds.value = result.threadIds
+    } catch {
+      // Local title and preview matches remain available if search is offline or cancelled.
+    }
   }, 220)
+  onCleanup(() => {
+    clearTimeout(timer)
+    controller.abort()
+  })
 })
 
 function onSkillsChanged(): void {
@@ -1673,14 +1688,19 @@ function onManageProjectAutomations(payload: { projectName: string; cwd: string 
   openAutomationsSettings({ scope: 'project', threadId: '', cwd })
 }
 
+function conversationSnapshot(id: string): ThreadHistorySnapshot | undefined {
+  if (id !== selectedThread.value?.id || routeThreadId.value !== id || isLoadingMessages.value || !filteredMessages.value.length) return
+  return { threadId: id, messages: filteredMessages.value, hasMoreOlder: hasMoreOlderMessages.value,
+    turnIndexByTurnId: selectedTurnIndices.value }
+}
+
 async function onExportThread(threadId: string): Promise<void> {
-  if (!threadId) return
-  if (selectedThreadId.value !== threadId) {
-    await selectThread(threadId)
-    await router.push({ name: 'thread', params: { threadId } })
-  }
-  await nextTick()
-  if (selectedThreadId.value === threadId) await onExportChat()
+  const id = threadId.trim()
+  if (!id) return
+  const selected = selectedThread.value?.id === id ? selectedThread.value : null
+  const thread = selected ?? getListedThread(id)
+  if (!thread) return
+  await exportThread(thread)
 }
 
 async function onSetThreadReadState(threadId: string, operation: 'read' | 'unread', expectedRevision: string): Promise<void> {
@@ -2096,15 +2116,13 @@ async function selectGlobalContextAction(id: string): Promise<void> {
   }
 }
 
-function onQuoteContextText(payload: { threadId: string; text: string }): void {
-  const threadId = payload.threadId.trim()
+function onQuoteContextText(payload: { threadId: string; text: string }, onAccepted?: () => void): void {
   const composer = threadComposerRef.value
-  if (!threadId || !composer || route.name !== 'thread' || routeThreadId.value !== threadId
-    || selectedThreadId.value !== threadId || composerThreadContextId.value !== threadId
-    || selectedThreadWriterLocked.value || historyEdit.value || isHistoryActionInFlight.value
-    || isRollingBack.value || draftSubmissions.isPending(threadId)) return
+  if (!composer || !canQuoteToComposer.value || selectedThreadId.value !== payload.threadId) return
   const quote = formatContextQuote(payload.text)
-  if (quote) composer.appendTextToDraft(quote, { preserveTrailing: true })
+  if (!quote) return
+  composer.appendTextToDraft(quote, { preserveTrailing: true })
+  onAccepted?.()
 }
 
 function focusConversationSearch(): void {
@@ -2180,7 +2198,7 @@ async function onCopyThreadMarkdown(threadId: string): Promise<void> {
   const id = threadId.trim()
   if (!id) return
   const selected = selectedThread.value?.id === id ? selectedThread.value : null
-  const thread = selected ?? sidebarGroups.value.flatMap(group => group.threads).find(candidate => candidate.id === id)
+  const thread = selected ?? getListedThread(id)
   if (!thread) return
   clearContextActionError()
   clearThreadClipboardStatus()
@@ -2190,8 +2208,7 @@ async function onCopyThreadMarkdown(threadId: string): Promise<void> {
   try {
     const markdown = await readThreadClipboardMarkdown(thread, {
       signal: controller.signal,
-      ...(selected && routeThreadId.value === id && !isLoadingMessages.value && filteredMessages.value.length
-        ? { snapshot: { threadId: id, messages: filteredMessages.value, hasMoreOlder: hasMoreOlderMessages.value } } : {}),
+      snapshot: conversationSnapshot(id),
     })
     if (controller.signal.aborted || threadClipboardRead !== controller) return
     if (!await copyText(markdown)) throw new Error('Clipboard write failed')
@@ -3049,33 +3066,46 @@ async function onImplementPlan(payload: { turnId: string }): Promise<void> {
   }
 }
 
+async function exportThread(thread: UiThread): Promise<void> {
+  if (typeof document === 'undefined') return
+  clearContextActionError()
+  const exportedAt = new Date()
+  exportRead?.abort()
+  const controller = new AbortController()
+  exportRead = controller
+  try {
+    const { messages } = await readThreadHistory(thread.id, {
+      signal: controller.signal, snapshot: conversationSnapshot(thread.id),
+    })
+    if (controller.signal.aborted || exportRead !== controller) return
+    const exportMessages = await resolveExportMessages(messages, {
+      user: (turnId, itemId, image) => fetchThreadUserImage(thread.id, turnId, itemId, image, controller.signal),
+      generated: (turnId, itemId) => fetchThreadGeneratedImage(thread.id, turnId, itemId, controller.signal),
+      item: (turnId, itemId) => getThreadItem(thread.id, turnId, itemId, controller.signal),
+    }, controller.signal)
+    if (!exportMessages || controller.signal.aborted || exportRead !== controller) return
+    const markdown = buildThreadMarkdown(thread, exportMessages, exportedAt)
+    const fileName = buildExportFileName(thread.title, exportedAt)
+    const objectUrl = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }))
+    const link = document.createElement('a')
+    link.href = objectUrl
+    link.download = fileName
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0)
+  } catch {
+    if (!controller.signal.aborted && exportRead === controller) contextActionError.value = 'Could not export chat. Try again.'
+  } finally {
+    if (exportRead === controller) exportRead = undefined
+  }
+}
 
 async function onExportChat(): Promise<void> {
   if (route.name !== 'thread' || typeof document === 'undefined') return
   const thread = selectedThread.value
   if (!thread || routeThreadId.value !== thread.id || filteredMessages.value.length === 0) return
-  const exportedAt = new Date()
-  exportRead?.abort()
-  const controller = new AbortController()
-  exportRead = controller
-  const exportMessages = await resolveExportMessages(filteredMessages.value, {
-    user: (turnId, itemId, image) => fetchThreadUserImage(thread.id, turnId, itemId, image, controller.signal),
-    generated: (turnId, itemId) => fetchThreadGeneratedImage(thread.id, turnId, itemId, controller.signal),
-    item: (turnId, itemId) => getThreadItem(thread.id, turnId, itemId, controller.signal),
-  }, controller.signal)
-  if (exportRead === controller) exportRead = undefined
-  if (!exportMessages || controller.signal.aborted) return
-  const markdown = buildThreadMarkdown(thread, exportMessages, exportedAt)
-  const fileName = buildExportFileName(thread.title, exportedAt)
-  const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' })
-  const objectUrl = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = objectUrl
-  link.download = fileName
-  document.body.appendChild(link)
-  link.click()
-  document.body.removeChild(link)
-  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0)
+  await exportThread(thread)
 }
 
 function normalizeMessageType(rawType: string | undefined, role: string): string {
@@ -3202,8 +3232,7 @@ async function initialize(): Promise<void> {
 }
 
 function threadExistsInSidebar(threadId: string): boolean {
-  if (!threadId) return false
-  return projectGroups.value.some((group) => group.threads.some((thread) => thread.id === threadId))
+  return Boolean(threadId && getListedThread(threadId))
 }
 
 watch([hasInitialized, routeThreadId, selectedThreadId], ([initialized, routeId, threadId]) => {

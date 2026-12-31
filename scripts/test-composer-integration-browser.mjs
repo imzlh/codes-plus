@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import { text as readText } from 'node:stream/consumers'
 
 const dist = resolve(process.argv[2] ?? 'dist')
 if (!existsSync(dist + '/index.html')) throw new Error(`No compiled app at ${dist}; pass a Bun/Vite build directory`)
@@ -102,7 +103,7 @@ async function inspectCandidate() {
 const candidateIdentityBefore = await inspectCandidate()
 const verifiedAssetCountBefore = candidateIdentityBefore.candidateFileCount
 
-function createFixture({ withReadStates = false } = {}) {
+function createFixture({ withReadStates = false, withInspectorThread = false } = {}) {
   const thread = {
     id: threadId, name: 'Fixture', preview: 'Fixture', cwd: '/fixture', createdAt: now(), updatedAt: now(),
     model: 'old-model', reasoningEffort: 'medium', turns: [], status: { type: 'idle' },
@@ -128,6 +129,7 @@ function createFixture({ withReadStates = false } = {}) {
   let pendingStart
   let pendingInterrupt
   let pendingCompact
+  let backgroundPageGate
   let activeTurn
   let compaction
   let tokenUsage
@@ -193,14 +195,40 @@ function createFixture({ withReadStates = false } = {}) {
     emit('thread/goal/updated', { goal, turnId: null })
   }
 
-  function seedHistory(prompts) {
+  function seedHistory(prompts, target = thread) {
     if (eventStreams.size) throw new Error('Seed history before opening the App')
     for (const prompt of prompts) {
       const turn = makeTurn(prompt)
       turn.items.push({ id: crypto.randomUUID(), type: 'agentMessage', phase: 'final_answer', text: 'Answer for ' + prompt })
       Object.assign(turn, { status: 'completed', completedAt: now() })
-      thread.turns.push(turn)
+      target.turns.push(turn)
     }
+  }
+
+  function seedDiff() {
+    const turn = thread.turns.at(-1)
+    if (!turn) throw new Error('Seed a completed turn before its diff')
+    turn.diff = 'diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-old\n+new\n'
+  }
+
+  function planText(steps) {
+    return steps.map(({ step, status }) => '- [' + (status === 'completed' ? 'x' : status === 'inProgress' ? '~' : ' ') + '] ' + step).join('\n')
+  }
+
+  function seedInspectorPlan(planId, steps) {
+    if (!withInspectorThread || eventStreams.size) throw new Error('Seed the inspector background plan before opening the App')
+    const turn = makeTurn('Background plan prompt')
+    turn.items.push({ id: planId, type: 'plan', text: planText(steps) })
+    Object.assign(turn, { status: 'completed', completedAt: now() })
+    background.turns.push(turn)
+  }
+
+  function updatePlan(turn, steps) {
+    const item = { id: turn.id + ':plan', type: 'plan', text: planText(steps) }
+    const index = turn.items.findIndex(row => row.id === item.id)
+    if (index < 0) turn.items.push(item)
+    else turn.items[index] = item
+    emit('turn/plan/updated', { turnId: turn.id, plan: steps })
   }
 
   function acceptStart(params) {
@@ -213,12 +241,12 @@ function createFixture({ withReadStates = false } = {}) {
     return { result: { turn: { id: turn.id } }, turn }
   }
 
-  function resumePayload() {
-    return { thread: { ...thread, turns: [], activeTurnId: activeTurn?.id ?? '' }, model: thread.model,
-      reasoningEffort: thread.reasoningEffort }
+  function resumePayload(target = thread) {
+    return { thread: { ...target, turns: [], activeTurnId: target === thread ? activeTurn?.id ?? '' : '' }, model: target.model,
+      reasoningEffort: target.reasoningEffort }
   }
 
-  function rpc(method, params, contextId) {
+  async function rpc(method, params, contextId) {
     rpcCalls.push({ method, params, contextId })
     switch (method) {
       case 'config/read': return { config: { model: 'old-model', model_reasoning_effort: 'medium',
@@ -226,13 +254,27 @@ function createFixture({ withReadStates = false } = {}) {
       case 'configRequirements/read': return { requirements: null }
       case 'thread/list': {
         const data = [{ ...thread, turns: [], ...(thread.turns.length ? { turnStatus: thread.turns.at(-1).status } : {}) }]
-        if (readStates) data.push(background)
+        if (readStates || withInspectorThread) data.push({ ...background, turns: [] })
         return { data, nextCursor: null, readStates }
       }
       case 'thread/loaded/list': return { data: [...loaded], nextCursor: null }
-      case 'thread/turn-page': return { thread, threadTurnStartIndex: 0, hasMoreOlder: false, ...(tokenUsage ? { tokenUsage } : {}) }
+      case 'thread/turn-page': {
+        if (params.threadId === backgroundId && readStates) {
+          if (backgroundPageGate) await backgroundPageGate.promise
+          const latest = background.turns.at(-1)
+          const older = params.beforeTurnId === latest.id
+          if (params.beforeTurnId && !older) throw new Error('Unexpected export cursor')
+          return { thread: { ...background, turns: older ? background.turns.slice(0, -1) : [latest] },
+            threadTurnStartIndex: older ? 0 : background.turns.length - 1, hasMoreOlder: !older,
+            codesGoalRetryLinks: [{ failedTurnId: background.turns.at(-2).id, resumedTurnId: latest.id }] }
+        }
+        if (withInspectorThread && params.threadId === backgroundId) {
+          return { thread: background, threadTurnStartIndex: 0, hasMoreOlder: false }
+        }
+        return { thread, threadTurnStartIndex: 0, hasMoreOlder: false, ...(tokenUsage ? { tokenUsage } : {}) }
+      }
       case 'thread/read': {
-        const target = readStates && params.threadId === backgroundId ? background : thread
+        const target = (readStates || withInspectorThread) && params.threadId === backgroundId ? background : thread
         return { thread: params.includeTurns ? target : { ...target, turns: [] }, readState: readStates?.[target.id] }
       }
       case 'thread/readState/update': {
@@ -243,7 +285,11 @@ function createFixture({ withReadStates = false } = {}) {
         emit('thread/readState/changed', { threadId: params.threadId, readState })
         return { readState }
       }
-      case 'thread/resume': loaded.add(threadId); return resumePayload()
+      case 'thread/resume': {
+        const target = withInspectorThread && params.threadId === backgroundId ? background : thread
+        loaded.add(target.id)
+        return resumePayload(target)
+      }
       case 'thread/settings/update':
         if (params.model) thread.model = params.model
         if (params.effort) thread.reasoningEffort = params.effort
@@ -322,8 +368,16 @@ function createFixture({ withReadStates = false } = {}) {
     } },
   })
 
+  if (withReadStates) {
+    const failure = message => ({ ...makeTurn(), completedAt: now(), status: 'failed', error: { message } })
+    background.turns.push(failure('Unrelated terminal failure'))
+    seedHistory(['Earlier background prompt'], background)
+    background.turns.push(failure('Recovered rate limit'))
+    seedHistory(['Latest background prompt'], background)
+  }
   return {
-    api, rpcCalls, responses, checkpoint, emit, emitItem, beginTurn, completeTurn, setGoalBudget, setGoalStatus, seedHistory, readStates,
+    api, rpcCalls, responses, checkpoint, emit, emitItem, beginTurn, completeTurn, setGoalBudget, setGoalStatus, seedHistory, seedDiff,
+    seedInspectorPlan, updatePlan, readStates,
     calls: method => rpcCalls.filter(call => call.method === method),
     streamReady: (contextId = 'primary') => [...eventStreams].some(stream => stream.contextId === contextId),
     failNextStart(message) { failStart = message },
@@ -332,6 +386,11 @@ function createFixture({ withReadStates = false } = {}) {
     holdNextStart() { holdStart = true },
     holdNextInterrupt() { holdInterrupt = true },
     holdNextCompact() { holdCompact = true },
+    holdNextBackgroundPage() { backgroundPageGate = Promise.withResolvers() },
+    releaseBackgroundPage() {
+      backgroundPageGate.resolve()
+      backgroundPageGate = undefined
+    },
     releaseStart() {
       if (!pendingStart) throw new Error('No delayed turn/start')
       const accepted = acceptStart(pendingStart.params)
@@ -652,6 +711,47 @@ async function composerPendingApprovals(page, fixture, capture) {
     await expect(input).toHaveCount(0)
   }
   const resolveRequest = requestId => fixture.emit('serverRequest/resolved', { requestId })
+  const prompt = transcript(page).getByText('Original prompt', { exact: true })
+  const quote = page.locator('[data-action="quote-message"]')
+  const changes = page.locator('[data-action="request-changes"]')
+  const diff = page.locator('dialog.diff-viewer-shell[open]')
+  const header = diff.locator('.diff-viewer-file-button')
+  await input.fill('Keep the existing draft')
+  await prompt.click({ button: 'right' })
+  await expect(quote).toBeVisible()
+  await request(4)
+  await expect(quote).toHaveCount(0)
+  await prompt.click({ button: 'right' })
+  await expect(page.locator('[data-action="copy-message"]')).toBeEnabled()
+  await expect(quote).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  resolveRequest(4)
+  await expect(input).toHaveValue('Keep the existing draft')
+  await prompt.click({ button: 'right' })
+  await quote.click()
+  const quotedDraft = 'Keep the existing draft\n> Original prompt\n\n'
+  await expect(input).toHaveValue(quotedDraft)
+  await transcript(page).locator('.file-change-summary-row--completed').click()
+  await header.click({ button: 'right' })
+  await expect(changes).toBeEnabled()
+  await request(5)
+  await expect(changes).toHaveCount(0)
+  await header.click({ button: 'right' })
+  await expect(diff.locator('[data-action="copy-absolute-path"]')).toBeEnabled()
+  await expect(diff.locator('[data-action="edit-file"]')).toBeEnabled()
+  await expect(changes).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(diff).toBeVisible()
+  resolveRequest(5)
+  await expect(input).toHaveValue(quotedDraft)
+  await header.click({ button: 'right' })
+  await changes.click()
+  await expect(diff).toHaveCount(0)
+  await expect(input).toHaveValue(quotedDraft.trimEnd() + '\n> Please update README.md.\n\n')
+  await expect(input).toBeFocused()
+  expect(fixture.calls('turn/start')).toEqual([])
+  expect(fixture.calls('turn/steer')).toEqual([])
+
   const position = () => input.evaluate(field => ({ start: field.selectionStart, end: field.selectionEnd, top: field.scrollTop }))
   const draft = Array.from({ length: 36 }, (_, line) => 'Draft line ' + line + ' for the next reply').join('\n')
   const caret = draft.indexOf('line 14')
@@ -756,6 +856,191 @@ async function composerSidebarReadState(page, fixture, capture) {
   await capture('marked-unread-with-draft')
 }
 
+async function composerSidebarSearch(page, fixture, capture) {
+  const rows = page.locator('.sidebar-scrollable:visible .thread-list-global .thread-row-title')
+  const endpoint = '**/codex-api/thread-search'
+  const delayed = Promise.withResolvers()
+  let requested = false
+  const draft = 'Keep this draft while filtering'
+  await editor(page).fill(draft)
+  await page.route(endpoint, async route => {
+    const { query } = route.request().postDataJSON()
+    if (query === 'Background chat') {
+      requested = true
+      await delayed.promise
+    }
+    // The body search has a limited result set. Its old summary may neither
+    // replace the selected thread nor erase a local title match it omitted.
+    const stale = { id: threadId, name: 'Outdated title', preview: 'Outdated', cwd: '/fixture',
+      updatedAt: now() - 3600, createdAt: now() - 7200, status: { type: 'idle' }, turns: [] }
+    await route.fulfill({ json: { data: { threadIds: [threadId], threads: [stale], indexedThreadCount: 2 } } })
+  })
+  try {
+    await page.locator('.sidebar-primary-nav:visible').getByRole('button', { name: 'Search', exact: true }).click()
+    const search = page.locator('.sidebar-search-input:visible')
+    await search.fill('Exact transcript match')
+    await expect(rows).toHaveText(['Fixture'])
+    await search.fill('Background chat')
+    await expect(rows).toHaveText(['Background chat'])
+    await expect.poll(() => requested).toBe(true)
+    delayed.resolve()
+    await expect(rows).toHaveText(['Fixture', 'Background chat'])
+    await capture('remote-results-complement-local-titles')
+    await search.press('Escape')
+    await expect(editor(page)).toHaveValue(draft)
+    expect(fixture.calls('thread/readState/update')).toEqual([])
+  } finally {
+    delayed.resolve()
+    await page.unroute(endpoint)
+  }
+}
+
+async function composerSidebarExport(page, fixture, capture) {
+  const background = page.locator('.thread-row:visible').filter({ has: page.getByText('Background chat', { exact: true }) })
+  const draft = 'Keep this draft while a different chat is exported'
+  await expect(transcript(page).getByText('Current prompt', { exact: true })).toBeVisible()
+  await editor(page).fill(draft)
+  const route = page.url()
+  const backgroundPages = () => fixture.calls('thread/turn-page').filter(call => call.params.threadId === backgroundId)
+  const exportAction = page.locator('[data-action="export"]')
+  await background.click({ button: 'right' })
+  const [download] = await Promise.all([page.waitForEvent('download'), exportAction.click()])
+  expect(download.suggestedFilename()).toMatch(/^background-chat-/u)
+  const markdown = await readText(await download.createReadStream())
+  expect(markdown).toContain('Thread ID: ' + backgroundId)
+  expect(markdown).toContain('Unrelated terminal failure')
+  expect(markdown).not.toContain('Recovered rate limit')
+  expect(markdown).toMatch(/Earlier background prompt[\s\S]*Answer for Earlier background prompt[\s\S]*Latest background prompt[\s\S]*Answer for Latest background prompt/u)
+  expect(markdown).not.toContain('Current prompt')
+  expect(backgroundPages()).toHaveLength(2)
+  expect(page.url()).toBe(route)
+  await expect(editor(page)).toHaveValue(draft)
+  await expect(background.locator('.thread-status-indicator[data-unread]')).toBeVisible()
+  expect(fixture.calls('thread/readState/update')).toEqual([])
+  expect(fixture.calls('thread/resume').filter(call => call.params.threadId === backgroundId)).toEqual([])
+
+  const downloads = []
+  page.on('download', download => downloads.push(download))
+  fixture.holdNextBackgroundPage()
+  await background.click({ button: 'right' })
+  await exportAction.click()
+  await expect.poll(() => backgroundPages().length).toBe(3)
+  await page.locator('.sidebar-primary-nav:visible').getByRole('button', { name: 'New chat', exact: true }).click()
+  await expect(page.locator('.new-thread-hero')).toBeVisible()
+  const homeUrl = page.url()
+  fixture.releaseBackgroundPage()
+  await expect.poll(() => page.evaluate(id => window.__codesComposerRpcReplies.filter(reply =>
+    reply.method === 'thread/turn-page' && reply.threadId === id).length, backgroundId)).toBe(3)
+  await expect(page.locator('.conversation-action-toast[role="alert"]')).toHaveCount(0)
+  expect(downloads).toEqual([])
+  expect(page.url()).toBe(homeUrl)
+  expect(fixture.readStates[backgroundId].firstUnread).toEqual({ type: 'threadStart' })
+  expect(fixture.calls('thread/readState/update')).toEqual([])
+  expect(backgroundPages()).toHaveLength(3)
+  await page.locator('.thread-row:visible').filter({ has: page.getByText('Fixture', { exact: true }) }).first().click()
+  await expect(transcript(page).getByText('Current prompt', { exact: true })).toBeVisible()
+  await expect(editor(page)).toHaveValue(draft)
+  expect(downloads).toEqual([])
+  await capture('canceled-background-export-does-not-select-or-mark-read')
+}
+
+async function composerInspectorProgress(page, fixture, capture) {
+  // The composer can mount before its first history read finishes. Start
+  // live plan events only after that read is handled, so the fixture does
+  // not accidentally persist the first live plan as an authoritative item.
+  await expect.poll(() => page.evaluate(id => window.__codesComposerRpcReplies.filter(reply =>
+    reply.method === 'thread/turn-page' && reply.threadId === id).length, threadId)).toBe(1)
+  const panel = page.getByRole('dialog', { name: 'Inspector', exact: true })
+  const toggle = panel.locator('.content-inspector-progress-heading-button')
+  const labels = panel.locator('.content-inspector-progress-rows .content-inspector-row-label')
+  const open = async () => {
+    await page.locator('.content-header-inspector-toggle').click()
+    await expect(panel).toBeVisible()
+  }
+  const close = async () => {
+    await panel.getByRole('button', { name: 'Hide inspector', exact: true }).click()
+    await expect(panel).toHaveCount(0)
+  }
+  const incomplete = [
+    { step: 'Read the inspector fixture', status: 'completed' },
+    { step: 'Keep the manual expansion choice', status: 'inProgress' },
+  ]
+  const turn = fixture.beginTurn({ id: 'inspector-initial-turn', startedAt: now(), status: 'inProgress', error: null, items: [] })
+  fixture.updatePlan(turn, incomplete)
+  await barrier(page, fixture, 'Inspector plan is ready')
+  const reads = fixture.calls('thread/turn-page').length
+
+  await open()
+  await expect(toggle).toHaveAccessibleName('Collapse progress')
+  await expect(labels).toHaveText(incomplete.map(step => step.step))
+  await toggle.click()
+  await expect(toggle).toHaveAccessibleName('Expand progress')
+  await expect(labels).toHaveCount(0)
+  await close()
+  await open()
+  await expect(toggle).toHaveAccessibleName('Expand progress')
+  await expect(labels).toHaveCount(0)
+  await capture('unchanged-plan-retains-manual-collapse')
+
+  // Start from expanded so hidden completion must actively apply the
+  // automatic collapse rule when the inspector opens again.
+  await toggle.click()
+  await expect(labels).toHaveText(incomplete.map(step => step.step))
+  await close()
+  fixture.updatePlan(turn, incomplete.map(step => ({ ...step, status: 'completed' })))
+  await barrier(page, fixture, 'Inspector plan completed while hidden')
+  await open()
+  await expect(toggle).toHaveAccessibleName('Expand progress')
+  await expect(labels).toHaveCount(0)
+  await toggle.click()
+  await expect(panel.locator('.content-inspector-progress-rows [data-state="done"]')).toHaveCount(2)
+  await expect(panel.locator('.content-inspector-progress-rows [data-state="active"]')).toHaveCount(0)
+  await toggle.click()
+  await expect(toggle).toHaveAccessibleName('Expand progress')
+  await close()
+  fixture.emitItem('completed', turn, { id: 'inspector-first-answer', type: 'agentMessage', phase: 'final_answer', text: 'First plan response' })
+  fixture.completeTurn(turn)
+  await barrier(page, fixture, 'First inspector plan turn completed')
+
+  const nextSteps = [{ step: 'A new plan received while hidden', status: 'pending' }]
+  const nextTurn = fixture.beginTurn({ id: 'inspector-shared-turn', startedAt: now(), status: 'inProgress', error: null, items: [] })
+  fixture.updatePlan(nextTurn, nextSteps)
+  await barrier(page, fixture, 'New inspector plan arrived while hidden')
+  await open()
+  await expect(toggle).toHaveAccessibleName('Collapse progress')
+  await expect(labels).toHaveText(nextSteps.map(step => step.step))
+  await expect(panel.locator('.content-inspector-progress-rows [data-state="idle"]')).toHaveCount(1)
+  await toggle.click()
+  await expect(toggle).toHaveAccessibleName('Expand progress')
+  await capture('new-hidden-plan-reconciles-before-thread-switch')
+  await close()
+  fixture.emitItem('completed', nextTurn, { id: 'inspector-second-answer', type: 'agentMessage', phase: 'final_answer', text: 'Second plan response' })
+  fixture.completeTurn(nextTurn)
+  await barrier(page, fixture, 'Second inspector plan turn completed')
+  expect(fixture.calls('thread/turn-page')).toHaveLength(reads)
+
+  const primaryDraft = 'Keep the primary draft across inspector navigation'
+  await editor(page).fill(primaryDraft)
+  // The saved plan in this different conversation intentionally has the
+  // same actual UI message ID and completion state as the collapsed plan.
+  await page.locator('.thread-row:visible').filter({ has: page.getByText('Background chat', { exact: true }) }).first().click()
+  await expect(page).toHaveURL(new RegExp('#/thread/' + backgroundId + '$'))
+  await expect(title(page)).toHaveText('Background chat')
+  await expect(editor(page)).toHaveValue('')
+  await expect(panel).toHaveCount(0)
+  await open()
+  await expect(toggle).toHaveAccessibleName('Collapse progress')
+  await expect(labels).toHaveText(['Background plan with the same item ID'])
+  await expect(panel.locator('.content-inspector-progress-rows [data-state="idle"]')).toHaveCount(1)
+  await capture('same-plan-id-does-not-share-another-thread-collapse')
+  await close()
+  await page.locator('.thread-row:visible').filter({ has: page.getByText('Second inspector plan turn completed', { exact: true }) }).first().click()
+  await expect(page).toHaveURL(new RegExp('#/thread/' + threadId + '$'))
+  await expect(editor(page)).toHaveValue(primaryDraft)
+  expect(fixture.calls('turn/start')).toEqual([])
+  expect(fixture.calls('turn/steer')).toEqual([])
+}
+
 let browser
 const report = []
 let candidateIdentityAfter
@@ -763,10 +1048,20 @@ let candidateIdentityError
 if (artifacts) mkdirSync(artifacts, { recursive: true })
 try {
   browser = await chromium.launch({ executablePath: existsSync(chromium.executablePath()) ? undefined : Bun.which('chromium') })
-  for (const [name, exercise] of Object.entries({ composerGoalDraft, composerHistoryAndFailedSend, composerStopResume, composerModelAndCompact, composerSidebarReadState, composerPendingApprovals })) {
-    const fixture = createFixture({ withReadStates: exercise === composerSidebarReadState })
-    if (exercise === composerSidebarReadState) fixture.seedHistory(['Current prompt'])
+  for (const [name, exercise] of Object.entries({ composerGoalDraft, composerHistoryAndFailedSend, composerStopResume, composerModelAndCompact,
+    composerSidebarReadState, composerSidebarSearch, composerSidebarExport, composerPendingApprovals, composerInspectorProgress })) {
+    const withReadStates = [composerSidebarReadState, composerSidebarSearch, composerSidebarExport].includes(exercise)
+    const withInspectorThread = exercise === composerInspectorProgress
+    const fixture = createFixture({ withReadStates, withInspectorThread })
+    if (withReadStates) fixture.seedHistory(['Current prompt'])
+    if (withInspectorThread) fixture.seedInspectorPlan('inspector-shared-turn:plan', [
+      { step: 'Background plan with the same item ID', status: 'pending' },
+    ])
     if (name === 'composerHistoryAndFailedSend') fixture.seedHistory(['First sent prompt', 'Second sent prompt'])
+    if (name === 'composerPendingApprovals') {
+      fixture.seedHistory(['Original prompt'])
+      fixture.seedDiff()
+    }
     const { api } = fixture
     const result = { name, passed: false, screenshots: [], browserErrors: [] }
     report.push(result)
@@ -796,7 +1091,9 @@ try {
         WebSocket.prototype.send = function (data) {
           try {
             const request = JSON.parse(String(data))
-            if (typeof request.id === 'number' && typeof request.method === 'string') sent.set(request.id, request.method)
+            if (typeof request.id === 'number' && typeof request.method === 'string') {
+              sent.set(request.id, { method: request.method, threadId: request.params?.threadId })
+            }
           } catch { /* leave non-JSON application frames alone */ }
           return send.call(this, data)
         }
@@ -812,14 +1109,14 @@ try {
               return
             }
             message.set.call(this, function (event) {
-              let method = ''
+              let request
               try {
                 const reply = JSON.parse(event.data)
-                method = sent.get(reply.id) || ''
+                request = sent.get(reply.id)
                 sent.delete(reply.id)
               } catch { /* malformed response is still handled by the app */ }
               listener.call(this, event)
-              if (method) setTimeout(() => window.__codesComposerRpcReplies.push({ method }), 0)
+              if (request) setTimeout(() => window.__codesComposerRpcReplies.push(request), 0)
             })
           },
         })

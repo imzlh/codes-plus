@@ -77,7 +77,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, useId } from 'vue'
+import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { IconPin, IconPinFilled } from '@tabler/icons-vue'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import type { UiThread } from '../../types/codex'
@@ -149,6 +149,7 @@ function openMenu(event: MouseEvent | KeyboardEvent): void {
   emit('menu', event.type === 'click' && menuOpen.value ? null : anchor, props.thread.id)
 }
 
+watch(() => props.thread.id, closePreview, { flush: 'sync' })
 onBeforeUnmount(closePreview)
 </script>
 
@@ -158,7 +159,7 @@ onBeforeUnmount(closePreview)
 .thread-row {
   @apply flex min-w-0 items-center rounded-[10px];
   color: var(--codex-text);
-  block-size: 34px;
+  block-size: var(--thread-row-height, 34px);
 }
 
 .thread-row:is([data-active='true'], [data-menu-open='true']) {

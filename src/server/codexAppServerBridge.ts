@@ -226,8 +226,12 @@ export type SessionLogRecovery = {
 const SESSION_SKILL_INPUT_CACHE_LIMIT = 64
 const EXTERNAL_ACTIVE_TURN_STALE_MS = 6 * 60 * 60 * 1000
 const SESSION_RUNTIME_TAIL_BYTES = 4 * 1024 * 1024
+const SESSION_RUNTIME_CACHE_LIMIT = 512
+const LIST_RUNTIME_READ_LIMIT = 4
+let activeListReads = 0
+const waitingListReads: Array<() => void> = []
 const sessionSkillInputCache = new Map<string, SessionSkillInputCacheEntry>()
-const sessionRuntimeCache = new Map<string, { size: number; mtimeMs: number; threadId: string; currentTurnId: string; lifecycleByTurnId: Map<string, SessionTurnLifecycle> }>()
+const sessionRuntimeCache = new Map<string, { size: number; mtimeMs: number; threadId: string; recovery: SessionLogRecovery }>()
 
 function parseSessionSkillText(value: string): SessionRecoveredSkillInput | null {
   const trimmed = value.trim()
@@ -266,13 +270,17 @@ function readSessionTokenBreakdown(value: unknown): UiTokenUsageBreakdown | null
 }
 
 export function buildSessionLogRecovery(sessionLogRaw: string, initialTurnId = '', threadId = ''): SessionLogRecovery {
+  return recoverSessionLines(sessionLogRaw.split('\n'), initialTurnId, threadId)
+}
+
+function recoverSessionLines(lines: Iterable<string>, initialTurnId: string, threadId: string): SessionLogRecovery {
   let currentTurnId = initialTurnId.trim()
   const skillsByTurnId = new Map<string, SessionRecoveredSkillInput[]>()
   let lastTurnContext: SessionRecoveredTurnContext | null = null
   let tokenUsage: SessionLogRecovery['tokenUsage']
   const lifecycleByTurnId = new Map<string, SessionTurnLifecycle>()
 
-  for (const line of sessionLogRaw.split('\n')) {
+  for (const line of lines) {
     if (!line.trim()) continue
     let row: Record<string, unknown> | null = null
     try {
@@ -446,6 +454,11 @@ async function readCachedSessionLogRecovery(sessionPath: string): Promise<Sessio
   return recovery
 }
 
+function hasTerminalSessionStatus(thread: Record<string, unknown>): boolean {
+  const status = readNonEmptyString(asRecord(thread.status)?.type) || readNonEmptyString(thread.status)
+  return ['completed', 'complete', 'failed', 'aborted', 'interrupted', 'idle', 'systemerror'].includes(status.toLowerCase())
+}
+
 /**
  * App-server marks threads owned by another client as `notLoaded`. The
  * persisted rollout log still contains a reliable task lifecycle, so use it
@@ -465,9 +478,7 @@ export function recoverSessionRuntimeState(
   if (!lifecycle || lifecycle.state !== 'running') return null
   if (lifecycle.atMs !== null && nowMs - lifecycle.atMs > EXTERNAL_ACTIVE_TURN_STALE_MS) return null
 
-  const statusRecord = asRecord(record.status)
-  const statusType = readNonEmptyString(statusRecord?.type) || readNonEmptyString(record.status)
-  if (['completed', 'complete', 'failed', 'aborted', 'interrupted', 'idle', 'systemerror'].includes(statusType.toLowerCase())) return null
+  if (hasTerminalSessionStatus(record)) return null
   const explicitActiveTurnId = readNonEmptyString(record.activeTurnId) || readNonEmptyString(record.active_turn_id)
   if (explicitActiveTurnId && explicitActiveTurnId !== turnId) return null
 
@@ -559,28 +570,53 @@ export function recoverSessionActiveTurnMetadata(
   return { turnId: activeTurnId, reasoningEffort, startedAtMs }
 }
 
+// Keep the same parser and ownership checks as a full thread read. Skip the
+// bytes of tool payloads and messages before decoding or parsing them. Escaped
+// JSON keys/values may also represent a marker, so defer those to the parser.
+function* sessionRuntimeLines(buffer: Buffer, partial: boolean): Iterable<string> {
+  const newline = 10
+  let start = partial ? buffer.indexOf(newline) + 1 : 0
+  while (start < buffer.length) {
+    const end = buffer.indexOf(newline, start)
+    const line = buffer.subarray(start, end < 0 ? buffer.length : end)
+    if (line.includes('"session_meta"') || line.includes('"turn_context"') || line.includes('\\u')
+      || (line.includes('"event_msg"') && (line.includes('"task_') || line.includes('"thread_rolled_back"')
+        || line.includes('"turn_started"') || line.includes('"turn_complete"')
+        || line.includes('"turn_failed"') || line.includes('"turn_aborted"')))) {
+      yield line.toString('utf8')
+    }
+    if (end < 0) break
+    start = end + 1
+  }
+}
+
 async function readSessionRuntimeRecovery(sessionPath: string, threadId: string): Promise<SessionLogRecovery> {
   const sessionStat = await stat(sessionPath)
   const cached = sessionRuntimeCache.get(sessionPath)
   if (cached && cached.threadId === threadId && cached.size === sessionStat.size && cached.mtimeMs === sessionStat.mtimeMs) {
-    return { skillsByTurnId: new Map(), lastTurnContext: null, currentTurnId: cached.currentTurnId, lifecycleByTurnId: cached.lifecycleByTurnId }
+    sessionRuntimeCache.delete(sessionPath)
+    sessionRuntimeCache.set(sessionPath, cached)
+    return cached.recovery
   }
   const start = Math.max(0, sessionStat.size - SESSION_RUNTIME_TAIL_BYTES)
   const handle = await open(sessionPath, 'r')
-  let raw = ''
+  let recovery: SessionLogRecovery
   try {
     const buffer = Buffer.alloc(sessionStat.size - start)
-    await handle.read(buffer, 0, buffer.length, start)
-    raw = buffer.toString('utf8')
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, start)
+    recovery = recoverSessionLines(sessionRuntimeLines(buffer.subarray(0, bytesRead), start > 0), '', threadId)
   } finally {
     await handle.close()
   }
-  // The tail may begin in the middle of a JSON line; discard that partial row.
-  const firstNewline = raw.indexOf('\n')
-  if (start > 0 && firstNewline >= 0) raw = raw.slice(firstNewline + 1)
-  const recovery = buildSessionLogRecovery(raw, '', threadId)
-  sessionRuntimeCache.set(sessionPath, { size: sessionStat.size, mtimeMs: sessionStat.mtimeMs, threadId, currentTurnId: recovery.currentTurnId, lifecycleByTurnId: recovery.lifecycleByTurnId })
-  if (sessionRuntimeCache.size > SESSION_SKILL_INPUT_CACHE_LIMIT) {
+  // Runtime consumers only consult the current turn. Keep its context as well
+  // so a detail read after a list cache hit can still report effort correctly.
+  const current = recovery.lifecycleByTurnId.get(recovery.currentTurnId)
+  recovery.lifecycleByTurnId.clear()
+  if (current) recovery.lifecycleByTurnId.set(current.turnId, current)
+  recovery.skillsByTurnId.clear()
+  sessionRuntimeCache.delete(sessionPath)
+  sessionRuntimeCache.set(sessionPath, { size: sessionStat.size, mtimeMs: sessionStat.mtimeMs, threadId, recovery })
+  if (sessionRuntimeCache.size > SESSION_RUNTIME_CACHE_LIMIT) {
     const oldestKey = sessionRuntimeCache.keys().next().value
     if (oldestKey) sessionRuntimeCache.delete(oldestKey)
   }
@@ -648,6 +684,16 @@ async function mergeSessionRuntimeIntoThreadListResult(result: unknown, runtimeT
     const thread = asRecord(value)
     const sessionPath = readNonEmptyString(thread?.path)
     if (!thread || !readNonEmptyString(thread.id) || !sessionPath || !isAbsolute(sessionPath)) return value
+    // Explicit terminal states cannot be revived. The one exception is an
+    // idle thread whose final interruption may belong to an exited writer.
+    if (hasTerminalSessionStatus(thread)) {
+      if (asRecord(thread.status)?.type !== 'idle' || !Array.isArray(thread.turns)
+        || asRecord(thread.turns.at(-1))?.status !== 'interrupted') return value
+    }
+    // Bound open descriptors and 4 MiB tail buffers across all tabs/pages.
+    // Transfer the slot directly to a waiter so a new list cannot cut in.
+    if (activeListReads < LIST_RUNTIME_READ_LIMIT) activeListReads++
+    else await new Promise<void>(resolve => waitingListReads.push(resolve))
     try {
       const recovery = await readSessionRuntimeRecovery(sessionPath, readNonEmptyString(thread.id))
       const { patch } = resolveSessionRuntime(thread, recovery, runtimeTurns)
@@ -666,6 +712,10 @@ async function mergeSessionRuntimeIntoThreadListResult(result: unknown, runtimeT
       return { ...thread, turnStatus: state === 'aborted' ? 'interrupted' : state }
     } catch {
       return value
+    } finally {
+      const next = waitingListReads.shift()
+      if (next) next()
+      else activeListReads--
     }
   }))
   return changed ? { ...record, data: nextData } : result
@@ -4662,9 +4712,13 @@ type CapturedItem = {
   data: Record<string, unknown>
   completed: boolean
   replayOffset?: number | null
+  supersededWebActions?: string[]
+  webReadSequence?: number
 }
 
 type CapturedTurn = { items: Map<string, CapturedItem>; textBytes: number }
+type WebActionRead = { sequence: number; captured: ReadonlyMap<string, CapturedItem> }
+const SUPERSEDED_WEB_ACTION_LIMIT = 8
 
 function rememberThreadValue<T>(map: Map<string, T>, key: string, value: T, limit = THREAD_RUNTIME_CACHE_LIMIT): void {
   map.delete(key)
@@ -4683,7 +4737,100 @@ const MERGEABLE_ITEM_TYPES = new Set([
   'mcpToolCall',
   'dynamicToolCall',
   'collabAgentToolCall',
+  'webSearch',
 ])
+
+// WebSearchItem's query is only a display fallback. Keep explicit fields
+// across partial snapshots without reclassifying a search for a URL.
+function mergeWebAction(value: unknown, fallback: unknown): Record<string, unknown> | null {
+  const previous = asRecord(fallback)
+  const action = asRecord(value) ?? previous
+  if (!action) return null
+  const { type } = action
+  const prior = previous?.type === type ? previous : null
+  if (type === 'openPage' || type === 'findInPage') {
+    const url = readNonEmptyString(action.url) || readNonEmptyString(prior?.url) || null
+    if (type === 'openPage') return { type, url }
+    const pattern = readNonEmptyString(action.pattern) || readNonEmptyString(prior?.pattern) || null
+    return { type, url, pattern }
+  }
+  if (type !== 'search') return { type: 'other' }
+  const terms = (input: unknown): string[] => Array.isArray(input) ? input.filter(term => readNonEmptyString(term)) : []
+  const queries = terms(action.queries)
+  const earlier = terms(prior?.queries)
+  const query = readNonEmptyString(action.query)
+  const oldQuery = readNonEmptyString(prior?.query)
+  // An explicit shorter list corrects a prior search. A lone query with
+  // queries: null, by contrast, can be a sparse replay of the same search.
+  const sameSearch = (!query || query === (oldQuery || earlier[0]))
+    && (!queries.length || queries[0] === (oldQuery || earlier[0]))
+  const all = !queries.length && sameSearch ? earlier : queries
+  return { type, query: query || (sameSearch && oldQuery) || null, queries: all.length ? all : null }
+}
+
+function webActionFingerprint(value: unknown): string | undefined {
+  const action = mergeWebAction(value, null)
+  if (!action || action.type === 'other'
+    || (action.type === 'search' && !action.query && !action.queries)
+    || (action.type === 'openPage' && !action.url)
+    || (action.type === 'findInPage' && !action.url && !action.pattern)) return
+  return createHash('sha256').update(JSON.stringify(action)).digest('hex')
+}
+
+function rememberSupersededWebAction(captured: CapturedItem, previous: unknown, current: unknown): void {
+  const before = webActionFingerprint(previous)
+  const after = webActionFingerprint(current)
+  const obsolete = (captured.supersededWebActions ?? []).filter(value => value !== after && value !== before)
+  if (before && before !== after) obsolete.push(before)
+  if (obsolete.length) captured.supersededWebActions = obsolete.slice(-SUPERSEDED_WEB_ACTION_LIMIT)
+  else delete captured.supersededWebActions
+}
+
+function mergeCapturedWebItem(snapshot: Record<string, unknown>, captured: CapturedItem, read?: WebActionRead): Record<string, unknown> {
+  const { data } = captured
+  const action = mergeWebAction(snapshot.action, data.action)
+  const fingerprint = webActionFingerprint(action)
+  // Check the saved shape before filling its sparse fields. Otherwise an
+  // obsolete A/null target becomes a never-observed A/new hybrid.
+  const savedFingerprint = webActionFingerprint(snapshot.action)
+  // A later completion time is explicit evidence that saved history changed
+  // again, even if it intentionally returns to a previously observed target.
+  const savedCompletion = typeof snapshot.completedAtMs === 'number' && Number.isFinite(snapshot.completedAtMs)
+    ? snapshot.completedAtMs : undefined
+  const capturedCompletion = typeof data.completedAtMs === 'number' && Number.isFinite(data.completedAtMs)
+    ? data.completedAtMs : undefined
+  const newerCompletion = savedCompletion !== undefined && capturedCompletion !== undefined && savedCompletion > capturedCompletion
+  const olderCompletion = savedCompletion !== undefined && capturedCompletion !== undefined && savedCompletion < capturedCompletion
+  const changedDuringRead = read && read.captured.get(readNonEmptyString(data.id)) !== captured
+  const earlierRead = read && read.sequence < (captured.webReadSequence ?? 0)
+  const superseded = (fingerprint && captured.supersededWebActions?.includes(fingerprint))
+    || (savedFingerprint && captured.supersededWebActions?.includes(savedFingerprint))
+  // A cached fallback is not a new storage observation. An in-flight page
+  // cannot replace a completion received after that page started either.
+  const preferCaptured = !read || changedDuringRead || earlierRead || olderCompletion || (superseded && !newerCompletion)
+  const query = preferCaptured
+    ? readNonEmptyString(data.query) || snapshot.query
+    : readNonEmptyString(snapshot.query) || data.query
+  const mergedAction = preferCaptured ? mergeWebAction(data.action, snapshot.action) : action
+  if (preferCaptured) {
+    rememberSupersededWebAction(captured, snapshot.action, mergedAction)
+    rememberSupersededWebAction(captured, action, mergedAction)
+  } else {
+    rememberSupersededWebAction(captured, data.action, mergedAction)
+    // Keep the capture object identity: only a new notification changes it.
+    // Later reads may correct storage, while older concurrent reads cannot.
+    const nextData = { ...data, query, action: mergedAction,
+      ...(typeof snapshot.completedAtMs === 'number' && { completedAtMs: snapshot.completedAtMs }),
+    }
+    if (Buffer.byteLength(JSON.stringify(nextData)) <= CAPTURED_ITEM_BYTES_LIMIT) captured.data = nextData
+    if (read) captured.webReadSequence = read.sequence
+  }
+  const { codesWebInProgress: _, ...row } = snapshot
+  return { ...row, query, action: mergedAction,
+    ...(preferCaptured && typeof data.completedAtMs === 'number' && { completedAtMs: data.completedAtMs }),
+    ...(!captured.completed && snapshot.completedAtMs == null && { codesWebInProgress: true }),
+  }
+}
 
 // thread/items/list can trail item/started until a command exits. Overlay only
 // the currently running turn, never historical or reverted turns. A persisted
@@ -4692,6 +4839,7 @@ export function mergeActiveToolItems(
   result: unknown,
   activeTurnId: string | undefined,
   captured: Iterable<CapturedItem> | undefined,
+  webRead?: WebActionRead,
 ): unknown {
   if (!activeTurnId || !captured) return result
   const page = asRecord(result)
@@ -4703,13 +4851,13 @@ export function mergeActiveToolItems(
 
   const sequence = [...captured].filter(item => item.turnId === activeTurnId)
   if (!sequence.some(item => MERGEABLE_ITEM_TYPES.has(readNonEmptyString(item.data.type)))) return result
-  const items = mergeCapturedItems(current.items, sequence, 'activeTools')
+  const items = mergeCapturedItems(current.items, sequence, 'activeTools', webRead)
   if (items === current.items) return result
   const nextTurns = [...turns.slice(0, -1), { ...current, items }]
   return { ...page, thread: { ...thread, turns: nextTurns } }
 }
 
-function mergeCapturedItems(items: unknown[], sequence: CapturedItem[], kind: 'activeTools' | 'interruptedReplies'): unknown[] {
+function mergeCapturedItems(items: unknown[], sequence: CapturedItem[], kind: 'activeTools' | 'interruptedReplies', webRead?: WebActionRead): unknown[] {
   const positions = new Map(items.map((item, index) => [asRecord(item)?.id, index]))
   const additions = new Map<number, unknown[]>()
   let updated: unknown[] | undefined
@@ -4723,6 +4871,13 @@ function mergeCapturedItems(items: unknown[], sequence: CapturedItem[], kind: 'a
     if (kind === 'interruptedReplies') {
       if (index !== undefined || data.type !== 'agentMessage' || typeof data.text !== 'string' || !data.text.trim()) continue
     } else if (!MERGEABLE_ITEM_TYPES.has(readNonEmptyString(data.type))) continue
+    if (data.type === 'webSearch' && index !== undefined) {
+      const snapshot = asRecord(items[index])
+      if (snapshot?.type !== 'webSearch' || hiddenTurnItem(snapshot)) continue
+      updated ??= items.slice()
+      updated[index] = mergeCapturedWebItem(snapshot, sequence[i], webRead)
+      continue
+    }
     if (index !== undefined) {
       const snapshot = asRecord(items[index])
       if (completed && snapshot?.status === 'inProgress' && snapshot.type === data.type) {
@@ -4739,7 +4894,7 @@ function mergeCapturedItems(items: unknown[], sequence: CapturedItem[], kind: 'a
       }
     }
     const group = additions.get(anchor) ?? []
-    group.push(data)
+    group.push(data.type === 'webSearch' && !completed ? { ...data, codesWebInProgress: true } : data)
     additions.set(anchor, group)
   }
   if (!updated && !additions.size) return items
@@ -4799,6 +4954,7 @@ class AppServerProcess {
     (threadId, link, active) => this.emitNotification({ method: 'codes/thread/goalRetryActivity', params: { threadId, ...link, active } }),
   )
   private readonly capturedItemsByThreadId = new Map<string, CapturedTurn>()
+  private nextWebReadSequence = 0
   private readonly interruptedReplies = new Map<string, { threadId: string; sequence: CapturedItem[] }>()
   private readonly liveStateCache = new Map<string, { data: unknown; turnCount: number; sessionSize: number }>()
   private chatgptAuthRefreshPromise: Promise<ChatgptAuthTokensRefreshResponse> | null = null
@@ -5191,6 +5347,7 @@ class AppServerProcess {
 
   async readThreadTurnPage(threadId: string, limit: number, beforeTurnId = '', mode: 'review' | 'read' | '' = ''): Promise<unknown> {
     const generation = this.streamEventsByThreadId.get(threadId)
+    const webRead = beforeTurnId || mode === 'review' ? undefined : this.beginWebActionRead(threadId)
     const page = await this.historyReader.readPage(threadId, limit, beforeTurnId, mode === 'review')
     const recovered = await mergeSessionRuntimeOnly(page, this.runtimeTurns)
     const withSkills = await mergeSessionSkillInputsIntoThreadResult(recovered, this.runtimeTurns, {
@@ -5199,7 +5356,7 @@ class AppServerProcess {
     const projected = projectHistoryToolItems(withSkills)
     const restored = mode !== 'review' && generation === this.streamEventsByThreadId.get(threadId)
       ? this.restoreInterruptedReplies(threadId, projected) : projected
-    const merged = beforeTurnId || mode === 'review' ? restored : this.withActiveToolItems(threadId, restored)
+    const merged = beforeTurnId || mode === 'review' ? restored : this.withActiveToolItems(threadId, restored, webRead)
     const result = await sanitizeThreadTurnsInlinePayloads('thread/read', merged)
     // Keep the fallback for thread/read independent of browser-only diagnostics.
     this.storeThreadReadSnapshot(threadId, result)
@@ -5289,6 +5446,7 @@ class AppServerProcess {
       for (const [id, captured] of items) {
         if (turnId && turnId !== captured.turnId) continue
         if (captured.data.type === 'contextCompaction'
+          || (captured.data.type === 'webSearch' && !captured.completed && notification.method !== 'thread/compacted')
           || (captured.data.type === 'imageGeneration' && notification.method !== 'thread/compacted')) items.delete(id)
       }
       return
@@ -5344,8 +5502,28 @@ class AppServerProcess {
     const threadItems = turn.items
     const existing = threadItems.get(itemId)
     if (existing && existing.completed && !isCompleted) return
+    if (itemType === 'webSearch') {
+      if ((item.threadId != null && item.threadId !== threadId) || (item.turnId != null && item.turnId !== turnId)
+        || (item.thread_id != null && item.thread_id !== threadId) || (item.turn_id != null && item.turn_id !== turnId)) return
+      if (params.hidden || hiddenTurnItem(item)) {
+        if (existing?.data.type === 'webSearch') threadItems.delete(itemId)
+        return
+      }
+    }
     if (!existing && !isCompleted && !params.hidden && rawItem) this.retryHistory.anchor(threadId, turnId, rawItem)
-    const data: Record<string, unknown> = anchorOnly ? { type: itemType, id: itemId } : item
+    let data: Record<string, unknown> = anchorOnly ? { type: itemType, id: itemId } : item
+    if (itemType === 'webSearch') {
+      const previous = existing?.data.type === itemType ? existing.data : undefined
+      const startedAtMs = item.startedAtMs ?? params.startedAtMs ?? previous?.startedAtMs
+      const completedAtMs = item.completedAtMs ?? previous?.completedAtMs
+      data = {
+        id: itemId, type: itemType,
+        query: readNonEmptyString(item.query) || readNonEmptyString(previous?.query),
+        action: mergeWebAction(item.action, previous?.action),
+        ...(typeof startedAtMs === 'number' && { startedAtMs }),
+        ...(typeof completedAtMs === 'number' && { completedAtMs }),
+      }
+    }
     if (!anchorOnly && Buffer.byteLength(JSON.stringify(data)) > CAPTURED_ITEM_BYTES_LIMIT) {
       if (isCompleted) threadItems.delete(itemId)
       return
@@ -5358,6 +5536,11 @@ class AppServerProcess {
       turn.textBytes -= Buffer.byteLength(displaced.data.text)
     }
     const captured: CapturedItem = { turnId, data, completed: isCompleted }
+    if (itemType === 'webSearch' && existing?.data.type === itemType) {
+      captured.supersededWebActions = existing.supersededWebActions
+      captured.webReadSequence = existing.webReadSequence
+      rememberSupersededWebAction(captured, existing.data.action, data.action)
+    }
     if (itemType === 'agentMessage') {
       const prior = existing?.data.type === 'agentMessage' ? existing.data : undefined
       const previous = typeof prior?.text === 'string' ? prior.text : ''
@@ -5409,8 +5592,17 @@ class AppServerProcess {
     return { ...page, thread: { ...thread, turns } }
   }
 
-  withActiveToolItems(threadId: string, page: unknown): unknown {
-    return mergeActiveToolItems(page, this.activeTurns.get(threadId), this.capturedItemsByThreadId.get(threadId)?.items.values())
+  beginWebActionRead(threadId: string): WebActionRead {
+    const turnId = this.activeTurns.get(threadId)
+    const captured = new Map<string, CapturedItem>()
+    for (const [id, item] of this.capturedItemsByThreadId.get(threadId)?.items ?? []) {
+      if (item.turnId === turnId && item.data.type === 'webSearch') captured.set(id, item)
+    }
+    return { sequence: ++this.nextWebReadSequence, captured }
+  }
+
+  withActiveToolItems(threadId: string, page: unknown, webRead?: WebActionRead): unknown {
+    return mergeActiveToolItems(page, this.activeTurns.get(threadId), this.capturedItemsByThreadId.get(threadId)?.items.values(), webRead)
   }
 
   private async sendServerRequestReply(requestId: number, reply: ServerRequestReply): Promise<void> {
@@ -7350,6 +7542,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
           return
         }
 
+        const webRead = appServer.beginWebActionRead(threadId)
         try {
           const threadReadResult = await appServer.rpc('thread/read', {
             threadId,
@@ -7358,7 +7551,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
           const sanitized = await sanitizeThreadTurnsInlinePayloads('thread/read', threadReadResult)
           appServer.storeThreadReadSnapshot(threadId, sanitized)
 
-          const record = asRecord(appServer.withActiveToolItems(threadId, sanitized))
+          const record = asRecord(appServer.withActiveToolItems(threadId, sanitized, webRead))
           const thread = asRecord(record?.thread)
           const rawTurns = Array.isArray(thread?.turns) ? thread.turns : []
 

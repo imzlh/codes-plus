@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { normalizeThreadItemV2 } from '../src/api/normalizers/v2.ts'
 
 export async function checkConversationRenderTransitions(page, { menu, rightClick, selectAction, copiedText, screenshot }) {
   await page.evaluate(() => {
@@ -32,10 +33,39 @@ export async function checkConversationRenderTransitions(page, { menu, rightClic
   const report = {}
   await oldAnswer.getByText('Historical answer before late update.', { exact: true }).waitFor()
   await newerAnswer.getByText('Newer answer with the same item ID stays separate.', { exact: true }).waitFor()
+  // Focus the command midway through revealing its parent. A scrollable
+  // clip shifts the row back under the cursor when the transition finishes,
+  // so a mouse press and release can land on two different elements.
+  await oldWorked.evaluate(button => {
+    const panel = document.getElementById(button.getAttribute('aria-controls'))
+    function onRun(event) {
+      if (event.propertyName !== 'grid-template-rows' || event.target.parentElement !== panel) return
+      panel.removeEventListener('transitionrun', onRun)
+      const clip = event.target
+      const command = clip.querySelector('.command-execution-row')
+      const track = clip.getAnimations().find(animation => animation.transitionProperty === event.propertyName)
+      track.pause()
+      track.currentTime = track.effect.getTiming().duration * .15
+      const before = command.getBoundingClientRect().top
+      command.focus()
+      window.__commandReveal = {
+        clipped: clip.clientHeight > 0 && clip.clientHeight < clip.scrollHeight,
+        focused: document.activeElement === command,
+        shifted: command.getBoundingClientRect().top !== before,
+        scrollTop: clip.scrollTop,
+      }
+      track.finish()
+    }
+    panel.addEventListener('transitionrun', onRun)
+  })
   await oldWorked.focus()
   await page.keyboard.press('Enter')
   await oldCommand.waitFor()
-  await oldCommand.focus()
+  await page.waitForFunction(() => window.__commandReveal)
+  assert.deepEqual(await page.evaluate(() => window.__commandReveal), {
+    clipped: true, focused: true, shifted: false, scrollTop: 0,
+  }, 'the animated clip does not scroll on keyboard focus')
+  report.stableCommandFocus = true
   await page.keyboard.press('Enter')
   await message('render-old', 'old-command').locator('.thread-tool-output-text').waitFor()
   assert.equal(await oldWorked.getAttribute('aria-expanded'), 'true')
@@ -224,7 +254,106 @@ export async function checkConversationRenderTransitions(page, { menu, rightClic
   report.streamTail = await checkStreamTail(page, selectAction, copiedText)
   report.liveActivityOwnership = await checkLiveActivityOwnership(page)
   report.overlappingProgress = await checkOverlappingProgress(page)
+  report.webActions = await checkWebActions(page, { rightClick, selectAction, copiedText, screenshot, actions })
   return report
+}
+
+async function checkWebActions(page, { rightClick, selectAction, copiedText, screenshot, actions }) {
+  const queries = ['https://example.org/search', 'Look up the complete URL ' + 'section-'.repeat(12)]
+  const url = 'https://docs.example/guide/' + 'reference-'.repeat(10) + '?text=page#usage'
+  const pattern = 'API'
+  const web = (id, query, action) => ({
+    ...normalizeThreadItemV2({ id, type: 'webSearch', query, action })[0], turnId: 'web-turn', turnIndex: 0,
+  })
+  const messages = [
+    web('web-query', queries[0], { type: 'search', query: null, queries }),
+    web('web-open', queries[0], { type: 'openPage', url }),
+    web('web-find', url, { type: 'findInPage', url, pattern }),
+  ]
+  const group = page.locator('[data-activity-group="activity:web-query"]')
+  const toggle = group.locator('.activity-group-toggle')
+  const card = action => group.locator('[data-web-action="' + action + '"]')
+  const button = action => card(action).locator('.tool-call-toggle')
+  for (const [index, [activityLabel, expected]] of [
+    ['Searching the web', 'Searching the web for ' + queries[0] + '…'],
+    ['Opening page', 'Opening docs.example'],
+    ['Finding in page', 'Looking for API on docs.example'],
+  ].entries()) {
+    await page.evaluate(({ messages, activityLabel }) => {
+      messages.at(-1).toolCall.status = 'inProgress'
+      Object.assign(window.__contextControls, {
+        activeThreadId: 'web-thread', messages, turnRunning: true, textAnimationsEnabled: true,
+        liveOverlay: { turnId: 'web-turn', activityLabel, errorText: '' },
+      })
+    }, { messages: messages.slice(0, index + 1), activityLabel })
+    // The single-card disclosure leaves with a short transition while the
+    // new folded heading takes over. Wait for it to actually unmount.
+    if (index === 1) await card('search').waitFor({ state: 'detached' })
+    const owner = index ? toggle : button('search')
+    assert.equal(await owner.locator('.thinking-shimmer.is-active .thinking-shimmer-text').innerText(), expected)
+    assert.equal(await group.locator('.tool-call').count(), index ? 0 : 1, 'only a single web call is mounted before expansion')
+  }
+  await page.evaluate(messages => { Object.assign(window.__contextControls, { messages, turnRunning: false, liveOverlay: null }) }, messages)
+  assert.equal(await toggle.innerText(), 'Searched the web, opened a page, searched within a page')
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+  await toggle.click()
+  await button('findInPage').waitFor()
+  const labels = group.locator('.tool-call-name')
+  assert.deepEqual(await labels.allTextContents(), ['Searched the web for ' + queries[0] + '…', 'Opened docs.example', 'Looked for API on docs.example'])
+  await rightClick(button('search'))
+  assert.deepEqual(await actions(), ['copy-search-query', 'toggle-details'], 'a URL typed as a search is neither a link nor tool output')
+  await selectAction('copy-search-query')
+  assert.equal(await copiedText(), queries.join('\n'))
+  await rightClick(button('openPage'))
+  assert.deepEqual(await actions(), ['open-link', 'copy-link', 'toggle-details'])
+  await selectAction('copy-link')
+  assert.equal(await copiedText(), url, 'opening a page uses action.url even if the root query differs')
+  await rightClick(button('findInPage'))
+  assert.deepEqual((await actions()).sort(), ['copy-link', 'copy-search-pattern', 'open-link', 'toggle-details'])
+  await selectAction('copy-search-pattern')
+  assert.equal(await copiedText(), pattern)
+  for (const action of ['search', 'openPage', 'findInPage']) await button(action).click()
+  assert.equal(await card('search').locator('.tool-call-text').innerText(), queries.join('\n'))
+  assert.equal(await card('search').locator('a').count(), 0)
+  assert.equal(await card('findInPage').locator('.tool-call-text').innerText(), pattern)
+  const links = group.locator('a.tool-call-url')
+  await links.nth(1).waitFor()
+  assert.deepEqual(await links.evaluateAll(nodes => nodes.map(a => [a.textContent, a.href])), [[url, url], [url, url]])
+  await rightClick(links.first())
+  assert.deepEqual(await actions(), ['open-link', 'copy-link', 'toggle-details'], 'page links receive a single set of link actions')
+  await page.keyboard.press('Escape')
+  await screenshot('web-actions-en.png')
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.evaluate(() => window.__setContextLanguage('zh-CN'))
+  await toggle.scrollIntoViewIfNeeded()
+  assert.equal(await toggle.innerText(), '已搜索网页，已打开网页，已在网页中查找')
+  assert.deepEqual(await labels.allInnerTexts(), ['已搜索网页：' + queries[0] + '…', '已打开 docs.example', '已在 docs.example 中查找“API”'])
+  assert.deepEqual(await links.allInnerTexts(), [url, url])
+  assert.equal(await card('search').locator('.tool-call-text').innerText(), queries.join('\n'))
+  assert.equal(await group.evaluate(node => {
+    const bounds = node.closest('.conversation-list').getBoundingClientRect()
+    return [...node.querySelectorAll('.tool-call-name, .tool-call-url, .tool-call-text')].every(el => {
+      const r = el.getBoundingClientRect()
+      return r.width > 0 && r.height > 0 && r.left >= bounds.left - 1 && r.right <= bounds.right + 1
+        && (el.matches('.tool-call-name') || el.scrollWidth <= el.clientWidth + 1)
+    })
+  }), true, 'narrow headings remain visible and long URLs and search terms wrap inside the transcript')
+  await screenshot('web-actions-zh-mobile.png')
+  const invalid = 'javascript:void(0)'
+  await page.evaluate(message => {
+    message.toolCall.status = 'failed'
+    window.__contextControls.messages = [message]
+  }, web('web-unsafe', invalid, { type: 'openPage', url: invalid }))
+  const unsafe = page.locator('[data-activity-group="activity:web-unsafe"]')
+  assert.equal(await unsafe.locator('.tool-call-name').innerText(), '无法打开网页')
+  await unsafe.locator('.tool-call-toggle').click()
+  assert.equal(await unsafe.locator('.tool-call-text').innerText(), invalid)
+  assert.equal(await unsafe.locator('a').count(), 0, 'invalid page targets are plain text')
+  await rightClick(unsafe.locator('.tool-call-toggle'))
+  assert.deepEqual(await actions(), ['toggle-details'])
+  await page.keyboard.press('Escape')
+  return { progress: true, mixedDisclosure: true, copyQueriesAndPattern: true, pageLinks: true, mobileZh: true }
 }
 
 async function checkHistoryTransitions(page, oldAnswer, historyEditor) {
@@ -589,7 +718,27 @@ async function checkStreamTail(page, selectAction, copiedText) {
   await page.waitForFunction(() => document.querySelector('.message-text-flow .message-text')?.textContent.endsWith('更新'))
   assert.equal(await first.innerText(), initial + continuation.replace('🧑‍🚀继续', '🧑‍🔬更新'))
   assert.equal(await page.evaluate(() => document.getSelection().toString()), '续', 'a replaced grapheme must not leave a partial emoji selected')
-  return { selectionCopied: true, prefixPreserved: true, correctionPreserved: true, visibleCorrectionSelection: true, truncatedSelection: true, graphemeCorrection: true }
+
+  const plain = '正文'.repeat(2048) + ' example.'
+  const renderTail = async (text, expected = text) => {
+    await page.evaluate(value => {
+      document.getSelection().removeAllRanges()
+      const controls = window.__contextControls
+      controls.messages = [{ ...controls.messages[0], text: value }]
+    }, text)
+    await page.waitForFunction(value => document.querySelector('.conversation-list .message-text-flow')?.textContent === value, expected)
+  }
+  await renderTail(plain)
+  assert.equal(await paragraphs.locator('a, strong').count(), 0)
+  await renderTail(plain + 'com')
+  const domain = paragraphs.getByRole('link', { name: 'example.com', exact: true })
+  assert.equal(await domain.evaluate(link => link.href), 'http://example.com/', 'a later delta completes the domain')
+  await renderTail(plain + 'com **verified**', plain + 'com verified')
+  assert.equal(await paragraphs.locator('strong').innerText(), 'verified')
+  assert.equal(await domain.count(), 1)
+  await renderTail(plain)
+  assert.equal(await paragraphs.locator('a, strong').count(), 0, 'reverting to the plain prefix removes the link and formatting')
+  return { selectionCopied: true, prefixPreserved: true, correctionPreserved: true, visibleCorrectionSelection: true, truncatedSelection: true, graphemeCorrection: true, markdownCorrection: true }
 }
 
 /** An explicit away gesture remains authoritative when a new tail item arrives. */

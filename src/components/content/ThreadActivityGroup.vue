@@ -58,6 +58,7 @@ import {
   IconCodexChevronRight,
   IconCodexEdit,
   IconCodexFolder,
+  IconCodexGlobe,
   IconCodexMcp,
   IconCodexSearch,
   IconCodexTerminal,
@@ -84,6 +85,7 @@ const icons = {
   list: IconCodexFolder,
   tool: IconCodexMcp,
   search: IconCodexSearch,
+  globe: IconCodexGlobe,
   edit: IconCodexEdit,
 }
 </script>

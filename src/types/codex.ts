@@ -197,8 +197,12 @@ export type UiToolCallData = {
   kind: 'mcp' | 'collab' | 'webSearch' | 'review' | 'contextCompaction' | 'generic'
   name: string
   status: 'inProgress' | 'completed' | 'failed' | 'interrupted'
-  /** Official multi-agent-action fields, kept alongside the legacy shape. */
+  /** Collaboration action or the web action reported by app-server. */
   action?: string
+  /** A web item with no action is presented as a search until its actual action arrives. */
+  implicitWebAction?: true
+  /** The web target came from the display query, not the typed action. */
+  implicitWebTarget?: true
   model?: string | null
   senderThreadId?: string | null
   receiverThreadIds?: string[]
@@ -214,7 +218,11 @@ export type UiToolCallData = {
    * the summary but have no separate row inside the disclosure.
    */
   collabEvents?: Array<{ id: string; toolCall: UiToolCallData; hidden?: boolean }>
+  /** Search terms, page address and in-page match are distinct web targets. */
   query?: string
+  queries?: string[]
+  url?: string
+  pattern?: string
   progress?: string[]
   subAgentActivity?: UiSubAgentActivity
 }

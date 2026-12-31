@@ -1,7 +1,8 @@
-import type { CommandExecutionData, UiCommandAction, UiMessage } from '../../types/codex'
+import type { CommandExecutionData, UiCommandAction, UiMessage, UiToolCallData } from '../../types/codex'
+import { webAction, webActivityHeading, webActivityLabel } from '../../utils/webActivity'
 import { resolveRelativePath } from './threadFileLinks'
 
-export type ActivitySummaryIcon = 'read' | 'list' | 'command' | 'tool' | 'search' | 'edit' | 'image'
+export type ActivitySummaryIcon = 'read' | 'list' | 'command' | 'tool' | 'search' | 'edit' | 'image' | 'globe'
 export type ActivitySummary = { label: string; icon: ActivitySummaryIcon }
 type Translator = (message: string, params?: Record<string, string | number>) => string
 type Operation = Pick<UiCommandAction, 'type' | 'name' | 'path' | 'query'>
@@ -70,6 +71,28 @@ function operations(command: CommandExecutionData): Operation[] {
     : [action])
 }
 
+function webIcon(data: UiToolCallData): ActivitySummaryIcon {
+  const action = webAction(data.action)
+  return action === 'openPage' || action === 'other' ? 'globe' : 'search'
+}
+
+// Keep first-seen action order without counting an interrupted open as a page read.
+type WebCounts = Map<string, { data: UiToolCallData; count: number }>
+
+function countWeb(counts: WebCounts, data: UiToolCallData): void {
+  const key = webAction(data.action) + ':' + data.status
+  const entry = counts.get(key)
+  if (entry) entry.count += 1
+  else counts.set(key, { data, count: 1 })
+}
+
+function appendWeb(parts: ActivitySummary[], counts: WebCounts | undefined, t: Translator, grouped: boolean): void {
+  if (!counts) return
+  for (const { data, count } of counts.values()) {
+    parts.push({ icon: webIcon(data), label: webActivityLabel(data, t, count, grouped) })
+  }
+}
+
 function activeHeading(messages: readonly UiMessage[], t: Translator): ActivitySummary | undefined {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const { commandExecution, fileChangeStatus, fileChanges, messageType, toolCall } = messages[i]
@@ -104,8 +127,7 @@ function activeHeading(messages: readonly UiMessage[], t: Translator): ActivityS
     if (toolCall?.status === 'inProgress') {
       if (messageType === 'sleep') return { label: t('Sleeping'), icon: 'tool' }
       if (toolCall.kind === 'webSearch') {
-        const query = toolCall.query?.trim()
-        return { label: query ? t('Searching for {query}', { query }) : t('Searching the web'), icon: 'search' }
+        return { label: webActivityHeading(toolCall, t), icon: webIcon(toolCall) }
       }
       const progress = toolCall.progress?.at(-1)?.trim()
       const name = toolCall.name.trim()
@@ -124,6 +146,7 @@ export function activitySummary(
   const active = live && activeHeading(messages, t)
   if (active) return active
   if (live) return { label: t('Working'), icon: 'tool' }
+  let web: WebCounts | undefined
 
   // Keep the old detailed summary for a single row. Only a folded run uses
   // Codex's short, category-level summary.
@@ -139,7 +162,6 @@ export function activitySummary(
     let listings = 0
     let commands = 0
     let tools = 0
-    let webSearches = 0
     let images = 0
     for (const message of messages) {
       const { commandExecution, toolCall } = message
@@ -164,7 +186,7 @@ export function activitySummary(
         else if (message.fileChangeStatus === 'inProgress') editing = true
       } else if (message.messageType === 'imageView' && !message.generatedImage) {
         images += message.images?.length ?? 0
-      } else if (toolCall?.kind === 'webSearch') webSearches += 1
+      } else if (toolCall?.kind === 'webSearch') countWeb(web ??= new Map(), toolCall)
       else if (toolCall?.kind === 'mcp' || toolCall?.kind === 'generic') tools += 1
     }
     const parts: ActivitySummary[] = []
@@ -182,7 +204,7 @@ export function activitySummary(
     add('search', searches, 'Searched files once', 'Searched files {count} times')
     add('list', listings, 'Listed files once', 'Listed files {count} times')
     add('command', commands, 'Ran a command', 'Ran {count} commands')
-    add('search', webSearches, 'Searched the web', 'Searched the web {count} times')
+    appendWeb(parts, web, t, grouped)
     add('image', images, 'Viewed an image', 'Viewed {count} images')
     if (!parts.length) return { label: t('Worked'), icon: 'tool' }
     const labels = parts.map(({ label }, index) => index && locale === 'en'
@@ -199,7 +221,6 @@ export function activitySummary(
   let editing = false
   let commands = 0
   let tools = 0
-  let searchedWeb = false
   let images = 0
   for (const message of messages) {
     const { commandExecution, toolCall } = message
@@ -220,7 +241,7 @@ export function activitySummary(
       else if (message.fileChangeStatus === 'inProgress') editing = true
     } else if (message.messageType === 'imageView' && !message.generatedImage) {
       images += message.images?.length ?? 0
-    } else if (toolCall?.kind === 'webSearch') searchedWeb = true
+    } else if (toolCall?.kind === 'webSearch') countWeb(web ??= new Map(), toolCall)
     else if (toolCall?.kind === 'mcp' || toolCall?.kind === 'generic') tools += 1
   }
 
@@ -243,7 +264,7 @@ export function activitySummary(
   }
   add('image', images, 'Viewed an image', 'Viewed images')
   add('command', commands, 'Ran a command', 'Ran commands')
-  if (searchedWeb) parts.push({ icon: 'search', label: t(parts.length ? 'searched the web' : 'Searched the web') })
+  appendWeb(parts, web, t, grouped)
   if (!parts.length) return { label: t('Worked'), icon: 'tool' }
   const labels = parts.map(({ label }, index) => index && locale === 'en'
     ? label.charAt(0).toLowerCase() + label.slice(1)

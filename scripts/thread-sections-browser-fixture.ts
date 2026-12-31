@@ -26,6 +26,9 @@ const groups = ref([
 ])
 const threadSortMode = ref<ThreadSortMode>('updated')
 const isActivityView = ref(false)
+const selectedThreadId = ref('')
+const configuredProjectRoots = ref(['/work/alpha', '/work/beta'])
+const searchQuery = ref('')
 
 declare global {
   interface Window {
@@ -34,6 +37,9 @@ declare global {
       reverseProjects(): void
       setSortMode(mode: ThreadSortMode): void
       setActivityView(active: boolean): void
+      setViewport(height: number): void
+      setRoots(roots: string[]): void
+      search(query: string): void
     }
   }
 }
@@ -52,6 +58,19 @@ window.__threadSectionFixture = {
   setActivityView(active) {
     isActivityView.value = active
   },
+  setViewport(height) {
+    const viewport = document.getElementById('app')!
+    viewport.classList.toggle('sidebar-scrollable', height > 0)
+    viewport.style.height = height > 0 ? height + 'px' : ''
+    viewport.style.overflowY = height > 0 ? 'auto' : ''
+    window.scrollTo(0, 0)
+  },
+  setRoots(roots) {
+    configuredProjectRoots.value = roots
+  },
+  search(query) {
+    searchQuery.value = query
+  },
 }
 
 const app = createApp({
@@ -60,13 +79,14 @@ const app = createApp({
     return () => h(SidebarThreadTree, {
       isActivityView: isActivityView.value,
       groups: groups.value,
-      configuredProjectRoots: ['/work/alpha', '/work/beta'],
+      configuredProjectRoots: configuredProjectRoots.value,
       projectRootRealPaths: {},
       threadSortMode: threadSortMode.value,
       projectDisplayNameById: {},
       projectGitRepoByName: {},
       projectCwdByName: { alpha: '/work/alpha', beta: '/work/beta' },
-      selectedThreadId: '',
+      selectedThreadId: selectedThreadId.value,
+      onSelect: id => { selectedThreadId.value = id },
       pinnedThreads,
       ensureThreadSummaryLoaded: async () => true,
       archiveThread: async () => true,
@@ -76,7 +96,7 @@ const app = createApp({
       isThreadListFullyLoaded: true,
       hasMoreThreadHistory: false,
       isLoadingMoreThreadHistory: false,
-      searchQuery: '',
+      searchQuery: searchQuery.value,
       searchMatchedThreadIds: null,
       'onSet-thread-sort-mode': mode => { threadSortMode.value = mode },
     })

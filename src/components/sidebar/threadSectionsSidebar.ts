@@ -1,5 +1,5 @@
 import type { ThreadSectionState } from '../../api/threadSectionState'
-import { groupThreadIdsBySection, sectionIdForThread } from '../../api/threadSectionState'
+import { sectionIdForThread } from '../../api/threadSectionState'
 import type { ThreadSection } from '../../api/threadSections'
 import type { UiThread } from '../../types/codex'
 
@@ -14,20 +14,18 @@ export function loadedThreadSectionGroups(
   threads: readonly UiThread[],
   excludedThreadIds?: ReadonlySet<string>,
 ): LoadedThreadSectionGroup[] {
-  const byId = new Map<string, UiThread>()
+  if (!state.sections.length) return []
+  const groups = state.sections.map<LoadedThreadSectionGroup>(section => ({ section, threads: [] }))
+  const bySection = new Map(groups.map(group => [group.section.id, group]))
+  const seen = new Set<string>()
   for (const thread of threads) {
-    if (!thread.parentThreadId && !byId.has(thread.id)) byId.set(thread.id, thread)
+    if (thread.parentThreadId) continue
+    const group = bySection.get(state.sectionIdByThreadId[thread.id])
+    if (!group || excludedThreadIds?.has(thread.id) || seen.has(thread.id)) continue
+    group.threads.push(thread)
+    seen.add(thread.id)
   }
-  return groupThreadIdsBySection(state, [...byId.keys()]).flatMap(group => {
-    if (!group.section) return []
-    return [{
-      section: group.section,
-      threads: group.threadIds
-        .filter(id => !excludedThreadIds?.has(id))
-        .map(id => byId.get(id))
-        .filter((thread): thread is UiThread => !!thread),
-    }]
-  })
+  return groups
 }
 
 export function isLoadedThreadInKnownSection(state: ThreadSectionState, threadId: string): boolean {

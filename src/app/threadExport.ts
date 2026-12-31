@@ -88,7 +88,10 @@ export function buildThreadMarkdown(thread: Pick<UiThread, 'id' | 'title'>, mess
     lines.push('')
 
     const normalizedText = message.text.trim()
-    if (normalizedText) {
+    const toolDetail = message.toolCall?.detail?.trim()
+    const repeatsWebAction = message.toolCall?.kind === 'webSearch'
+      && (normalizedText === toolDetail || normalizedText === message.toolCall.name)
+    if (normalizedText && !repeatsWebAction) {
       lines.push(normalizedText)
       lines.push('')
     }
@@ -125,9 +128,9 @@ export function buildThreadMarkdown(thread: Pick<UiThread, 'id' | 'title'>, mess
       lines.push('Tool call:')
       lines.push(`- Name: ${message.toolCall.name}`)
       lines.push(`- Status: ${message.toolCall.status}`)
-      if (message.toolCall.detail?.trim()) {
+      if (toolDetail) {
         lines.push('')
-        lines.push(message.toolCall.detail.trim())
+        lines.push(toolDetail)
       }
       if (message.toolCall.agents && message.toolCall.agents.length > 0) {
         lines.push('')

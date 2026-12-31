@@ -14,6 +14,7 @@ const keeperMode = vi.hoisted(() => ({ enabled: false }))
 const titleGenerationControls = vi.hoisted(() => ({ deferCompletion: false, rejectNameForThreadId: '' }))
 vi.mock('node:child_process', () => ({ spawn: () => new FakeCli() }))
 const files = vi.hoisted(() => new Map<string, string>())
+const fileAccess = vi.hoisted(() => vi.fn((_op: 'stat' | 'open' | 'close', _path: string) => {}))
 const watchDirectory = vi.hoisted(() => vi.fn((_directory: string, _options: unknown, _notify: (event: string, name: string) => void) =>
   Object.assign(new EventEmitter(), { close: vi.fn() })))
 const mediaDirectory = vi.hoisted(() => vi.fn(async () => {}))
@@ -190,14 +191,20 @@ vi.mock('node:fs/promises', () => ({
   mkdir: mediaDirectory,
   readFile: async (path: string) => files.get(path) ?? '{}',
   writeFile: async (path: string, content: string) => { files.set(path, content) },
-  stat: async (path: string) => ({ size: Buffer.byteLength(files.get(path) ?? ''), mtimeMs: 1 }),
-  open: async (path: string) => ({
-    stat: async () => ({ size: Buffer.byteLength(files.get(path) ?? ''), isFile: () => true }),
-    read: async (buffer: Buffer, offset: number, length: number, start: number) => ({
-      bytesRead: Buffer.from(files.get(path) ?? '').copy(buffer, offset, start, start + length),
-    }),
-    close: async () => {},
-  }),
+  stat: async (path: string) => {
+    fileAccess('stat', path)
+    return { size: Buffer.byteLength(files.get(path) ?? ''), mtimeMs: 1 }
+  },
+  open: async (path: string) => {
+    fileAccess('open', path)
+    return {
+      stat: async () => ({ size: Buffer.byteLength(files.get(path) ?? ''), isFile: () => true }),
+      read: async (buffer: Buffer, offset: number, length: number, start: number) => ({
+        bytesRead: Buffer.from(files.get(path) ?? '').copy(buffer, offset, start, start + length),
+      }),
+      close: async () => { fileAccess('close', path) },
+    }
+  },
   readdir: async () => [],
 }))
 vi.mock('node:fs', () => ({
@@ -360,6 +367,7 @@ afterEach(() => {
   retryStartCheckpoint.mockReset().mockResolvedValue(undefined)
   retryStartWatch.mockReset().mockImplementation(() => () => {})
   files.clear()
+  fileAccess.mockReset()
   vi.useRealTimers()
   vi.unstubAllGlobals()
 })
@@ -440,6 +448,47 @@ describe('explicit app-server restarts', () => {
 })
 
 describe('shared bridge RPC dispatch', () => {
+  it('bounds concurrent list recovery, skips terminal rows and refreshes changed rollout tails', async () => {
+    const bridge = createBridge()
+    await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
+    const child = children[0]
+    const rows = Array.from({ length: 100 }, (_, index) => {
+      const id = 'list-' + index
+      const path = '/mock/' + id + '.jsonl'
+      const type = ['idle', 'systemError', 'failed'][index] ?? 'notLoaded'
+      files.set(path, [
+        JSON.stringify({ type: 'session_meta', payload: { id } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'task_started', turn_id: id } }),
+        JSON.stringify({ type: 'response_item', payload: { type: 'function_call_output', output: 'task_failed' } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'task_complete', turn_id: id } }),
+      ].join('\n'))
+      return { id, path, status: { type }, turns: [] }
+    })
+    child.stdin.on('data', chunk => child.send({ id: JSON.parse(chunk.toString()).id, result: { data: rows } }))
+    let peak = 0
+    let open = 0
+    fileAccess.mockImplementation((op, path) => {
+      if (!path.startsWith('/mock/list-')) return
+      if (op === 'open') peak = Math.max(peak, ++open)
+      if (op === 'close') open--
+    })
+    const expected: Array<typeof rows[number] & { turnStatus?: string }> = rows.map(row =>
+      row.status.type === 'notLoaded' ? { ...row, turnStatus: 'completed' } : row)
+    const list = () => bridge.dispatchRpc({ method: 'thread/list' })
+    expect(await list()).toEqual({ status: 200, body: { result: { data: expected } } })
+    expect(peak).toBeGreaterThan(0)
+    expect(peak).toBeLessThanOrEqual(4)
+    expect(open).toBe(0)
+    for (const row of rows.slice(0, 3)) expect(fileAccess).not.toHaveBeenCalledWith('stat', row.path)
+
+    fileAccess.mockClear()
+    const path = rows[8].path
+    files.set(path, files.get(path) + '\n{"type":"event_msg","payload":{"type":"turn_\\u0061borted","turn_id":"list-8"}}')
+    expected[8] = { ...rows[8], turnStatus: 'interrupted' }
+    expect(await list()).toEqual({ status: 200, body: { result: { data: expected } } })
+    expect(fileAccess.mock.calls.filter(([op, name]) => op === 'open' && name.startsWith('/mock/list-'))).toEqual([['open', path]])
+  })
+
   it('restores only confirmed list outcomes from the runtime tail without fetching turns or changing ownership', async () => {
     const bridge = createBridge()
     await bridge.dispatchRpc({ method: 'codes/serverRequests/pending' })
@@ -467,7 +516,10 @@ describe('shared bridge RPC dispatch', () => {
       row('unknown', start + done + JSON.stringify({ type: 'turn_context', payload: { turn_id: 'live' } })),
       row('unidentified', JSON.stringify({ type: 'turn_context', payload: { turn_id: 'live' } }) + '\n' + event('task_complete', '')),
       row('unrelated', JSON.stringify({ type: 'session_meta', payload: { id: 'different' } }) + '\n' + start + done),
+      row('exited-idle', start, { status: { type: 'idle' }, turns: [{ id: 'last', status: 'interrupted' }] }),
     ]
+    const exited = vi.spyOn(RuntimeTurns.prototype, 'hasExited').mockImplementation(id => id === 'exited-idle')
+    onTestFinished(() => exited.mockRestore())
     child.stdin.on('data', chunk => {
       const { id, method } = JSON.parse(chunk.toString())
       child.send({ id, result: method === 'thread/list' ? { data, nextCursor: 'cursor' } : { thread: data[0] } })
@@ -476,7 +528,7 @@ describe('shared bridge RPC dispatch', () => {
       { ...data[0], turnStatus: 'completed' }, { ...data[1], turnStatus: 'failed' },
       { ...data[2], turnStatus: 'interrupted' }, { ...data[3], turnStatus: 'completed' },
       { ...data[4], status: { type: 'active', activeFlags: [] }, activeTurnId: 'live', inProgress: true },
-      ...data.slice(5),
+      ...data.slice(5, -1), { ...data.at(-1), interruptedByRestartTurnId: 'last' },
     ]
     for (let i = 0; i < 2; i += 1) {
       const response = await bridge.dispatchRpc({ method: 'thread/list' })
@@ -1660,13 +1712,14 @@ describe('live tools in paged history', () => {
     const child = children[0]
     const threadId = 'live'
     const turnId = 'current'
-    const current = { id: turnId, items: [], status: 'inProgress', itemsView: 'notLoaded' }
+    const current = { id: turnId, items: [], status: 'inProgress', error: null as Record<string, unknown> | null, itemsView: 'notLoaded' }
     const older = { ...current, id: 'earlier', status: 'completed' }
     const rows: Array<{ item: Record<string, unknown>; outputDeferred?: boolean }> = [
       { item: { type: 'userMessage', id: 'question', content: [{ type: 'text', text: 'initial' }] } },
       { item: { type: 'agentMessage', id: 'before', phase: 'commentary', text: 'Checking.' } },
     ]
     const calls: unknown[] = []
+    let deferItems: ((release: () => void) => void) | undefined
     child.stdin.on('data', chunk => {
       const { id, method, params } = JSON.parse(chunk.toString())
       calls.push({ method, params })
@@ -1677,7 +1730,12 @@ describe('live tools in paged history', () => {
           : method === 'thread/list'
             ? { data: [{ id: threadId, turns: [] }], nextCursor: null }
             : { data: params.turnId === turnId ? rows.map(row => ({ turnId, ...row })) : [], nextCursor: null }
-      child.send({ id, result })
+      const send = () => child.send({ id, result })
+      if (method === 'thread/items/list' && deferItems) {
+        const hold = deferItems
+        deferItems = undefined
+        hold(send)
+      } else send()
     })
     const emit = (method: string, item: Record<string, unknown>, source = turnId) =>
       child.send({ method, params: { threadId, turnId: source, item } })
@@ -1688,12 +1746,14 @@ describe('live tools in paged history', () => {
       if (reply.status !== 200) throw new Error(reply.body.error)
       const result = reply.body.result as { thread: { turns: {
         items: Record<string, unknown>[]
+        error?: Record<string, unknown> | null
         codesRetryAttempts?: { atIso: string; error: { message: string } }[]
       }[] } }
       return result.thread.turns[0]
     }
     const page = async (options = {}) => (await pageTurn(options)).items
-    return { bridge, calls, emit, page, pageTurn, rows, turn, current }
+    const holdNextItems = () => new Promise<() => void>(resolve => { deferItems = resolve })
+    return { bridge, calls, emit, page, pageTurn, rows, turn, current, holdNextItems }
   }
 
   const command = { type: 'commandExecution', id: 'call_0', command: 'sleep 1', status: 'inProgress', aggregatedOutput: null }
@@ -1707,10 +1767,18 @@ describe('live tools in paged history', () => {
     bridge.subscribeNotifications(event => { if (event.method === 'error') times.push(event.atIso) })
     const ids = { threadId: 'live', turnId: current.id }
     const error = { message: 'Reconnecting 1/5', additionalDetails: 'HTTP 503, request id xyz' }
-    const retry = { method: 'error', params: { ...ids, willRetry: true, error } }
-    children[0].send(retry)
-    children[0].send(retry)
-    expect(new Set(times).size).toBe(2)
+    const nextError = { ...error, message: 'Reconnecting 2/5' }
+    const atMs = Date.parse('2026-12-30T12:00:00.000Z')
+    vi.setSystemTime(atMs)
+    children[0].send({ method: 'error', params: { ...ids, willRetry: true, error } })
+    children[0].send({ method: 'error', params: { ...ids, willRetry: true, error: nextError } })
+    const causeTimes = [...times]
+    children[0].send({ method: 'error', params: { ...ids, willRetry: true, error: { message: 'Reconnecting 3/5' } } })
+    expect(times).toEqual([
+      new Date(atMs).toISOString(),
+      new Date(atMs + 1).toISOString(),
+      new Date(atMs + 2).toISOString(),
+    ])
     expect(eventNotifications(chunks).filter(event => event.method === 'error').map(event => event.atIso)).toEqual(times)
     expect(await pageTurn()).not.toHaveProperty('codesRetryAttempts')
     const steer = { type: 'userMessage', id: 'steer', content: [{ type: 'text', text: 'Continue' }] }
@@ -1721,7 +1789,10 @@ describe('live tools in paged history', () => {
     turn('turn/completed')
     calls.length = 0
     const page = await pageTurn({ deferDiff: true })
-    expect(page.codesRetryAttempts).toEqual(times.map(atIso => ({ atIso, error, beforeItemId: steer.id })))
+    expect(page.codesRetryAttempts).toEqual([
+      { atIso: causeTimes[0], error, beforeItemId: steer.id },
+      { atIso: causeTimes[1], error: nextError, beforeItemId: steer.id },
+    ])
     expect(calls).toMatchObject([{ method: 'thread/read' }, { method: 'thread/turns/list' }, { method: 'thread/items/list' }])
     expect(await pageTurn()).toEqual(page)
     expect(await pageTurn({ mode: 'review' })).not.toHaveProperty('codesRetryAttempts')
@@ -1759,6 +1830,26 @@ describe('live tools in paged history', () => {
     expect((await older()).codesRetryAttempts).toHaveLength(1)
     children[0].send({ method: 'thread/deleted', params: { threadId: 'live' } })
     expect(await older()).not.toHaveProperty('codesRetryAttempts')
+  })
+
+  it('fills sparse failed turn details for a fresh paged-history reader', async () => {
+    const { current, pageTurn } = await openTurn()
+    const error = {
+      message: 'Request failed',
+      additionalDetails: 'HTTP 400, invalid_request_error, request id request-34',
+      codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 400 } },
+    }
+    children[0].send({ method: 'error', params: { threadId: 'live', turnId: current.id, willRetry: false, error } })
+    current.status = 'failed'
+    current.error = { message: error.message }
+    children[0].send({
+      method: 'turn/completed',
+      params: { threadId: 'live', turn: { id: current.id, status: 'failed', error: current.error, items: [] } },
+    })
+
+    const page = await pageTurn()
+    expect(page.error).toEqual(error)
+    expect(page).not.toHaveProperty('codesRetryAttempts')
   })
 
   it('bounds retry history by UTF-8 bytes while keeping the latest failure diagnostics', async () => {
@@ -2060,6 +2151,182 @@ describe('live tools in paged history', () => {
     expect(await page()).toEqual([command, compaction])
     children[0].send({ method, params: { threadId: 'live', ...params } })
     expect(await page()).toEqual([command])
+  })
+
+  it('restores observed web actions on an active page without guessing the phase of other items', async () => {
+    const { calls, emit, page, rows, turn } = await openTurn()
+    const url = 'https://docs.example.test/guide?a=1#marker'
+    const open = { id: 'open', type: 'webSearch', query: url, action: { type: 'openPage', url } }
+    const find = { ...open, id: 'find', query: 'API', action: { type: 'findInPage', url, pattern: 'API' } }
+    const search = { ...open, id: 'search', action: { type: 'search', query: url, queries: [url, 'other'] } }
+    const follow = { type: 'userMessage', id: 'steer', content: [{ type: 'text', text: 'continue' }] }
+    const sparse = { ...find, query: url, action: { type: 'findInPage', url: null, pattern: null } }
+    rows.splice(0, rows.length, { item: sparse }, { item: { ...search, action: null } }, { item: follow },
+      { item: { ...open, id: 'history-only' } })
+    emit('item/started', { ...open, rawResponse: 'private', action: { ...open.action, extra: 'private' } })
+    emit('item/started', find)
+    emit('item/started', search)
+    emit('item/started', follow)
+    emit('item/completed', { ...search, action: { type: 'search', query: url, queries: null } })
+    emit('item/started', search)
+    expect(await page()).toEqual([
+      { ...open, codesWebInProgress: true }, { ...find, query: url, codesWebInProgress: true }, search, follow, rows[3].item,
+    ])
+    expect(calls).toMatchObject([{ method: 'thread/read' }, { method: 'thread/turns/list' }, { method: 'thread/items/list' }])
+    emit('item/completed', { ...open, action: null })
+    emit('item/completed', sparse)
+    expect(await page()).toEqual([open, { ...find, query: url }, search, follow, rows[3].item])
+    // Both an explicit completion and a persisted correction can change the
+    // action even when the search term is the exact same URL.
+    emit('item/completed', { ...search, id: open.id })
+    rows[0].item = { ...search, id: find.id }
+    const shorter = { ...search, action: { ...search.action, queries: [url] } }
+    emit('item/completed', shorter)
+    expect((await page()).slice(0, 3)).toEqual([{ ...search, id: open.id }, rows[0].item, shorter])
+    turn('turn/completed')
+    expect(await page()).toEqual(rows.map(row => row.item))
+  })
+
+  it.each([
+    { name: 'page URL', before: { type: 'openPage', url: 'https://example.test/a' },
+      after: { type: 'openPage', url: 'https://example.test/b' } },
+    { name: 'find URL and pattern', before: { type: 'findInPage', url: 'https://example.test/a', pattern: 'old' },
+      after: { type: 'findInPage', url: 'https://example.test/b', pattern: 'new' } },
+    { name: 'explicit URL search', before: { type: 'openPage', url: 'https://example.test/a' },
+      after: { type: 'search', query: 'https://example.test/a', queries: null } },
+  ])('retains a web completion correcting $name when an older explicit page returns late', async ({ before, after }) => {
+    const { calls, emit, page, rows, holdNextItems } = await openTurn()
+    const start = { id: 'web', type: 'webSearch', query: 'old display', action: before }
+    const completed = { ...start, query: 'new display', action: after }
+    rows.splice(0, rows.length, { item: start })
+    emit('item/started', start)
+    const held = holdNextItems()
+    const pending = page()
+    const release = await held
+    emit('item/completed', completed)
+    release()
+    expect(await pending).toEqual([completed])
+    // A newly opened reader still sees the lagging stored action after the
+    // completion; knowing that action is superseded prevents another rollback.
+    expect(await page()).toEqual([completed])
+    expect(calls).toHaveLength(6)
+    expect(JSON.stringify(await page())).not.toMatch(/supersededWebActions|webReadSequence/u)
+    const corrected = { ...start, query: 'later saved display',
+      action: { type: 'findInPage', url: 'https://example.test/c', pattern: 'saved correction' } }
+    rows[0].item = corrected
+    expect(await page()).toEqual([corrected])
+    // Once a later authoritative read corrects the item, a storage replay of
+    // the earlier SSE value is obsolete too.
+    rows[0].item = completed
+    expect(await page()).toEqual([corrected])
+  })
+
+  it.each([
+    { name: 'missing find pattern',
+      before: { type: 'findInPage', url: 'https://example.test/a', pattern: null },
+      after: { type: 'findInPage', url: 'https://example.test/b', pattern: 'new match' } },
+    { name: 'missing find URL',
+      before: { type: 'findInPage', url: null, pattern: 'old match' },
+      after: { type: 'findInPage', url: 'https://example.test/b', pattern: 'new match' } },
+    { name: 'sparse search list',
+      before: { type: 'search', query: 'old term', queries: null },
+      after: { type: 'search', query: 'new term', queries: ['new term', 'new supplement'] } },
+  ])('recognizes the raw superseded action with $name on the first read after completion', async ({ before, after }) => {
+    const { calls, emit, page, rows } = await openTurn()
+    const start = { id: 'web', type: 'webSearch', query: 'old display', action: before }
+    const completed = { ...start, query: 'new display', action: after }
+    rows.splice(0, rows.length, { item: start })
+    emit('item/started', start)
+    emit('item/completed', completed)
+    // No read was started before completion: only obsolete-action evidence
+    // can reject this saved sparse action, not the in-flight read guard.
+    expect(await page()).toEqual([completed])
+    expect(calls).toHaveLength(3)
+    expect(await page()).toEqual([completed])
+    const correction = { ...completed, query: 'later saved display',
+      action: { type: 'findInPage', url: 'https://example.test/c', pattern: 'later saved match' } }
+    rows[0].item = correction
+    expect(await page()).toEqual([correction])
+  })
+
+  it('rejects an unseen saved action with an explicitly older completion on a fresh read', async () => {
+    const { calls, emit, page, rows } = await openTurn()
+    const old = { id: 'web', type: 'webSearch', query: 'old saved display', completedAtMs: 100,
+      action: { type: 'openPage', url: 'https://example.test/a' } }
+    const completed = { ...old, query: 'observed completion', completedAtMs: 200,
+      action: { type: 'openPage', url: 'https://example.test/b' } }
+    rows.splice(0, rows.length, { item: old })
+    // Completion-only delivery: the old action was never captured or read.
+    emit('item/completed', completed)
+    expect(await page()).toEqual([completed])
+    expect(calls).toHaveLength(3)
+    expect(await page()).toEqual([completed])
+    // A new completion timestamp can deliberately restore the old address.
+    const corrected = { ...old, query: 'new saved correction', completedAtMs: 300 }
+    rows[0].item = corrected
+    expect(await page()).toEqual([corrected])
+    rows[0].item = completed
+    expect(await page()).toEqual([corrected])
+  })
+
+  it('keeps a completion over an in-flight saved target that was never observed in notifications', async () => {
+    const { emit, page, rows, holdNextItems } = await openTurn()
+    const initial = { id: 'web', type: 'webSearch', query: 'initial',
+      action: { type: 'openPage', url: 'https://example.test/initial' } }
+    const unobserved = { ...initial, query: 'stored',
+      action: { type: 'findInPage', url: 'https://example.test/stored', pattern: 'stale' } }
+    const completed = { ...initial, query: 'completed',
+      action: { type: 'search', query: 'https://example.test/initial', queries: null } }
+    rows.splice(0, rows.length, { item: unobserved })
+    emit('item/started', initial)
+    const held = holdNextItems()
+    const pending = page()
+    const release = await held
+    emit('item/completed', completed)
+    release()
+    expect(await pending).toEqual([completed])
+    expect(await page()).toEqual([completed])
+  })
+
+  it('uses read order for concurrent web snapshots and permits an explicitly newer saved completion', async () => {
+    const { emit, page, rows, holdNextItems } = await openTurn()
+    const initial = { id: 'web', type: 'webSearch', query: 'a', completedAtMs: 100,
+      action: { type: 'openPage', url: 'https://example.test/a' } }
+    rows.splice(0, rows.length, { item: initial })
+    emit('item/completed', initial)
+    const held = holdNextItems()
+    const oldPage = page()
+    const release = await held
+    const corrected = { ...initial, query: 'b', completedAtMs: 200,
+      action: { type: 'openPage', url: 'https://example.test/b' } }
+    rows[0].item = corrected
+    expect(await page()).toEqual([corrected])
+    release()
+    expect(await oldPage).toEqual([corrected])
+    // Timestamp evidence can intentionally return to an old target; the
+    // action fingerprint alone must not lock out a newer persisted completion.
+    const returned = { ...initial, completedAtMs: 300 }
+    rows[0].item = returned
+    expect(await page()).toEqual([returned])
+  })
+
+  it('only replays bounded, visible web activity for the active turn', async () => {
+    const { emit, page, rows, current } = await openTurn()
+    const item = { type: 'webSearch', id: 'active', query: 'docs', action: null }
+    rows.length = 0
+    emit('item/started', { ...item, id: 'stale' }, 'earlier')
+    emit('item/started', { ...item, id: 'hidden', hidden: true })
+    emit('item/started', { ...item, id: 'foreign', threadId: 'other' })
+    emit('item/started', { ...item, id: 'oversize', query: '字'.repeat(50_000) })
+    emit('item/started', item)
+    expect(await page()).toEqual([{ ...item, codesWebInProgress: true }])
+    expect(await page({ mode: 'review' })).toEqual([])
+    expect(await page({ beforeTurnId: current.id })).toEqual([])
+    current.status = 'completed'
+    expect(await page()).toEqual([])
+    current.status = 'inProgress'
+    children[0].send({ method: 'error', params: { threadId: 'live', turnId: current.id, willRetry: false } })
+    expect(await page()).toEqual([])
   })
 
   it('retains a running command across a refresh and yields to its persisted deferred result before a steer', async () => {

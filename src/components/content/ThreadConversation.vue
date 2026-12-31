@@ -238,6 +238,7 @@
         :scope-label="diffScopeLabel"
         :cwd="props.cwd"
         :read-only="readOnly || !!editingMessageId || !!retryHistoryEdit"
+        :request-changes-disabled="!canQuote"
         @request-changes="requestDiffChanges"
         @close="closeDiffViewer"
       />
@@ -273,6 +274,8 @@ import { createConversationEntryKey } from './threadConversationEntryKey'
 import { useThreadDisclosures } from './threadDisclosureState'
 import { useConversationScroll } from './useConversationScroll'
 import { activityTurnKey, isImageGeneration, transcriptItemKey } from '../../utils/turnActivity'
+import { webAction } from '../../utils/webActivity'
+import { webPageLink } from '../../utils/webPageLink'
 import {
   buildPlanCopyText,
   planStepStatusIcon,
@@ -288,6 +291,8 @@ import { conversationAgentTargets, conversationLink, conversationMenuAnchor, con
 import { inlineThreadToolOutput, readThreadToolOutput } from './threadToolOutputContent'
 import { parseInlineSegments } from './threadInlineSegments'
 import type { InlineSegment } from './threadInlineSegments'
+import { createTextCacheBudget } from './textCacheBudget'
+import { createMessageTextSearch, createScopedMessageKeySnapshot } from './threadMessageScan'
 import {
   escapeHtml,
   parseMessageBlocks,
@@ -442,9 +447,8 @@ function closeDiffViewer(): void {
 }
 
 function requestDiffChanges(text: string): void {
-  if (props.readOnly || props.editingMessageId || props.retryHistoryEdit || !props.activeThreadId || !text.trim()) return
-  emit('quoteText', { threadId: props.activeThreadId, text })
-  closeDiffViewer()
+  if (!canQuote.value || !text.trim()) return
+  emit('quoteText', { threadId: props.activeThreadId, text }, closeDiffViewer)
 }
 
 const props = defineProps<{
@@ -453,6 +457,7 @@ const props = defineProps<{
   readOnly?: boolean
   implementDisabled?: boolean
   writerLocked?: boolean
+  quoteDisabled?: boolean
   turnRunning?: boolean
   editingMessageId?: string
   editingMessageTurnId?: string
@@ -471,6 +476,8 @@ const props = defineProps<{
   goalDisplay?: ThreadGoalDisplay | null
   goalRetry?: GoalAutoRetryView | null
 }>()
+const canQuote = computed(() => Boolean(props.activeThreadId) && !props.quoteDisabled && !props.readOnly
+  && !props.editingMessageId && !props.retryHistoryEdit && props.pendingRequests.length === 0)
 
 const emit = defineEmits<{
   selectThread: [threadId: string]
@@ -482,7 +489,7 @@ const emit = defineEmits<{
   retryTurn: [turnId?: string]
   respondServerRequest: [payload: { id: number; result?: unknown; error?: { code?: number; message: string } }]
   cancelGoalRetry: []
-  quoteText: [payload: { threadId: string; text: string }]
+  quoteText: [payload: { threadId: string; text: string }, onAccepted?: () => void]
   conversationAction: [payload: { threadId: string; action: string }]
 }>()
 
@@ -511,6 +518,7 @@ const MESSAGE_BLOCK_CACHE_LIMIT = 300
 const INLINE_SEGMENT_CACHE_LIMIT = 1200
 const MARKDOWN_HTML_CACHE_LIMIT = 300
 const HIGHLIGHT_HTML_CACHE_LIMIT = 250
+const TEXT_CACHE_CHARACTER_LIMIT = 8_000_000
 
 type MessageBlockCacheEntry = {
   text: string
@@ -526,21 +534,23 @@ type MarkdownHtmlCacheEntry = {
   html: string
 }
 
-const messageBlockCache = new Map<string, MessageBlockCacheEntry>()
-const inlineSegmentCache = new Map<string, InlineSegment[]>()
-const markdownHtmlCache = new Map<string, MarkdownHtmlCacheEntry>()
-const highlightHtmlCache = new Map<string, string>()
-
-function setBoundedCacheEntry<K, V>(cache: Map<K, V>, key: K, value: V, limit: number): V {
-  if (cache.has(key)) cache.delete(key)
-  cache.set(key, value)
-  while (cache.size > limit) {
-    const oldestKey = cache.keys().next().value as K | undefined
-    if (oldestKey === undefined) break
-    cache.delete(oldestKey)
-  }
-  return value
-}
+const { createCache } = createTextCacheBudget(TEXT_CACHE_CHARACTER_LIMIT)
+const messageBlockCache = createCache<MessageBlockCacheEntry>(
+  MESSAGE_BLOCK_CACHE_LIMIT,
+  (key, entry) => key.length + entry.cwd.length + 2 * entry.text.length,
+)
+const inlineSegmentCache = createCache<InlineSegment[]>(
+  INLINE_SEGMENT_CACHE_LIMIT,
+  text => 2 * text.length,
+)
+const markdownHtmlCache = createCache<MarkdownHtmlCacheEntry>(
+  MARKDOWN_HTML_CACHE_LIMIT,
+  (key, entry) => key.length + entry.text.length + entry.cwd.length + entry.html.length,
+)
+const highlightHtmlCache = createCache<string>(
+  HIGHLIGHT_HTML_CACHE_LIMIT,
+  (key, html) => key.length + html.length,
+)
 
 const displayMessages = computed(() => {
   // The pending retry owns the same failure's diagnostics. Keep the original
@@ -998,13 +1008,7 @@ function isEditingHistoryMessage(message: UiMessage): boolean {
 }
 
 function getInlineSegments(text: string): InlineSegment[] {
-  const cached = inlineSegmentCache.get(text)
-  if (cached) {
-    inlineSegmentCache.delete(text)
-    inlineSegmentCache.set(text, cached)
-    return cached
-  }
-  return setBoundedCacheEntry(inlineSegmentCache, text, parseInlineSegments(text), INLINE_SEGMENT_CACHE_LIMIT)
+  return inlineSegmentCache.get(text) ?? inlineSegmentCache.set(text, parseInlineSegments(text))
 }
 
 function toBrowseUrl(pathValue: string): string {
@@ -1028,16 +1032,17 @@ function conversationActions(anchor: ContextMenuAnchor, selection: string): Conv
   const liveError = liveErrorEntry.value
   const streamError = liveError?.key === entryKey ? liveError?.streamError : undefined
   const entry = transcript.value.find(candidate => entryStateKey(candidate) === entryKey)
-  const link = target.closest<HTMLAnchorElement>('a[href]')
-  if (link) {
-    const address = conversationLink(link.getAttribute('href') ?? '', window.location.href)
+  const webTool = message?.toolCall?.kind === 'webSearch' ? message.toolCall : undefined
+  const href = webTool ? webPageLink(webTool) : target.closest<HTMLAnchorElement>('a[href]')?.getAttribute('href')
+  if (href) {
+    const address = conversationLink(href, window.location.href)
     if (address) {
       const links: ConversationAction[] = [
         { id: 'open-link', label: t('Open link'), icon: IconCodexLinkExternal, run: () => window.open(address.href, '_blank', 'noopener,noreferrer') },
         { id: 'copy-link', label: t('Copy link'), icon: IconCodexLink, copy: true, run: () => copyText(new URL(address.href, window.location.href).href) },
       ]
-      if (address.path) links.push({ id: 'copy-path', label: t('Copy file path'), icon: IconCodexCopy, copy: true, run: () => copyText(address.path) })
-      if (address.editUrl && !props.readOnly) links.push({ id: 'edit-file', label: t('Edit file'), icon: IconCodexEdit, run: () => window.open(address.editUrl, '_blank', 'noopener,noreferrer') })
+      if (!webTool && address.path) links.push({ id: 'copy-path', label: t('Copy file path'), icon: IconCodexCopy, copy: true, run: () => copyText(address.path) })
+      if (!webTool && address.editUrl && !props.readOnly) links.push({ id: 'edit-file', label: t('Edit file'), icon: IconCodexEdit, run: () => window.open(address.editUrl, '_blank', 'noopener,noreferrer') })
       append(links)
     }
   }
@@ -1085,7 +1090,14 @@ function conversationActions(anchor: ContextMenuAnchor, selection: string): Conv
     if (message.commandExecution) {
       const command = message.commandExecution.command || message.text
       toolActions.push({ id: 'copy-command', label: t('Copy command'), icon: IconCodexCopy, copy: true, disabled: !command, run: () => copyText(command) })
-    } else if (message.toolCall?.kind !== 'collab') {
+    } else if (webTool && webAction(webTool.action) === 'search') {
+      const query = webTool.queries?.join('\n') || webTool.query || webTool.detail
+      const label = t((webTool.queries?.length ?? 0) > 1 ? 'Copy search queries' : 'Copy search query')
+      if (query) toolActions.push({ id: 'copy-search-query', label, icon: IconCodexCopy, copy: true, run: () => copyText(query) })
+    } else if (webTool?.action === 'findInPage') {
+      const pattern = webTool.pattern
+      if (pattern) toolActions.push({ id: 'copy-search-pattern', label: t('Copy search pattern'), icon: IconCodexCopy, copy: true, run: () => copyText(pattern) })
+    } else if (message.toolCall?.kind !== 'collab' && webTool?.action !== 'openPage') {
       const input = message.toolCall?.detail?.replace(/^Input:\s*/u, '') || message.toolCall?.query || ''
       if (input) toolActions.push({ id: 'copy-tool-input', label: t('Copy tool input'), icon: IconCodexCopy, copy: true, run: () => copyText(input) })
     }
@@ -1093,7 +1105,7 @@ function conversationActions(anchor: ContextMenuAnchor, selection: string): Conv
       const canReadDeferredOutput = message.outputDeferred && !isActivityInProgress(message)
         && Boolean(props.activeThreadId && message.turnId && message.id)
       const outputAvailable = canReadDeferredOutput || Boolean(inlineThreadToolOutput(message))
-      toolActions.push({
+      if (!webTool || outputAvailable) toolActions.push({
         id: 'view-output', label: t('View full output'), icon: IconCodexDocumentSearch,
         disabled: !outputAvailable && !isActivityInProgress(message),
         run: () => {
@@ -1143,9 +1155,9 @@ function conversationActions(anchor: ContextMenuAnchor, selection: string): Conv
     const selected = window.getSelection()
     const quoteSelection = selection && selected?.rangeCount && stack?.contains(selected.anchorNode) && stack.contains(selected.focusNode) ? selection : ''
     const quote = (!selection || quoteSelection) && conversationQuoteText(message, quoteSelection)
-    if (quote && !props.readOnly && !props.editingMessageId && !props.retryHistoryEdit) messageActions.push({
+    if (quote && canQuote.value) messageActions.push({
       id: 'quote-message', label: t(selection ? 'Quote selection' : 'Quote message'), icon: IconCodexChat,
-      run: () => { if (!props.readOnly && !props.editingMessageId && !props.retryHistoryEdit) emit('quoteText', { threadId: props.activeThreadId, text: quote }) },
+      run: () => { if (canQuote.value) emit('quoteText', { threadId: props.activeThreadId, text: quote }) },
     })
     if (showEditMessageButton(message)) messageActions.push({ id: 'edit-message', label: t('Edit this message'), icon: IconCodexEdit, run: () => editMessage(message) })
     else if (showForkResponseButton(message)) messageActions.push({ id: 'fork', label: t('Fork from here'), icon: IconCodexWorktree, run: () => forkResponse(message) })
@@ -1243,23 +1255,21 @@ async function selectConversationAction(id: string): Promise<void> {
   }
 }
 
-watch([uiLanguage, () => props.readOnly], () => { conversationMenu.value = null })
+watch([uiLanguage, () => props.readOnly, canQuote], () => { conversationMenu.value = null })
 
 function getMessageBlocks(message: UiMessage): MessageBlock[] {
   const key = messageStateKey(message)
   const cached = messageBlockCache.get(key)
-  if (cached && cached.text === message.text && cached.cwd === props.cwd) {
-    messageBlockCache.delete(key)
-    messageBlockCache.set(key, cached)
-    return cached.blocks
-  }
+  if (cached && cached.text === message.text && cached.cwd === props.cwd) return cached.blocks
   const blocks = parseMessageBlocks(message.text)
-  return setBoundedCacheEntry(
-    messageBlockCache,
-    key,
-    { text: message.text, cwd: props.cwd, blocks },
-    MESSAGE_BLOCK_CACHE_LIMIT,
-  ).blocks
+  const previousTail = cached?.blocks.at(-1)
+  if (cached && previousTail?.kind === 'paragraph') {
+    const replacement = blocks[cached.blocks.length - 1]
+    if (replacement?.kind !== 'paragraph' || replacement.value !== previousTail.value) {
+      inlineSegmentCache.delete(previousTail.value)
+    }
+  }
+  return messageBlockCache.set(key, { text: message.text, cwd: props.cwd, blocks }).blocks
 }
 
 function normalizeCodeLanguage(language: string): string {
@@ -1290,18 +1300,7 @@ function renderHighlightedCodeAsHtmlUncached(language: string, value: string): s
 
 function renderCachedHighlightedCodeAsHtml(language: string, value: string): string {
   const cacheKey = `${highlightCacheVersion.value}\u0000${normalizeCodeLanguage(language)}\u0000${language}\u0000${value}`
-  const cached = highlightHtmlCache.get(cacheKey)
-  if (cached !== undefined) {
-    highlightHtmlCache.delete(cacheKey)
-    highlightHtmlCache.set(cacheKey, cached)
-    return cached
-  }
-  return setBoundedCacheEntry(
-    highlightHtmlCache,
-    cacheKey,
-    renderHighlightedCodeAsHtmlUncached(language, value),
-    HIGHLIGHT_HTML_CACHE_LIMIT,
-  )
+  return highlightHtmlCache.get(cacheKey) ?? highlightHtmlCache.set(cacheKey, renderHighlightedCodeAsHtmlUncached(language, value))
 }
 
 function renderListItemContentAsHtml(item: ListItem): string {
@@ -1322,8 +1321,6 @@ function renderMarkdownBlocksAsHtml(text: string): string {
     cached.highlightVersion === highlightCacheVersion.value &&
     cached.mathVersion === mathRenderVersion.value
   ) {
-    markdownHtmlCache.delete(cacheKey)
-    markdownHtmlCache.set(cacheKey, cached)
     return cached.html
   }
   const html = renderMarkdownBlocksToHtml(text, {
@@ -1331,18 +1328,13 @@ function renderMarkdownBlocksAsHtml(text: string): string {
     toBrowseUrl,
     renderHighlightedCodeAsHtml: renderCachedHighlightedCodeAsHtml,
   })
-  return setBoundedCacheEntry(
-    markdownHtmlCache,
-    cacheKey,
-    {
-      text,
-      cwd: props.cwd,
-      highlightVersion: highlightCacheVersion.value,
-      mathVersion: mathRenderVersion.value,
-      html,
-    },
-    MARKDOWN_HTML_CACHE_LIMIT,
-  ).html
+  return markdownHtmlCache.set(cacheKey, {
+    text,
+    cwd: props.cwd,
+    highlightVersion: highlightCacheVersion.value,
+    mathVersion: mathRenderVersion.value,
+    html,
+  }).html
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -1796,12 +1788,17 @@ function preserveDisclosureFocus(container: HTMLElement, threadId: string): void
   })
 }
 
-watch([() => props.messages, () => props.isLoading, disclosures], ([messages, loading, state]) => {
-  if (!loading) state.pruneDisclosures(messages)
+const readDisclosureKeys = createScopedMessageKeySnapshot(() => props.activeThreadId)
+const noDisclosureKeys: readonly string[] = []
+const disclosureKeys = computed(() => disclosures.value.hasDisclosures()
+  ? readDisclosureKeys(props.messages) : noDisclosureKeys)
+watch([disclosureKeys, () => props.isLoading, disclosures], ([keys, loading, state]) => {
+  if (!loading) state.pruneDisclosureKeys(keys)
 }, { immediate: true })
 
+const hasCodeFence = createMessageTextSearch(text => text.includes('```'))
 watch(
-  () => props.messages.some((message) => message.text.includes('```')),
+  () => !highlightJsModule.value && hasCodeFence(props.messages),
   (hasCodeBlocks) => {
     if (!hasCodeBlocks || highlightJsModule.value) return
     void ensureHighlightJsLoaded()

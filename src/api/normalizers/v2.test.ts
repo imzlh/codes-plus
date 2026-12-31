@@ -1451,6 +1451,59 @@ describe('normalizeThreadMessagesV2', () => {
     ]))
   })
 
+  it('distinguishes web actions and preserves their targets for live items, history and copying', () => {
+    const url = 'https://example.org/docs?q=rpc#v2'
+    const items: ThreadReadResponse['thread']['turns'][number]['items'] = [
+      { type: 'webSearch', id: 'search', query: 'summary', action: { type: 'search', query: url, queries: [url, '  ', 'protocol'] } },
+      { type: 'webSearch', id: 'open', query: 'summary', action: { type: 'openPage', url } },
+      { type: 'webSearch', id: 'find', query: 'summary', action: { type: 'findInPage', url, pattern: 'thread/read' } },
+      { type: 'webSearch', id: 'other', query: 'another action', action: { type: 'other' } },
+    ]
+
+    for (const messages of [items.flatMap(normalizeThreadItemV2), normalizeThreadMessagesV2(threadReadResponseWithContent(items))]) {
+      expect(messages.map(message => message.toolCall)).toEqual([
+        { kind: 'webSearch', status: 'completed', action: 'search', name: 'Web search', query: url, queries: [url, 'protocol'], detail: url + '\nprotocol' },
+        { kind: 'webSearch', status: 'completed', action: 'openPage', name: 'Open page', url, detail: url },
+        { kind: 'webSearch', status: 'completed', action: 'findInPage', name: 'Find in page', url, pattern: 'thread/read', detail: 'thread/read\n' + url },
+        { kind: 'webSearch', status: 'completed', action: 'other', name: 'Web activity', detail: 'another action' },
+      ])
+      expect(messages.map(message => message.text)).toEqual([url + '\nprotocol', url, 'thread/read\n' + url, 'another action'])
+    }
+  })
+
+  it('restores only bridge-observed web actions on the active turn', () => {
+    const item = { type: 'webSearch' as const, id: 'open', query: '', action: { type: 'openPage' as const, url: 'https://example.org' } }
+    const observed = { ...item, codesWebInProgress: true }
+    const page = threadReadResponseWithContent([observed, { ...item, id: 'ordinary' }], { status: 'inProgress' })
+    page.thread.turns.unshift({ ...page.thread.turns[0]!, id: 'prior', status: 'completed', items: [observed] })
+    expect(normalizeThreadMessagesV2(page).map(row => row.toolCall?.status)).toEqual(['completed', 'inProgress', 'completed'])
+    expect(normalizeThreadItemV2(observed)[0]?.toolCall?.status).toBe('completed')
+    page.thread.turns[1]!.status = 'interrupted'
+    expect(normalizeThreadMessagesV2(page).some(row => row.toolCall?.status === 'inProgress')).toBe(false)
+  })
+
+  it('uses web display fallbacks only when the action lacks a target', () => {
+    const url = 'https://example.org/docs'
+    const messages = normalizeThreadMessagesV2(threadReadResponseWithContent([
+      { type: 'webSearch', id: 'plain', query: 'plain search', action: null },
+      { type: 'webSearch', id: 'multiple', query: '', action: { type: 'search', query: null, queries: ['first', 'second'] } },
+      { type: 'webSearch', id: 'fallback', query: 'fallback', action: { type: 'search', query: ' ', queries: null } },
+      { type: 'webSearch', id: 'open', query: url, action: { type: 'openPage', url: null } },
+      { type: 'webSearch', id: 'find', query: 'pattern', action: { type: 'findInPage', url, pattern: null } },
+      { type: 'webSearch', id: 'no-pattern', query: url, action: { type: 'findInPage', url, pattern: null } },
+    ]))
+
+    expect(messages.map(message => message.toolCall)).toMatchObject([
+      { action: 'search', query: 'plain search' },
+      { action: 'search', query: 'first', queries: ['first', 'second'] },
+      { action: 'search', query: 'fallback' },
+      { action: 'openPage', url },
+      { action: 'findInPage', url, pattern: 'pattern' },
+      { action: 'findInPage', url, detail: url },
+    ])
+    expect(messages[5]?.toolCall?.pattern).toBeUndefined()
+  })
+
   it('preserves unrecognized thread items and their full raw payload', () => {
     const unknownItem = {
       type: 'terminalInteraction',

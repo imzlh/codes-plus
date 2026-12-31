@@ -122,16 +122,24 @@ export function useThreadDisclosures(messageKey: (message: UiMessage) => string,
     else itemDetails.delete(key)
   }
 
-  function pruneDisclosures(messages: readonly UiMessage[]): void {
-    if (!expandedItems.size && !outputPositions.size && !itemDetails.size && !groupExpansion.size && !workedExpansion.size) return
-    const items = new Set(messages.map(messageKey))
+  function hasDisclosures(): boolean {
+    return !!(expandedItems.size || outputPositions.size || itemDetails.size || groupExpansion.size || workedExpansion.size)
+  }
+
+  function pruneDisclosureKeys(messageKeys: readonly string[]): void {
+    if (!hasDisclosures()) return
+    const items = new Set(messageKeys)
     for (const keys of [expandedItems, outputPositions, itemDetails, groupExpansion, workedExpansion]) {
       for (const key of keys.keys()) if (!items.has(key)) keys.delete(key)
     }
   }
 
+  function pruneDisclosures(messages: readonly UiMessage[]): void {
+    if (hasDisclosures()) pruneDisclosureKeys(messages.map(messageKey))
+  }
+
   return {
     isItemExpanded, itemDisclosure, itemDetails, isActivityGroupExpanded, isWorkedEntryExpanded, hasWorkedPreference,
-    toggleItem, toggleItemDetail, toggleActivityGroup, toggleWorkedEntry, pruneDisclosures,
+    toggleItem, toggleItemDetail, toggleActivityGroup, toggleWorkedEntry, hasDisclosures, pruneDisclosureKeys, pruneDisclosures,
   }
 }

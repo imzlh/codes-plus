@@ -9,7 +9,7 @@ type Receipt = {
   pending?: boolean
 }
 
-export function createThreadReadState(onChange: () => void) {
+export function createThreadReadState(onChange: (threadId: string) => void) {
   const receipts = new Map<string, Receipt>()
   let generation = 0
 
@@ -40,7 +40,7 @@ export function createThreadReadState(onChange: () => void) {
     if (!receipt?.state || receipt.pending || receipt.state.revision !== expectedRevision
       || (operation === 'read') !== Boolean(receipt.state.firstUnread)) throw new Error('Read state changed')
     receipt.pending = true
-    onChange()
+    onChange(id)
     const current = () => receipts.get(id) === receipt && receipt.state?.revision === expectedRevision
     try {
       const result = await updateThreadReadState(id, operation, expectedRevision)
@@ -58,7 +58,7 @@ export function createThreadReadState(onChange: () => void) {
     } finally {
       if (receipts.get(id) === receipt) {
         receipt.pending = false
-        onChange()
+        onChange(id)
       }
     }
   }

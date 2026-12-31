@@ -33,17 +33,42 @@ export function sortThreads(threads: UiThread[], mode: ThreadSortMode, previous?
 
 export type ProjectRootPaths = Record<string, string | null>
 
-export function projectTitle(root: string, roots: string[], labels: Record<string, string>): string {
-  const label = labels[root]?.trim()
-  if (label) return label
-  const parts = root.split(/[\\/]+/u).filter(Boolean)
-  const others = roots.filter((path) => path !== root && !labels[path]?.trim())
-    .map((path) => path.split(/[\\/]+/u).filter(Boolean))
-  for (let depth = 1; depth <= parts.length; depth += 1) {
-    const suffix = parts.slice(-depth).join('/')
-    if (!others.some((other) => other.slice(-depth).join('/') === suffix)) return suffix
+/** Compare folders from the leaf up. Only roots with a shared suffix need
+ * another pass, and a custom label takes its root out of disambiguation. */
+export function projectTitles(roots: readonly string[], labels: Record<string, string>): Map<string, string> {
+  const titles = new Map<string, string>()
+  type Folder = { root: string; parts: string[] }
+  const unnamed: Folder[] = []
+  for (const root of roots) {
+    if (titles.has(root)) continue
+    const label = labels[root]?.trim()
+    // Preserve the raw path if even its full suffix is ambiguous.
+    titles.set(root, label || root)
+    if (!label) unnamed.push({ root, parts: root.split(/[\\/]+/u).filter(Boolean) })
   }
-  return root
+
+  const pending = [{ folders: unnamed, depth: 1 }]
+  while (pending.length) {
+    const { folders, depth } = pending.pop()!
+    const bySegment = new Map<string, Folder[]>()
+    for (const folder of folders) {
+      const segment = folder.parts.at(-depth)
+      if (segment === undefined) continue
+      const peers = bySegment.get(segment)
+      if (peers) peers.push(folder)
+      else bySegment.set(segment, [folder])
+    }
+    for (const peers of bySegment.values()) {
+      if (peers.length > 1) pending.push({ folders: peers, depth: depth + 1 })
+      else titles.set(peers[0].root, peers[0].parts.slice(-depth).join('/'))
+    }
+  }
+  return titles
+}
+
+export function projectTitle(root: string, roots: readonly string[], labels: Record<string, string>): string {
+  // A selected folder may not be one of the configured roots.
+  return labels[root]?.trim() || projectTitles([...roots, root], labels).get(root)!
 }
 
 export function projectKey(path: string, realPaths: ProjectRootPaths): string {

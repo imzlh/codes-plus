@@ -729,6 +729,104 @@ describe('createConversationEntriesProjector', () => {
     expect(project([...history, ...updated], { ...live, activityLabel: 'Checking output', activityDetails: ['A new label'] }, 'thread')).toBe(after)
   })
 
+  it('reuses unaffected entries within the live turn while text and a later command change', () => {
+    const project = createConversationEntriesProjector()
+    const prompt = userMessage('ask', 'turn-1', 'Inspect')
+    const finished = commandMessage('finished')
+    const commentary = assistantMessage('commentary', 'The first command finished.', { phase: 'commentary' })
+    const running = commandMessage('running', 'turn-1', 'inProgress')
+    const reply = assistantMessage('reply', 'Checking', { phase: 'commentary' })
+    const live = overlay()
+    const messages = [prompt, finished, commentary, running, reply]
+    const before = project(messages, live, 'thread')
+    const changedReply = { ...reply, text: 'Checking the next step' }
+    const textMessages = [...messages.slice(0, -1), changedReply]
+    const afterText = project(textMessages, live, 'thread')
+
+    expect(afterText).toEqual(buildConversationEntries(textMessages, live))
+    for (let index = 0; index < before.length - 1; index++) {
+      expect(afterText[index]).toBe(before[index])
+      expect(afterText[index].groups).toBe(before[index].groups)
+    }
+    expect(afterText.at(-1)).not.toBe(before.at(-1))
+    expect(flatten(before).at(-1)?.text).toBe('Checking')
+
+    const changedCommand = { ...running, commandExecution: { ...running.commandExecution!, aggregatedOutput: 'new output' } }
+    const outputMessages = [prompt, finished, commentary, changedCommand, changedReply]
+    const afterOutput = project(outputMessages, live, 'thread')
+    expect(afterOutput).toEqual(buildConversationEntries(outputMessages, live))
+    for (const index of [0, 1, 2, 4]) expect(afterOutput[index]).toBe(afterText[index])
+    expect(afterOutput[3]).not.toBe(afterText[3])
+    expect(afterOutput[3].groups[0].messages).toEqual([changedCommand])
+    expect(afterText[3].groups[0].messages[0].commandExecution?.aggregatedOutput).not.toBe('new output')
+  })
+
+  it('retains folded work and its synthetic marker during answer deltas, then replaces only the changed group', () => {
+    const project = createConversationEntriesProjector()
+    const prompt = userMessage('ask', 'turn-1', 'Inspect')
+    const command = commandMessage('read')
+    const commentary = assistantMessage('commentary', 'Read the source.', { phase: 'commentary' })
+    const answer = assistantMessage('answer', 'Done', { phase: 'final_answer' })
+    const live = overlay()
+    const before = project([prompt, command, commentary, answer], live, 'thread')
+    const updatedAnswer = { ...answer, text: 'Done. The result is ready.' }
+    const textMessages = [prompt, command, commentary, updatedAnswer]
+    const afterText = project(textMessages, live, 'thread')
+    expect(afterText).toEqual(buildConversationEntries(textMessages, live))
+    expect(afterText[0]).toBe(before[0])
+    expect(afterText[1]).toBe(before[1])
+    expect(afterText[1].worked).toBe(before[1].worked)
+    expect(afterText[2]).not.toBe(before[2])
+
+    const updatedCommand = { ...command, commandExecution: { ...command.commandExecution!, aggregatedOutput: 'corrected output' } }
+    const outputMessages = [prompt, updatedCommand, commentary, updatedAnswer]
+    const afterOutput = project(outputMessages, live, 'thread')
+    expect(afterOutput).toEqual(buildConversationEntries(outputMessages, live))
+    expect(afterOutput[1]).not.toBe(afterText[1])
+    expect(afterOutput[1].groups[0]).not.toBe(afterText[1].groups[0])
+    expect(afterOutput[1].groups[1]).toBe(afterText[1].groups[1])
+    expect(afterOutput[1].worked).toBe(afterText[1].worked)
+    expect(afterOutput[2]).toBe(afterText[2])
+
+    const marker = workedMessage()
+    const settledMessages = [prompt, updatedCommand, commentary, updatedAnswer, marker]
+    const settled = project(settledMessages, null, 'thread')
+    expect(settled).toEqual(buildConversationEntries(settledMessages))
+    expect(settled[1].worked).toBe(marker)
+    expect(settled[1]).not.toBe(afterOutput[1])
+    expect(settled[1].streaming).toBe(false)
+  })
+
+  it('invalidates reused groups for in-place structural edits and stopped transitions', () => {
+    const project = createConversationEntriesProjector()
+    const prompt = userMessage('ask', 'turn-1', 'Inspect')
+    const command = commandMessage('read')
+    const commentary = assistantMessage('commentary', 'Checking', { phase: 'commentary' })
+    const live = overlay()
+    const messages = [prompt, command, commentary]
+    const before = project(messages, live, 'thread')
+    command.id = 'renamed-read'
+    const renamed = project(messages, live, 'thread')
+    expect(renamed).toEqual(buildConversationEntries(messages, live))
+    expect(renamed[0]).toBe(before[0])
+    expect(renamed[1]).not.toBe(before[1])
+    expect(renamed[1].groups[0].id).toBe('activity:renamed-read')
+    expect(renamed[2]).toBe(before[2])
+
+    commentary.phase = 'final_answer'
+    const folded = project(messages, live, 'thread')
+    expect(folded).toEqual(buildConversationEntries(messages, live))
+    expect(folded[1].worked).toBeDefined()
+    expect(folded[1].groups[0]).not.toBe(renamed[1].groups[0])
+    const marker = { ...workedMessage(), text: 'You stopped after 8s' }
+    const stoppedMessages = [...messages, marker]
+    const stopped = project(stoppedMessages, null, 'thread')
+    expect(stopped).toEqual(buildConversationEntries(stoppedMessages))
+    expect(stopped.some(entry => entry.worked)).toBe(false)
+    expect(stopped.at(-1)?.stopped).toBe(marker)
+    expect(flatten(stopped)).toEqual(stoppedMessages)
+  })
+
   it('updates a replayed completion in an older steered turn while retaining the untouched newer turn', () => {
     const project = createConversationEntriesProjector()
     const first = [

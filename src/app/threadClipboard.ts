@@ -1,98 +1,9 @@
-import { getOlderThreadMessages, getThreadDetail, type ThreadTurnPage } from '../api/codexGateway'
 import type { UiMessage, UiMessageImage, UiThread } from '../types/codex'
 import { readPlanMarkdown } from '../components/content/threadPlanUtils'
-import { transcriptItemKey } from '../utils/turnActivity'
+import { readThreadHistory, type ThreadHistoryOptions } from './threadHistoryReader'
 
-export type ThreadClipboardSnapshot = {
-  threadId?: string
-  messages: readonly UiMessage[]
-  hasMoreOlder: boolean
-}
-
-export type ThreadClipboardOptions = {
-  signal?: AbortSignal
-  snapshot?: ThreadClipboardSnapshot
-}
-
-type ClipboardPage = Pick<ThreadTurnPage, 'messages' | 'hasMoreOlder'>
-  & Partial<Pick<ThreadTurnPage, 'turnIndexByTurnId' | 'startTurnIndex'>>
-
-const INCOMPLETE_HISTORY = 'Could not read the full conversation history.'
-
-function assertNotAborted(signal?: AbortSignal): void {
-  signal?.throwIfAborted()
-}
-
-/** The gateway does not cancel an already dispatched RPC. Stop this action
- * immediately on cancellation, and do not schedule the remaining pages. */
-function readPage(read: () => Promise<ThreadTurnPage>, signal?: AbortSignal): Promise<ThreadTurnPage> {
-  assertNotAborted(signal)
-  if (!signal) return read()
-  return new Promise((resolve, reject) => {
-    const onAbort = () => reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
-    signal.addEventListener('abort', onAbort, { once: true })
-    Promise.resolve().then(() => {
-      assertNotAborted(signal)
-      return read()
-    }).then(page => {
-      signal.removeEventListener('abort', onAbort)
-      if (signal.aborted) onAbort()
-      else resolve(page)
-    }, error => {
-      signal.removeEventListener('abort', onAbort)
-      reject(error)
-    })
-  })
-}
-
-function copyMessages(messages: readonly UiMessage[]): UiMessage[] {
-  return messages.map(message => ({
-    ...message,
-    ...(message.images ? { images: [...message.images] } : {}),
-    ...(message.fileAttachments ? { fileAttachments: message.fileAttachments.map(file => ({ ...file })) } : {}),
-    ...(message.skills ? { skills: message.skills.map(skill => ({ ...skill })) } : {}),
-    ...(message.plan ? { plan: { ...message.plan, steps: message.plan.steps.map(step => ({ ...step })) } } : {}),
-  }))
-}
-
-function oldestTurn(page: ClipboardPage): { id: string; index?: number } | undefined {
-  let oldest: { id: string; index?: number } | undefined
-  for (const [rawId, index] of Object.entries(page.turnIndexByTurnId ?? {})) {
-    const id = rawId.trim()
-    if (!id || !Number.isSafeInteger(index) || index < 0) continue
-    if (!oldest || oldest.index === undefined || index < oldest.index) oldest = { id, index }
-  }
-  if (oldest) return oldest
-  for (const message of page.messages) {
-    const id = message.turnId?.trim()
-    if (!id) continue
-    const index = Number.isSafeInteger(message.turnIndex) && message.turnIndex! >= 0 ? message.turnIndex : undefined
-    if (!oldest) oldest = { id, index }
-    else if (index !== undefined && oldest.index !== undefined && index < oldest.index) oldest = { id, index }
-  }
-  return oldest
-}
-
-function uniqueMessages(pagesNewestFirst: readonly UiMessage[][]): UiMessage[] {
-  const messages: UiMessage[] = []
-  const positions = new Map<string, number>()
-  for (let page = pagesNewestFirst.length - 1; page >= 0; page--) {
-    for (const message of pagesNewestFirst[page]) {
-      // Anonymous records and unscoped IDs cannot safely be deduplicated. A
-      // replay updates its original position rather than crossing a steer.
-      const identified = Boolean(message.id.trim())
-        && Boolean(message.turnId?.trim() || Number.isSafeInteger(message.turnIndex))
-      const key = identified ? transcriptItemKey(message) : ''
-      const previous = key ? positions.get(key) : undefined
-      if (previous !== undefined) messages[previous] = message
-      else {
-        if (key) positions.set(key, messages.length)
-        messages.push(message)
-      }
-    }
-  }
-  return messages
-}
+export type { ThreadHistorySnapshot as ThreadClipboardSnapshot } from './threadHistoryReader'
+export type ThreadClipboardOptions = ThreadHistoryOptions
 
 /** Explicit clipboard copy is separate from detailed export: load the missing
  * conversation pages, but never select/resume a thread or hydrate binary/tool
@@ -101,40 +12,8 @@ export async function readThreadClipboardMarkdown(
   thread: Pick<UiThread, 'id' | 'title'>,
   options: ThreadClipboardOptions = {},
 ): Promise<string> {
-  const id = thread.id.trim()
-  if (!id || (options.snapshot?.threadId !== undefined && options.snapshot.threadId.trim() !== id)) {
-    throw new Error('The conversation is no longer available.')
-  }
-  const { signal, snapshot } = options
-  assertNotAborted(signal)
-  let page: ClipboardPage = snapshot
-    ? { messages: copyMessages(snapshot.messages), hasMoreOlder: snapshot.hasMoreOlder }
-    : await readPage(() => getThreadDetail(id), signal)
-  const pages = [copyMessages(page.messages)]
-  const visited = new Set<string>()
-
-  while (page.hasMoreOlder) {
-    assertNotAborted(signal)
-    const cursor = oldestTurn(page)
-    if (!cursor || visited.has(cursor.id)) throw new Error(INCOMPLETE_HISTORY)
-    visited.add(cursor.id)
-    const older = await readPage(() => getOlderThreadMessages(id, cursor.id), signal)
-    assertNotAborted(signal)
-    const next = oldestTurn(older)
-    // The server returns an empty terminal page when a saved beforeTurnId no
-    // longer exists. Genuine empty turns still have cursor metadata, so an
-    // absent/repeated cursor must fail rather than copy a history fragment.
-    if (!next || visited.has(next.id)) throw new Error(INCOMPLETE_HISTORY)
-    if (next && cursor.index !== undefined && next.index !== undefined && next.index >= cursor.index) {
-      throw new Error(INCOMPLETE_HISTORY)
-    }
-    if (next?.id === cursor.id) throw new Error(INCOMPLETE_HISTORY)
-    pages.push(copyMessages(older.messages))
-    page = older
-  }
-
-  assertNotAborted(signal)
-  return buildThreadClipboardMarkdown(thread, uniqueMessages(pages))
+  const { messages } = await readThreadHistory(thread.id, options)
+  return buildThreadClipboardMarkdown(thread, messages)
 }
 
 function isPublicConversationMessage(message: UiMessage): boolean {

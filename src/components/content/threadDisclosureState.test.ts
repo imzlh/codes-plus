@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
-import { watchEffect } from 'vue'
+import { computed, reactive, watch, watchEffect } from 'vue'
 import type { UiMessage } from '../../types/codex'
-import { transcriptItemKey } from '../../utils/turnActivity'
+import { activityTurnKey, transcriptItemKey } from '../../utils/turnActivity'
 import { useThreadDisclosures } from './threadDisclosureState'
 import { buildConversationEntries } from './threadWorkedGrouping'
+import { createScopedMessageKeySnapshot } from './threadMessageScan'
 
 function command(id: string, turnId = 'first'): UiMessage {
   return {
@@ -22,6 +23,27 @@ function completed(messages: UiMessage[]) {
 }
 
 describe('transcript disclosure state', () => {
+  it('prunes only structural disclosure changes while preserving body-only updates', () => {
+    const source = reactive({ messages: [command('retained')] })
+    const state = useThreadDisclosures(message => JSON.stringify(['', activityTurnKey(message), message.id]), vi.fn())
+    const readKeys = createScopedMessageKeySnapshot(() => '')
+    const keys = computed(() => readKeys(source.messages))
+    const prune = vi.fn((snapshot: readonly string[]) => state.pruneDisclosureKeys(snapshot))
+    const stop = watch(keys, prune, { immediate: true, flush: 'sync' })
+    const [entry] = buildConversationEntries(source.messages)
+    state.toggleItem(entry, entry.groups[0], source.messages[0])
+    state.itemDisclosure(source.messages[0])!.outputScrollTop = 42
+    source.messages = [{ ...source.messages[0], text: 'new output' }]
+    expect(prune).toHaveBeenCalledTimes(1)
+    expect(state.itemDisclosure(source.messages[0])?.outputScrollTop).toBe(42)
+    source.messages[0].turnId = 'accepted'
+    expect(prune).toHaveBeenCalledTimes(2)
+    expect(state.itemDisclosure(source.messages[0])).toBeUndefined()
+    source.messages = []
+    expect(prune).toHaveBeenCalledTimes(3)
+    stop()
+  })
+
   it('restores an expanded command inside Worked when returning to the same transcript only', () => {
     const commandRow = command('check')
     const entry = completed([commandRow, command('check-2')])

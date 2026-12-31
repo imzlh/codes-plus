@@ -1,5 +1,5 @@
 <template>
-  <article class="tool-call" :class="{ 'tool-call-parent-agent': parentActivity }" :data-kind="data.kind" :data-status="data.status">
+  <article class="tool-call" :class="{ 'tool-call-parent-agent': parentActivity }" :data-kind="data.kind" :data-status="data.status" :data-web-action="webKind">
     <div v-if="parentActivity" class="tool-call-parent-activity">
       <ul class="tool-call-agents" :aria-label="t('Agents')">
         <li v-for="agent in collabRows" :key="agent.threadId">
@@ -171,6 +171,7 @@
         :disabled="!hasDetails"
         :aria-expanded="hasDetails ? expanded : undefined"
         :aria-controls="hasDetails ? detailsId : undefined"
+        :data-tooltip="webKind && data.detail ? data.detail : undefined"
         @click="emit('toggle')"
       >
         <IconCodexChevronRight
@@ -185,8 +186,7 @@
           :text-animations-enabled="textAnimationsEnabled"
         />
         <span v-else class="tool-call-name">{{ displayName }}</span>
-        <span v-if="summary && !live" class="tool-call-summary" :data-tooltip="summary">{{ summary }}</span>
-        <span v-if="data.status === 'failed' || data.status === 'interrupted'" class="tool-call-status">
+        <span v-if="!webKind && (data.status === 'failed' || data.status === 'interrupted')" class="tool-call-status">
           <span class="tool-call-status-dot" aria-hidden="true" />
           {{ statusLabel }}
         </span>
@@ -195,7 +195,12 @@
 
     <ThreadDisclosure v-if="!isCollabCard && hasDetails" :id="detailsId" :expanded="expanded">
       <div class="tool-call-details">
-        <section v-if="detailText" class="tool-call-detail">
+        <section v-if="webKind === 'openPage' || webKind === 'findInPage'" class="tool-call-detail tool-call-page">
+          <p v-if="data.pattern" class="tool-call-text">{{ data.pattern }}</p>
+          <a v-if="pageLink" class="tool-call-url" :href="pageLink" target="_blank" rel="noopener noreferrer">{{ data.url }}</a>
+          <p v-else-if="data.url" class="tool-call-text">{{ data.url }}</p>
+        </section>
+        <section v-else-if="detailText" class="tool-call-detail">
           <h4 class="tool-call-detail-label">{{ detailLabel }}</h4>
           <pre v-if="hasArguments" class="tool-call-input">{{ detailText }}</pre>
           <p v-else class="tool-call-text">{{ detailText }}</p>
@@ -229,6 +234,8 @@ import type { ItemDisclosure } from './threadDisclosureState'
 import ActivityLabelTransition from './ActivityLabelTransition.vue'
 import { joinSubagentSummaries } from './subagentStatus'
 import { activitySummary } from './activitySummary'
+import { webAction, webActivityHeading } from '../../utils/webActivity'
+import { webPageLink } from '../../utils/webPageLink'
 import { readSubagentActivitySummary, subagentActivitySummaryParts, type SubagentActivitySummary } from '../../api/subagentActivitySummary'
 import type { UiMessage, UiSubAgentActivity, UiSubAgentGroup, UiToolCallData } from '../../types/codex'
 import { useUiLanguage } from '../../composables/useUiLanguage'
@@ -240,6 +247,7 @@ import {
   IconCodexHistory,
   IconCodexMcp,
   IconCodexMembers,
+  IconCodexSearch,
 } from '../icons/codex'
 
 const props = withDefaults(defineProps<{
@@ -256,11 +264,13 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{ selectThread: [threadId: string]; toggle: []; toggleDetail: [detail: string] }>()
 const { t, uiLanguage } = useUiLanguage()
 const detailsId = useId()
+const webKind = computed(() => props.data.kind === 'webSearch' ? webAction(props.data.action) : undefined)
+const pageLink = computed(() => webPageLink(props.data))
 
 const kindIcon = computed(() => ({
   mcp: IconCodexMcp,
   collab: IconCodexMembers,
-  webSearch: IconCodexGlobe,
+  webSearch: webKind.value === 'search' || webKind.value === 'findInPage' ? IconCodexSearch : IconCodexGlobe,
   review: IconCodexCheckCircle,
   contextCompaction: IconCodexHistory,
   generic: IconCodexMcp,
@@ -271,7 +281,8 @@ const statusLabel = computed(() => t(({
   failed: 'Failed',
   interrupted: 'Interrupted',
 } as Record<string, string>)[props.data.status] ?? 'Unknown'))
-const displayName = computed(() => props.data.subAgentActivity ? t('Agent activity') : t(props.data.name))
+const displayName = computed(() => webKind.value ? webActivityHeading(props.data, t)
+  : props.data.subAgentActivity ? t('Agent activity') : t(props.data.name))
 const liveLabel = computed(() => props.live && props.message
   ? activitySummary([props.message], true, uiLanguage.value, t).label
   : '')
@@ -634,29 +645,27 @@ function parentActivityLabel(agent: CollabDisplayRow): string {
 
 const hasArguments = computed(() => props.data.kind === 'mcp' || props.message?.messageType === 'dynamicToolCall')
 const detailText = computed(() => {
+  if (webKind.value === 'search') return props.data.queries?.join('\n') || props.data.query || props.data.detail || ''
+  if (webKind.value === 'openPage' || webKind.value === 'findInPage') return props.data.url || props.data.pattern || ''
   const value = props.data.detail?.trim() ?? ''
   if (!hasArguments.value) return value
   const input = value.startsWith('Input:') ? value.slice('Input:'.length).trimStart() : value
   return input === '{}' || input === 'null' ? '' : input
 })
 const extraQuery = computed(() => {
+  if (webKind.value) return ''
   const query = props.data.query?.trim() ?? ''
   return query !== detailText.value ? query : ''
 })
 const detailLabel = computed(() => {
   if (hasArguments.value) return t('Input')
   if (props.data.kind === 'collab') return t('Prompt')
-  if (props.data.kind === 'webSearch') return t('Search query')
+  if (webKind.value === 'search') return t((props.data.queries?.length ?? 0) > 1 ? 'Search queries' : 'Search query')
   return t('Details')
 })
 const actionLabel = computed(() => {
-  const action = props.data.action?.trim() ?? ''
-  const labels: Record<string, string> = { search: 'Search', openPage: 'Open page', findInPage: 'Find in page' }
-  return action ? t(labels[action] ?? action) : ''
+  return !webKind.value && props.data.action ? t(props.data.action) : ''
 })
-const summary = computed(() => props.data.kind === 'webSearch'
-  ? props.data.query?.trim() || actionLabel.value
-  : '')
 const progress = computed(() => props.data.progress ?? [])
 const hasOutput = computed(() => Boolean(props.message?.outputDeferred || props.data.output))
 const hasContext = computed(() => Boolean(detailText.value || extraQuery.value || actionLabel.value || progress.value.length))
@@ -766,7 +775,9 @@ function shortId(value: string): string {
   white-space: nowrap;
   font-weight: 400;
 }
-.tool-call-summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .8; }
+.tool-call-page { display: grid; gap: 3px; }
+.tool-call-url { width: fit-content; max-width: 100%; color: var(--codex-link-text, var(--codex-text)); overflow-wrap: anywhere; }
+.tool-call-url:hover, .tool-call-url:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
 .tool-call-status { flex: 0 0 auto; font-size: 12px; opacity: .8; }
 .tool-call-collab-toggle,
 .tool-call-collab-group-toggle { width: fit-content; max-width: 100%; }
@@ -833,5 +844,4 @@ function shortId(value: string): string {
 .tool-call-detail { min-width: 0; }
 .tool-call-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 @media (prefers-reduced-motion: reduce) { .tool-call-chevron { transition: none; } }
-@media (max-width: 640px) { .tool-call-summary { display: none; } }
 </style>

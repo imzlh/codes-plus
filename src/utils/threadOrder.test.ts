@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { UiProjectGroup, UiThread } from '../types/codex'
-import { sidebarProjectGroups, sidebarProjects, sortThreads } from './threadOrder'
+import { projectTitle, projectTitles, sidebarProjectGroups, sidebarProjects, sortThreads } from './threadOrder'
 
 function row(id: string, recency = '2026-12-25T12:00:00.000Z'): UiThread {
   return {
@@ -27,6 +27,23 @@ function history(id: string, cwd: string, hasWorktree = false): UiProjectGroup {
 function membership(groups: UiProjectGroup[]) {
   return groups.map((group) => [group.projectName, group.threads.map((thread) => thread.id)])
 }
+
+describe('project titles', () => {
+  it('uses the shortest distinct suffix across local, drive and remote paths in configured order', () => {
+    const roots = ['/work/api', '/one/work/api', 'D:\\two\\work\\api', 'ssh://host/code/api/', '/docs', '/docs', '/']
+    expect([...projectTitles(roots, {})]).toEqual([
+      ['/work/api', '/work/api'], ['/one/work/api', 'one/work/api'], ['D:\\two\\work\\api', 'two/work/api'],
+      ['ssh://host/code/api/', 'code/api'], ['/docs', 'docs'], ['/', '/'],
+    ])
+    expect(projectTitle('/three/work/api', roots, {})).toBe('three/work/api')
+  })
+
+  it('keeps repeated custom labels and distinguishes roots with identical normalized paths', () => {
+    const roots = ['/a/app', '/b/app', '/c/app', '/x//tools', '/x/tools/']
+    const labels = { '/a/app': '  Client ', '/b/app': 'Client', '/c/app': ' ' }
+    expect([...projectTitles(roots, labels).values()]).toEqual(['Client', 'Client', 'app', '/x//tools', '/x/tools/'])
+  })
+})
 
 describe('sidebar project membership', () => {
   it('shows each cwd under the deepest configured directory without changing history', () => {

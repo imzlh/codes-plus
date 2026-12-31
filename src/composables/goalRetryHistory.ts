@@ -146,6 +146,13 @@ export function createGoalRetryHistory() {
   }
 }
 
+/** Apply a validated set of bridge links to an isolated transcript, without
+ * reading or updating the active tab's history or scheduling any work. */
+export function projectGoalRetryMessages(messages: UiMessage[], links: GoalRetryLink[], indices: Record<string, number>): UiMessage[] {
+  const turns = new Map(links.map(link => [link.failedTurnId, link.resumedTurnId]))
+  return project(messages, turns, indices).visible
+}
+
 function project(messages: UiMessage[], turns: Map<string, string>, indices: Record<string, number>) {
   const earlier = new Map<string, string[]>()
   const rows = messages.filter(({ turnId, turnError: error }) => {

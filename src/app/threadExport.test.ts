@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { normalizeThreadItemV2 } from '../api/normalizers/v2'
 import { turnErrorAttemptMessage, turnErrorMessage } from '../api/threadErrors'
 import type { UiMessage } from '../types/codex'
 import { buildThreadMarkdown, resolveExportMessages } from './threadExport'
@@ -30,6 +31,24 @@ describe('exported tool results', () => {
     id: 'item', turnId: 'two', messageType: 'functionCallOutput', role: 'system', text: 'Search', outputDeferred: true,
     toolCall: { name: 'Search', kind: 'generic', status: 'completed', output: 'preview' },
   }
+
+  it('exports web targets once per action and preserves separate commentary', () => {
+    const url = 'https://example.org/docs'
+    const [search] = normalizeThreadItemV2({ type: 'webSearch', id: 's', query: url,
+      action: { type: 'search', query: url, queries: [url, 'protocol'] } })
+    const [open] = normalizeThreadItemV2({ type: 'webSearch', id: 'o', query: url, action: { type: 'openPage', url } })
+    const [find] = normalizeThreadItemV2({ type: 'webSearch', id: 'f', query: 'thread/read',
+      action: { type: 'findInPage', url, pattern: 'thread/read' } })
+    const [other] = normalizeThreadItemV2({ type: 'webSearch', id: 'x', query: '', action: { type: 'other' } })
+
+    const markdown = buildThreadMarkdown(thread, [search, open, find, other])
+    expect(markdown.match(/^- Name: .+$/gm)).toEqual(['- Name: Web search', '- Name: Open page', '- Name: Find in page', '- Name: Web activity'])
+    expect(markdown.split('\n').filter(line => line === url)).toHaveLength(3)
+    expect(markdown.match(/protocol|thread\/read|Web activity/g)).toEqual(['protocol', 'thread/read', 'Web activity'])
+    const annotated = buildThreadMarkdown(thread, [{ ...open, text: 'Consulting the API reference' }])
+    expect(annotated).toContain('Consulting the API reference')
+    expect(annotated).toContain(url)
+  })
 
   it('hydrates deferred outputs in transcript order without replacing metadata or changing live messages', async () => {
     const item = vi.fn(async (turnId: string) => {

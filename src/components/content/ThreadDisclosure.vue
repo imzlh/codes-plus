@@ -31,7 +31,9 @@ withDefaults(defineProps<{ expanded: boolean; animate?: boolean }>(), { animate:
 @media (prefers-reduced-motion: no-preference) {
   .transcript-disclosure-enter-active,
   .transcript-disclosure-leave-active {
-    overflow: hidden;
+    /* Focusing a child must not scroll this shrinking clip. Otherwise the
+       command under the pointer can move between pointerdown and click. */
+    overflow: clip;
     transition: grid-template-rows 170ms cubic-bezier(.2, .75, .25, 1), opacity 130ms ease-out;
   }
 

@@ -9,7 +9,7 @@ export const MAX_GOAL_RETRY_LINKS = 256
 const maxRecordBytes = 512
 const maxDirectoryEntries = MAX_GOAL_RETRY_LINKS * 4
 const directoryName = 'codes-goal-retry-links-v1'
-const lockAttempts = 100
+const lockWaitMs = 5_000
 const lockRetryMs = 10
 
 type StoredLink = GoalRetryLink & { file: string; modifiedAt: number }
@@ -221,7 +221,10 @@ export class GoalRetryLinksStore {
       const lockDatabase = database
       const lockHandle = handle
       lockDatabase.exec('PRAGMA busy_timeout = 0')
-      for (let attempt = 0; attempt < lockAttempts; attempt++) {
+      // A second process may publish a burst of confirmed retries. Wait
+      // asynchronously so a busy writer cannot stall the SSE event loop.
+      const deadline = performance.now() + lockWaitMs
+      for (;;) {
         try {
           lockDatabase.exec('BEGIN IMMEDIATE')
           const after = await lstat(path)
@@ -237,9 +240,10 @@ export class GoalRetryLinksStore {
           const row = error as { code?: string; errcode?: number }
           if (row.code !== 'SQLITE_BUSY' && row.errcode !== 5) return null
         }
-        if (attempt + 1 < lockAttempts) await new Promise(resolveRetry => setTimeout(resolveRetry, lockRetryMs))
+        const remaining = deadline - performance.now()
+        if (remaining <= 0) return null
+        await new Promise(resolveRetry => setTimeout(resolveRetry, Math.min(remaining, lockRetryMs)))
       }
-      return null
     } catch { return null } finally {
       try { database?.close() } catch { /* A failed lock never affects Goal execution. */ }
       await handle?.close().catch(() => {})

@@ -116,11 +116,13 @@ const props = defineProps<{
   scopeLabel: string
   cwd: string
   readOnly?: boolean
+  requestChangesDisabled?: boolean
 }>()
 const emit = defineEmits<{ close: []; requestChanges: [text: string] }>()
 const { t, uiLanguage } = useUiLanguage()
 const files = computed(() => diffFiles(props.summary.changes, props.cwd))
 const preview = computed(() => props.summary.source === 'preview')
+const canRequestChanges = computed(() => !props.readOnly && !props.requestChangesDisabled && !preview.value)
 const title = computed(() => t(preview.value ? 'Preview' : 'Changes'))
 const fileCountLabel = computed(() => {
   const count = files.value.length
@@ -147,7 +149,7 @@ const contextItems = computed<ContextMenuItem[]>(() => {
   if (menu.selection) items.push({ id: 'copy-selection', label: t('Copy selected lines'), icon: IconCodexCopy })
   if (file) {
     const paths = diffContextPaths(file.change, props.cwd)
-    if (!props.readOnly && !preview.value) items.push({ id: 'request-changes', label: t('Request changes'), icon: IconCodexComment })
+    if (canRequestChanges.value) items.push({ id: 'request-changes', label: t('Request changes'), icon: IconCodexComment })
     if (file.change.operation !== 'delete' && paths.browse) {
       items.push({ id: 'open-file', label: t('Open file'), icon: IconCodexLinkExternal, dividerBefore: items.length > 0 })
       if (!props.readOnly && paths.edit) items.push({ id: 'edit-file', label: t('Open in editor'), icon: IconCodexEdit })
@@ -195,7 +197,7 @@ async function selectContextAction(id: string): Promise<void> {
   if (id === 'toggle-file' && file) { expansion.set(file.key, !expanded(file)); return }
   if (id === 'open-file' && paths?.browse) { window.open(paths.browse, '_blank', 'noopener,noreferrer'); return }
   if (id === 'edit-file' && paths?.edit && !props.readOnly) { window.open(paths.edit, '_blank', 'noopener,noreferrer'); return }
-  if (id === 'request-changes' && paths && !props.readOnly && !preview.value) {
+  if (id === 'request-changes' && paths && canRequestChanges.value) {
     const reference = paths.relative ?? paths.absolute
     emit('requestChanges', t('Please update {path}.', { path: reference }) + (menu.selection ? '\n\n' + menu.selection : ''))
     return
@@ -239,6 +241,7 @@ function dismissContextStatus(): void {
 }
 
 watch([uiLanguage, () => props.cwd, () => props.readOnly, () => props.summary.turnId], resetContext)
+watch(canRequestChanges, () => { contextMenu.value = null })
 watch(contextFile, file => { if (contextMenu.value?.fileKey && !file) resetContext() })
 onBeforeUnmount(resetContext)
 

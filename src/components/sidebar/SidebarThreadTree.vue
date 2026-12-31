@@ -1,5 +1,6 @@
 <template>
   <section
+    ref="tree"
     class="thread-tree-root"
     data-context-menu-surface="sidebar-tree"
     tabindex="-1"
@@ -83,23 +84,15 @@
         <p v-if="!section.threads.length" class="activity-empty">
           {{ activityEmptyText }}
         </p>
-        <ul v-else class="thread-list">
-          <SidebarThreadRow
-            v-for="thread in section.threads"
-            :key="thread.id"
-            :thread="thread"
-            :active="thread.id === selectedThreadId"
-            :pinned="isPinned(thread.id)"
-            :menu-target="threadMenu?.threadId === thread.id ? threadMenu.anchor.target : undefined"
-            :project-name="projectDisplayNameById[thread.projectName]"
-            :get-thread-reply="getThreadReply"
-            :read-preview="readPreview"
-            @select="emit('select', $event)"
-            @pin="onTogglePinFromMenu"
-            @archive="openArchiveThreadDialog"
-            @menu="onThreadRowContextMenu"
-          />
-        </ul>
+        <SidebarThreadList v-else
+          activity
+          :threads="section.threads"
+          v-bind="rowProps"
+          @select="emit('select', $event)"
+          @pin="onTogglePinFromMenu"
+          @archive="openArchiveThreadDialog"
+          @menu="onThreadRowContextMenu"
+        />
       </section>
     </template>
 
@@ -114,23 +107,14 @@
         <SidebarNavIcon name="chevron" class="thread-icon" />
       </button>
 
-      <ul v-if="isPinnedSectionExpanded" class="thread-list">
-        <SidebarThreadRow
-          v-for="thread in visiblePinnedThreads"
-          :key="thread.id"
-          :thread="thread"
-          :active="thread.id === selectedThreadId"
-          :pinned="isPinned(thread.id)"
-          :menu-target="threadMenu?.threadId === thread.id ? threadMenu.anchor.target : undefined"
-          :project-name="projectDisplayNameById[thread.projectName]"
-          :get-thread-reply="getThreadReply"
-          :read-preview="readPreview"
-          @select="emit('select', $event)"
-          @pin="onTogglePinFromMenu"
-          @archive="openArchiveThreadDialog"
-          @menu="onThreadRowContextMenu"
-        />
-      </ul>
+      <SidebarThreadList v-if="isPinnedSectionExpanded"
+        :threads="visiblePinnedThreads"
+        v-bind="rowProps"
+        @select="emit('select', $event)"
+        @pin="onTogglePinFromMenu"
+        @archive="openArchiveThreadDialog"
+        @menu="onThreadRowContextMenu"
+      />
     </section>
 
     <section v-if="!isActivityView && !isChronologicalView" class="thread-sections-section">
@@ -199,22 +183,14 @@
           <button class="thread-section-editor-action is-primary" type="submit" :disabled="sectionActionBusy || !sectionNameDraft.trim()">{{ t('Save') }}</button>
           <button class="thread-section-editor-action" type="button" :disabled="sectionActionBusy" @click="cancelThreadSectionEditor">{{ t('Cancel') }}</button>
         </form>
-        <ul v-if="!isThreadSectionCollapsed(group.section.id) && !(sectionEditor?.mode === 'rename' && sectionEditor.sectionId === group.section.id)" class="thread-list thread-section-list">
-          <SidebarThreadRow
-            v-for="thread in group.threads"
-            :key="thread.id"
-            :thread="thread"
-            :active="thread.id === selectedThreadId"
-            :pinned="isPinned(thread.id)"
-            :menu-target="threadMenu?.threadId === thread.id ? threadMenu.anchor.target : undefined"
-            :project-name="projectDisplayNameById[thread.projectName]"
-            :get-thread-reply="getThreadReply"
-            :read-preview="readPreview"
-            @select="emit('select', $event)"
-            @pin="onTogglePinFromMenu"
-            @archive="openArchiveThreadDialog"
-            @menu="onThreadRowContextMenu"
-          />
+        <SidebarThreadList v-if="!isThreadSectionCollapsed(group.section.id) && !(sectionEditor?.mode === 'rename' && sectionEditor.sectionId === group.section.id)" class="thread-section-list"
+          :threads="group.threads"
+          v-bind="rowProps"
+          @select="emit('select', $event)"
+          @pin="onTogglePinFromMenu"
+          @archive="openArchiveThreadDialog"
+          @menu="onThreadRowContextMenu"
+        >
           <li v-if="!group.threads.length" class="thread-section-empty-row">
             <span v-if="isThreadListFullyLoaded">{{ t('No conversations in this section.') }}</span>
             <template v-else>
@@ -222,7 +198,7 @@
               <button type="button" :disabled="isLoadingMoreThreadHistory" @click="emit('load-more-thread-history')">{{ isLoadingMoreThreadHistory ? t('Loading...') : t('Load more') }}</button>
             </template>
           </li>
-        </ul>
+        </SidebarThreadList>
       </article>
     </section>
 
@@ -312,24 +288,15 @@
               </div>
             </div>
 
-            <ul v-if="hasThreads(group)" class="thread-list">
-              <SidebarThreadRow
-                v-for="thread in visibleThreads(group)"
-                :key="thread.id"
-                :thread="thread"
-                :active="thread.id === selectedThreadId"
-                :pinned="isPinned(thread.id)"
-                :menu-target="threadMenu?.threadId === thread.id ? threadMenu.anchor.target : undefined"
-                project
-                :project-name="projectDisplayNameById[thread.projectName]"
-                :get-thread-reply="getThreadReply"
-                :read-preview="readPreview"
-                @select="emit('select', $event)"
-                @pin="onTogglePinFromMenu"
-                @archive="openArchiveThreadDialog"
-                @menu="onThreadRowContextMenu"
-              />
-            </ul>
+            <SidebarThreadList v-if="hasThreads(group)"
+              project
+              :threads="visibleThreads(group)"
+              v-bind="rowProps"
+              @select="emit('select', $event)"
+              @pin="onTogglePinFromMenu"
+              @archive="openArchiveThreadDialog"
+              @menu="onThreadRowContextMenu"
+            />
 
             <SidebarMenuRow v-if="hasHiddenThreads(group)" class="thread-show-more-row">
               <template #left>
@@ -429,23 +396,14 @@
       <p v-if="isChatsSectionExpanded && !chatThreads.length" class="thread-tree-no-results">
         {{ isLoading ? t('Loading threads...') : isSearchActive ? t('No matching threads') : t('No chats') }}
       </p>
-      <ul v-else-if="isChatsSectionExpanded" class="thread-list thread-list-global">
-        <SidebarThreadRow
-          v-for="thread in visibleChatThreads"
-          :key="thread.id"
-          :thread="thread"
-          :active="thread.id === selectedThreadId"
-          :pinned="isPinned(thread.id)"
-          :menu-target="threadMenu?.threadId === thread.id ? threadMenu.anchor.target : undefined"
-          :project-name="projectDisplayNameById[thread.projectName]"
-          :get-thread-reply="getThreadReply"
-          :read-preview="readPreview"
-          @select="emit('select', $event)"
-          @pin="onTogglePinFromMenu"
-          @archive="openArchiveThreadDialog"
-          @menu="onThreadRowContextMenu"
-        />
-      </ul>
+      <SidebarThreadList v-else-if="isChatsSectionExpanded" class="thread-list-global"
+        :threads="visibleChatThreads"
+        v-bind="rowProps"
+        @select="emit('select', $event)"
+        @pin="onTogglePinFromMenu"
+        @archive="openArchiveThreadDialog"
+        @menu="onThreadRowContextMenu"
+      />
 
       <SidebarMenuRow v-if="isChatsSectionExpanded && hasHiddenChatThreads" class="thread-show-more-row">
         <template #left>
@@ -632,7 +590,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, onUpdated, ref, shallowRef, watch } from 'vue'
 import type { ComponentPublicInstance } from 'vue'
 import { autoUpdate, flip, offset, shift, size, useFloating } from '@floating-ui/vue'
 import { loadBoolPref, saveBoolPref } from '../../app/preferences'
@@ -659,7 +617,7 @@ import {
   sectionIdForThread,
   type ThreadSectionState,
 } from '../../api/threadSectionState'
-import { isLoadedThreadInKnownSection, loadedThreadSectionGroups } from './threadSectionsSidebar'
+import { loadedThreadSectionGroups } from './threadSectionsSidebar'
 import { createThreadPreviewReader } from '../../api/threadPreview'
 import {
   IconCodexArchive,
@@ -682,14 +640,15 @@ import {
 } from '../icons/codex'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import OverlayTransition from '../ui/OverlayTransition.vue'
-import { projectTitle, sidebarProjectGroups, sortThreads, type ProjectRootPaths, type ThreadSortMode } from '../../utils/threadOrder'
+import { projectTitles, sidebarProjectGroups, sortThreads, type ProjectRootPaths, type ThreadSortMode } from '../../utils/threadOrder'
 import { isImeComposingKeydown, shouldHandleEnterKeydown } from '../../utils/keyboard'
 import SidebarMenuRow from './SidebarMenuRow.vue'
 import SidebarProjectActions from './SidebarProjectActions.vue'
 import SidebarProjectMenu, { type ProjectMenuAction } from './SidebarProjectMenu.vue'
 import { sidebarBackgroundMenuAnchor, sidebarMenuAnchor, threadContextLink } from './sidebarContextMenu'
 import { copyText } from '../content/threadConversationContext'
-import SidebarThreadRow from './SidebarThreadRow.vue'
+import SidebarThreadList from './SidebarThreadList.vue'
+import { useSidebarViewport } from './useSidebarViewport'
 import type { usePinnedThreads } from './pinnedThreadUtils'
 import { activitySections } from './sidebarActivity'
 
@@ -825,7 +784,7 @@ type ThreadDialog = { busy: boolean; error: string } & (
 const threadDialog = ref<ThreadDialog | null>(null)
 const dialogRef = ref<HTMLDialogElement | null>(null)
 const renameThreadInputRef = ref<HTMLInputElement | null>(null)
-let dialogTrigger: HTMLElement | null = null
+let dialogTrigger: { element: HTMLElement; threadId?: string } | null = null
 const groupsContainerRef = ref<HTMLElement | null>(null)
 const pendingProjectDrag = ref<PendingProjectDrag | null>(null)
 const activeProjectDrag = ref<ActiveProjectDrag | null>(null)
@@ -863,7 +822,9 @@ const projectGroupResizeObserver =
           const element = entry.target as HTMLElement
           const projectName = projectNameByElement.get(element)
           if (!projectName) continue
-          updateMeasuredProjectHeight(projectName, element)
+          const height = entry.borderBoxSize[0]?.blockSize ?? entry.contentRect.height
+          const previous = measuredHeightByProject.value[projectName] ?? 0
+          if (height > 0 && Math.abs(height - previous) >= 0.5) measuredHeightByProject.value[projectName] = height
         }
       })
     : null
@@ -982,15 +943,23 @@ const matchedThreadIdSet = computed(() => {
   return new Set(props.searchMatchedThreadIds)
 })
 const pinnedThreadIdSet = computed(() => new Set(pinnedThreadIds.value))
+const { tree, observeList } = useSidebarViewport()
+const rowProps = computed(() => ({
+  observeList,
+  windowShortLists: props.groups.reduce((sum, group) => sum + group.threads.length, 0) > 120,
+  selectedThreadId: props.selectedThreadId,
+  pinnedIds: pinnedThreadIdSet.value,
+  menu: threadMenu.value,
+  projectDisplayNameById: props.projectDisplayNameById,
+  getThreadReply: props.getThreadReply,
+  readPreview,
+}))
 const orderedThreads = computed<UiThread[]>((previous) =>
   sortThreads(props.groups.flatMap(group => group.threads), chatSortMode.value, previous),
 )
 
 function threadMatchesSearch(thread: UiThread): boolean {
-  if (!isSearchActive.value) return true
-  if (matchedThreadIdSet.value) {
-    return matchedThreadIdSet.value.has(thread.id)
-  }
+  if (!isSearchActive.value || matchedThreadIdSet.value?.has(thread.id)) return true
   const q = normalizedSearchQuery.value
   return thread.title.toLowerCase().includes(q) || thread.preview.toLowerCase().includes(q)
 }
@@ -1003,22 +972,19 @@ const sidebarGroups = computed<ReturnType<typeof sidebarProjectGroups>>((previou
   sidebarProjectGroups(props.groups, props.configuredProjectRoots, props.projectRootRealPaths, chatSortMode.value, previous?.projects),
 )
 const configuredGroups = computed(() => sidebarGroups.value.projects)
-const loadedSectionGroups = computed(() => loadedThreadSectionGroups(
-  threadSectionState.value,
-  orderedThreads.value,
-  pinnedThreadIdSet.value,
-))
-const threadSectionDisplayGroups = computed(() => loadedSectionGroups.value
+const loadedSectionGroups = computed(() => threadSectionState.value.sections.length
+  ? loadedThreadSectionGroups(threadSectionState.value, orderedThreads.value, pinnedThreadIdSet.value)
+  : [])
+const threadSectionDisplayGroups = computed(() => !isSearchActive.value ? loadedSectionGroups.value : loadedSectionGroups.value
   .map(group => ({
     section: group.section,
     threads: group.threads.filter(threadMatchesSearch),
   }))
-  .filter(group => !isSearchActive.value || group.threads.length > 0))
+  .filter(group => group.threads.length > 0))
 const sectionedThreadIdSet = computed(() => new Set(loadedSectionGroups.value.flatMap(group => group.threads.map(thread => thread.id))))
 const filteredGroups = computed<UiProjectGroup[]>(() => {
   const groups = configuredGroups.value.flatMap((group) => {
-    const threads = group.threads.filter(thread => isVisibleConversation(thread)
-      && !isLoadedThreadInKnownSection(threadSectionState.value, thread.id))
+    const threads = group.threads.filter(thread => isVisibleConversation(thread) && !sectionedThreadIdSet.value.has(thread.id))
     return threads.length || !isSearchActive.value ? [{ ...group, threads }] : []
   })
   const ranks = projectPinRanks.value
@@ -1030,8 +996,16 @@ const globalThreads = computed(() => orderedThreads.value.filter(isVisibleConver
 
 const chatThreads = computed(() => {
   if (isChronologicalView.value) return globalThreads.value
-  if (showProjectsInRecents.value || isSearchActive.value) return globalThreads.value.filter(thread => !sectionedThreadIdSet.value.has(thread.id))
-  const registered = new Set(configuredGroups.value.flatMap((group) => group.threads.map((thread) => thread.id)))
+  // Search shows each hit once. A collapsed project still needs a place
+  // for its matches; outside search, respect the user's Recents preference.
+  const searching = isSearchActive.value
+  const registered = new Set<string>()
+  if (searching ? isProjectsSectionExpanded.value : !showProjectsInRecents.value) {
+    for (const group of searching ? filteredGroups.value : configuredGroups.value) {
+      if (searching && isCollapsed(group.projectName)) continue
+      for (const thread of group.threads) registered.add(thread.id)
+    }
+  }
   return globalThreads.value.filter((thread) => !registered.has(thread.id) && !sectionedThreadIdSet.value.has(thread.id))
 })
 
@@ -1159,6 +1133,21 @@ watch(menuThread, thread => {
   if (!thread) closeThreadMenu()
 })
 
+function rowThreadId(element: HTMLElement): string | undefined {
+  return element.closest<HTMLElement>('.thread-row')?.dataset.threadId
+}
+
+function hasThreadMenuAnchor(): boolean {
+  const menu = threadMenu.value
+  return !!menu && menu.anchor.target.isConnected
+    && (menu.archived || rowThreadId(menu.anchor.target) === menu.threadId)
+}
+
+// A rename or regroup can remove the row without removing the thread.
+onUpdated(() => {
+  if (threadMenu.value && !hasThreadMenuAnchor()) closeThreadMenu()
+})
+
 const visiblePinnedThreads = computed(() =>
   pinnedThreadIds.value
     .map((threadId) => threadById.value.get(threadId))
@@ -1173,7 +1162,7 @@ const showActivityPinned = ref(loadBoolPref(activityPinnedKey, false))
 watch(showActivityPriority, value => saveBoolPref(activityPriorityKey, value))
 watch(showActivityPinned, value => saveBoolPref(activityPinnedKey, value))
 const activityDate = ref(new Date())
-const threadSectionState = ref<ThreadSectionState>(emptyThreadSectionState())
+const threadSectionState = shallowRef<ThreadSectionState>(emptyThreadSectionState())
 const sectionLoading = ref(false)
 const sectionLoadError = ref('')
 const sectionActionError = ref('')
@@ -1271,27 +1260,25 @@ function setSectionRenameInputRef(element: Element | ComponentPublicInstance | n
   sectionRenameInputRef.value = element instanceof HTMLInputElement ? element : null
 }
 
-watch(
-  () => props.groups.flatMap(group => group.threads.map(thread => ({ id: thread.id, sectionId: thread.sectionId }))),
-  snapshots => {
-    const assignments = { ...threadSectionState.value.sectionIdByThreadId }
-    let changed = false
-    for (const snapshot of snapshots) {
-      if (sectionNotifiedThreadIds.has(snapshot.id)) continue
-      if (typeof snapshot.sectionId === 'string' && snapshot.sectionId.trim()) {
-        if (assignments[snapshot.id] !== snapshot.sectionId.trim()) {
-          assignments[snapshot.id] = snapshot.sectionId.trim()
-          changed = true
-        }
-      } else if (Object.prototype.hasOwnProperty.call(assignments, snapshot.id)) {
-        delete assignments[snapshot.id]
-        changed = true
-      }
+// Group snapshots are immutable. Reconcile only replaced groups, retaining
+// assignments from live notifications even if an older page arrives later.
+watch(() => props.groups, (groups, previous) => {
+  const unchanged = new Set(previous)
+  const current = threadSectionState.value.sectionIdByThreadId
+  let next: Record<string, string> | undefined
+  for (const group of groups) {
+    if (unchanged.has(group)) continue
+    for (const { id, sectionId } of group.threads) {
+      if (sectionNotifiedThreadIds.has(id)) continue
+      const assignment = sectionId?.trim() || undefined
+      if ((next ?? current)[id] === assignment) continue
+      next ??= { ...current }
+      if (assignment) next[id] = assignment
+      else delete next[id]
     }
-    if (changed) threadSectionState.value = { ...threadSectionState.value, sectionIdByThreadId: assignments }
-  },
-  { immediate: true },
-)
+  }
+  if (next) threadSectionState.value = { ...threadSectionState.value, sectionIdByThreadId: next }
+}, { immediate: true })
 
 watch(sectionDeleteTarget, async target => {
   if (!target) return
@@ -1680,7 +1667,7 @@ function openArchivedThreadMenu(event: MouseEvent | KeyboardEvent, thread: UiThr
 
 function onThreadMenuSelect(action: string): void {
   const thread = menuThread.value
-  if (!thread) return
+  if (!thread || !hasThreadMenuAnchor()) return closeThreadMenu()
   if (action === 'copy-id') return void copyTextToClipboard(thread.id)
   if (action === 'copy-link' && !thread.parentThreadId) return void copyTextToClipboard(threadContextLink(thread.id, window.location.href))
   if (action === 'copy-cwd') return void copyTextToClipboard(thread.cwd)
@@ -1751,9 +1738,10 @@ defineExpose({ openThreadActionDialog, openArchivedThreadsDialog })
 function showThreadDialog(dialog: ThreadDialog): void {
   const active = document.activeElement
   const navTrigger = active?.closest('.sidebar-primary-nav')?.querySelector<HTMLElement>('[aria-expanded="true"]')
-  dialogTrigger = threadMenu.value?.anchor.target.closest<HTMLElement>('.thread-row')?.querySelector<HTMLElement>('.thread-main-button')
+  const trigger = threadMenu.value?.anchor.target.closest<HTMLElement>('.thread-row')?.querySelector<HTMLElement>('.thread-main-button')
     ?? (isOrganizeMenuOpen.value ? organizeTriggerRef.value : navTrigger)
     ?? (active instanceof HTMLElement ? active : null)
+  dialogTrigger = trigger && { element: trigger, threadId: rowThreadId(trigger) }
   closeProjectMenu()
   closeThreadMenu()
   sidebarBackgroundMenu.value = null
@@ -1782,8 +1770,8 @@ function closeThreadDialog(): void {
   dialogRef.value?.close()
   threadDialog.value = null
   void nextTick(() => {
-    const target = trigger?.isConnected ? trigger
-      : document.querySelector<HTMLElement>('.thread-main-button[aria-current="page"]') ?? organizeTriggerRef.value
+    const target = trigger?.element.isConnected && rowThreadId(trigger.element) === trigger.threadId ? trigger.element
+      : tree.value?.querySelector<HTMLElement>('.thread-main-button[aria-current="page"]') ?? organizeTriggerRef.value ?? tree.value
     target?.focus({ preventScroll: true })
   })
 }
@@ -1824,8 +1812,10 @@ async function submitThreadAction(): Promise<void> {
   closeThreadDialog()
 }
 
+const configuredProjectTitles = computed(() => projectTitles(props.configuredProjectRoots, props.projectDisplayNameById))
+
 function getProjectDisplayName(projectName: string): string {
-  return projectTitle(projectName, props.configuredProjectRoots, props.projectDisplayNameById)
+  return configuredProjectTitles.value.get(projectName) ?? projectName
 }
 
 function isPathLikeProjectName(value: string): boolean {
@@ -2074,21 +2064,6 @@ function dismissOutsideOrganizeMenu(event: Event): void {
   if (!(event.target instanceof Node) || !organizeMenuWrapRef.value?.contains(event.target)) isOrganizeMenuOpen.value = false
 }
 
-function updateMeasuredProjectHeight(projectName: string, element: HTMLElement): void {
-  const nextHeight = element.getBoundingClientRect().height
-  if (!Number.isFinite(nextHeight) || nextHeight <= 0) return
-
-  const previousHeight = measuredHeightByProject.value[projectName]
-  if (previousHeight !== undefined && Math.abs(previousHeight - nextHeight) < 0.5) {
-    return
-  }
-
-  measuredHeightByProject.value = {
-    ...measuredHeightByProject.value,
-    [projectName]: nextHeight,
-  }
-}
-
 function setProjectGroupRef(projectName: string, element: Element | ComponentPublicInstance | null): void {
   const previousElement = projectGroupElementByName.get(projectName)
   if (previousElement && previousElement !== element && projectGroupResizeObserver) {
@@ -2103,9 +2078,9 @@ function setProjectGroupRef(projectName: string, element: Element | ComponentPub
         : null
 
   if (htmlElement) {
+    if (previousElement === htmlElement) return
     projectGroupElementByName.set(projectName, htmlElement)
     projectNameByElement.set(htmlElement, projectName)
-    updateMeasuredProjectHeight(projectName, htmlElement)
     projectGroupResizeObserver?.observe(htmlElement)
     return
   }
@@ -2434,14 +2409,6 @@ onBeforeUnmount(() => {
 .activity-section-title {
   @apply m-0 min-w-0 truncate px-2 text-sm font-medium;
   color: var(--codex-activity-text);
-}
-
-.activity-section .thread-list {
-  @apply gap-px;
-}
-
-.activity-section :deep(.thread-row) {
-  block-size: 30px;
 }
 
 .activity-section :deep(.thread-row-status) {

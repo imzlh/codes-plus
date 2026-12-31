@@ -247,13 +247,13 @@ function createFixture() {
     return turn
   }
 
-  function completeTurn(turn, error = null) {
+  function completeTurn(turn, error = null, { terminalErrorSent = false } = {}) {
     Object.assign(turn, { status: error ? 'failed' : 'completed', completedAt: now(), error })
     if (activeTurn?.id === turn.id) activeTurn = undefined
     if (goal) setGoalStatus(error ? 'blocked' : 'complete', turn.id)
     if (error) {
       setStatus({ type: 'systemError' })
-      emit('error', { error, turnId: turn.id, willRetry: false })
+      if (!terminalErrorSent) emit('error', { error, turnId: turn.id, willRetry: false })
     }
     emit('turn/completed', { turn })
     if (!error) setStatus({ type: 'idle' })
@@ -855,6 +855,47 @@ async function providerRetryLifecycle(page, fixture, capture) {
   expect(fixture.requests).toEqual([])
 }
 
+async function providerTerminalBeforeLateRetry(page, fixture, capture) {
+  const { root, retries, failures, status } = screen(page)
+  const failed = fixture.startTurn('Reject a retry delivered after a terminal error.')
+  const terminal = { message: 'The provider ended this turn.', codexErrorInfo: 'other' }
+  const summaries = failures.locator('.turn-error-summary')
+  fixture.emit('error', { turnId: failed.id, error: terminal, willRetry: false })
+  await expect(summaries).toHaveText([terminal.message])
+  await expect(status).toHaveAttribute('data-state', 'error')
+
+  // This is a new notification, not a duplicate the client can drop by ID.
+  // Withhold turn/completed until the late frame has reached the transcript.
+  fixture.emitRetry(failed, '2/5')
+  await retryActivityBarrier(fixture, 'Late retry delivered before completion', page)
+  await expect(retries).toHaveCount(0)
+  await expect(summaries).toHaveText([terminal.message])
+  await expect(status).toHaveAttribute('data-state', 'error')
+  await capture('terminal-before-completion')
+
+  fixture.completeTurn(failed, terminal, { terminalErrorSent: true })
+  await retryActivityBarrier(fixture, 'Terminal turn settled', page)
+  await expect(summaries).toHaveText([terminal.message])
+  await expect(retries).toHaveCount(0)
+
+  const next = fixture.startTurn('Retry a separate request.')
+  fixture.emitRetry(next, '1/5')
+  await expect(retries).toHaveCount(1)
+  await expect(retries).toContainText('1/5')
+  await expect(status).toHaveAttribute('data-state', 'working')
+  await expect(summaries).toHaveText([terminal.message])
+  await capture('next-turn-retrying')
+
+  const answer = 'The next request recovered.'
+  fixture.emitItem('completed', next, { id: 'next-answer', type: 'agentMessage', phase: 'final_answer', text: answer })
+  fixture.completeTurn(next)
+  await expect(root.getByText(answer, { exact: true })).toBeVisible()
+  await expect(status).toHaveAttribute('data-state', 'ready')
+  await expect(retries).toHaveCount(0)
+  await expect(summaries).toHaveText([terminal.message])
+  expect(fixture.requests).toEqual([])
+}
+
 async function providerRetryHistoryRecovery(page, fixture, capture) {
   const { root, retries, failures, status, title } = screen(page)
   const turn = fixture.startTurn('Recover the running turn from history.')
@@ -1105,7 +1146,7 @@ try {
   browser = await chromium.launch({ executablePath: existsSync(chromium.executablePath()) ? undefined : Bun.which('chromium') })
   for (const [name, exercise] of Object.entries({ goalRetriesExhausted, goalRetryRecovered, goalRetryLiveActivity,
     goalRetryActivityCleared, providerRetryLifecycle, providerUnnumberedRetryLifecycle, providerRetryHistoryRecovery,
-    providerRetryGroupedAgents, providerRetryOnlyOnModelProgress })) {
+    providerRetryGroupedAgents, providerRetryOnlyOnModelProgress, providerTerminalBeforeLateRetry })) {
     const fixture = createFixture()
     const { api } = fixture
     const result = { name, passed: false, screenshots: [] }

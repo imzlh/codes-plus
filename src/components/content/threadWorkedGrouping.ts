@@ -63,6 +63,9 @@ const genericActivityLabels = new Set([
   'Running MCP tool',
   'Calling tool',
   'Searching the web',
+  'Opening page',
+  'Finding in page',
+  'Browsing the web',
 ])
 
 export function isActivityInProgress(message: UiMessage): boolean {
@@ -262,14 +265,62 @@ function sameTurnProjection(previous: CachedTurnProjection, source: readonly UiM
   return same
 }
 
-function cacheTurnProjection(source: readonly UiMessage[], start: number, end: number, key: string, streaming: boolean): CachedTurnProjection {
+function sameProjectionInput(previous: TurnProjectionInput | undefined, current: TurnProjectionInput): boolean {
+  return !!previous && previous.message === current.message && previous.id === current.id
+    && previous.turnId === current.turnId && previous.turnIndex === current.turnIndex && previous.shape === current.shape
+}
+
+function sameDerivedMarker(previous: UiMessage, current: UiMessage): boolean {
+  const keys = Object.keys(current) as Array<keyof UiMessage>
+  return keys.length === Object.keys(previous).length && keys.every(key => Object.is(previous[key], current[key]))
+}
+
+/** A changed live item must not invalidate the other groups in its turn.
+ * Compare the saved structural inputs as well as references: an optimistic
+ * message can acquire an ID or change its grouping role in place. */
+function reuseTurnEntries(previous: CachedTurnProjection, inputs: TurnProjectionInput[], entries: ConversationEntry[]): ConversationEntry[] {
+  const oldInputs = new Map(previous.inputs.map(input => [input.message, input]))
+  const stableMessages = new Set(inputs.filter(input => sameProjectionInput(oldInputs.get(input.message), input))
+    .map(input => input.message))
+  const oldGroups = new Map<number, WorkedActivityGroup>()
+  const oldEntries = new Map<number, ConversationEntry>()
+  for (const entry of previous.entries) {
+    oldEntries.set(entry.groups[0].sourceIndex, entry)
+    for (const group of entry.groups) oldGroups.set(group.sourceIndex, group)
+  }
+  const oldMarker = previous.inputs.find(input => (input.shape & 8) !== 0)?.message
+  const marker = inputs.find(input => (input.shape & 8) !== 0)?.message
+  return entries.map(entry => {
+    const old = oldEntries.get(entry.groups[0].sourceIndex)
+    const groups = entry.groups.map(group => {
+      const candidate = oldGroups.get(group.sourceIndex)
+      return candidate && candidate.id === group.id && candidate.kind === group.kind
+        && candidate.collapsible === group.collapsible && candidate.messages.length === group.messages.length
+        && group.messages.every((message, index) => message === candidate.messages[index] && stableMessages.has(message))
+        ? candidate : group
+    })
+    const sameGroups = old && old.groups.length === groups.length && groups.every((group, index) => group === old.groups[index])
+    let worked = entry.worked
+    // Only generated markers may be reused by value. A real marker must
+    // keep the current source object so later reactive edits remain visible.
+    if (worked && old?.worked && worked !== marker && old.worked !== oldMarker
+      && marker === oldMarker && sameDerivedMarker(old.worked, worked)) worked = old.worked
+    if (old && old.id === entry.id && sameGroups && old.worked === worked
+      && old.stopped === entry.stopped && old.streaming === entry.streaming) return old
+    return { ...entry, groups: old && sameGroups ? old.groups : groups, ...(worked ? { worked } : {}) }
+  })
+}
+
+function cacheTurnProjection(source: readonly UiMessage[], start: number, end: number, key: string, streaming: boolean, previous?: CachedTurnProjection): CachedTurnProjection {
   const messages = source.slice(start, end)
+  const inputs = messages.map(message => ({
+    message, id: message.id, turnId: message.turnId, turnIndex: message.turnIndex, shape: turnProjectionShape(message),
+  }))
+  const entries = buildTurnEntries(messages, key, streaming)
   return {
-    inputs: messages.map(message => ({
-      message, id: message.id, turnId: message.turnId, turnIndex: message.turnIndex, shape: turnProjectionShape(message),
-    })),
+    inputs,
     streaming,
-    entries: buildTurnEntries(messages, key, streaming),
+    entries: previous ? reuseTurnEntries(previous, inputs, entries) : entries,
   }
 }
 
@@ -296,7 +347,7 @@ export function createConversationEntriesProjector(): (messages: readonly UiMess
         const previous = previousTurns.get(key)?.[segments.length]
         const projection = previous && sameTurnProjection(previous, source, start, end, streaming)
           ? previous
-          : cacheTurnProjection(source, start, end, key, streaming)
+          : cacheTurnProjection(source, start, end, key, streaming, previous)
         segments.push(projection)
         nextTurns.set(key, segments)
         return projection.entries

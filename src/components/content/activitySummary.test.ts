@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest'
-import type { CommandExecutionData, UiCommandAction, UiMessage } from '../../types/codex'
+import { describe, expect, it, onTestFinished } from 'vitest'
+import { useUiLanguage } from '../../composables/useUiLanguage'
+import type { CommandExecutionData, UiCommandAction, UiMessage, UiToolCallData } from '../../types/codex'
+import { webActivityHeading } from '../../utils/webActivity'
 import { activitySummary, displayCommand } from './activitySummary'
 
 const t = (text: string, values?: Record<string, string | number>) => text.replace(/\{(\w+)\}/gu, (_, key) => String(values?.[key]))
@@ -14,7 +16,52 @@ function command(command: string, options: Partial<CommandExecutionData> = {}): 
   }
 }
 
+function web(action: string | undefined, options: Partial<UiToolCallData> = {}): UiMessage {
+  return {
+    id: action ?? 'web', role: 'system', text: '', messageType: 'webSearch',
+    toolCall: { kind: 'webSearch', action, name: 'Web activity', status: 'completed', ...options },
+  }
+}
+
 describe('activitySummary', () => {
+  it('keeps actual web searches, page opens and in-page searches distinct in detailed and folded runs', () => {
+    const messages = [web('openPage'), web('search'), web('findInPage'), web('openPage'), web('findInPage'), web('search')]
+    expect(activitySummary(messages, false, 'en', t)).toEqual({
+      icon: 'globe', label: 'Opened 2 pages, searched the web 2 times, searched within pages 2 times',
+    })
+    expect(activitySummary(messages, false, 'en', t, true)).toEqual({
+      icon: 'globe', label: 'Opened pages, searched the web, searched within pages',
+    })
+    const { setUiLanguage, uiLanguagePreference, t: translate } = useUiLanguage()
+    const previous = uiLanguagePreference.value
+    onTestFinished(() => setUiLanguage(previous))
+    setUiLanguage('zh-CN')
+    expect(activitySummary([command('cat README'), ...messages], false, 'zh-CN', translate, true).label)
+      .toBe('已读取文件，已打开网页，已搜索网页，已在网页中查找')
+    expect(activitySummary([web('findInPage', { status: 'inProgress', url: 'https://docs.example/a', pattern: '授权' })], true, 'zh-CN', translate).label)
+      .toBe('正在 docs.example 中查找“授权”')
+  })
+
+  it('uses the action to describe the latest live web step even if the query looks like a URL', () => {
+    const url = 'https://docs.example/help?q=123#usage'
+    const query = web('search', { status: 'inProgress', query: url, queries: [url, 'follow-up'] })
+    const page = web('openPage', { status: 'inProgress', url })
+    const find = web('findInPage', { status: 'inProgress', url, pattern: 'API' })
+    expect(activitySummary([query], true, 'en', t)).toEqual({ icon: 'search', label: 'Searching the web for ' + url + '…' })
+    expect(activitySummary([query, page], true, 'en', t)).toEqual({ icon: 'globe', label: 'Opening docs.example' })
+    expect(activitySummary([page, find], true, 'en', t)).toEqual({ icon: 'search', label: 'Looking for API on docs.example' })
+    expect(webActivityHeading({ ...find.toolCall!, status: 'completed' }, t)).toBe('Looked for API on docs.example')
+  })
+
+  it('does not report an interrupted or failed page action as a successful search', () => {
+    const messages = [web('openPage', { status: 'failed' }), web('findInPage', { status: 'interrupted' }), web('other')]
+    expect(activitySummary(messages, false, 'en', t, true).label)
+      .toBe('Failed to open page, in-page search interrupted, browsed the web')
+    expect(activitySummary([web(undefined)], false, 'en', t).label).toBe('Searched the web')
+    expect(activitySummary([web('openPage', { status: 'inProgress' })], true, 'en', t).label).toBe('Opening page')
+    expect(activitySummary([web('findInPage', { status: 'inProgress' })], true, 'en', t).label).toBe('Finding in page')
+  })
+
   it('counts unique paths and repeated operations, even when the server batches actions into a call', () => {
     const reads = Array.from({ length: 10 }, (_, i): UiCommandAction => ({
       type: 'read', command: 'cat', name: 'index.ts', path: 'src/' + i + '/index.ts',
