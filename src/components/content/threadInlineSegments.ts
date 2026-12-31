@@ -4,6 +4,7 @@ import {
   parseMarkdownLinkToken,
   trimLinkWrappers,
 } from './threadFileLinks'
+import { isSafePlainMarkdownText } from './threadMarkdownProjection'
 import { parseInlineSegmentsWithMarkdownIt } from './threadMarkdownItParser'
 
 export type InlineSegment =
@@ -15,6 +16,22 @@ export type InlineSegment =
   | { kind: 'math'; value: string; displayMode: boolean }
   | { kind: 'url'; value: string; href: string; title?: string }
   | { kind: 'file'; value: string; path: string; displayPath: string; downloadName: string; title?: string }
+
+/**
+ * Reuse the one plain text segment for a strict append. Markdown, links,
+ * whitespace boundaries, and corrections return undefined so the full inline
+ * parser remains authoritative for those cases.
+ */
+export function appendPlainInlineSegments(
+  previousText: string,
+  nextText: string,
+  previousSegments: InlineSegment[] | undefined,
+): InlineSegment[] | undefined {
+  if (previousSegments?.length !== 1 || previousSegments[0]?.kind !== 'text') return undefined
+  if (nextText.length <= previousText.length || !nextText.startsWith(previousText)) return undefined
+  if (!isSafePlainMarkdownText(previousText) || !isSafePlainMarkdownText(nextText.slice(previousText.length))) return undefined
+  return [{ kind: 'text', value: nextText }]
+}
 
 function splitPlainTextByLinks(text: string): InlineSegment[] {
   const segments: InlineSegment[] = []

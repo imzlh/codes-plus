@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { parseMessageBlocks, type MessageBlock } from './threadMarkdownBlocks'
-import { retainMarkdownBlocks } from './threadMarkdownProjection'
+import { appendPlainMarkdownParagraph, isSafePlainMarkdownText, retainMarkdownBlocks } from './threadMarkdownProjection'
 
 const paragraph = (value: string): MessageBlock => ({ kind: 'paragraph', value })
 const clone = <Value>(value: Value): Value => structuredClone(value)
@@ -79,6 +79,48 @@ describe('Markdown blocks from a fresh authoritative parse', () => {
     expect(inserted[0]).toBe(previous[0])
     expect(inserted[2]).not.toBe(previous[1])
     expect(inserted[3]).not.toBe(previous[2])
+  })
+})
+
+describe('strict plain-text append projection', () => {
+  it('extends one ordinary paragraph without reparsing and keeps the result authoritative', () => {
+    const before = '普通文本 with spaces'
+    const after = before + ' and more words'
+    const previous = parseMessageBlocks(before)
+    const result = appendPlainMarkdownParagraph(previous, before, after)
+
+    expect(result).toEqual(parseMessageBlocks(after))
+    expect(result).not.toBe(previous)
+    expect(result?.[0]).not.toBe(previous[0])
+  })
+
+  it.each([
+    '\0', '\n', '\r', '\x60', '*', '_', '~', '+', '-', '[', ']', '(', ')', '!', '#', '>', '|', '$', ':', '/', '.', '@',
+  ])('rejects ambiguous append marker %s', (marker) => {
+    expect(isSafePlainMarkdownText(marker)).toBe(false)
+    const previous = parseMessageBlocks('plain text')
+    expect(appendPlainMarkdownParagraph(previous, 'plain text', 'plain text' + marker)).toBeUndefined()
+  })
+
+  it('rejects URL boundary completion and corrections', () => {
+    const previous = parseMessageBlocks('https://example')
+    expect(appendPlainMarkdownParagraph(previous, 'https://example', 'https://example.com')).toBeUndefined()
+    expect(appendPlainMarkdownParagraph(previous, 'https://example', 'changed text')).toBeUndefined()
+  })
+
+  it('requires the cached paragraph to match the normalized previous source', () => {
+    const previous = [{ kind: 'paragraph', value: 'different cached value' } satisfies MessageBlock]
+    expect(appendPlainMarkdownParagraph(previous, 'plain text', 'plain text more')).toBeUndefined()
+  })
+
+  it('normalizes trailing source whitespace exactly like the authoritative parser', () => {
+    const before = 'plain text   '
+    const after = before + ' continued'
+    const previous = parseMessageBlocks(before)
+    const result = appendPlainMarkdownParagraph(previous, before, after)
+    expect(previous).toEqual([{ kind: 'paragraph', value: 'plain text' }])
+    expect(result).toEqual(parseMessageBlocks(after))
+    expect(result).toEqual([{ kind: 'paragraph', value: after.trim() }])
   })
 })
 

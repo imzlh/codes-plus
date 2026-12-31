@@ -1,5 +1,36 @@
 import type { ListItem, MessageBlock } from './threadMarkdownBlocks'
 
+// This guard is intentionally narrower than Markdown's full grammar. It only
+// permits a suffix that cannot start or close a Markdown construct and cannot
+// change linkify-it's result at the boundary. Any ambiguous text falls back to
+// the authoritative complete parser.
+const PLAIN_APPEND_UNSAFE = /[\u0000\r\n\\\x60*_~+\-\[\]\(\)!#><|$:@./]/u
+
+export function isSafePlainMarkdownText(value: string): boolean {
+  return value.length > 0 && !PLAIN_APPEND_UNSAFE.test(value) && !/localhost/iu.test(value)
+}
+
+/**
+ * Extend a previously parsed ordinary paragraph without reparsing the full
+ * accumulated message. This is an exact fast path for plain text only; callers
+ * must use the normal parser when it returns undefined.
+ */
+export function appendPlainMarkdownParagraph(
+  previous: MessageBlock[] | undefined,
+  previousText: string,
+  nextText: string,
+): MessageBlock[] | undefined {
+  if (!previous || nextText.length <= previousText.length || !nextText.startsWith(previousText)) return undefined
+  const suffix = nextText.slice(previousText.length)
+  if (!isSafePlainMarkdownText(previousText) || !isSafePlainMarkdownText(suffix)) return undefined
+  if (previous.length !== 1 || previous[0]?.kind !== 'paragraph') return undefined
+  if (previous[0].value !== previousText.trim()) return undefined
+
+  const value = nextText.trim()
+  if (value === previous[0].value) return previous
+  return [{ kind: 'paragraph', value }]
+}
+
 function sameValues<Value>(previous: readonly Value[], next: readonly Value[]): boolean {
   return previous === next || previous.length === next.length
     && previous.every((value, index) => value === next[index])

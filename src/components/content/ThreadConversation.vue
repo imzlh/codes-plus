@@ -289,10 +289,10 @@ import { threadErrorAction } from './threadErrorPresentation'
 import { resolveRelativePath, toBrowseUrl as buildBrowseUrl } from './threadFileLinks'
 import { conversationAgentTargets, conversationLink, conversationMenuAnchor, conversationQuoteText, copyText, selectedConversationText } from './threadConversationContext'
 import { inlineThreadToolOutput, readThreadToolOutput } from './threadToolOutputContent'
-import { parseInlineSegments } from './threadInlineSegments'
+import { appendPlainInlineSegments, parseInlineSegments } from './threadInlineSegments'
 import type { InlineSegment } from './threadInlineSegments'
 import { createTextCacheBudget } from './textCacheBudget'
-import { retainMarkdownBlocks } from './threadMarkdownProjection'
+import { appendPlainMarkdownParagraph, retainMarkdownBlocks } from './threadMarkdownProjection'
 import { createMessageTextSearch, createScopedMessageKeySnapshot } from './threadMessageScan'
 import {
   escapeHtml,
@@ -1277,11 +1277,23 @@ function getMessageBlocks(message: UiMessage): MessageBlock[] {
   const key = messageStateKey(message)
   const cached = messageBlockCache.get(key)
   if (cached && cached.text === message.text && cached.cwd === props.cwd) return cached.blocks
-  const blocks = retainMarkdownBlocks(cached?.blocks, parseMessageBlocks(message.text))
+  const appended = cached && cached.cwd === props.cwd
+    ? appendPlainMarkdownParagraph(cached.blocks, cached.text, message.text)
+    : undefined
+  const blocks = appended ?? retainMarkdownBlocks(cached?.blocks, parseMessageBlocks(message.text))
   const previousTail = cached?.blocks.at(-1)
   if (cached && previousTail?.kind === 'paragraph') {
     const replacement = blocks[cached.blocks.length - 1]
-    if (replacement?.kind !== 'paragraph' || replacement.value !== previousTail.value) {
+    const previousInlineSegments = inlineSegmentCache.get(previousTail.value)
+    if (appended && replacement?.kind === 'paragraph') {
+      const segments = appendPlainInlineSegments(
+        previousTail.value,
+        replacement.value,
+        previousInlineSegments,
+      )
+      if (segments) inlineSegmentCache.set(replacement.value, segments)
+      else if (replacement.value !== previousTail.value) inlineSegmentCache.delete(previousTail.value)
+    } else if (replacement?.kind !== 'paragraph' || replacement.value !== previousTail.value) {
       inlineSegmentCache.delete(previousTail.value)
     }
   }

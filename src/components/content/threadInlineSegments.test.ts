@@ -1,7 +1,30 @@
 import { describe, expect, it } from 'vitest'
-import { parseInlineSegments } from './threadInlineSegments'
+import { appendPlainInlineSegments, parseInlineSegments } from './threadInlineSegments'
 
 describe('thread inline segment parsing', () => {
+  it('extends a single plain text segment on a safe append', () => {
+    const before = 'ordinary plain text'
+    const after = before + ' with more words'
+    const previous = parseInlineSegments(before)
+
+    expect(appendPlainInlineSegments(before, after, previous)).toEqual(parseInlineSegments(after))
+  })
+
+  it('falls back for links, formatting, newlines, and corrections', () => {
+    const before = 'ordinary plain text'
+    const previous = parseInlineSegments(before)
+    for (const after of [
+      before + '.com', before + '**bold**', before + '\nnext', before + '\x60code\x60', 'replacement',
+    ]) {
+      expect(appendPlainInlineSegments(before, after, previous)).toBeUndefined()
+    }
+  })
+
+  it('does not append to a non-plain segment result', () => {
+    const before = '**bold**'
+    expect(appendPlainInlineSegments(before, before + ' words', parseInlineSegments(before))).toBeUndefined()
+  })
+
   it('keeps file paths inside inline code as code text', () => {
     const path = '/Users/a/Projects/js/anti-codex'
 
