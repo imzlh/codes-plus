@@ -42,6 +42,15 @@ function threadReadResponseWithContent(
 }
 
 describe('normalizeThreadMessagesV2', () => {
+  it('returns ordinary transcripts by identity when no collaboration grouping is needed', () => {
+    const messages: UiMessage[] = [
+      { id: 'user', role: 'user', text: 'Hello', messageType: 'userMessage' },
+      { id: 'answer', role: 'assistant', text: 'Plain answer', messageType: 'agentMessage' },
+    ]
+    expect(groupCollaborationMessages(messages)).toBe(messages)
+    expect(groupCollaborationMessages(messages, 'parent-thread')).toBe(messages)
+  })
+
   it('preserves matching client IDs alongside server IDs on both live and historical user messages', () => {
     const items = ['local-1', 'local-2', null, '  '].map((clientId, index) => ({
       type: 'userMessage' as const, id: 'server-' + index, clientId,

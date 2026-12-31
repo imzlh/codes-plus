@@ -24,6 +24,25 @@ const markdownIt = new MarkdownIt({
   .use(taskLists, { enabled: true })
   .use(markdownMathPlugin)
 
+/**
+ * linkify-it's pretest is a broad regular expression that runs for every
+ * inline block. With the stock schema/TLD configuration, these characters are
+ * the only possible pretest triggers. Keep the exact regex identity so a
+ * future schema/TLD mutation falls back to the original behavior.
+ */
+const originalLinkifyPretest = markdownIt.linkify.pretest
+const stockLinkifyPretestRegex = markdownIt.linkify.re.pretest
+const linkifyPretestThis = markdownIt.linkify
+
+export function canSkipLinkifyPretest(text: string): boolean {
+  return !/[:\/.@]/u.test(text) && !/localhost/iu.test(text)
+}
+
+markdownIt.linkify.pretest = function fastLinkifyPretest(this: typeof linkifyPretestThis, text: string): boolean {
+  if (this.re?.pretest === stockLinkifyPretestRegex && canSkipLinkifyPretest(text)) return false
+  return originalLinkifyPretest.call(this, text)
+}
+
 // Block extraction keeps raw inline content; task lists need the complete parser.
 const blockMarkdownIt = new MarkdownIt({
   html: false,

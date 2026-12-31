@@ -1,8 +1,41 @@
 import { describe, expect, it } from 'vitest'
 import { parseInlineSegments } from './threadInlineSegments'
-import { parseMessageBlocksWithMarkdownIt } from './threadMarkdownItParser'
+import { canSkipLinkifyPretest, parseMessageBlocksWithMarkdownIt } from './threadMarkdownItParser'
+import MarkdownIt from 'markdown-it'
 
 const backtick = String.fromCharCode(96)
+
+describe('linkify pretest fast path', () => {
+  const linkify = new MarkdownIt({ linkify: true }).linkify
+  it.each([
+    'ordinary prose with no address-like punctuation',
+    'escaped punctuation is still ordinary text',
+    'math and words only x^2 + y^2',
+  ])('skips the stock pretest for %s', (value) => {
+    expect(canSkipLinkifyPretest(value)).toBe(true)
+    expect(linkify.pretest(value)).toBe(false)
+  })
+
+  it.each([
+    'https://example.com', 'file:///tmp/a.txt', '//example.com/path',
+    'www.example.com', 'person@example.com', 'localhost:3000',
+    'example.com', 'scheme:value',
+  ])('keeps every address-like trigger on the original path: %s', (value) => {
+    expect(canSkipLinkifyPretest(value)).toBe(false)
+  })
+
+  it('does not change parsed output for ordinary prose and positive links', () => {
+    expect(parseInlineSegments('ordinary prose with no address-like punctuation')).toEqual([
+      { kind: 'text', value: 'ordinary prose with no address-like punctuation' },
+    ])
+    expect(parseInlineSegments('Visit https://example.com and person@example.com')).toEqual([
+      { kind: 'text', value: 'Visit ' },
+      { kind: 'url', value: 'https://example.com', href: 'https://example.com' },
+      { kind: 'text', value: ' and ' },
+      { kind: 'url', value: 'person@example.com', href: 'mailto:person@example.com' },
+    ])
+  })
+})
 
 describe('markdown-it message block extraction', () => {
   it('keeps authored inline Markdown in extracted paragraphs and headings', () => {
