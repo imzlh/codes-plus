@@ -92,10 +92,11 @@ function isInsideCodeSpan(text: string, index: number): boolean {
 function splitParagraphImages(content: string): MessageBlock[] {
   const blocks: MessageBlock[] = []
   const imagePattern = /!\[([^\]]*)\]\(([^)\n]+)\)/gu
+  const hasCodeSpan = content.includes('`')
   let cursor = 0
 
   for (const match of content.matchAll(imagePattern)) {
-    if (typeof match.index !== 'number' || isInsideCodeSpan(content, match.index)) continue
+    if (typeof match.index !== 'number' || (hasCodeSpan && isInsideCodeSpan(content, match.index))) continue
     const [markdown, altRaw, urlRaw] = match
     const imageUrl = toRenderableImageUrl(urlRaw.trim())
     if (!imageUrl) continue

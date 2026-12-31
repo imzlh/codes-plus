@@ -50,6 +50,32 @@ describe('markdown-it message block extraction', () => {
     ])
   })
 
+  it('keeps multiple paragraph images equivalent when no code span is present', () => {
+    expect(parseMessageBlocksWithMarkdownIt('Before ![one](/tmp/one.png) between ![two](/tmp/two.png) after')).toEqual([
+      { kind: 'paragraph', value: 'Before' },
+      {
+        kind: 'image',
+        url: '/codex-local-image?path=%2Ftmp%2Fone.png',
+        alt: 'one',
+        markdown: '![one](/tmp/one.png)',
+      },
+      { kind: 'paragraph', value: 'between' },
+      {
+        kind: 'image',
+        url: '/codex-local-image?path=%2Ftmp%2Ftwo.png',
+        alt: 'two',
+        markdown: '![two](/tmp/two.png)',
+      },
+      { kind: 'paragraph', value: 'after' },
+    ])
+  })
+
+  it('keeps image syntax inside an inline code span as paragraph text', () => {
+    expect(parseMessageBlocksWithMarkdownIt('Use `![one](/tmp/one.png)` as an example.')).toEqual([
+      { kind: 'paragraph', value: 'Use `![one](/tmp/one.png)` as an example.' },
+    ])
+  })
+
   it('normalizes CRLF, lone carriage returns, and NUL before converting blocks', () => {
     expect(parseMessageBlocksWithMarkdownIt('# Title\r\n\r\nFirst\0value\rSecond\r\r- Item')).toEqual([
       { kind: 'heading', level: 1, value: 'Title' },
