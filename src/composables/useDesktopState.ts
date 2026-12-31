@@ -1113,6 +1113,7 @@ function areMessageFieldsEqual(first: UiMessage, second: UiMessage): boolean {
     first.generatedImage === second.generatedImage &&
     first.generatedImageRef === second.generatedImageRef &&
     first.outputDeferred === second.outputDeferred &&
+    first.outputPreviewOrigin === second.outputPreviewOrigin &&
     first.rawPayload === second.rawPayload &&
     first.isUnhandled === second.isUnhandled &&
     areCommandExecutionsEqual(first.commandExecution, second.commandExecution) &&
@@ -1154,6 +1155,26 @@ function joinStreamSuffix(prefix: string, suffix: string): string {
     if (prefix[index] === suffix[matched]) matched += 1
   }
   return prefix + suffix.slice(matched)
+}
+
+function commandOutputOrigin(
+  output: string,
+  sourceOrigin: UiMessage['outputPreviewOrigin'] = 'prefix',
+): NonNullable<UiMessage['outputPreviewOrigin']> {
+  return output.length > LIVE_COMMAND_OUTPUT_LIMIT ? 'suffix' : sourceOrigin
+}
+
+function joinedCommandOutputOrigin(
+  output: string,
+  prefix: string,
+  prefixOrigin: UiMessage['outputPreviewOrigin'],
+  suffix: string,
+  suffixOrigin: UiMessage['outputPreviewOrigin'],
+): NonNullable<UiMessage['outputPreviewOrigin']> {
+  // Match joinStreamSuffix's retained source before carrying its provenance.
+  const origin = output === prefix ? prefixOrigin : output === suffix ? suffixOrigin
+    : prefixOrigin === 'suffix' || suffixOrigin === 'suffix' ? 'suffix' : 'prefix'
+  return commandOutputOrigin(output, origin)
 }
 
 function appendStreamDelta(current: string, delta: string, snapshot?: string): string {
@@ -1266,7 +1287,7 @@ function preserveToolResult(previous: UiMessage | undefined, incoming: UiMessage
   if (command && oldCommand && command.status === 'inProgress' && oldCommand.status !== 'inProgress') return previous
   if (command && oldCommand && (command.status === oldCommand.status || incoming.outputDeferred)
     && oldCommand.aggregatedOutput !== command.aggregatedOutput && oldCommand.aggregatedOutput.startsWith(command.aggregatedOutput)) {
-    return { ...incoming, commandExecution: { ...command, aggregatedOutput: oldCommand.aggregatedOutput } }
+    return { ...incoming, outputPreviewOrigin: previous.outputPreviewOrigin, commandExecution: { ...command, aggregatedOutput: oldCommand.aggregatedOutput } }
   }
   const oldCall = previous.toolCall
   const call = incoming.toolCall
@@ -2301,9 +2322,10 @@ export function useDesktopState(options: {
   const loadMessagePromiseByThreadId = new Map<string, Promise<void>>()
   const externalTurnDuringRead = new WeakMap<Promise<void>, string>()
   const externalTurns = new Map<string, ExternalTurn>()
-  const earlyCommands = new Map<string, { order: number; output: string; outputDeferred: boolean }>()
+  const earlyCommands = new Map<string, { order: number; output: string; outputDeferred: boolean; origin: NonNullable<UiMessage['outputPreviewOrigin']> }>()
   const pendingStreamDeltas = new WeakMap<Promise<void>, Set<string>>()
-  const streamSnapshots = new WeakMap<UiMessage[], Map<string, string>>()
+  type StreamSnapshot = { text: string; origin?: UiMessage['outputPreviewOrigin'] }
+  const streamSnapshots = new WeakMap<UiMessage[], Map<string, StreamSnapshot>>()
   // null marks the first start. Only a second empty start for that same
   // unfinished reply can introduce a replay of the text already displayed.
   const replyReplayByTurn = new Map<string, Map<string, number | null>>()
@@ -2320,28 +2342,35 @@ export function useDesktopState(options: {
     const key = threadId + '\u0000' + transcriptItemKey(target)
     let entry = earlyCommands.get(key)
     if (!entry) {
-      entry = { order: nextLiveMessageOrder++, output: '', outputDeferred: false }
+      entry = { order: nextLiveMessageOrder++, output: '', outputDeferred: false, origin: 'prefix' }
       earlyCommands.set(key, entry)
       if (earlyCommands.size > EARLY_COMMAND_LIMIT) earlyCommands.delete(earlyCommands.keys().next().value!)
     }
     const output = entry.output + delta
+    entry.origin = commandOutputOrigin(output, entry.origin)
     entry.output = output.slice(-LIVE_COMMAND_OUTPUT_LIMIT)
     entry.outputDeferred ||= deferred || output.length > LIVE_COMMAND_OUTPUT_LIMIT
   }
 
-  function streamSnapshot(threadId: string, message: UiMessage): string | undefined {
+  function streamSnapshotEntry(threadId: string, message: UiMessage): StreamSnapshot | undefined {
     const persisted = persistedMessagesByThreadId[threadId]
     if (!persisted?.length) return
     let snapshots = streamSnapshots.get(persisted)
     if (!snapshots) {
       snapshots = new Map()
       for (const row of persisted) {
-        if (row.messageType === 'agentMessage') snapshots.set(transcriptItemKey(row), row.text)
-        if (row.commandExecution?.status === 'inProgress') snapshots.set(transcriptItemKey(row), row.commandExecution.aggregatedOutput)
+        if (row.messageType === 'agentMessage') snapshots.set(transcriptItemKey(row), { text: row.text })
+        if (row.commandExecution?.status === 'inProgress') snapshots.set(transcriptItemKey(row), {
+          text: row.commandExecution.aggregatedOutput, origin: row.outputPreviewOrigin,
+        })
       }
       streamSnapshots.set(persisted, snapshots)
     }
     return snapshots.get(transcriptItemKey(message))
+  }
+
+  function streamSnapshot(threadId: string, message: UiMessage): string | undefined {
+    return streamSnapshotEntry(threadId, message)?.text
   }
   let refreshSkillsPromise: Promise<void> | null = null
   let rateLimitRefreshPromise: Promise<void> | null = null
@@ -6815,7 +6844,10 @@ export function useDesktopState(options: {
     const target = notificationItem(notification, id)
     const early = earlyCommands.get(threadId + '\u0000' + transcriptItemKey(target))
     if (early) rememberPendingStream(threadId, target)
-    const output = joinStreamSuffix(readString(item.aggregatedOutput), early?.output ?? '')
+    const itemOutput = readString(item.aggregatedOutput)
+    const earlyOutput = early?.output ?? ''
+    const output = joinStreamSuffix(itemOutput, earlyOutput)
+    const outputPreviewOrigin = joinedCommandOutputOrigin(output, itemOutput, 'prefix', earlyOutput, early?.origin)
     const outputDeferred = item.outputDeferred === true || early?.outputDeferred || existing?.outputDeferred || output.length > LIVE_COMMAND_OUTPUT_LIMIT
     const aggregatedOutput = output.slice(-LIVE_COMMAND_OUTPUT_LIMIT)
     if (existing?.commandExecution && existing.commandExecution.aggregatedOutput.length >= aggregatedOutput.length) return null
@@ -6829,6 +6861,7 @@ export function useDesktopState(options: {
       text: command,
       messageType: 'commandExecution',
       ...(outputDeferred ? { outputDeferred: true } : {}),
+      outputPreviewOrigin,
       commandExecution: { command, actions: normalizeCommandActions(item.commandActions), cwd, processId, status: 'inProgress', aggregatedOutput, exitCode: null, durationMs: null, terminalInteractions: [] },
       turnId: turnId || undefined,
       turnIndex: typeof turnIndex === 'number' ? turnIndex : undefined,
@@ -6876,13 +6909,17 @@ export function useDesktopState(options: {
     const existing = commandForNotification(threadId, target)
     const early = earlyCommands.get(threadId + '\u0000' + transcriptItemKey(target))
     const streamed = existing?.commandExecution?.aggregatedOutput ?? early?.output ?? ''
-    const snapshot = existing && streamSnapshot(threadId, existing)
-    const existingOutput = snapshot?.startsWith(streamed) ? snapshot : streamed
+    const snapshot = existing && streamSnapshotEntry(threadId, existing)
+    const preferSnapshot = snapshot?.text.startsWith(streamed) === true
+    const existingOutput = preferSnapshot ? snapshot!.text : streamed
+    const existingOrigin = preferSnapshot ? snapshot!.origin : existing?.outputPreviewOrigin ?? early?.origin
     const itemOutput = readString(item.aggregatedOutput)
     const outputDeferred = item.outputDeferred === true || existing?.outputDeferred || early?.outputDeferred
       || itemOutput.length > LIVE_COMMAND_OUTPUT_LIMIT || (!itemOutput && existingOutput.length > LIVE_COMMAND_OUTPUT_LIMIT)
-    const aggregatedOutput = (!itemOutput || (outputDeferred && existingOutput.length > itemOutput.length)
-      ? existingOutput : itemOutput).slice(-LIVE_COMMAND_OUTPUT_LIMIT)
+    const keepExisting = !itemOutput || (outputDeferred && existingOutput.length > itemOutput.length)
+    const output = keepExisting ? existingOutput : itemOutput
+    const aggregatedOutput = output.slice(-LIVE_COMMAND_OUTPUT_LIMIT)
+    const outputPreviewOrigin = commandOutputOrigin(output, keepExisting ? existingOrigin : 'prefix')
     const exitCode = typeof item.exitCode === 'number' ? item.exitCode : null
     const durationMs = typeof item.durationMs === 'number' && Number.isFinite(item.durationMs) ? Math.max(0, item.durationMs) : null
     const { turnId } = target
@@ -6895,6 +6932,7 @@ export function useDesktopState(options: {
       text: command,
       messageType: 'commandExecution',
       ...(outputDeferred ? { outputDeferred: true } : {}),
+      outputPreviewOrigin,
       commandExecution: { command, actions: normalizeCommandActions(item.commandActions), cwd, processId, status, aggregatedOutput, exitCode, durationMs, terminalInteractions: [] },
       turnId: turnId || undefined,
       turnIndex: typeof turnIndex === 'number' ? turnIndex : undefined,
@@ -7957,14 +7995,18 @@ export function useDesktopState(options: {
         bufferEarlyCommand(notificationThreadId, notificationItem(notification, commandDelta.itemId), commandDelta.delta, commandDelta.outputDeferred)
       } else if (current.commandExecution?.status === 'inProgress') {
         if (!current.commandExecution.aggregatedOutput && commandDelta.delta) rememberPendingStream(notificationThreadId, current)
-        const output = appendStreamDelta(current.commandExecution.aggregatedOutput, commandDelta.delta,
-          streamSnapshot(notificationThreadId, current))
+        const snapshot = streamSnapshotEntry(notificationThreadId, current)
+        const currentOutput = current.commandExecution.aggregatedOutput
+        const output = appendStreamDelta(currentOutput, commandDelta.delta, snapshot?.text)
+        const usesSnapshot = snapshot && output !== currentOutput + commandDelta.delta
+        const outputPreviewOrigin = commandOutputOrigin(output, usesSnapshot ? snapshot.origin : current.outputPreviewOrigin)
         const aggregatedOutput = output.slice(-LIVE_COMMAND_OUTPUT_LIMIT)
         const outputDeferred = commandDelta.outputDeferred
           || current.outputDeferred === true
           || aggregatedOutput.length < output.length
         upsertLiveCommand(notificationThreadId, {
           ...current,
+          outputPreviewOrigin,
           commandExecution: { ...current.commandExecution, aggregatedOutput },
           ...(outputDeferred ? { outputDeferred: true } : {}),
         })
@@ -8727,17 +8769,23 @@ export function useDesktopState(options: {
       const early = earlyCommands.get(threadId + '\u0000' + key)
       const live = liveTools.get(key)
       if (message.commandExecution?.status === 'inProgress' && (early || pending?.has(key))) {
-        const output = joinStreamSuffix(message.commandExecution.aggregatedOutput, live?.commandExecution?.aggregatedOutput ?? early?.output ?? '')
+        const incomingOutput = message.commandExecution.aggregatedOutput
+        const liveOutput = live?.commandExecution?.aggregatedOutput ?? early?.output ?? ''
+        const output = joinStreamSuffix(incomingOutput, liveOutput)
+        const outputPreviewOrigin = joinedCommandOutputOrigin(output, incomingOutput, message.outputPreviewOrigin,
+          liveOutput, live?.outputPreviewOrigin ?? early?.origin)
         const aggregatedOutput = output.slice(-LIVE_COMMAND_OUTPUT_LIMIT)
         const outputDeferred = early?.outputDeferred || live?.outputDeferred || output.length > LIVE_COMMAND_OUTPUT_LIMIT
         message = {
           ...message,
+          outputPreviewOrigin,
           commandExecution: { ...message.commandExecution, aggregatedOutput },
           ...(outputDeferred ? { outputDeferred: true } : {}),
         }
         if (live?.commandExecution?.status === 'inProgress') {
           upsertLiveCommand(threadId, {
             ...live,
+            outputPreviewOrigin,
             commandExecution: { ...live.commandExecution, aggregatedOutput },
             ...(message.outputDeferred ? { outputDeferred: true } : {}),
           })

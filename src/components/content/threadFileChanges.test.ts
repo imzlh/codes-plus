@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { computed, reactive } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import type { UiFileChange, UiMessage } from '../../types/codex'
 import { transcriptItemKey } from '../../utils/turnActivity'
 import {
@@ -8,6 +8,7 @@ import {
   buildDiffViewerLines,
   buildFileChangeCopyText,
   buildFileChangeDeltaParts,
+  createTurnFileChangesProjector,
   diffViewerMarker,
   displayFileChangePath,
   fileChangeActivityRows,
@@ -52,6 +53,123 @@ function message(options: Partial<UiMessage> = {}): UiMessage {
 }
 
 describe('thread file change utilities', () => {
+  it('retains 100 historical patch summaries and answer rows across unrelated streamed replacements', () => {
+    const project = createTurnFileChangesProjector()
+    const history = Array.from({ length: 100 }, (_, index) => {
+      const turnId = 'history-' + index
+      return [
+        message({ id: 'edit-a', turnId, fileChanges: [fileChange({ diff: '+first-' + index, addedLineCount: 1 })] }),
+        message({ id: 'edit-b', turnId, fileChanges: [fileChange({ diff: '-second-' + index, removedLineCount: 1 })] }),
+        { id: 'answer', turnId, role: 'assistant' as const, messageType: 'agentMessage', phase: 'final_answer' as const, text: 'Done ' + index },
+      ]
+    }).flat()
+    const command: UiMessage = {
+      id: 'command', turnId: 'current', role: 'system', messageType: 'commandExecution', text: 'bun test',
+      commandExecution: { command: 'bun test', cwd: '/work', status: 'inProgress', aggregatedOutput: 'tick 0' },
+    }
+    const first = project([...history, command], 'current', 'thread-a')
+    const firstRows = answerTurnDiffRows(history, first.byAnswer)
+    expect(firstRows).toHaveLength(100)
+    for (let tick = 1; tick <= 5; tick++) {
+      const next = project([...history, { ...command, commandExecution: { ...command.commandExecution!, aggregatedOutput: 'tick ' + tick } }], 'current', 'thread-a')
+      expect(next).toBe(first)
+      expect(answerTurnDiffRows(history, next.byAnswer, firstRows)).toBe(firstRows)
+      for (const row of firstRows) {
+        expect(next.byAnswer[row.messageKey]).toBe(row.summary)
+        expect(next.byAnswer[row.messageKey].changes).toBe(row.summary.changes)
+      }
+    }
+    const amended = history.map(item => item.turnId === 'history-42' && item.id === 'edit-b'
+      ? { ...item, fileChanges: [fileChange({ diff: '-corrected', removedLineCount: 3 })] } : item)
+    const changed = project([...amended, command], 'current', 'thread-a')
+    expect(changed.byTurnId.get('history-42')).not.toBe(first.byTurnId.get('history-42'))
+    expect(changed.byTurnId.get('history-42')?.changes[0].diff).toBe('+first-42\n-corrected')
+    expect(changed.byTurnId.get('history-41')).toBe(first.byTurnId.get('history-41'))
+    expect(changed.byTurnId.get('history-43')).toBe(first.byTurnId.get('history-43'))
+    const scoped = project([...amended, command], 'current', 'thread-b')
+    expect(scoped.byTurnId.get('history-41')).not.toBe(first.byTurnId.get('history-41'))
+    expect(project([], undefined, 'thread-b').byTurnId.size).toBe(0)
+    expect(project(history, undefined, 'thread-b').byTurnId.get('history-41')).not.toBe(scoped.byTurnId.get('history-41'))
+  })
+
+  it('tracks consecutive cache hits and in-place patch/part corrections without mutating old summaries', () => {
+    const project = createTurnFileChangesProjector()
+    const rows = reactive<UiMessage[]>([
+      message({ turnId: 'one', fileChanges: [fileChange({ diff: '+initial', addedLineCount: 1, diffParts: [{ diff: '+initial' }] })] }),
+      { id: 'answer', turnId: 'one', role: 'assistant', messageType: 'agentMessage', phase: 'final_answer', text: 'Done' },
+    ])
+    const revision = ref(0)
+    const summary = computed(() => {
+      revision.value
+      return project(rows).byTurnId.get('one')
+    })
+    const first = summary.value!
+    revision.value++
+    expect(summary.value).toBe(first)
+    revision.value++
+    expect(summary.value).toBe(first)
+    rows[0].fileChanges![0].diffParts![0].diff = '+part correction'
+    const corrected = summary.value!
+    expect(corrected).not.toBe(first)
+    expect(corrected.changes[0].diffParts![0].diff).toBe('+part correction')
+    expect(first.changes[0].diffParts![0].diff).toBe('+initial')
+    Object.assign(rows[0].fileChanges![0], { path: 'new.ts', addedLineCount: 4, diffRef: 'a'.repeat(64) })
+    expect(summary.value?.changes[0]).toMatchObject({ path: 'new.ts', addedLineCount: 4, diffRef: 'a'.repeat(64) })
+  })
+
+  it('reuses summary content while updating answer, stopped-work and live anchors, then clears empty snapshots', () => {
+    const project = createTurnFileChangesProjector()
+    const edit = message({ turnId: 'one', fileChanges: [fileChange({ diff: '+saved', addedLineCount: 1 })] })
+    const retry: UiMessage = { id: 'error', turnId: 'one', role: 'system', messageType: 'turnError', text: 'HTTP 503', turnError: { turnId: 'one', message: 'HTTP 503', willRetry: true } }
+    const initial = project([edit, retry])
+    const summary = initial.byLastItem.get(transcriptItemKey(edit))!
+    retry.turnError!.willRetry = false
+    expect(project([edit, retry]).byLastItem.get(transcriptItemKey(retry))).toBe(summary)
+    const answer: UiMessage = { id: 'answer', turnId: 'one', role: 'assistant', text: 'Done' }
+    const answered = project([edit, retry, answer])
+    expect(answered.byAnswer[transcriptItemKey(answer)]).toBe(summary)
+    const answerRows = answerTurnDiffRows([answer], answered.byAnswer)
+    answer.id = 'corrected-answer'
+    const rekeyed = project([edit, retry, answer])
+    const rekeyedRows = answerTurnDiffRows([answer], rekeyed.byAnswer, answerRows)
+    expect(rekeyedRows).not.toBe(answerRows)
+    expect(rekeyedRows[0].messageKey).toBe(transcriptItemKey(answer))
+    expect(rekeyedRows[0].summary).toBe(summary)
+    expect(project([edit, answer], 'one').live).toBe(summary)
+    expect(project([edit, answer]).byAnswer[transcriptItemKey(answer)]).toBe(summary)
+    const empty = message({ id: 'snapshot', turnId: 'one', messageType: 'turnDiff', fileChanges: [] })
+    expect(project([edit, answer, empty]).byTurnId.size).toBe(0)
+    empty.fileChanges!.push(fileChange({ diff: '+snapshot', addedLineCount: 2 }))
+    expect(project([edit, answer, empty]).byTurnId.get('one')?.changes[0].diff).toBe('+snapshot')
+    empty.fileChanges!.length = 0
+    expect(project([edit, answer, empty]).byAnswer).toEqual({})
+  })
+
+  it('invalidates source ownership/status and legacy index changes while retaining unaffected turns', () => {
+    const project = createTurnFileChangesProjector()
+    const edit = message({ turnIndex: 7, fileChanges: [fileChange({ diff: '+legacy', addedLineCount: 1 })] })
+    const answer: UiMessage = { id: 'answer', turnIndex: 7, role: 'assistant', text: 'Done' }
+    const sibling = message({ id: 'edit', turnId: 'sibling', fileChanges: [fileChange({ diff: '+sibling', addedLineCount: 2 })] })
+    const initial = project([edit, answer, sibling])
+    const original = initial.byAnswer[transcriptItemKey(answer)]
+    expect(original.turnId).toBeUndefined()
+    const siblingSummary = initial.byLastItem.get(transcriptItemKey(sibling))
+    edit.id = 'corrected-source'
+    const renamed = project([edit, answer, sibling])
+    expect(renamed.byAnswer[transcriptItemKey(answer)]).not.toBe(original)
+    expect(renamed.byAnswer[transcriptItemKey(answer)].sourceMessageIds).toEqual(['corrected-source'])
+    expect(renamed.byLastItem.get(transcriptItemKey(sibling))).toBe(siblingSummary)
+    edit.fileChangeStatus = 'inProgress'
+    answer.fileChanges = [fileChange({ diff: '+must not fall back', addedLineCount: 9 })]
+    expect(project([edit, answer, sibling]).byAnswer[transcriptItemKey(answer)]).toBeUndefined()
+    edit.fileChangeStatus = 'completed'
+    edit.turnIndex = 8
+    expect(project([edit, answer, sibling]).byAnswer[transcriptItemKey(answer)]?.source).toBe('assistant')
+    const moved = project([edit, { ...answer, turnIndex: 8 }, sibling])
+    expect(moved.byAnswer[transcriptItemKey({ ...answer, turnIndex: 8 })].sourceMessageIds).toEqual(['corrected-source'])
+    expect(moved.byTurnId.has('8')).toBe(false)
+  })
+
   it('anchors a late patch to an earlier answer and removes it on an empty snapshot', () => {
     const rows = reactive<UiMessage[]>([
       { id: 'answer', turnId: 'a', role: 'assistant', text: 'Done' },

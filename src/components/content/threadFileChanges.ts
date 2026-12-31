@@ -28,19 +28,24 @@ export type TurnFileChangeSummary = {
   turnId?: string
 }
 
-export type AnswerTurnDiffRow = { message: UiMessage; summary: TurnFileChangeSummary }
+export type AnswerTurnDiffRow = { message: UiMessage; messageKey: string; summary: TurnFileChangeSummary }
 
 /** Preserve assistant transcript order when projecting completed turn diffs as their own rows. */
 export function answerTurnDiffRows(
   messages: readonly UiMessage[],
   byAnswer: Readonly<Record<string, TurnFileChangeSummary>>,
+  previous?: AnswerTurnDiffRow[],
 ): AnswerTurnDiffRow[] {
   const rows: AnswerTurnDiffRow[] = []
   for (const message of messages) {
-    const summary = byAnswer[transcriptItemKey(message)]
-    if (summary) rows.push({ message, summary })
+    const messageKey = transcriptItemKey(message)
+    const summary = byAnswer[messageKey]
+    if (!summary) continue
+    const old = previous?.[rows.length]
+    rows.push(old?.message === message && old.messageKey === messageKey && old.summary === summary
+      ? old : { message, messageKey, summary })
   }
-  return rows
+  return previous?.length === rows.length && rows.every((row, index) => row === previous[index]) ? previous : rows
 }
 
 export type FileChangeDeltaTone = 'add' | 'remove' | 'neutral'
@@ -131,12 +136,65 @@ export function aggregateFileChanges(changes: UiFileChange[]): UiFileChange[] {
   return Array.from(byPath.values())
 }
 
-/** The turn-level patch is a snapshot, never an additional edit. Historical
- * turns without a snapshot can still be reviewed from their file calls. */
-export function summarizeTurnChanges(messages: readonly UiMessage[], liveTurnId?: string) {
+type TurnChangesSnapshot = {
+  files: UiFileChange[]
+  sourceMessageIds: string[]
+  source: 'assistant' | 'metadata'
+  turnId?: string
+  summary: TurnFileChangeSummary | null
+}
+
+function sameFileChanges(previous: readonly UiFileChange[], next: readonly UiFileChange[]): boolean {
+  return previous.length === next.length && next.every((change, index) => {
+    const old = previous[index]
+    return old.path === change.path && old.operation === change.operation && old.movedToPath === change.movedToPath
+      && old.diff === change.diff && old.diffRef === change.diffRef
+      && old.addedLineCount === change.addedLineCount && old.removedLineCount === change.removedLineCount
+      && (old.diffParts === undefined ? change.diffParts === undefined
+        : change.diffParts !== undefined && old.diffParts.length === change.diffParts.length
+          && change.diffParts.every((part, partIndex) => old.diffParts![partIndex].diff === part.diff
+            && old.diffParts![partIndex].diffRef === part.diffRef))
+  })
+}
+
+function readTurnChanges(
+  previous: TurnChangesSnapshot | undefined,
+  rows: readonly UiMessage[],
+  changes: readonly UiFileChange[],
+  turnId?: string,
+): TurnChangesSnapshot {
+  const source = rows.length ? 'metadata' : 'assistant'
+  if (previous?.source === source && previous.turnId === turnId
+    && previous.sourceMessageIds.length === rows.length
+    && rows.every((message, index) => previous.sourceMessageIds[index] === message.id)
+    && sameFileChanges(previous.files, changes)) return previous
+
+  // Copy scalar fields and deferred parts, so an in-place protocol correction
+  // cannot mutate a retained summary before its next projection. Cache hits
+  // still read those reactive fields, without parsing/merging old diff text.
+  const files = changes.map(change => ({
+    ...change,
+    ...(change.diffParts ? { diffParts: change.diffParts.map(part => ({ ...part })) } : {}),
+  }))
+  const visible = files.filter(change => hasDiffViewerContent(change) && (change.addedLineCount > 0
+    || change.removedLineCount > 0 || change.movedToPath || change.operation !== 'update'
+    || hasDeferredDiff(change) || /^(?:Binary files |GIT binary patch|new mode )/mu.test(change.diff)))
+  const sourceMessageIds = rows.map(message => message.id)
+  const summary: TurnFileChangeSummary | null = visible.length ? {
+    changes: aggregateFileChanges(visible), sourceMessageIds, source, ...(turnId ? { turnId } : {}),
+  } : null
+  return { files, sourceMessageIds, source, turnId, summary }
+}
+
+function projectTurnChanges(
+  messages: readonly UiMessage[],
+  liveTurnId?: string,
+  previous?: ReadonlyMap<string, TurnChangesSnapshot>,
+) {
   const byAnswer: Record<string, TurnFileChangeSummary> = {}
   const byLastItem = new Map<string, TurnFileChangeSummary>()
   const byTurnId = new Map<string, TurnFileChangeSummary>()
+  const snapshots = new Map<string, TurnChangesSnapshot>()
   let live: TurnFileChangeSummary | null = null
   // An edit can arrive after its answer. Find the affected turns first so
   // plain history needs neither per-turn maps nor repeated visibility checks.
@@ -144,7 +202,7 @@ export function summarizeTurnChanges(messages: readonly UiMessage[], liveTurnId?
   for (const message of messages) {
     if (message.fileChanges?.length) changedTurns.add(activityTurnKey(message))
   }
-  if (!changedTurns.size) return { byAnswer, byLastItem, byTurnId, live }
+  if (!changedTurns.size) return { result: { byAnswer, byLastItem, byTurnId, live }, snapshots }
 
   const turns = new Map<string, {
     answer?: UiMessage
@@ -171,25 +229,60 @@ export function summarizeTurnChanges(messages: readonly UiMessage[], liveTurnId?
 
   for (const [key, turn] of turns) {
     const rows = turn.snapshot ? [turn.snapshot] : Array.from(turn.edits.values()).filter(isFileChangeMessage)
-    const changes = turn.snapshot || turn.edits.size ? rows.flatMap((message) => message.fileChanges ?? []) : turn.answer?.fileChanges
-    const files = changes?.filter(change => hasDiffViewerContent(change) && (change.addedLineCount > 0
-      || change.removedLineCount > 0 || change.movedToPath || change.operation !== 'update'
-      || hasDeferredDiff(change) || /^(?:Binary files |GIT binary patch|new mode )/mu.test(change.diff)))
-    if (!files?.length) continue
+    const changes = turn.snapshot || turn.edits.size ? rows.flatMap((message) => message.fileChanges ?? []) : turn.answer?.fileChanges ?? []
     const turnId = (rows[0] ?? turn.answer)?.turnId?.trim()
-    const summary: TurnFileChangeSummary = {
-      changes: aggregateFileChanges(files),
-      sourceMessageIds: rows.map((message) => message.id),
-      source: rows.length ? 'metadata' : 'assistant',
-      ...(turnId ? { turnId } : {}),
-    }
+    const snapshot = readTurnChanges(previous?.get(key), rows, changes, turnId)
+    snapshots.set(key, snapshot)
+    const summary = snapshot.summary
+    if (!summary) continue
     if (summary.turnId) byTurnId.set(summary.turnId, summary)
     if (liveTurnId && key === 'id:' + liveTurnId) live = summary
     else if (turn.answer) byAnswer[transcriptItemKey(turn.answer)] = summary
     // Interrupted turns may have applied edits without producing a reply.
     else if (turn.lastMessage) byLastItem.set(transcriptItemKey(turn.lastMessage), summary)
   }
-  return { byAnswer, byLastItem, byTurnId, live }
+  return { result: { byAnswer, byLastItem, byTurnId, live }, snapshots }
+}
+
+type TurnChangesProjection = ReturnType<typeof projectTurnChanges>['result']
+
+function sameSummaryMap(first: ReadonlyMap<string, TurnFileChangeSummary>, second: ReadonlyMap<string, TurnFileChangeSummary>): boolean {
+  return first.size === second.size && [...second].every(([key, summary]) => first.get(key) === summary)
+}
+
+/** Retain only current turns. Unrelated message/output replacements compare
+ * metadata, but neither aggregate old patches nor replace their summaries. */
+export function createTurnFileChangesProjector() {
+  let scope = ''
+  let snapshots = new Map<string, TurnChangesSnapshot>()
+  let previous: TurnChangesProjection | undefined
+  return (messages: readonly UiMessage[], liveTurnId?: string, threadId = ''): TurnChangesProjection => {
+    if (threadId !== scope) {
+      scope = threadId
+      snapshots = new Map()
+      previous = undefined
+    }
+    const projection = projectTurnChanges(messages, liveTurnId, snapshots)
+    snapshots = projection.snapshots
+    const next = projection.result
+    if (previous) {
+      const keys = Object.keys(next.byAnswer)
+      if (keys.length === Object.keys(previous.byAnswer).length
+        && keys.every(key => next.byAnswer[key] === previous!.byAnswer[key])) next.byAnswer = previous.byAnswer
+      if (sameSummaryMap(previous.byLastItem, next.byLastItem)) next.byLastItem = previous.byLastItem
+      if (sameSummaryMap(previous.byTurnId, next.byTurnId)) next.byTurnId = previous.byTurnId
+      if (next.byAnswer === previous.byAnswer && next.byLastItem === previous.byLastItem
+        && next.byTurnId === previous.byTurnId && next.live === previous.live) return previous
+    }
+    previous = next
+    return next
+  }
+}
+
+/** The turn-level patch is a snapshot, never an additional edit. Historical
+ * turns without a snapshot can still be reviewed from their file calls. */
+export function summarizeTurnChanges(messages: readonly UiMessage[], liveTurnId?: string): TurnChangesProjection {
+  return projectTurnChanges(messages, liveTurnId).result
 }
 
 export function readFileChangeMessageSummary(message: UiMessage): TurnFileChangeSummary | null {

@@ -2,7 +2,7 @@ import { createApp, h, ref } from 'vue'
 import SidebarThreadTree from '../src/components/sidebar/SidebarThreadTree.vue'
 import { usePinnedThreads } from '../src/components/sidebar/pinnedThreadUtils'
 import type { UiProjectGroup, UiThread } from '../src/types/codex'
-import type { ThreadSortMode } from '../src/utils/threadOrder'
+import type { ProjectRootPaths, ThreadSortMode } from '../src/utils/threadOrder'
 
 const project = (
   projectName: string,
@@ -28,6 +28,7 @@ const threadSortMode = ref<ThreadSortMode>('updated')
 const isActivityView = ref(false)
 const selectedThreadId = ref('')
 const configuredProjectRoots = ref(['/work/alpha', '/work/beta'])
+const projectRootRealPaths = ref<ProjectRootPaths>({})
 const searchQuery = ref('')
 
 declare global {
@@ -39,6 +40,8 @@ declare global {
       setActivityView(active: boolean): void
       setViewport(height: number): void
       setRoots(roots: string[]): void
+      setPaths(paths: ProjectRootPaths): void
+      updateThread(id: string, changes: Partial<UiThread>, inPlace?: boolean): void
       search(query: string): void
     }
   }
@@ -68,6 +71,19 @@ window.__threadSectionFixture = {
   setRoots(roots) {
     configuredProjectRoots.value = roots
   },
+  setPaths(paths) {
+    projectRootRealPaths.value = paths
+  },
+  updateThread(id, changes, inPlace = false) {
+    if (inPlace) {
+      const thread = groups.value.flatMap(group => group.threads).find(thread => thread.id === id)
+      if (thread) Object.assign(thread, changes)
+      return
+    }
+    groups.value = groups.value.map(group => group.threads.some(thread => thread.id === id)
+      ? { ...group, threads: group.threads.map(thread => thread.id === id ? { ...thread, ...changes } : thread) }
+      : group)
+  },
   search(query) {
     searchQuery.value = query
   },
@@ -80,7 +96,7 @@ const app = createApp({
       isActivityView: isActivityView.value,
       groups: groups.value,
       configuredProjectRoots: configuredProjectRoots.value,
-      projectRootRealPaths: {},
+      projectRootRealPaths: projectRootRealPaths.value,
       threadSortMode: threadSortMode.value,
       projectDisplayNameById: {},
       projectGitRepoByName: {},

@@ -142,10 +142,15 @@ export function useConversationScroll(
     // selecting text and dragging an overlay scrollbar. A wheel event over an
     // empty list, on its own, must never stop the next answer following.
     const upward = list.scrollTop < lastTop
+    // A shorter output page can reduce the scroll range and clamp a pinned
+    // transcript upward before ResizeObserver runs. At the new exact end,
+    // that clamp preserves following; an already detached reader stays so.
+    const clampedAtEnd = autoFollowOutput.value && upward && bottom(list) < lastTop
+      && Math.abs(bottom(list) - list.scrollTop) < 1
     interrupt()
     disclosurePausedFollow = false
     recordPosition(list)
-    autoFollowOutput.value = !upward && conversationScrollProximity(lastGap).pinnedToBottom
+    autoFollowOutput.value = clampedAtEnd || (!upward && conversationScrollProximity(lastGap).pinnedToBottom)
     if (upward && !autoFollowOutput.value) scheduleLoadMoreAbove(list)
   }
 

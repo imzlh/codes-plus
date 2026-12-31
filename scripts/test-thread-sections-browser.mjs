@@ -139,6 +139,12 @@ async function checkSidebarWindows(page) {
   await checkWindow(section, 118)
   const button = index => section.locator('[data-thread-id="window-' + index + '"] .thread-main-button')
   await button(118).focus()
+  threads[118] = { ...threads[118], title: 'Updated while focused', runtimeStatus: 'working', inProgress: true, unread: true }
+  await page.evaluate(thread => window.__threadSectionFixture.updateThread(thread.id, thread), threads[118])
+  await button(118).locator('.thread-row-title').filter({ hasText: 'Updated while focused' }).waitFor()
+  assert.equal(await section.locator('[data-thread-id="window-118"] .thread-status-indicator').getAttribute('data-state'), 'working')
+  assert.equal(await section.locator('[data-thread-id="window-118"] .thread-status-indicator').getAttribute('data-unread'), 'true')
+  assert.ok(await button(118).evaluate(el => el === document.activeElement), 'a metadata replacement keeps the same focused conversation')
   await checkWindow(section, count - 1)
   assert.ok(await button(118).evaluate(el => el === document.activeElement), 'scrolling away preserves keyboard focus')
   await checkWindow(section, 118)
@@ -149,6 +155,11 @@ async function checkSidebarWindows(page) {
   await button(255).click({ button: 'right' })
   const pin = page.locator('.context-action-menu [data-action="pin"]')
   await pin.waitFor()
+  threads[255] = { ...threads[255], title: 'Updated with menu open', runtimeStatus: 'error', unread: true }
+  await page.evaluate(thread => window.__threadSectionFixture.updateThread(thread.id, thread), threads[255])
+  await button(255).locator('.thread-row-title').filter({ hasText: 'Updated with menu open' }).waitFor()
+  await pin.waitFor()
+  assert.equal(await section.locator('[data-thread-id="window-255"] .thread-status-indicator').getAttribute('data-state'), 'error')
   await checkWindow(section, 64)
   await pin.waitFor({ state: 'detached' })
   await button(64).click({ button: 'right' })
@@ -178,11 +189,15 @@ async function checkSidebarWindows(page) {
   await rename.waitFor({ state: 'detached' })
   assert.equal(await page.evaluate(() => document.activeElement.closest('[data-thread-id]')?.dataset.threadId),
     'window-118', 'after the original row leaves the window, Esc restores the selection instead of a recycled button')
-  await page.evaluate(() => window.__threadSectionFixture.setActivityView(true))
+  await page.evaluate(() => {
+    for (const id of ['window-118', 'window-255']) window.__threadSectionFixture.updateThread(id,
+      { runtimeStatus: 'ready', inProgress: false, unread: false }, true)
+    window.__threadSectionFixture.setActivityView(true)
+  })
   const activity = page.locator('.activity-section .thread-list')
   await checkWindow(activity, 150)
   await checkWindow(activity, count - 1)
-  assert.equal(await activity.locator('[aria-current="page"] .thread-row-title').textContent(), 'Conversation 118',
+  assert.equal(await activity.locator('[aria-current="page"] .thread-row-title').textContent(), 'Updated while focused',
     'selected conversation remains available outside the activity window')
 }
 
@@ -292,6 +307,72 @@ async function checkProjectSearch(page) {
   await page.evaluate(() => window.__threadSectionFixture.search('changed'))
   await inRecents.waitFor({ state: 'detached' })
   assert.equal(await rows.count(), 1, 'search stays deduplicated even with Show project chats enabled')
+  await page.evaluate(() => window.__threadSectionFixture.search('new-match'))
+  await rows.waitFor({ state: 'detached' })
+  await page.evaluate(() => window.__threadSectionFixture.updateThread('search-id', { title: 'new-match by live rename' }, true))
+  await inProject.waitFor()
+  assert.equal(await rows.count(), 1, 'an in-place live rename enters the current search exactly once')
+  await page.evaluate(() => window.__threadSectionFixture.updateThread('search-id', { title: 'no longer matches', preview: '' }, true))
+  await rows.waitFor({ state: 'detached' })
+  await page.evaluate(() => window.__threadSectionFixture.search(''))
+}
+
+async function checkMetadataAndRouting(page) {
+  const time = '2020-01-01T12:00:00.000Z'
+  const thread = (id, cwd, recencyAtIso = time) => ({
+    id, title: id, projectName: cwd, cwd, path: '', hasWorktree: false,
+    createdAtIso: time, updatedAtIso: time, recencyAtIso, preview: '', unread: false,
+    inProgress: false, runtimeStatus: 'ready', sectionId: null,
+  })
+  const groups = [
+    { projectName: '/alias', threads: [thread('route-exact', '/alias', '2020-01-01T13:00:00.000Z')] },
+    { projectName: '/alias/docs', threads: [thread('route-child', '/alias/docs')] },
+    { projectName: '/other', threads: [thread('route-other', '/other')] },
+  ]
+  await page.evaluate(groups => {
+    const fixture = window.__threadSectionFixture
+    fixture.search('')
+    fixture.setActivityView(false)
+    fixture.setViewport(620)
+    fixture.setRoots(['/link', '/other'])
+    fixture.setPaths({ '/link': '/work/app', '/alias': '/work/app' })
+    fixture.replace(groups, 'updated')
+  }, groups)
+  const list = root => page.locator('.project-group[data-project-name="' + root + '"] .thread-list')
+  const rows = root => list(root).locator('.thread-row').evaluateAll(rows => rows.map(row => row.dataset.threadId))
+  const child = () => page.locator('.project-group [data-thread-id="route-child"]')
+  await child().waitFor()
+  assert.deepEqual(await rows('/link'), ['route-exact', 'route-child'])
+  const exactNode = await page.locator('.project-group [data-thread-id="route-exact"]').elementHandle()
+  await page.evaluate(() => window.__threadSectionFixture.updateThread('route-child', {
+    title: 'Live child update', runtimeStatus: 'working', inProgress: true, unread: true,
+    readState: { firstUnread: { type: 'threadStart' }, revision: 'read-2' },
+  }))
+  await child().locator('.thread-row-title').filter({ hasText: 'Live child update' }).waitFor()
+  assert.deepEqual(await rows('/link'), ['route-exact', 'route-child'], 'non-ordering metadata keeps the visible order')
+  assert.equal(await child().locator('.thread-status-indicator').getAttribute('data-state'), 'working')
+  assert.equal(await child().locator('.thread-status-indicator').getAttribute('data-unread'), 'true')
+  assert.ok(await exactNode.evaluate(node => node === document.querySelector('.project-group [data-thread-id="route-exact"]')),
+    'an unrelated row keeps its DOM identity through metadata replacement')
+  await page.evaluate(() => window.__threadSectionFixture.updateThread('route-child', {
+    recencyAtIso: '2020-01-02T12:00:00.000Z', runtimeStatus: 'ready', inProgress: false,
+  }, true))
+  await page.waitForFunction(() => document.querySelector('.project-group[data-project-name="/link"] .thread-row')?.dataset.threadId === 'route-child')
+  assert.deepEqual(await rows('/link'), ['route-child', 'route-exact'], 'a true in-place recency update changes order')
+  await page.evaluate(() => window.__threadSectionFixture.updateThread('route-child', { hasWorktree: true }, true))
+  await page.locator('.project-group [data-thread-id="route-child"]').waitFor({ state: 'detached' })
+  await page.evaluate(() => window.__threadSectionFixture.updateThread('route-child', { hasWorktree: false }, true))
+  await child().waitFor()
+  await page.evaluate(() => window.__threadSectionFixture.setPaths({ '/link': '/work/app', '/alias': '/other' }))
+  await page.locator('.project-group[data-project-name="/other"] [data-thread-id="route-child"]').waitFor()
+  assert.deepEqual(await rows('/link'), [], 'an alias change releases the old display membership')
+  assert.deepEqual(await rows('/other'), ['route-child', 'route-exact', 'route-other'])
+  await page.evaluate(() => window.__threadSectionFixture.setRoots(['/other/docs', '/other', '/link']))
+  await page.locator('.project-group[data-project-name="/other/docs"] [data-thread-id="route-child"]').waitFor()
+  assert.deepEqual(await rows('/other/docs'), ['route-child'], 'a new deeper root owns the descendant')
+  assert.deepEqual(await rows('/other'), ['route-exact', 'route-other'])
+  await exactNode.dispose()
+  await page.evaluate(() => window.__threadSectionFixture.setPaths({}))
 }
 
 try {
@@ -523,6 +604,7 @@ async function runAllChecks(page) {
   await checkSidebarWindows(page)
   await checkManyProjects(page)
   await checkProjectSearch(page)
+  await checkMetadataAndRouting(page)
   assert.deepEqual(browserErrors, [])
   console.log(JSON.stringify({
     websocketRpcMethods: rpcCalls.map(call => call.method),
@@ -542,6 +624,8 @@ async function runAllChecks(page) {
     offscreenFocusAndContextTarget: 'passed',
     manyShortProjectLists: 'passed',
     projectSearchAndDetachedMenu: 'passed',
+    metadataReplacementRetainsOrderAndFocus: 'passed',
+    inPlaceSearchClockWorktreeAndRootRouting: 'passed',
     browserErrors,
   }, null, 2))
 }

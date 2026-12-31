@@ -130,46 +130,81 @@ export function sidebarProjectGroups(
   mode: ThreadSortMode = 'updated',
   previous?: UiProjectGroup[],
 ): { projects: UiProjectGroup[]; actionGroups: UiProjectGroup[] } {
-  const projects = new Map<string, UiProjectGroup>()
-  for (const root of visibleProjectRoots(roots, realPaths)) {
-    projects.set(projectKey(root, realPaths), { projectName: root, threads: [] })
-  }
-  const aliases = new Map<string, string | null>()
-  for (const [alias, real] of Object.entries(realPaths)) {
-    if (alias !== real && isLocalDirectory(alias)) aliases.set(directoryKey(alias), real && directoryKey(real))
-  }
-  const descendants = new Set<UiThread>()
-  for (const group of groups) {
-    const cwd = group.projectName
-    const key = projectKey(cwd, realPaths)
-    const exact = projects.get(key)
-    if (exact) {
-      exact.threads.push(...group.threads)
-      continue
-    }
-    if (!isLocalDirectory(cwd) || isProjectlessChatPath(cwd)) continue
-    const target = resolveAlias(key.includes('/.') ? directoryKey(normalizeAbsolutePath(key)) : key, aliases)
-    if (!target) continue
-    const root = closestDirectory(target, projects)
-    if (!root) continue
-    const project = projects.get(root)!
-    if (!isLocalDirectory(project.projectName)) continue
-    const registeredWorktree = isWorktreePath(root)
-    if (!registeredWorktree && isWorktreePath(target)) continue
-    for (const thread of group.threads) {
-      if (thread.hasWorktree && !registeredWorktree) continue
-      project.threads.push(thread)
-      descendants.add(thread)
-    }
-  }
+  const membership = createSidebarProjectMembership()(groups, roots, realPaths)
   const previousByName = new Map(previous?.map((group) => [group.projectName, group.threads]))
-  for (const project of projects.values()) {
+  for (const project of membership.projects) {
     sortThreads(project.threads, mode, previousByName.get(project.projectName))
   }
-  const visible = [...projects.values()]
-  const actionGroups = descendants.size ? visible.map((group) => ({
-    projectName: group.projectName,
-    threads: group.threads.filter((thread) => !descendants.has(thread)),
-  })) : visible
-  return { projects: visible, actionGroups }
+  const actionGroups = membership.actionGroups === membership.projects ? membership.projects : membership.actionGroups.map((group, index) => {
+    const included = new Set(group.threads)
+    return { projectName: group.projectName, threads: membership.projects[index].threads.filter(thread => included.has(thread)) }
+  })
+  return { projects: membership.projects, actionGroups }
+}
+
+type ProjectRoute = { key: string; exact: boolean; registeredWorktree: boolean }
+
+/** Membership without sorting. Keep only routes for the current source cwds;
+ * ordinary row replacements do not normalize every unchanged path again. */
+export function createSidebarProjectMembership() {
+  let previousRoots: string[] = []
+  let previousPaths: ProjectRootPaths = {}
+  let projectNames = new Map<string, string>()
+  let aliases = new Map<string, string | null>()
+  let routes = new Map<string, ProjectRoute | null>()
+  let initialized = false
+  return (groups: UiProjectGroup[], roots: string[], realPaths: ProjectRootPaths): { projects: UiProjectGroup[]; actionGroups: UiProjectGroup[] } => {
+    const pathKeys = Object.keys(realPaths)
+    const topologyChanged = !initialized || roots.length !== previousRoots.length
+      || roots.some((root, index) => root !== previousRoots[index])
+      || pathKeys.length !== Object.keys(previousPaths).length
+      || pathKeys.some(key => !Object.hasOwn(previousPaths, key) || realPaths[key] !== previousPaths[key])
+    if (topologyChanged) {
+      projectNames = new Map(visibleProjectRoots(roots, realPaths).map(root => [projectKey(root, realPaths), root]))
+      aliases = new Map()
+      for (const [alias, real] of Object.entries(realPaths)) {
+        if (alias !== real && isLocalDirectory(alias)) aliases.set(directoryKey(alias), real && directoryKey(real))
+      }
+      routes = new Map()
+      previousRoots = roots.slice()
+      previousPaths = { ...realPaths }
+      initialized = true
+    }
+    const projects = new Map([...projectNames].map(([key, projectName]) => [key, { projectName, threads: [] as UiThread[] }]))
+    const nextRoutes = new Map<string, ProjectRoute | null>()
+    const descendants = new Set<UiThread>()
+    for (const group of groups) {
+      const cwd = group.projectName
+      let route = routes.get(cwd)
+      if (route === undefined) {
+        route = null
+        const key = projectKey(cwd, realPaths)
+        if (projects.has(key)) route = { key, exact: true, registeredWorktree: false }
+        else if (isLocalDirectory(cwd) && !isProjectlessChatPath(cwd)) {
+          const target = resolveAlias(key.includes('/.') ? directoryKey(normalizeAbsolutePath(key)) : key, aliases)
+          const root = target && closestDirectory(target, projects)
+          if (root && isLocalDirectory(projects.get(root)!.projectName)) {
+            const registeredWorktree = isWorktreePath(root)
+            if (registeredWorktree || !isWorktreePath(target!)) route = { key: root, exact: false, registeredWorktree }
+          }
+        }
+      }
+      nextRoutes.set(cwd, route)
+      if (!route) continue
+      const project = projects.get(route.key)!
+      for (const thread of group.threads) {
+        if (!route.exact && thread.hasWorktree && !route.registeredWorktree) continue
+        project.threads.push(thread)
+        if (!route.exact) descendants.add(thread)
+      }
+    }
+    routes = nextRoutes
+    const visible = [...projects.values()]
+    return {
+      projects: visible,
+      actionGroups: descendants.size ? visible.map(group => ({
+        projectName: group.projectName, threads: group.threads.filter(thread => !descendants.has(thread)),
+      })) : visible,
+    }
+  }
 }

@@ -384,6 +384,8 @@ export type UiMessage = {
   delivery?: 'async'
   /** The app-server omitted a large tool result until the item is opened. */
   outputDeferred?: boolean
+  /** Missing means a server/history prefix; only local tail truncation creates a suffix. */
+  outputPreviewOrigin?: 'prefix' | 'suffix'
   rawPayload?: string
   isUnhandled?: boolean
   commandExecution?: CommandExecutionData

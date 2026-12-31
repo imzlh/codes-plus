@@ -1,13 +1,17 @@
 import { reactive, shallowReactive } from 'vue'
 import type { UiMessage } from '../../types/codex'
 import { activityGroupNeedsDisclosure, type ConversationEntry, type WorkedActivityGroup } from './threadWorkedGrouping'
+import type { ToolOutputAnchor } from './threadOutputWindow'
 
 export type ItemDisclosure = {
   outputScrollTop: number
-  /** Zero-based page for paged tool results; no output text is retained. */
+  /** Zero-based page for command/tool results; no output text is retained. */
   outputPage?: number
   /** Undefined until an output has been opened and its scroll intent observed. */
   outputFollowsBottom?: boolean
+  /** Pending live-to-complete mapping survives a remount. The anchor keeps
+   * at most 192 code units of context, never a whole output or message. */
+  outputCompletion?: { key: string; followsBottom: boolean; anchor?: ToolOutputAnchor }
 }
 
 function createDisclosureState() {
@@ -15,7 +19,8 @@ function createDisclosureState() {
     expandedItems: shallowReactive(new Map<string, ItemDisclosure>()),
     // A tool may be deliberately closed and reopened. Keep its last small
     // scroll bookmark separately from expansion state so the DOM can unmount
-    // without losing the reading position. This cache contains no output.
+    // without losing the reading position. Pending completion anchors retain
+    // only a bounded context, never the full output.
     outputPositions: new Map<string, ItemDisclosure>(),
     itemDetails: reactive(new Map<string, Set<string>>()),
     groupExpansion: reactive(new Map<string, boolean>()),
@@ -24,7 +29,8 @@ function createDisclosureState() {
 }
 
 // Restore the same disclosure tree before the scroll bookmark is applied.
-// Keep only keys, preferences and offsets, never message bodies or callbacks.
+// Keep keys, preferences, offsets and bounded anchors, never whole message
+// bodies or callbacks.
 const disclosures = new Map<string, ReturnType<typeof createDisclosureState>>()
 
 function readDisclosures(key: string) {

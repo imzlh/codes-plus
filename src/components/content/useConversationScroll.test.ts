@@ -98,6 +98,28 @@ async function mountReadingSurface(id: string, readOnly = true) {
 }
 
 describe('conversation reading bookmarks during dialog teardown', () => {
+  it('keeps following when shorter completed output clamps the transcript to its new end', async () => {
+    const { list, scroll, unmount } = await mountReadingSurface('completed-output-clamp')
+    expect(scroll.autoFollowOutput.value).toBe(true)
+    expect(list.scrollTop).toBe(1800)
+    Object.assign(list, { scrollHeight: 2220, scrollTop: 1620 })
+    scroll.onConversationScroll()
+    expect(scroll.autoFollowOutput.value).toBe(true)
+    expect(scroll.showJumpToLatestButton.value).toBe(false)
+    unmount()
+  })
+
+  it('still detaches upward reading and never resumes it merely because output shrank', async () => {
+    const { list, scroll, unmount } = await mountReadingSurface('detached-output-clamp')
+    list.scrollTop = 900
+    scroll.onConversationScroll()
+    expect(scroll.autoFollowOutput.value).toBe(false)
+    Object.assign(list, { scrollHeight: 1300, scrollTop: 700 })
+    scroll.onConversationScroll()
+    expect(scroll.autoFollowOutput.value).toBe(false)
+    unmount()
+  })
+
   it('keeps the visible capture when descendant unmount runs after native close hides layout', async () => {
     const id = 'agent-close-bookmark'
     const key = JSON.stringify([true, id])

@@ -384,6 +384,11 @@ async function checkHistoryTransitions(page, oldAnswer, historyEditor) {
   })
   await diff.getByText('Edited second.ts', { exact: true }).waitFor()
   assert.equal(await diff.locator('[data-tone="add"]').innerText(), '+2')
+  await page.evaluate(() => { window.__contextControls.readOnly = true })
+  await undo.waitFor({ state: 'hidden' })
+  await page.evaluate(() => { window.__contextControls.readOnly = false })
+  await undo.waitFor()
+  assert.equal(await undo.isEnabled(), true, 'a retained historical summary follows current read-only permissions')
   await page.evaluate(() => {
     const controls = window.__contextControls
     controls.turnRunning = true
@@ -391,6 +396,33 @@ async function checkHistoryTransitions(page, oldAnswer, historyEditor) {
     controls.messages.push({ id: 'next-reply', turnId: 'render-next', turnIndex: 5, role: 'assistant', messageType: 'agentMessage.live', phase: 'final_answer', text: 'New response' })
   })
   assert.equal(await undo.isDisabled(), true, 'an unchanged historical diff follows current undo availability')
+  const diffControl = diff.locator('.file-change-summary-row--completed')
+  await diffControl.focus()
+  const retainedDiff = await diff.evaluateHandle(row => {
+    const snapshot = { row, control: document.activeElement, mutations: 0 }
+    snapshot.observer = new MutationObserver(records => { snapshot.mutations += records.length })
+    snapshot.observer.observe(row, { subtree: true, childList: true, characterData: true, attributes: true })
+    return snapshot
+  })
+  for (let tick = 1; tick <= 4; tick++) {
+    await page.evaluate(value => {
+      const controls = window.__contextControls
+      controls.messages = controls.messages.map(message => message.id === 'next-reply'
+        ? { ...message, text: 'New response tick ' + value } : message)
+    }, tick)
+    await page.getByText('New response tick ' + tick, { exact: true }).waitFor()
+  }
+  assert.deepEqual(await diff.evaluate((row, snapshot) => {
+    snapshot.observer.disconnect()
+    return { sameRow: row === snapshot.row, focusedControlRetained: document.activeElement === snapshot.control, mutations: snapshot.mutations }
+  }, retainedDiff), { sameRow: true, focusedControlRetained: true, mutations: 0 },
+  'unrelated reply replacements leave historical Diff DOM and its focused control intact')
+  await retainedDiff.dispose()
+  await page.evaluate(() => {
+    const controls = window.__contextControls
+    controls.messages = controls.messages.map(message => message.id === 'next-reply' ? { ...message, text: 'New response' } : message)
+  })
+  await page.getByText('New response', { exact: true }).waitFor()
   await page.evaluate(() => { window.__contextControls.messages.find(message => message.id === 'late-diff').fileChanges.length = 0 })
   assert.equal(await diff.count(), 0, 'an empty snapshot removes the previous diff without any visible message changing')
   await page.evaluate(() => {
@@ -416,7 +448,7 @@ async function checkHistoryTransitions(page, oldAnswer, historyEditor) {
   await editor.dispose()
   await original.dispose()
   await page.evaluate(() => { Object.assign(window.__contextControls, { editingMessageId: '', editingMessageTurnId: '' }) })
-  return { settledInPlace: true, lateDiffUpdatedAndRemoved: true, editorSelectionRetained: true }
+  return { settledInPlace: true, lateDiffUpdatedAndRemoved: true, historicalDiffDomAndFocusRetained: true, editorSelectionRetained: true }
 }
 
 async function checkOverlappingProgress(page) {

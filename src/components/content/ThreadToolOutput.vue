@@ -9,7 +9,7 @@
       dir="ltr"
       @scroll="rememberOutputPosition"
     >{{ displayedOutput || placeholder }}</pre>
-    <div v-if="!isCommand && !previewOnly && pageCount > 1" class="output-pages">
+    <div v-if="!previewOnly && pageCount > 1" class="output-pages">
       <button type="button" :disabled="displayPage === 0" @click="changePage(0)">{{ t('First page') }}</button>
       <button type="button" :disabled="displayPage === 0" @click="changePage(displayPage - 1)">{{ t('Previous page') }}</button>
       <span aria-live="polite">{{ t('Page {page} of {total}', { page: displayPage + 1, total: pageCount }) }}</span>
@@ -36,8 +36,7 @@ import { isImageGeneration } from '../../utils/turnActivity'
 import type { ItemDisclosure } from './threadDisclosureState'
 import { commandOutputBottom, isOutputAtBottom } from './threadOutputScroll'
 import { cachedThreadToolOutput, readThreadToolOutput, threadToolOutputKey } from './threadToolOutputContent'
-
-const PAGE_SIZE = 32_000
+import { resolveToolOutputAnchor, toolOutputAnchor, toolOutputPage, toolOutputPageCount, toolOutputPageForOffset, type ToolOutputAnchor } from './threadOutputWindow'
 
 const props = defineProps<{ output?: string; message?: UiMessage; threadId?: string; disclosure?: ItemDisclosure }>()
 const { t } = useUiLanguage()
@@ -49,11 +48,19 @@ const loadFailed = ref(false)
 const retry = ref(0)
 const page = ref(0)
 const followsOutput = ref(true)
+const completionPreview = ref<string | null>(null)
 let followTimer: ReturnType<typeof setTimeout> | undefined
 let outputResizeObserver: ResizeObserver | undefined
 let outputKey: string | undefined
 let restorePending = true
 let restoreScrollTop = 0
+let restoreBottom = false
+let restoreCharacter: { offset: number; top: number } | undefined
+let awaitingCompletion = false
+let completionBookmark: ItemDisclosure['outputCompletion']
+let completionSource: { offset: number; length: number; origin: 'prefix' | 'suffix' } | undefined
+let renderedSource: typeof completionSource
+let renderedRunning = false
 
 const isCommand = computed(() => Boolean(props.message?.commandExecution))
 const running = computed(() => props.message?.commandExecution?.status === 'inProgress'
@@ -64,17 +71,16 @@ const cacheKey = computed(() => threadToolOutputKey(props.threadId, props.messag
 // before any interaction. Its full text must remain opt-in.
 const inlineNote = computed(() => !!props.message && isImageGeneration(props.message) && deferred.value)
 const previewOnly = computed(() => inlineNote.value && !expandedNote.value)
-const fullOutput = computed(() => loaded.value ?? props.output ?? '')
-const pageCount = computed(() => Math.max(1, Math.ceil(fullOutput.value.length / PAGE_SIZE)))
+const fullOutput = computed(() => loaded.value ?? completionPreview.value ?? props.output ?? '')
+const pageCount = computed(() => toolOutputPageCount(fullOutput.value))
 // A small history preview is not the full result. Keep the saved page and
 // offset until its text arrives, including after a failed read and retry.
-const outputReady = computed(() => !deferred.value || running.value || previewOnly.value || loaded.value !== null)
+const outputReady = computed(() => !deferred.value || running.value || previewOnly.value || loaded.value !== null || completionPreview.value !== null)
 const displayPage = computed(() => outputReady.value ? Math.min(page.value, pageCount.value - 1) : 0)
+const outputWindow = computed(() => toolOutputPage(fullOutput.value, displayPage.value))
 const displayedOutput = computed(() => {
-  if (isCommand.value) return fullOutput.value
   if (previewOnly.value) return props.output
-  const value = fullOutput.value
-  return value.slice(textBoundary(value, displayPage.value * PAGE_SIZE), textBoundary(value, (displayPage.value + 1) * PAGE_SIZE))
+  return outputWindow.value.text
 })
 const placeholder = computed(() => {
   if (previewOnly.value || loading.value || loadFailed.value) return ''
@@ -82,27 +88,68 @@ const placeholder = computed(() => {
   return t('(no output)')
 })
 
-// Keep adjacent pages contiguous without splitting a UTF-16 surrogate pair.
-function textBoundary(value: string, offset: number): number {
-  const prev = value.charCodeAt(offset - 1)
-  const next = value.charCodeAt(offset)
-  return prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff ? offset - 1 : offset
+function characterTop(output: HTMLPreElement, offset: number): number | undefined {
+  const text = output.firstChild
+  if (!text || text.nodeType !== Node.TEXT_NODE || !text.textContent?.length) return
+  const start = Math.max(0, Math.min(offset, text.textContent.length - 1))
+  const range = output.ownerDocument.createRange()
+  range.setStart(text, start)
+  range.setEnd(text, start + 1)
+  return range.getBoundingClientRect().top - output.getBoundingClientRect().top - output.clientTop
+}
+
+// Capture only on live-to-complete replacement. Ordinary deltas never scan
+// text geometry. The mounted page is bounded even for a single wrapped line.
+function captureOutputCharacter(
+  output: HTMLPreElement,
+  source = completionSource ?? renderedSource,
+): ToolOutputAnchor | undefined {
+  const text = output.textContent ?? ''
+  if (!text) return
+  let low = 0
+  let high = text.length - 1
+  const lineHeight = Number.parseFloat(getComputedStyle(output).lineHeight) || 18
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2)
+    const top = characterTop(output, middle)
+    if (top !== undefined && top + lineHeight <= 1) low = middle + 1
+    else high = middle
+  }
+  return toolOutputAnchor(text, low, characterTop(output, low) ?? 0, source)
+}
+
+function saveCompletionBookmark(captureRunning = false): void {
+  const leavingRunning = captureRunning && isCommand.value && (running.value || renderedRunning)
+  if (!awaitingCompletion && !leavingRunning) return
+  const output = outputPre.value
+  completionBookmark = {
+    key: cacheKey.value,
+    followsBottom: followsOutput.value,
+    ...(!followsOutput.value && output && (completionPreview.value !== null || leavingRunning)
+      ? { anchor: captureOutputCharacter(output) }
+      : !followsOutput.value && completionBookmark?.anchor ? { anchor: completionBookmark.anchor } : {}),
+  }
+  if (props.disclosure) props.disclosure.outputCompletion = completionBookmark
 }
 
 function rememberOutputPosition(): void {
   const output = outputPre.value
   if (!output || restorePending) return
-  followsOutput.value = isOutputAtBottom(output)
+  followsOutput.value = isOutputAtBottom(output) && (!isCommand.value || displayPage.value === pageCount.value - 1)
   if (props.disclosure) {
     props.disclosure.outputScrollTop = output.scrollTop
     props.disclosure.outputFollowsBottom = followsOutput.value
-    if (!isCommand.value) props.disclosure.outputPage = displayPage.value
+    props.disclosure.outputPage = displayPage.value
   }
+  saveCompletionBookmark()
 }
 
 function changePage(next: number): void {
   page.value = Math.max(0, Math.min(next, pageCount.value - 1))
   restoreScrollTop = 0
+  restoreCharacter = undefined
+  restoreBottom = isCommand.value && page.value === pageCount.value - 1
+  if (isCommand.value) followsOutput.value = restoreBottom
   restorePending = true
   void nextTick(restoreOutputPosition)
 }
@@ -114,19 +161,25 @@ function restoreOutputPosition(): void {
     page.value = displayPage.value
     restoreScrollTop = 0
   }
-  output.scrollTop = restoreScrollTop
+  output.scrollTop = restoreBottom ? output.scrollHeight - output.clientHeight : restoreScrollTop
+  if (restoreCharacter) {
+    const top = characterTop(output, restoreCharacter.offset - outputWindow.value.start)
+    if (top !== undefined) output.scrollTop += top - restoreCharacter.top
+  }
+  restoreCharacter = undefined
+  restoreBottom = false
   restorePending = false
   if (props.disclosure) {
     props.disclosure.outputScrollTop = output.scrollTop
     props.disclosure.outputFollowsBottom = followsOutput.value
-    if (!isCommand.value) props.disclosure.outputPage = page.value
+    props.disclosure.outputPage = page.value
   }
   if (running.value) scheduleOutputFollow()
 }
 
 function scrollOutputToBottom(): void {
   const output = outputPre.value
-  if (!output || !followsOutput.value) return
+  if (!output || !followsOutput.value || displayPage.value !== pageCount.value - 1) return
   const bottom = commandOutputBottom(output, followsOutput.value)
   if (bottom === undefined) return
   output.scrollTop = bottom
@@ -165,36 +218,91 @@ watch(outputPre, (output) => {
 }, { flush: 'post' })
 
 watch(cacheKey, () => { expandedNote.value = false })
-watch([cacheKey, deferred, running, previewOnly, retry], async ([key], _, onCleanup) => {
+watch([cacheKey, deferred, running, previewOnly, retry], async ([key, , nowRunning], previous, onCleanup) => {
+  const output = outputPre.value
+  const completedWhileOpen = isCommand.value && outputKey === key && previous?.[2] === true && !nowRunning && !!output
   if (outputKey !== key) {
     outputKey = key
     const savedPage = props.disclosure?.outputPage
     page.value = Number.isSafeInteger(savedPage) && savedPage! >= 0 ? savedPage! : 0
     restoreScrollTop = props.disclosure?.outputScrollTop ?? 0
     followsOutput.value = props.disclosure?.outputFollowsBottom ?? true
+    completionPreview.value = null
+    completionSource = undefined
+    completionBookmark = props.disclosure?.outputCompletion?.key === key ? props.disclosure.outputCompletion : undefined
+    awaitingCompletion = !!completionBookmark
+    restoreCharacter = undefined
+    restoreBottom = false
   } else if (!restorePending) {
     restoreScrollTop = outputPre.value?.scrollTop ?? 0
   }
-  restorePending = true
+  if (completedWhileOpen) {
+    // Keep the reader's actual live preview visible while its full item is
+    // in flight. The final snapshot may contain only a different prefix.
+    const preview = output!.textContent ?? ''
+    completionSource = renderedSource ?? { offset: 0, length: preview.length, origin: props.message?.outputPreviewOrigin ?? 'prefix' }
+    completionPreview.value = preview
+    awaitingCompletion = true
+    saveCompletionBookmark()
+  } else if (nowRunning) {
+    completionPreview.value = null
+    completionSource = undefined
+    awaitingCompletion = false
+    completionBookmark = undefined
+    if (props.disclosure) delete props.disclosure.outputCompletion
+  }
+  restorePending = !awaitingCompletion || completionPreview.value === null
   loaded.value = null
   loading.value = false
   loadFailed.value = false
   void nextTick(restoreOutputPosition)
-  if (!deferred.value || running.value || previewOnly.value) return
+  function acceptOutput(value: string, retainLoaded = true): void {
+    if (awaitingCompletion) {
+      const current = outputPre.value
+      saveCompletionBookmark()
+      if (completionPreview.value !== null) restoreScrollTop = current?.scrollTop ?? restoreScrollTop
+      restoreBottom = completionBookmark?.followsBottom ?? followsOutput.value
+      followsOutput.value = restoreBottom
+      if (restoreBottom) page.value = toolOutputPageCount(value) - 1
+      else {
+        const anchor = completionBookmark?.anchor
+        const offset = anchor && resolveToolOutputAnchor(value, anchor)
+        if (offset !== undefined && anchor) {
+          page.value = toolOutputPageForOffset(value, offset)
+          restoreCharacter = { offset, top: anchor.top }
+        }
+      }
+      restorePending = true
+    }
+    loaded.value = retainLoaded ? value : null
+    completionPreview.value = null
+    completionSource = undefined
+    awaitingCompletion = false
+    completionBookmark = undefined
+    if (props.disclosure) delete props.disclosure.outputCompletion
+    void nextTick(restoreOutputPosition)
+  }
+  if (!deferred.value || running.value || previewOnly.value) {
+    if (awaitingCompletion) acceptOutput(props.output ?? '', false)
+    return
+  }
   const { threadId, message } = props
   if (!threadId || !message?.turnId || !message.id) {
     loadFailed.value = true
     return
   }
 
-  loaded.value = cachedThreadToolOutput(key) ?? null
-  if (loaded.value !== null) return
+  const cached = cachedThreadToolOutput(key)
+  if (cached !== undefined) {
+    acceptOutput(cached)
+    return
+  }
   let active = true
   onCleanup(() => { active = false })
   loading.value = true
   try {
-    const output = await readThreadToolOutput(threadId, message)
-    if (active) loaded.value = output
+    const value = await readThreadToolOutput(threadId, message)
+    if (active) acceptOutput(value)
   } catch {
     if (active) loadFailed.value = true
   } finally {
@@ -202,9 +310,26 @@ watch([cacheKey, deferred, running, previewOnly, retry], async ([key], _, onClea
   }
 }, { immediate: true })
 watch([pageCount, outputReady], ([count, ready]) => {
-  if (ready && !restorePending && page.value >= count) changePage(count - 1)
+  if (!ready) return
+  if (isCommand.value && running.value && followsOutput.value && page.value !== count - 1) {
+    changePage(count - 1)
+  } else if (!restorePending && page.value >= count) {
+    page.value = count - 1
+    restoreScrollTop = 0
+    restoreCharacter = undefined
+    restoreBottom = false
+    restorePending = true
+    void nextTick(restoreOutputPosition)
+  }
 })
 watch([displayedOutput, outputReady], restoreOutputPosition, { flush: 'post' })
+watch([outputPre, displayedOutput, outputReady, page, running, deferred, () => fullOutput.value.length, () => props.message?.outputPreviewOrigin], () => {
+  if (!awaitingCompletion && outputPre.value) renderedSource = {
+    offset: outputWindow.value.start, length: fullOutput.value.length,
+    origin: props.message?.outputPreviewOrigin ?? 'prefix',
+  }
+  if (!awaitingCompletion) renderedRunning = running.value
+}, { flush: 'post', immediate: true })
 watch(previewOnly, () => {
   changePage(0)
 }, { flush: 'post' })
@@ -213,6 +338,7 @@ watch([displayedOutput, running], ([, nowRunning], [, wasRunning]) => {
 }, { flush: 'post' })
 
 onBeforeUnmount(() => {
+  saveCompletionBookmark(true)
   if (followTimer !== undefined) {
     clearTimeout(followTimer)
     followTimer = undefined

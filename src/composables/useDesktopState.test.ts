@@ -21,6 +21,7 @@ import { buildConversationEntries } from '../components/content/threadWorkedGrou
 import { retryablePrompt, threadErrorAction } from '../components/content/threadErrorPresentation'
 import { subagentPanelRows } from '../components/content/subagentStatus'
 import { createDraftSubmissions } from '../components/content/threadComposerDraft'
+import { ToolNotificationPreview } from '../server/toolOutputProjection'
 
 const gatewayMocks = vi.hoisted(() => ({
   archiveThread: vi.fn(),
@@ -6260,14 +6261,122 @@ describe('live transcript continuity', () => {
     const item = { id: 'cmd', type: 'commandExecution', command: 'run', cwd: '/tmp' }
     emit('item/started', { item })
     emit('item/commandExecution/outputDelta', { itemId: item.id, delta: 'x'.repeat(13_000) })
+    expect(state.messages.value[0]?.outputPreviewOrigin).toBe('suffix')
     emit('item/commandExecution/outputDelta', { itemId: item.id, delta: ' tail' })
+    emit('item/commandExecution/outputDelta', { itemId: item.id, delta: '', outputDeferred: true })
     emit('item/completed', { item: { ...item, status: 'completed', outputDeferred: true, aggregatedOutput: '' } })
     emit('item/completed', { item: { id: 'final', type: 'agentMessage', phase: 'final_answer', text: 'Done.' } })
     emit('turn/completed', { turn: { id: 'turn-stream', status: 'completed' } })
     const command = state.messages.value[0]
-    expect(command).toMatchObject({ outputDeferred: true, commandExecution: { status: 'completed' } })
+    expect(command).toMatchObject({ outputDeferred: true, outputPreviewOrigin: 'suffix', commandExecution: { status: 'completed' } })
     expect(command?.commandExecution?.aggregatedOutput).toBe('x'.repeat(11_995) + ' tail')
     expect(gatewayMocks.getThreadDetail).not.toHaveBeenCalled()
+  })
+
+  it('keeps the real server 32-delta deferred repeated preview as a prefix through completion', () => {
+    const { state, emit } = startThreadStream()
+    const preview = new ToolNotificationPreview()
+    const project = (method: string, params: Record<string, unknown>) => {
+      const projected = preview.project({ method, params: { threadId: 'thread-stream', turnId: 'turn-stream', ...params } }, 'thread-stream')
+      if (projected) emit(projected.method, projected.params as Record<string, unknown>)
+      return projected
+    }
+    const item = { id: 'server-prefix', type: 'commandExecution', command: 'cat repeated.log', aggregatedOutput: null }
+    project('item/started', { item })
+    const row = 'repeated output row\n'
+    for (let index = 0; index < 32; index++) project('item/commandExecution/outputDelta', { itemId: item.id, delta: row })
+    const deferred = project('item/commandExecution/outputDelta', { itemId: item.id, delta: row })
+    expect(deferred).toMatchObject({ params: { delta: '', outputDeferred: true } })
+    expect(project('item/commandExecution/outputDelta', { itemId: item.id, delta: row })).toBeNull()
+    expect(state.messages.value[0]).toMatchObject({
+      outputDeferred: true, outputPreviewOrigin: 'prefix',
+      commandExecution: { status: 'inProgress', aggregatedOutput: row.repeat(32) },
+    })
+    const completeOutput = row.repeat(1000)
+    const completed = project('item/completed', { item: { ...item, status: 'completed', exitCode: 0, aggregatedOutput: completeOutput } })
+    // The delta count and byte budgets are separate. Completion may supply
+    // a longer initial preview using its remaining bytes, still a prefix.
+    const completedPreview = (completed!.params as { item: { aggregatedOutput: string } }).item.aggregatedOutput
+    expect(completedPreview.length).toBeGreaterThan(row.length * 32)
+    expect(completedPreview.length).toBeLessThan(completeOutput.length)
+    expect(completeOutput.startsWith(completedPreview)).toBe(true)
+    expect(state.messages.value[0]).toMatchObject({
+      outputDeferred: true, outputPreviewOrigin: 'prefix',
+      commandExecution: { status: 'completed', aggregatedOutput: completedPreview },
+    })
+    expect(gatewayMocks.getThreadDetail).not.toHaveBeenCalled()
+    state.stopRealtimeSync()
+  })
+
+  it.each(['start', 'history'] as const)('carries a locally truncated early suffix into its delayed %s and completion', async source => {
+    const { state, emit, snapshot } = startThreadStream()
+    const item = { id: 'early-tail', type: 'commandExecution', command: 'cat log', aggregatedOutput: null }
+    const full = 'original prefix\n' + 'x'.repeat(13_000) + ' unique end'
+    emit('item/commandExecution/outputDelta', { itemId: item.id, delta: full })
+    emit('item/commandExecution/outputDelta', { itemId: item.id, delta: '', outputDeferred: true })
+    expect(state.messages.value).toHaveLength(0)
+    if (source === 'start') emit('item/started', { item })
+    else {
+      gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot([{
+        id: item.id, turnId: 'turn-stream', turnIndex: 0, role: 'system', messageType: 'commandExecution', text: item.command,
+        commandExecution: { command: item.command, status: 'inProgress', aggregatedOutput: '', exitCode: null },
+      }]))
+      await state.loadMessages('thread-stream')
+    }
+    expect(state.messages.value[0]).toMatchObject({
+      outputDeferred: true, outputPreviewOrigin: 'suffix', commandExecution: { aggregatedOutput: full.slice(-12_000) },
+    })
+    emit('item/completed', { item: { ...item, status: 'completed', outputDeferred: true } })
+    expect(state.messages.value[0]).toMatchObject({
+      outputPreviewOrigin: 'suffix', commandExecution: { status: 'completed', aggregatedOutput: full.slice(-12_000) },
+    })
+    state.stopRealtimeSync()
+  })
+
+  it('uses completion output provenance from the selected snapshot and accepts an equal-text prefix correction', async () => {
+    const { state, emit, snapshot } = startThreadStream()
+    const item = { id: 'snapshot-origin', type: 'commandExecution', command: 'cat log' }
+    emit('item/started', { item })
+    emit('item/commandExecution/outputDelta', { itemId: item.id, delta: 'repeat\n' })
+    const original = state.messages.value[0]!
+    const output = 'repeat\n'.repeat(100)
+    const saved: UiMessage = {
+      ...original, outputDeferred: true, outputPreviewOrigin: 'suffix',
+      commandExecution: { ...original.commandExecution!, aggregatedOutput: output },
+    }
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot([saved]))
+    await state.loadMessages('thread-stream', { force: true })
+    emit('item/completed', { item: { ...item, status: 'completed', outputDeferred: true, aggregatedOutput: '' } })
+    expect(state.messages.value[0]).toMatchObject({
+      outputPreviewOrigin: 'suffix', commandExecution: { status: 'completed', aggregatedOutput: output },
+    })
+    const completed = state.messages.value[0]!
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot([{ ...completed, outputPreviewOrigin: 'prefix' }], false))
+    await state.loadMessages('thread-stream', { replace: true })
+    expect(state.messages.value[0]).toMatchObject({ outputPreviewOrigin: 'prefix', commandExecution: { aggregatedOutput: output } })
+    state.stopRealtimeSync()
+  })
+
+  it('keeps suffix provenance with retained stale-page text but replaces it when a complete item wins', async () => {
+    const { state, emit, snapshot } = startThreadStream()
+    const item = { id: 'revised-origin', type: 'commandExecution', command: 'cat log' }
+    emit('item/started', { item })
+    const full = 'leading old content' + 'x'.repeat(13_000)
+    emit('item/commandExecution/outputDelta', { itemId: item.id, delta: full })
+    const command = state.messages.value[0]!
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce(snapshot([{
+      ...command, outputPreviewOrigin: 'prefix',
+      commandExecution: { ...command.commandExecution!, aggregatedOutput: 'x'.repeat(100) },
+    }]))
+    await state.loadMessages('thread-stream', { force: true })
+    expect(state.messages.value[0]).toMatchObject({
+      outputPreviewOrigin: 'suffix', commandExecution: { aggregatedOutput: full.slice(-12_000) },
+    })
+    emit('item/completed', { item: { ...item, status: 'completed', aggregatedOutput: 'x'.repeat(12_000), exitCode: 0 } })
+    expect(state.messages.value[0]).toMatchObject({
+      outputPreviewOrigin: 'prefix', commandExecution: { status: 'completed', aggregatedOutput: 'x'.repeat(12_000) },
+    })
+    state.stopRealtimeSync()
   })
 
   it('keeps the server deferred-output marker when the preview delta is empty', () => {
@@ -6279,6 +6388,7 @@ describe('live transcript continuity', () => {
     expect(state.messages.value[0]).toMatchObject({
       id: item.id,
       outputDeferred: true,
+      outputPreviewOrigin: 'prefix',
       commandExecution: { aggregatedOutput: 'tail preview', status: 'inProgress' },
     })
     state.stopRealtimeSync()

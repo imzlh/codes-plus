@@ -305,9 +305,9 @@ import {
   answerTurnDiffRows,
   buildFileChangeCopyText as buildFileChangeCopyTextForCwd,
   CODE_LANGUAGE_ALIASES,
+  createTurnFileChangesProjector,
   fileChangeActivityRows,
   fileChangeKey,
-  summarizeTurnChanges,
   readFileChangeMessageSummary,
 } from './threadFileChanges'
 import type { AnswerTurnDiffRow, TurnFileChangeSummary } from './threadFileChanges'
@@ -770,9 +770,11 @@ function showMessageToolbar(message: UiMessage): boolean {
     || showForkResponseButton(message)
 }
 
-const turnChanges = computed(() => summarizeTurnChanges(
+const projectTurnFileChanges = createTurnFileChangesProjector()
+const turnChanges = computed(() => projectTurnFileChanges(
   props.messages,
   liveTranscriptTurnId(props.liveOverlay),
+  props.activeThreadId,
 ))
 
 const showLiveChangesDock = computed(() => Boolean(
@@ -791,17 +793,30 @@ function unansweredChanges(entry: ConversationEntry): TurnFileChangeSummary | nu
 }
 
 const hasAnswerChanges = computed(() => Object.keys(turnChanges.value.byAnswer).length > 0)
-const noAnswerChanges: readonly AnswerTurnDiffRow[] = []
+const noAnswerChanges: AnswerTurnDiffRow[] = []
+const answerRowsByEntry = new WeakMap<ConversationEntry, { threadId: string; rows: AnswerTurnDiffRow[] }>()
 function answerChangeRows(entry: ConversationEntry): readonly AnswerTurnDiffRow[] {
   if (!hasAnswerChanges.value) return noAnswerChanges
   const messages = entry.groups.length === 1 ? entry.groups[0].messages : entry.groups.flatMap(group => group.messages)
-  return answerTurnDiffRows(messages, turnChanges.value.byAnswer)
+  const previous = answerRowsByEntry.get(entry)
+  const rows = answerTurnDiffRows(messages, turnChanges.value.byAnswer,
+    previous?.threadId === props.activeThreadId ? previous.rows : undefined)
+  answerRowsByEntry.set(entry, { threadId: props.activeThreadId, rows })
+  return rows
 }
 
 function entryMemo(entry: RenderEntry, rowKey: string) {
-  if ('streamError' in entry || entry === visibleEntries.value.at(-1) || rowKey === editingEntryKey.value
-    || answerChangeRows(entry).length || unansweredChanges(entry)) return [{}]
-  return [entry, entryRole(entry), entryType(entry), activityTurnKey(entry.groups[0].messages[0])]
+  if ('streamError' in entry || entry === visibleEntries.value.at(-1) || rowKey === editingEntryKey.value) return [{}]
+  const changes = answerChangeRows(entry)
+  const unanswered = unansweredChanges(entry)
+  const memo: unknown[] = [entry, entryRole(entry), entryType(entry), activityTurnKey(entry.groups[0].messages[0]), changes, unanswered]
+  if (changes.length || unanswered) {
+    memo.push(props.activeThreadId, props.cwd, props.readOnly, blockUndo.value)
+    for (const row of changes) {
+      memo.push(turnFileChangeActions.value.get(interactionStateKey('file-change-action', row.summary.turnId)))
+    }
+  }
+  return memo
 }
 
 type TurnFileChangeAction = 'undo' | 'reapply'

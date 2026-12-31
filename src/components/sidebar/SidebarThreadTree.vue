@@ -640,7 +640,8 @@ import {
 } from '../icons/codex'
 import { useUiLanguage } from '../../composables/useUiLanguage'
 import OverlayTransition from '../ui/OverlayTransition.vue'
-import { projectTitles, sidebarProjectGroups, sortThreads, type ProjectRootPaths, type ThreadSortMode } from '../../utils/threadOrder'
+import { projectTitles, type ProjectRootPaths, type ThreadSortMode } from '../../utils/threadOrder'
+import { createSidebarProjectProjection, createThreadOrderProjection, createThreadPreviewProjection, retainThreadGroups, retainThreadRows } from './sidebarThreadProjection'
 import { isImeComposingKeydown, shouldHandleEnterKeydown } from '../../utils/keyboard'
 import SidebarMenuRow from './SidebarMenuRow.vue'
 import SidebarProjectActions from './SidebarProjectActions.vue'
@@ -944,6 +945,9 @@ const matchedThreadIdSet = computed(() => {
 })
 const pinnedThreadIdSet = computed(() => new Set(pinnedThreadIds.value))
 const { tree, observeList } = useSidebarViewport()
+const projectThreadOrder = createThreadOrderProjection()
+const projectSidebarGroups = createSidebarProjectProjection()
+const projectThreadPreview = createThreadPreviewProjection()
 const rowProps = computed(() => ({
   observeList,
   windowShortLists: props.groups.reduce((sum, group) => sum + group.threads.length, 0) > 120,
@@ -954,8 +958,8 @@ const rowProps = computed(() => ({
   getThreadReply: props.getThreadReply,
   readPreview,
 }))
-const orderedThreads = computed<UiThread[]>((previous) =>
-  sortThreads(props.groups.flatMap(group => group.threads), chatSortMode.value, previous),
+const orderedThreads = computed<UiThread[]>(() =>
+  projectThreadOrder(props.groups, chatSortMode.value),
 )
 
 function threadMatchesSearch(thread: UiThread): boolean {
@@ -968,33 +972,47 @@ function isVisibleConversation(thread: UiThread): boolean {
   return !pinnedThreadIdSet.value.has(thread.id) && (isSearchActive.value ? threadMatchesSearch(thread) : !thread.parentThreadId)
 }
 
-const sidebarGroups = computed<ReturnType<typeof sidebarProjectGroups>>((previous) =>
-  sidebarProjectGroups(props.groups, props.configuredProjectRoots, props.projectRootRealPaths, chatSortMode.value, previous?.projects),
+const sidebarGroups = computed(() =>
+  projectSidebarGroups(props.groups, props.configuredProjectRoots, props.projectRootRealPaths, chatSortMode.value),
 )
 const configuredGroups = computed(() => sidebarGroups.value.projects)
-const loadedSectionGroups = computed(() => threadSectionState.value.sections.length
+type SectionGroup = ReturnType<typeof loadedThreadSectionGroups>[number]
+function retainSectionGroups(previous: SectionGroup[] | undefined, next: SectionGroup[]): SectionGroup[] {
+  const byId = new Map(previous?.map(group => [group.section.id, group]))
+  const groups = next.map(group => {
+    const old = byId.get(group.section.id)
+    const threads = retainThreadRows(old?.threads, group.threads)
+    return old && old.section === group.section && old.threads === threads ? old : { section: group.section, threads }
+  })
+  return previous?.length === groups.length && groups.every((group, index) => group === previous[index]) ? previous : groups
+}
+const loadedSectionGroups = computed<SectionGroup[]>((previous) => retainSectionGroups(previous, threadSectionState.value.sections.length
   ? loadedThreadSectionGroups(threadSectionState.value, orderedThreads.value, pinnedThreadIdSet.value)
-  : [])
-const threadSectionDisplayGroups = computed(() => !isSearchActive.value ? loadedSectionGroups.value : loadedSectionGroups.value
-  .map(group => ({
-    section: group.section,
-    threads: group.threads.filter(threadMatchesSearch),
-  }))
-  .filter(group => group.threads.length > 0))
-const sectionedThreadIdSet = computed(() => new Set(loadedSectionGroups.value.flatMap(group => group.threads.map(thread => thread.id))))
-const filteredGroups = computed<UiProjectGroup[]>(() => {
+  : []))
+const threadSectionDisplayGroups = computed<SectionGroup[]>((previous) => {
+  if (!isSearchActive.value) return loadedSectionGroups.value
+  return retainSectionGroups(previous, loadedSectionGroups.value
+    .map(group => ({ section: group.section, threads: group.threads.filter(threadMatchesSearch) }))
+    .filter(group => group.threads.length > 0))
+})
+const sectionedThreadIdSet = computed<Set<string>>((previous) => {
+  const ids = new Set(loadedSectionGroups.value.flatMap(group => group.threads.map(thread => thread.id)))
+  return previous?.size === ids.size && [...ids].every(id => previous.has(id)) ? previous : ids
+})
+const filteredGroups = computed<UiProjectGroup[]>((previous) => {
   const groups = configuredGroups.value.flatMap((group) => {
     const threads = group.threads.filter(thread => isVisibleConversation(thread) && !sectionedThreadIdSet.value.has(thread.id))
     return threads.length || !isSearchActive.value ? [{ ...group, threads }] : []
   })
   const ranks = projectPinRanks.value
-  return groups.sort((first, second) => (ranks.get(first.projectName) ?? ranks.size) - (ranks.get(second.projectName) ?? ranks.size))
+  groups.sort((first, second) => (ranks.get(first.projectName) ?? ranks.size) - (ranks.get(second.projectName) ?? ranks.size))
+  return retainThreadGroups(previous, groups)
 })
 
 const isChronologicalView = computed(() => threadViewMode.value === 'chronological')
-const globalThreads = computed(() => orderedThreads.value.filter(isVisibleConversation))
+const globalThreads = computed<UiThread[]>((previous) => retainThreadRows(previous, orderedThreads.value.filter(isVisibleConversation)))
 
-const chatThreads = computed(() => {
+const chatThreads = computed<UiThread[]>((previous) => {
   if (isChronologicalView.value) return globalThreads.value
   // Search shows each hit once. A collapsed project still needs a place
   // for its matches; outside search, respect the user's Recents preference.
@@ -1006,12 +1024,11 @@ const chatThreads = computed(() => {
       for (const thread of group.threads) registered.add(thread.id)
     }
   }
-  return globalThreads.value.filter((thread) => !registered.has(thread.id) && !sectionedThreadIdSet.value.has(thread.id))
+  return retainThreadRows(previous, globalThreads.value.filter((thread) => !registered.has(thread.id) && !sectionedThreadIdSet.value.has(thread.id)))
 })
 
 const visibleChatThreads = computed(() => {
-  if (isChronologicalView.value || isSearchActive.value) return chatThreads.value
-  return isChatsListExpanded.value ? chatThreads.value : chatThreads.value.slice(0, 10)
+  return projectThreadPreview(chatThreads.value, { collapsed: false, expanded: isChatsListExpanded.value || isChronologicalView.value, searching: isSearchActive.value })
 })
 
 const hasHiddenChatThreads = computed(() => {
@@ -1496,11 +1513,19 @@ async function confirmDeleteThreadSection(): Promise<void> {
   }
 }
 
-const activityGroups = computed(() => activitySections(globalThreads.value, visiblePinnedThreads.value, {
+// Activity always follows updated recency, independent of the project's
+// created/updated setting. Metadata replacements reuse this order.
+const projectActivityThreadOrder = createThreadOrderProjection()
+const activityOrderedThreads = computed(() => projectActivityThreadOrder([{
+  projectName: '',
+  threads: showActivityPinned.value ? globalThreads.value : [...globalThreads.value, ...visiblePinnedThreads.value],
+}], 'updated'))
+const activityGroups = computed<ReturnType<typeof activitySections>>((previous) => activitySections(globalThreads.value, visiblePinnedThreads.value, {
   showPriority: showActivityPriority.value,
   showPinned: showActivityPinned.value,
   now: activityDate.value,
-}))
+  orderedThreads: activityOrderedThreads.value,
+}, previous))
 const activityEmptyText = computed(() => {
   if (props.isLoading) return t('Loading threads...')
   if (isSearchActive.value && !activityGroups.value.some(group => group.threads.length)) return t('No matching threads')
@@ -2314,11 +2339,9 @@ function projectThreads(group: UiProjectGroup): UiThread[] {
 }
 
 function visibleThreads(group: UiProjectGroup): UiThread[] {
-  if (isCollapsed(group.projectName)) return []
-  if (isSearchActive.value) return projectThreads(group)
-
-  const rows = projectThreads(group)
-  return isExpanded(group.projectName) ? rows : rows.slice(0, 10)
+  return projectThreadPreview(projectThreads(group), {
+    collapsed: isCollapsed(group.projectName), expanded: isExpanded(group.projectName), searching: isSearchActive.value,
+  })
 }
 
 function hasHiddenThreads(group: UiProjectGroup): boolean {

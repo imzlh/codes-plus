@@ -3,13 +3,19 @@ import { sortThreads, threadTimestamp } from '../../utils/threadOrder'
 
 type ActivityDay = 'Today' | 'Yesterday' | 'This week' | 'Last week' | 'Earlier'
 type ActivitySection = { label: 'Priority' | 'Pinned' | ActivityDay; threads: UiThread[] }
-type ActivityOptions = { showPriority: boolean; showPinned: boolean; now: Date }
+type ActivityOptions = {
+  showPriority: boolean
+  showPinned: boolean
+  now: Date
+  /** Updated-recency order of conversations, including pins when hidden. */
+  orderedThreads?: readonly UiThread[]
+}
 
 export function needsAttention(thread: UiThread): boolean {
   return priorityRank(thread) < 2
 }
 
-function priorityRank(thread: UiThread): number {
+function priorityRank(thread: UiThread): 0 | 1 | 2 | 3 {
   // Match the status icon: a preserved error needs attention unless a new
   // working turn has already superseded it. An explicit terminal status wins
   // over an outdated inProgress flag.
@@ -25,7 +31,8 @@ function priorityRank(thread: UiThread): number {
 export function activitySections(
   conversations: UiThread[],
   pinned: UiThread[],
-  { showPriority, showPinned, now }: ActivityOptions,
+  { showPriority, showPinned, now, orderedThreads }: ActivityOptions,
+  previous?: ActivitySection[],
 ): ActivitySection[] {
   const midnight = (offset: number) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset).getTime()
   const mondayOffset = -((now.getDay() + 6) % 7)
@@ -37,12 +44,14 @@ export function activitySections(
   ]
   const sections = new Map<ActivitySection['label'], UiThread[]>()
   const priority: UiThread[] = []
+  const priorityByRank: [UiThread[], UiThread[], UiThread[]] = [[], [], []]
   if (showPriority) sections.set('Priority', priority)
   if (showPinned && pinned.length) sections.set('Pinned', pinned)
-  const threads = showPinned ? conversations.slice() : [...conversations, ...pinned]
-  for (const thread of sortThreads(threads, 'updated')) {
-    if (showPriority && priorityRank(thread) < 3) {
-      priority.push(thread)
+  const threads = orderedThreads ?? sortThreads(showPinned ? conversations.slice() : [...conversations, ...pinned], 'updated')
+  for (const thread of threads) {
+    const rank = showPriority ? priorityRank(thread) : 3
+    if (rank !== 3) {
+      priorityByRank[rank].push(thread)
       continue
     }
     const timestamp = threadTimestamp(thread)
@@ -50,7 +59,13 @@ export function activitySections(
     if (!sections.has(label)) sections.set(label, [])
     sections.get(label)?.push(thread)
   }
-  priority.sort((left, right) => priorityRank(left) - priorityRank(right))
+  for (const rank of priorityByRank) for (const thread of rank) priority.push(thread)
   if (!sections.size) sections.set('Today', [])
-  return Array.from(sections, ([label, threads]) => ({ label, threads }))
+  const previousByLabel = new Map(previous?.map(section => [section.label, section]))
+  const next = Array.from(sections, ([label, threads]) => {
+    const old = previousByLabel.get(label)
+    return old && old.threads.length === threads.length && threads.every((thread, index) => thread === old.threads[index])
+      ? old : { label, threads }
+  })
+  return previous?.length === next.length && next.every((section, index) => section === previous[index]) ? previous : next
 }
