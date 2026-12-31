@@ -201,6 +201,8 @@
 
 运行 `bun run test:context-menu`。脚本在临时页面挂载真实 `ThreadConversation`，保留原有右键、Diff、子菜单和桌面／小屏、中文深色检查，并通过 `scripts/conversation-render-browser-checks.mjs` 验证消息状态转换。
 
+运行 `bun run test:markdown-projection`。脚本在临时回环页面挂载真实 `ThreadMessageMarkdown`，验证尾部追加时未变化 block 的格式化调用、选区和代码按钮焦点保持，cwd／语言／高亮／数学版本失效，第二张图片后的当前图库，以及非追加正文修正。它不连接真实 API，也不作为长段落吞吐基准。
+
 - 使用 Vue 公开的 `updated` 钩子和 `$props` 统计消息正文组件更新。连续四次替换实时回合的正文时，未变化的已完成历史正文更新次数应为零，实时回合正文仍应更新；这不代表活动回合内部逐条消息都已隔离。
 - `threadFileChanges.test.ts` 构造 100 个含补丁历史回合，核对无关命令增量保留摘要、文件数组和 Diff 行身份，单个迟到补丁仅改变所属回合；连续缓存命中后原位修改文件或 deferred parts 仍能更新。浏览器还检查历史 Diff 控件在无关正文增量期间保持 DOM、焦点及零子树变更，只读与撤销阻塞变化仍生效。身份与更新次数检查不是耗时基准。
 - 在另一回合复用同一 item ID 后，迟到的较早回复、命令失败状态及输出应原位更新，复制和引用仍取正确回合的最新内容。

@@ -9289,6 +9289,33 @@ describe('steering across history reads', () => {
     state.stopRealtimeSync()
   })
 
+  it('keeps foreground projections stable while a new background turn publishes progress and recovers', async () => {
+    const { state, emit } = await open()
+    emit('item/started', { threadId, turnId, item: { type: 'reasoning', id: 'foreground-reason' } })
+    emit('item/reasoning/summaryTextDelta', { threadId, turnId, itemId: 'foreground-reason', delta: 'Foreground work' })
+    const foregroundMessages = state.messages.value
+    const foregroundOverlay = state.selectedLiveOverlay.value
+    const foregroundIndices = state.selectedTurnIndices.value
+
+    const background = { threadId: 'background-thread', turnId: 'background-turn' }
+    emit('turn/started', { ...background, turn: { id: background.turnId, status: 'inProgress' } })
+    emit('item/started', { ...background, item: { type: 'reasoning', id: 'background-reason' } })
+    emit('item/reasoning/summaryTextDelta', { ...background, itemId: 'background-reason', delta: 'Background checking' })
+    emit('item/started', { ...background, item: { type: 'commandExecution', id: 'background-command', command: 'pwd', status: 'inProgress' } })
+    emit('item/commandExecution/outputDelta', { ...background, itemId: 'background-command', delta: '/fixture' })
+    emit('item/agentMessage/delta', { ...background, itemId: 'background-answer', delta: 'Background reply' })
+    emit('error', { ...background, error: { message: 'Reconnecting 1/2' }, willRetry: true })
+    emit('item/agentMessage/delta', { ...background, itemId: 'background-answer', delta: ' recovered' })
+    emit('turn/completed', { ...background, turn: { id: background.turnId, status: 'completed' } })
+
+    expect(state.messages.value).toBe(foregroundMessages)
+    expect(state.selectedLiveOverlay.value).toBe(foregroundOverlay)
+    expect(state.selectedTurnIndices.value).toBe(foregroundIndices)
+    expect(state.selectedLiveOverlay.value?.activityLabel).toBe('Foreground work')
+
+    state.stopRealtimeSync()
+  })
+
   it('keeps a background final received between idle and turn completion even when history lags', async () => {
     const { state, emit, ids, comment, finish } = await open()
     await state.selectThread('')

@@ -642,6 +642,7 @@ import { useUiLanguage } from '../../composables/useUiLanguage'
 import OverlayTransition from '../ui/OverlayTransition.vue'
 import { projectTitles, type ProjectRootPaths, type ThreadSortMode } from '../../utils/threadOrder'
 import { createSidebarProjectProjection, createThreadOrderProjection, createThreadPreviewProjection, retainThreadGroups, retainThreadRows } from './sidebarThreadProjection'
+import { createSidebarThreadVisibilityProjection } from './sidebarThreadVisibility'
 import { isImeComposingKeydown, shouldHandleEnterKeydown } from '../../utils/keyboard'
 import SidebarMenuRow from './SidebarMenuRow.vue'
 import SidebarProjectActions from './SidebarProjectActions.vue'
@@ -999,9 +1000,12 @@ const sectionedThreadIdSet = computed<Set<string>>((previous) => {
   const ids = new Set(loadedSectionGroups.value.flatMap(group => group.threads.map(thread => thread.id)))
   return previous?.size === ids.size && [...ids].every(id => previous.has(id)) ? previous : ids
 })
+const projectThreadVisibility = createSidebarThreadVisibilityProjection(thread =>
+  isVisibleConversation(thread) && !sectionedThreadIdSet.value.has(thread.id),
+)
 const filteredGroups = computed<UiProjectGroup[]>((previous) => {
   const groups = configuredGroups.value.flatMap((group) => {
-    const threads = group.threads.filter(thread => isVisibleConversation(thread) && !sectionedThreadIdSet.value.has(thread.id))
+    const threads = projectThreadVisibility(group)
     return threads.length || !isSearchActive.value ? [{ ...group, threads }] : []
   })
   const ranks = projectPinRanks.value

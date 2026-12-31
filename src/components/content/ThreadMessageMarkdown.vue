@@ -3,27 +3,31 @@
     class="message-text-flow"
     v-memo="[messageId, blocks, cwd, highlightVersion, mathRenderVersion, uiLanguage]"
   >
-    <template v-for="(block, blockIndex) in blocks" :key="`block-${blockIndex}`">
-      <p v-if="block.kind === 'paragraph'" class="message-text">
+    <template
+      v-for="(block, blockIndex) in blocks"
+      :key="`block-${blockIndex}`"
+    >
+      <p v-if="block.kind === 'paragraph'" v-memo="blockMemo(block)" class="message-text">
         <ThreadInlineSegments :segments="getInlineSegments(block.value)" :to-browse-url="toBrowseUrl" />
       </p>
       <component
         :is="headingTag(block.level)"
         v-else-if="block.kind === 'heading'"
+        v-memo="blockMemo(block)"
         class="message-heading"
         :class="headingClass(block.level)"
       >
         <ThreadInlineSegments :segments="getInlineSegments(block.value)" :to-browse-url="toBrowseUrl" />
       </component>
-      <blockquote v-else-if="block.kind === 'blockquote'" class="message-blockquote">
+      <blockquote v-else-if="block.kind === 'blockquote'" v-memo="blockMemo(block)" class="message-blockquote">
         <ThreadInlineSegments :segments="getInlineSegments(block.value)" :to-browse-url="toBrowseUrl" />
       </blockquote>
-      <ul v-else-if="block.kind === 'unorderedList'" class="message-list message-list-unordered">
+      <ul v-else-if="block.kind === 'unorderedList'" v-memo="blockMemo(block)" class="message-list message-list-unordered">
         <li v-for="(item, itemIndex) in block.items" :key="`ul-${blockIndex}-${itemIndex}`" class="message-list-item">
           <div class="message-list-item-content" v-html="renderListItemContentAsHtml(item)" />
         </li>
       </ul>
-      <ul v-else-if="block.kind === 'taskList'" class="message-list message-task-list">
+      <ul v-else-if="block.kind === 'taskList'" v-memo="blockMemo(block)" class="message-list message-task-list">
         <li v-for="(item, itemIndex) in block.items" :key="`task-${blockIndex}-${itemIndex}`" class="message-task-item">
           <span class="message-task-checkbox" :data-checked="item.checked">{{ item.checked ? '☑' : '☐' }}</span>
           <div class="message-list-item-text">
@@ -33,6 +37,7 @@
       </ul>
       <ol
         v-else-if="block.kind === 'orderedList'"
+        v-memo="blockMemo(block)"
         class="message-list message-list-ordered"
         :start="block.start"
       >
@@ -40,7 +45,7 @@
           <div class="message-list-item-content" v-html="renderListItemContentAsHtml(item)" />
         </li>
       </ol>
-      <div v-else-if="block.kind === 'table'" class="message-table-wrap">
+      <div v-else-if="block.kind === 'table'" v-memo="blockMemo(block)" class="message-table-wrap">
         <table class="message-table">
           <thead>
             <tr>
@@ -68,7 +73,7 @@
           </tbody>
         </table>
       </div>
-      <div v-else-if="block.kind === 'codeBlock'" class="message-code-block">
+      <div v-else-if="block.kind === 'codeBlock'" v-memo="blockMemo(block)" class="message-code-block">
         <div class="message-code-toolbar">
           <span class="message-code-language">{{ formatCodeLanguageLabel(block.language) }}</span>
           <button
@@ -86,12 +91,14 @@
       </div>
       <div
         v-else-if="block.kind === 'mathBlock'"
+        v-memo="blockMemo(block)"
         class="message-math-block"
         v-html="renderMathToHtml(block.value, true)"
       />
-      <hr v-else-if="block.kind === 'thematicBreak'" class="message-divider" />
+      <hr v-else-if="block.kind === 'thematicBreak'" v-memo="blockMemo(block)" class="message-divider" />
       <ThreadImageThumbnail
         v-else
+        v-memo="blockMemo(block)"
         :src="block.url"
         :alt="block.alt || t('Image preview')"
         variant="markdown"
@@ -134,6 +141,10 @@ const props = defineProps<{
 const emit = defineEmits<{
   'open-image': [images: string[], index: number]
 }>()
+
+function blockMemo(block: MessageBlock): readonly unknown[] {
+  return [props.messageId, block, props.cwd, props.highlightVersion, props.mathRenderVersion, uiLanguage.value]
+}
 
 function openImage(blockIndex: number): void {
   const images = props.blocks.filter((block) => block.kind === 'image')

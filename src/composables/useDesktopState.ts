@@ -1686,7 +1686,8 @@ export function insertTurnSummaryMessages(
 
 function omitKey<TValue>(record: Record<string, TValue>, key: string): Record<string, TValue> {
   if (!(key in record)) return record
-  const next = { ...record }
+  const next = createStringKeyedRecord<TValue>()
+  for (const [entryKey, value] of Object.entries(record)) next[entryKey] = value
   delete next[key]
   return next
 }
@@ -1694,7 +1695,7 @@ function omitKey<TValue>(record: Record<string, TValue>, key: string): Record<st
 function omitKeys<TValue>(record: Record<string, TValue>, keys: Set<string>): Record<string, TValue> {
   if (keys.size === 0) return record
   let changed = false
-  const next: Record<string, TValue> = {}
+  const next = createStringKeyedRecord<TValue>()
   for (const [key, value] of Object.entries(record)) {
     if (keys.has(key)) {
       changed = true
@@ -1751,7 +1752,9 @@ function pruneThreadStateMap<T>(stateMap: Record<string, T>, threadIds: Set<stri
   if (nextEntries.length === Object.keys(stateMap).length) {
     return stateMap
   }
-  return Object.fromEntries(nextEntries) as Record<string, T>
+  const next = createStringKeyedRecord<T>()
+  for (const [threadId, value] of nextEntries) next[threadId] = value
+  return next
 }
 
 function pruneMessageSnapshots(rows: Record<string, unknown>, keep?: ReadonlySet<string>): boolean {
@@ -2240,9 +2243,9 @@ export function useDesktopState(options: {
     settings: TurnRunConfig
   } | null>(null)
   const steeringByThreadId = new Map<string, Promise<boolean>>()
-  const turnIndexByTurnIdByThreadId = ref<Record<string, Record<string, number>>>({})
-  const turnSummaryByThreadId = ref<Record<string, TurnSummariesByTurnIdState>>({})
-  const turnActivityByThreadId = ref<Record<string, TurnActivityState>>({})
+  const turnIndexByTurnIdByThreadId = ref<Record<string, Record<string, number>>>(createStringKeyedRecord())
+  const turnSummaryByThreadId = ref<Record<string, TurnSummariesByTurnIdState>>(createStringKeyedRecord())
+  const turnActivityByThreadId = ref<Record<string, TurnActivityState>>(createStringKeyedRecord())
   const persistentSleepByThreadId = ref<Record<string, { itemId: string; turnId: string; startedAtMs: number; durationMs: number }>>({})
   // Public reasoning summaries arrive as arbitrary text fragments. Keep the
   // fragments keyed by the protocol identity so the live status line can show
@@ -2253,15 +2256,15 @@ export function useDesktopState(options: {
   const latestReasoningSummaryIndexByTurn = new Map<string, number>()
   const latestReasoningSummaryItemByTurn = new Map<string, string>()
   const newThreadActivity = ref<TurnActivityState | null>(null)
-  const turnErrorByThreadId = ref<Record<string, TurnErrorState>>({})
+  const turnErrorByThreadId = ref<Record<string, TurnErrorState>>(createStringKeyedRecord())
   // Keep a bounded identity tombstone after same-turn progress clears a
   // transient error. SSE replay may redeliver that exact attempt later; a
   // different error timestamp/diagnostic remains a genuinely new retry.
   const recoveredRetryAttemptKeys = new Map<string, string[]>()
-  const activeTurnIdByThreadId = ref<Record<string, string>>({})
-  const activeTurnReasoningEffortByThreadId = ref<Record<string, ReasoningEffort>>({})
-  const activeTurnStartedAtMsByThreadId = ref<Record<string, number>>({})
-  const snapshotReasoningSummaryByThreadId = ref<Record<string, { turnId: string; text: string }>>({})
+  const activeTurnIdByThreadId = ref<Record<string, string>>(createStringKeyedRecord())
+  const activeTurnReasoningEffortByThreadId = ref<Record<string, ReasoningEffort>>(createStringKeyedRecord())
+  const activeTurnStartedAtMsByThreadId = ref<Record<string, number>>(createStringKeyedRecord())
+  const snapshotReasoningSummaryByThreadId = ref<Record<string, { turnId: string; text: string }>>(createStringKeyedRecord())
   const interruptBlockedUntilPersistedByThreadId = ref<Record<string, boolean>>({})
   const threadListedByServerById = ref<Record<string, boolean>>({})
   const persistedUserMessageByThreadId = ref<Record<string, boolean>>({})
@@ -3596,19 +3599,18 @@ export function useDesktopState(options: {
     if (!sameTurn) {
       if (previousTurnId && !previousTurnId.endsWith(':unknown')) finishSteerTurn(threadId)
       if (steerConflict.value?.target.threadId === threadId) dismissSteerConflict()
-      activeTurnIdByThreadId.value = turnId
-        ? { ...activeTurnIdByThreadId.value, [threadId]: turnId }
-        : omitKey(activeTurnIdByThreadId.value, threadId)
+      if (turnId) activeTurnIdByThreadId.value[threadId] = turnId
+      else delete activeTurnIdByThreadId.value[threadId]
     }
     if (turnId && effort) {
-      activeTurnReasoningEffortByThreadId.value = { ...activeTurnReasoningEffortByThreadId.value, [threadId]: effort }
+      activeTurnReasoningEffortByThreadId.value[threadId] = effort
     } else if (!sameTurn) {
-      activeTurnReasoningEffortByThreadId.value = omitKey(activeTurnReasoningEffortByThreadId.value, threadId)
+      delete activeTurnReasoningEffortByThreadId.value[threadId]
     }
     if (turnId && typeof startedAtMs === 'number' && Number.isFinite(startedAtMs)) {
-      activeTurnStartedAtMsByThreadId.value = { ...activeTurnStartedAtMsByThreadId.value, [threadId]: startedAtMs }
+      activeTurnStartedAtMsByThreadId.value[threadId] = startedAtMs
     } else if (!sameTurn) {
-      activeTurnStartedAtMsByThreadId.value = omitKey(activeTurnStartedAtMsByThreadId.value, threadId)
+      delete activeTurnStartedAtMsByThreadId.value[threadId]
     }
   }
 
@@ -4341,17 +4343,14 @@ export function useDesktopState(options: {
       const previousByTurnId = turnSummaryByThreadId.value[threadId] ?? {}
       const previous = previousByTurnId[turnId]
       if (areTurnSummariesEqual(previous, summary)) return
-      turnSummaryByThreadId.value = {
-        ...turnSummaryByThreadId.value,
-        [threadId]: {
-          ...previousByTurnId,
-          [turnId]: { ...summary, turnId },
-        },
+      turnSummaryByThreadId.value[threadId] = {
+        ...previousByTurnId,
+        [turnId]: { ...summary, turnId },
       }
     } else {
       const previous = turnSummaryByThreadId.value[threadId]
       if (previous) {
-        turnSummaryByThreadId.value = omitKey(turnSummaryByThreadId.value, threadId)
+        delete turnSummaryByThreadId.value[threadId]
       }
     }
   }
@@ -4371,12 +4370,8 @@ export function useDesktopState(options: {
     }
 
     if (!changed) return
-    turnSummaryByThreadId.value = Object.keys(nextByTurnId).length > 0
-      ? {
-          ...turnSummaryByThreadId.value,
-          [threadId]: nextByTurnId,
-        }
-      : omitKey(turnSummaryByThreadId.value, threadId)
+    if (Object.keys(nextByTurnId).length > 0) turnSummaryByThreadId.value[threadId] = nextByTurnId
+    else delete turnSummaryByThreadId.value[threadId]
   }
 
   function setThreadInProgress(
@@ -4583,31 +4578,25 @@ export function useDesktopState(options: {
     const previous = turnActivityByThreadId.value[threadId]
     if (!activity) {
       if (previous) {
-        turnActivityByThreadId.value = omitKey(turnActivityByThreadId.value, threadId)
+        delete turnActivityByThreadId.value[threadId]
       }
       return
     }
 
     const nextActivity = normalizeTurnActivity(activity, previous)
     if (areTurnActivitiesEqual(previous, nextActivity)) return
-    turnActivityByThreadId.value = {
-      ...turnActivityByThreadId.value,
-      [threadId]: nextActivity,
-    }
+    turnActivityByThreadId.value[threadId] = nextActivity
   }
 
   function setSnapshotReasoningSummary(threadId: string, turnId: string, summary: string | undefined): void {
     const text = summary?.trim() ?? ''
     if (!turnId || !text) {
-      snapshotReasoningSummaryByThreadId.value = omitKey(snapshotReasoningSummaryByThreadId.value, threadId)
+      delete snapshotReasoningSummaryByThreadId.value[threadId]
       return
     }
     const previous = snapshotReasoningSummaryByThreadId.value[threadId]
     if (previous?.turnId === turnId && previous.text === text) return
-    snapshotReasoningSummaryByThreadId.value = {
-      ...snapshotReasoningSummaryByThreadId.value,
-      [threadId]: { turnId, text },
-    }
+    snapshotReasoningSummaryByThreadId.value[threadId] = { turnId, text }
   }
 
   function setNewThreadActivity(activity: TurnActivityState | null): void {
@@ -5048,21 +5037,18 @@ export function useDesktopState(options: {
         previous.retryAtIso, previous.retryOrder)
     }
     if (!normalizedMessage) {
-      if (previous) turnErrorByThreadId.value = omitKey(turnErrorByThreadId.value, threadId)
+      if (previous) delete turnErrorByThreadId.value[threadId]
       return
     }
 
-    turnErrorByThreadId.value = {
-      ...turnErrorByThreadId.value,
-      [threadId]: {
-        ...(previous && !previous.transient && !transient ? preserveTerminalDetails(previous, detail) : detail),
-        transient,
-        ...(options.retryAtIso ? { retryAtIso: options.retryAtIso } : {}),
-        ...(options.retryObservedOrder !== undefined ? { retryObservedOrder: options.retryObservedOrder } : {}),
-        // The diagnostic stays in the overlay until real output resumes, but
-        // its position predates any empty reply start or intervening steer.
-        ...(willRetry && additionalDetails && isRetryStatusMessage(normalizedMessage) ? { retryOrder: nextLiveMessageOrder++ } : {}),
-      },
+    turnErrorByThreadId.value[threadId] = {
+      ...(previous && !previous.transient && !transient ? preserveTerminalDetails(previous, detail) : detail),
+      transient,
+      ...(options.retryAtIso ? { retryAtIso: options.retryAtIso } : {}),
+      ...(options.retryObservedOrder !== undefined ? { retryObservedOrder: options.retryObservedOrder } : {}),
+      // The diagnostic stays in the overlay until real output resumes, but
+      // its position predates any empty reply start or intervening steer.
+      ...(willRetry && additionalDetails && isRetryStatusMessage(normalizedMessage) ? { retryOrder: nextLiveMessageOrder++ } : {}),
     }
   }
 
@@ -5533,10 +5519,10 @@ export function useDesktopState(options: {
       delete liveFileChangeMessagesByThreadId[threadId]
     }
     if (activeTurnIdByThreadId.value[threadId]) {
-      activeTurnIdByThreadId.value = omitKey(activeTurnIdByThreadId.value, threadId)
+      delete activeTurnIdByThreadId.value[threadId]
     }
-    activeTurnReasoningEffortByThreadId.value = omitKey(activeTurnReasoningEffortByThreadId.value, threadId)
-    activeTurnStartedAtMsByThreadId.value = omitKey(activeTurnStartedAtMsByThreadId.value, threadId)
+    delete activeTurnReasoningEffortByThreadId.value[threadId]
+    delete activeTurnStartedAtMsByThreadId.value[threadId]
     if (liveMessageOrderByThreadId[threadId]) {
       delete liveMessageOrderByThreadId[threadId]
     }
@@ -6580,12 +6566,9 @@ export function useDesktopState(options: {
     if (!threadId || !turnId || !Number.isInteger(turnIndex) || turnIndex < 0) return
     const previous = turnIndexByTurnIdByThreadId.value[threadId] ?? {}
     if (previous[turnId] === turnIndex) return
-    turnIndexByTurnIdByThreadId.value = {
-      ...turnIndexByTurnIdByThreadId.value,
-      [threadId]: {
-        ...previous,
-        [turnId]: turnIndex,
-      },
+    turnIndexByTurnIdByThreadId.value[threadId] = {
+      ...previous,
+      [turnId]: turnIndex,
     }
   }
 
@@ -6600,10 +6583,7 @@ export function useDesktopState(options: {
       return
     }
 
-    turnIndexByTurnIdByThreadId.value = {
-      ...turnIndexByTurnIdByThreadId.value,
-      [threadId]: { ...nextLookup },
-    }
+    turnIndexByTurnIdByThreadId.value[threadId] = { ...nextLookup }
   }
 
   function reconcileTurnIndices(messages: UiMessage[], indices: Record<string, number>, previousIndices?: Record<string, number>): UiMessage[] {
@@ -10541,10 +10521,7 @@ export function useDesktopState(options: {
       if (writerLocks.value[threadId] || threadId !== selectedThreadId.value) return
       turnId = activeTurnId
       if (turnId) {
-        activeTurnIdByThreadId.value = {
-          ...activeTurnIdByThreadId.value,
-          [threadId]: turnId,
-        }
+        activeTurnIdByThreadId.value[threadId] = turnId
       }
     }
     if (!turnId) {
@@ -10586,10 +10563,10 @@ export function useDesktopState(options: {
       setTurnActivityForThread(threadId, null)
       setTurnErrorForThread(threadId, null)
       if (activeTurnIdByThreadId.value[threadId]) {
-        activeTurnIdByThreadId.value = omitKey(activeTurnIdByThreadId.value, threadId)
+        delete activeTurnIdByThreadId.value[threadId]
       }
-      activeTurnReasoningEffortByThreadId.value = omitKey(activeTurnReasoningEffortByThreadId.value, threadId)
-      activeTurnStartedAtMsByThreadId.value = omitKey(activeTurnStartedAtMsByThreadId.value, threadId)
+      delete activeTurnReasoningEffortByThreadId.value[threadId]
+      delete activeTurnStartedAtMsByThreadId.value[threadId]
       queueTranscriptRefresh(threadId, turnId)
     } catch (unknownError) {
       if (manualInterruptByThreadId.value[threadId]?.turnId === turnId) {
@@ -11069,15 +11046,15 @@ export function useDesktopState(options: {
     continuingThreads.value.clear()
     supersededRestartByThreadId = {}
     nextThreadProgressRevision = 0
-    turnActivityByThreadId.value = {}
+    turnActivityByThreadId.value = createStringKeyedRecord()
     persistentSleepByThreadId.value = {}
     newThreadActivity.value = null
-    turnSummaryByThreadId.value = {}
-    turnErrorByThreadId.value = {}
-    activeTurnIdByThreadId.value = {}
-    activeTurnReasoningEffortByThreadId.value = {}
-    activeTurnStartedAtMsByThreadId.value = {}
-    snapshotReasoningSummaryByThreadId.value = {}
+    turnSummaryByThreadId.value = createStringKeyedRecord()
+    turnErrorByThreadId.value = createStringKeyedRecord()
+    activeTurnIdByThreadId.value = createStringKeyedRecord()
+    activeTurnReasoningEffortByThreadId.value = createStringKeyedRecord()
+    activeTurnStartedAtMsByThreadId.value = createStringKeyedRecord()
+    snapshotReasoningSummaryByThreadId.value = createStringKeyedRecord()
     reasoningSummaryTextByKey.clear()
     latestReasoningSummaryByTurn.clear()
     latestReasoningSummaryIndexByTurn.clear()
@@ -11124,7 +11101,7 @@ export function useDesktopState(options: {
     }
     hasMoreOlderMessagesByThreadId.value = {}
     pruneMessageSnapshots(persistedMessagesByThreadId)
-    turnIndexByTurnIdByThreadId.value = {}
+    turnIndexByTurnIdByThreadId.value = createStringKeyedRecord()
   }
 
   const selectedThreadQueuedMessages = computed<QueuedMessage[]>(() => {

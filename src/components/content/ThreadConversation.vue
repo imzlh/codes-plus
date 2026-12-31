@@ -292,6 +292,7 @@ import { inlineThreadToolOutput, readThreadToolOutput } from './threadToolOutput
 import { parseInlineSegments } from './threadInlineSegments'
 import type { InlineSegment } from './threadInlineSegments'
 import { createTextCacheBudget } from './textCacheBudget'
+import { retainMarkdownBlocks } from './threadMarkdownProjection'
 import { createMessageTextSearch, createScopedMessageKeySnapshot } from './threadMessageScan'
 import {
   escapeHtml,
@@ -1276,7 +1277,7 @@ function getMessageBlocks(message: UiMessage): MessageBlock[] {
   const key = messageStateKey(message)
   const cached = messageBlockCache.get(key)
   if (cached && cached.text === message.text && cached.cwd === props.cwd) return cached.blocks
-  const blocks = parseMessageBlocks(message.text)
+  const blocks = retainMarkdownBlocks(cached?.blocks, parseMessageBlocks(message.text))
   const previousTail = cached?.blocks.at(-1)
   if (cached && previousTail?.kind === 'paragraph') {
     const replacement = blocks[cached.blocks.length - 1]
